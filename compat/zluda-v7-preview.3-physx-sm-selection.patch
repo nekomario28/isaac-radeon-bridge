@@ -1,0 +1,25 @@
+diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
+index f49c724..8a72d62 100644
+--- a/zluda/src/impl/module.rs
++++ b/zluda/src/impl/module.rs
+@@ -185,9 +185,11 @@ fn get_best_ptx_and_compile(
+             _ => {}
+         })
+     };
++    let (cc_major, cc_minor) = global_state.compute_capability;
++    let max_sm = (cc_major * 10 + cc_minor) as u32;
+     let maybe_module = ptx_modules
+         .iter()
+-        .rev() // TODO: actually sort by SM
++        .rev()
+         .try_fold(
+             None,
+             |acc: Option<(&Cow<'_, str>, ptx_parser::Module<'_>)>, src| {
+@@ -198,6 +200,7 @@ fn get_best_ptx_and_compile(
+                 };
+                 match maybe_ast {
+                     Err(_) => ControlFlow::Continue(acc),
++                    Ok(ast) if ast.sm_version > max_sm => ControlFlow::Continue(acc),
+                     Ok(ast) => {
+                         if ast.invalid_directives == 0 {
+                             return ControlFlow::Break((src, ast));

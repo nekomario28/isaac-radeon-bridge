@@ -1,0 +1,18 @@
+[package]
+title = "Isaac Radeon CPU Provider Joint State Probe"
+description = "Official experimental JointStateSensor on the custom CPU primdata articulation view"
+version = "0.0.1"
+keywords = ["app", "cpu", "primdata", "joint-state", "articulation", "physx"]
+
+[dependencies]
+"omni.kit.loop-isaac" = { version = "=1.6.0" }
+"isaacsim.robot.schema" = { version = "=6.3.7" }
+"omni.physx" = { version = "=110.1.13" }
+"omni.physics.tensors" = { version = "=110.1.13" }
+"omni.timeline" = { version = "=1.1.0" }
+"omni.usd" = { version = "=1.16.0" }
+
+[settings]
+app.fastShutdown = true
+app.content.emptyStageOnStart = true
+renderer.multiGpu.enabled = false

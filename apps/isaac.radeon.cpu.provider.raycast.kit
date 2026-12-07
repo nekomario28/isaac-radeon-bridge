@@ -1,0 +1,17 @@
+[package]
+title = "Isaac Radeon CPU Provider Raycast Probe"
+description = "CPU PhysX/schema baseline; custom primdata provider and experimental sensors are enabled in probe order"
+version = "0.0.1"
+keywords = ["app", "cpu", "primdata", "raycast", "physx"]
+
+[dependencies]
+"omni.kit.loop-isaac" = { version = "=1.6.0" }
+"isaacsim.robot.schema" = { version = "=6.3.7" }
+"omni.physx" = { version = "=110.1.13" }
+"omni.timeline" = { version = "=1.1.0" }
+"omni.usd" = { version = "=1.16.0" }
+
+[settings]
+app.fastShutdown = true
+app.content.emptyStageOnStart = true
+renderer.multiGpu.enabled = false

@@ -1,0 +1,49 @@
+name: repair-provider-source
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+      - name: Repair and validate provider source
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/repair-provider-v21.py
+          python3 scripts/repair-provider-v21.py
+          git diff --check
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('extensions/isaac.radeon.primdata.cpu/src/cpuPrimDataProvider.cpp')
+          t = p.read_text(encoding='utf-8')
+          t.encode('ascii')
+          assert 'retur ok;' not in t
+          assert 'cr[1]' not in t
+          assert 'cV[' not in t
+          assert 'dwh=' not in t
+          print('PROVIDER_SOURCE_REPAIR_GUARD=PASS')
+          PY
+      - name: Commit repair if needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- extensions/isaac.radeon.primdata.cpu/src/cpuPrimDataProvider.cpp; then
+            echo 'provider source already clean'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add extensions/isaac.radeon.primdata.cpu/src/cpuPrimDataProvider.cpp
+          git commit -m 'Repair v21 live velocity provider source'
+          git push origin HEAD:main

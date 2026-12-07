@@ -1,0 +1,68 @@
+name: runner-health
+
+on:
+  pull_request:
+    branches: [feat/p18-async-gpu-lidar]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isaac-radeon-runner-health
+  cancel-in-progress: true
+
+jobs:
+  health:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 30
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+      ISAAC_RADEON_MIN_FREE_GIB: '20'
+      ISAAC_RADEON_TARGET_FREE_GIB: '21'
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Prepare scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/runner-preflight.sh
+          bash -n scripts/preflight-isaac-warp.sh
+          bash -n scripts/repair-isaac-extension-cache.sh
+          bash -n scripts/bootstrap-glslang.sh
+
+      - name: Resource envelope and safe cleanup
+        shell: bash
+        run: ./scripts/runner-preflight.sh
+
+      - name: Repair Isaac extension cache
+        shell: bash
+        run: ./scripts/repair-isaac-extension-cache.sh "${ISAAC_ROOT:-$HOME/isaacsim}"
+
+      - name: Verify Isaac Warp runtime
+        shell: bash
+        run: ./scripts/preflight-isaac-warp.sh "${ISAAC_ROOT:-$HOME/isaacsim}"
+
+      - name: Pinned glslang tmpfs build smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/bootstrap-glslang.sh "$PWD/_deps/glslang" "$PWD/build/glslang"
+          test -x "$PWD/build/glslang/StandAlone/glslang"
+          "$PWD/build/glslang/StandAlone/glslang" --version
+
+      - name: Final runner envelope
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h / /tmp 2>/dev/null || true
+          grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null || true
+          cat /proc/pressure/memory 2>/dev/null || true
+          ./scripts/runner-preflight.sh

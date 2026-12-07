@@ -1,0 +1,6 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project toolsVersion="6.0">
+  <dependency name="usd-release" linkPath="_deps/usd-release">
+    <package name="usd.py312.manylinux_2_35_x86_64.stock.release" version="0.25.11.kit.2-gl.19811" />
+  </dependency>
+</project>

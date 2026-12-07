@@ -1,0 +1,25 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer DataBuf {
+    float values[];
+};
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint step_index;
+    float scale;
+    float bias;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    float v = values[idx];
+    // Deterministic nonlinear step that catches dropped barriers or reordered dispatches.
+    float lane_bias = pc.bias + float((idx + pc.step_index) & 15u) * 0.000125;
+    values[idx] = v * pc.scale + lane_bias;
+}

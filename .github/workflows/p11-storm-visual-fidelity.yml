@@ -1,0 +1,174 @@
+name: p11-storm-visual-fidelity
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/p11-probe-storm-visual-fidelity.py'
+      - 'scripts/run-p11-storm-visual-fidelity.sh'
+      - '.github/workflows/p11-storm-visual-fidelity.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isaac-radeon-selfhosted-p11-storm-visual-fidelity-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Validate P11 visual-fidelity sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/p11-probe-storm-visual-fidelity.py scripts/run-p11-storm-visual-fidelity.sh
+          bash -n scripts/run-p11-storm-visual-fidelity.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/p11-probe-storm-visual-fidelity.py')
+          text = p.read_text(encoding='utf-8')
+          compile(text, str(p), 'exec')
+          for token in (
+              'UsdPreviewSurface',
+              'UsdUVTexture',
+              'UsdPrimvarReader_float2',
+              'checker_texture',
+              'texture_visible',
+              'backdrop_visible',
+              'PASS_P11_STORM_TEXTURE_BACKGROUND',
+          ):
+              assert token in text, token
+          print('P11_VISUAL_STATIC_GUARD=PASS')
+          PY
+
+  p11-visual:
+    needs: static
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Qualify Isaac installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          chmod +x scripts/p11-probe-storm-visual-fidelity.py scripts/run-p11-storm-visual-fidelity.sh
+
+      - name: Clean stale P11 visual probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pids < <(pgrep -f 'p11-probe-storm-visual-fidelity.py' || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale P11 visual probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          fi
+          rm -rf .runtime/p11-storm-visual-fidelity .runtime/p11-visual-ui-shim results/p11-visual
+
+      - name: P11 RX 7800 XT Storm texture and backdrop capture
+        id: visual
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p11-visual
+          ISAAC_RADEON_CAPTURE_PATH="$PWD/results/p11-visual/storm-texture-background.png" \
+            ./scripts/run-p11-storm-visual-fidelity.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p11-visual/storm-texture-background.log
+          rc=$?
+          set -e
+          cls=FAIL_P11_STORM_TEXTURE_BACKGROUND
+          if grep -q 'P11_VISUAL_TEXTURE_BACKGROUND=PASS' results/p11-visual/storm-texture-background.log; then
+            cls=PASS_P11_STORM_TEXTURE_BACKGROUND
+          fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          echo "P11_VISUAL_CLASSIFICATION=$cls"
+          exit 0
+
+      - name: Upload P11 visual screenshot evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: p11-storm-visual-${{ github.run_id }}
+          path: |
+            results/p11-visual/storm-texture-background.png
+            results/p11-visual/storm-texture-background-checker.png
+            results/p11-visual/storm-texture-background.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Persist P11 visual evidence
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p11-visual-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p11-visual-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p11-visual/storm-texture-background.png ]] && cp results/p11-visual/storm-texture-background.png "$tmp/"
+          [[ -f results/p11-visual/storm-texture-background-checker.png ]] && cp results/p11-visual/storm-texture-background-checker.png "$tmp/"
+          [[ -f results/p11-visual/storm-texture-background.log ]] && tail -n 1600 results/p11-visual/storm-texture-background.log > "$tmp/storm-texture-background-tail.log"
+          capture_sha256=""
+          if [[ -f results/p11-visual/storm-texture-background.png ]]; then
+            capture_sha256="$(sha256sum results/p11-visual/storm-texture-background.png | awk '{print $1}')"
+          fi
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "rc":"${{ steps.visual.outputs.rc }}",
+            "classification":"${{ steps.visual.outputs.cls }}",
+            "capture_sha256":"${capture_sha256}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p11-visual
+              rm -f .ci/p11-visual/*
+              cp "$tmp"/* .ci/p11-visual/
+              git add -f .ci/p11-visual
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P11 Storm texture/background evidence'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P11 visual-fidelity gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.visual.outputs.rc }}" = "0"
+          test "${{ steps.visual.outputs.cls }}" = "PASS_P11_STORM_TEXTURE_BACKGROUND"
+          test -s results/p11-visual/storm-texture-background.png

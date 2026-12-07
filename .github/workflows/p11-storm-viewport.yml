@@ -1,0 +1,173 @@
+name: p11-storm-viewport
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'apps/isaac.radeon.storm.window.kit'
+      - 'scripts/run-storm-window.sh'
+      - 'scripts/probe-pxr-viewport.py'
+      - 'scripts/classify-p11-storm-viewport.py'
+      - 'scripts/classification-field.py'
+      - 'scripts/common-env.sh'
+      - 'scripts/zenity-noninteractive.sh'
+      - 'experiments/sensory_lite/png_lite.py'
+      - '.github/workflows/p11-storm-viewport.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p11-storm-viewport-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p11:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 20
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P11 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/run-storm-window.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          for rel in (
+              'scripts/probe-pxr-viewport.py',
+              'scripts/classify-p11-storm-viewport.py',
+          ):
+              p = Path(rel)
+              compile(p.read_text(encoding='utf-8'), str(p), 'exec')
+
+          app = Path('apps/isaac.radeon.storm.window.kit').read_text(encoding='utf-8')
+          for token in (
+              'renderer.enabled = "pxr"',
+              'pxr.rendermode = "HdStormRendererPlugin"',
+              'disableRaytracing = true',
+              'resolution.width = 960',
+              'resolution.height = 540',
+          ):
+              assert token in app, token
+
+          probe = Path('scripts/probe-pxr-viewport.py').read_text(encoding='utf-8')
+          for token in (
+              'capture_viewport_to_file',
+              'capture_png_valid',
+              'capture_non_uniform',
+              'capture_has_authored_red',
+              'capture_matches_viewport_resolution',
+              'PXR_VIEWPORT_PROBE=',
+          ):
+              assert token in probe, token
+
+          classifier = Path('scripts/classify-p11-storm-viewport.py').read_text(encoding='utf-8')
+          assert 'PASS_P11_RX7800XT_STORM_VIEWPORT' in classifier
+          assert 'MESA_VK_DEVICE_SELECT_EFFECTIVE=1002:747e!' in classifier
+          print('P11_STATIC_GUARD=PASS')
+          PY
+
+      - name: Clean stale viewport probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pids < <(pgrep -f 'probe-pxr-viewport.py' || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale P11 probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          else
+            echo 'no stale P11 probes'
+          fi
+          rm -rf .runtime results/p11
+
+      - name: P11 RX 7800 XT Storm viewport capture
+        id: p11
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p11
+          ISAAC_RADEON_CAPTURE_PATH="$PWD/results/p11/storm-window.png" \
+            ./scripts/run-storm-window.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p11/storm-window.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p11-storm-viewport.py results/p11/storm-window.log \
+            > results/p11/storm-window-classification.json
+          cls="$(python3 scripts/classification-field.py results/p11/storm-window-classification.json classification)"
+          cat results/p11/storm-window-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P11 diagnostics and PNG
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p11-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p11-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p11/storm-window-classification.json ]] && cp results/p11/storm-window-classification.json "$tmp/"
+          [[ -f results/p11/storm-window.png ]] && cp results/p11/storm-window.png "$tmp/"
+          [[ -f results/p11/storm-window.log ]] && tail -n 1400 results/p11/storm-window.log > "$tmp/storm-window-tail.log"
+          capture_sha256=""
+          if [[ -f results/p11/storm-window.png ]]; then
+            capture_sha256="$(sha256sum results/p11/storm-window.png | awk '{print $1}')"
+          fi
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p11_rc":"${{ steps.p11.outputs.rc }}",
+            "p11_classification":"${{ steps.p11.outputs.cls }}",
+            "capture_sha256":"${capture_sha256}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p11
+              rm -f .ci/p11/*
+              cp "$tmp"/* .ci/p11/
+              git add -f .ci/p11
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P11 Storm viewport results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P11 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p11.outputs.rc }}" = "0"
+          test "${{ steps.p11.outputs.cls }}" = "PASS_P11_RX7800XT_STORM_VIEWPORT"
+          test -s results/p11/storm-window.png

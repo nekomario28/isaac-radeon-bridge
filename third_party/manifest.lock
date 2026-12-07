@@ -1,0 +1,20 @@
+# Third-party source pins used by reproducible compatibility gates.
+# Keep source revisions immutable; update by explicit review only.
+
+[[dependency]]
+name = "Vulkan-Headers"
+upstream = "https://github.com/KhronosGroup/Vulkan-Headers.git"
+revision = "0b7f383797fa7be53ae28213e001ae60668ee511"
+upstream_version = "1.4.360"
+license = "Apache-2.0 OR MIT"
+usage = "P13-P15 compile-time Vulkan C headers only; runtime loader/driver remain system libvulkan.so.1 + Mesa RADV"
+bootstrap = "scripts/bootstrap-vulkan-headers.sh"
+
+[[dependency]]
+name = "glslang"
+upstream = "https://github.com/KhronosGroup/glslang.git"
+revision = "3c14556a7001b5138205b7028d848d890e75a3e4"
+upstream_version = "pinned upstream commit"
+license = "multi-license; see upstream LICENSE.txt (glslang proper includes BSD-3-Clause/BSD-2-Clause/MIT/Apache-2.0 components)"
+usage = "P14-P15 build-time GLSL-to-SPIR-V compiler only; ENABLE_OPT=OFF and tests/HLSL/install disabled; no glslang runtime dependency"
+bootstrap = "scripts/bootstrap-glslang.sh"

@@ -1,0 +1,185 @@
+name: p17-scene-hardening
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      - '**/*p18*'
+      - '**/*p19*'
+      - '**/*p20*'
+      - '**/*p21*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p17-scene-hardening-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p17:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 60
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P17 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          test -f "${ISAAC_ROOT:-$HOME/isaacsim}/apps/isaacsim.exp.base.kit"
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/run-p17-scene-hardening.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          for rel in (
+              'scripts/classify-p17-scene-hardening.py',
+              'scripts/probe-p17-scene-hardening.py',
+              'scripts/probe-p17-point-instancer.py',
+              'experiments/sensory_lite/vulkan_scene_cache_p17.py',
+              'experiments/sensory_lite/vulkan_scene_cache_p17_point_instancer.py',
+              'experiments/sensory_lite/vulkan_ray_backend.py',
+              'experiments/sensory_lite/ray_sensor_adapter.py',
+              'tests/test_p17_scene_hardening.py',
+          ):
+              compile(Path(rel).read_text(encoding='utf-8'), rel, 'exec')
+
+          cpp = Path('tools/p17-vulkan-ray-backend.cpp').read_text(encoding='utf-8')
+          for token in (
+              'irv17_set_geometry', 'irv17_set_instance', 'irv17_remove_instance',
+              'irv17_remove_geometry', 'irv17_commit', 'irv17_cast', 'irv17_lidar',
+              'irv17_get_stats', 'instanceCustomIndex', 'geometryInputBytes',
+              'lidarPatternUploads', 'hostUploadBytes',
+          ):
+              assert token in cpp, token
+          for forbidden in ('cuInit(', 'cudaMalloc(', 'hipMalloc('):
+              assert forbidden not in cpp, forbidden
+
+          shader = Path('shaders/p17-ray-query.comp').read_text(encoding='utf-8')
+          for token in ('LIDAR_MODE', 'rayQueryInitializeEXT',
+                        'rayQueryGetIntersectionInstanceCustomIndexEXT'):
+              assert token in shader, token
+
+          cache = Path('experiments/sensory_lite/vulkan_scene_cache_p17.py').read_text(encoding='utf-8')
+          for token in ('TraverseInstanceProxies', 'GetPrimInPrototype',
+                        'ComputeCollisionGroupTable', 'FilteredPairsAPI',
+                        'ComputeIncludedPaths', 'cast_batch_filtered',
+                        'lidar_scan_gpu', 'allocated_bytes'):
+              assert token in cache, token
+          point_cache = Path('experiments/sensory_lite/vulkan_scene_cache_p17_point_instancer.py').read_text(encoding='utf-8')
+          for token in ('PointInstancerSceneMixin', 'ComputeInstanceTransformsAtTime',
+                        'IncludeProtoXform', 'GetIdsAttr', 'point_instance_id'):
+              assert token in point_cache, token
+          adapter = Path('experiments/sensory_lite/ray_sensor_adapter.py').read_text(encoding='utf-8')
+          assert 'gpu_resident' in adapter and 'source_path' in adapter
+          print('P17_STATIC_GUARD=PASS')
+          PY
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+          command -v g++
+          command -v git
+          command -v cmake
+          command -v python3
+
+      - name: Clean stale P17 probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pids < <(pgrep -f 'probe-p17-scene-hardening.py|probe-p17-point-instancer.py' || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale P17 probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          fi
+          rm -rf .runtime
+
+      - name: P17 instancing filtering lifetime and resident LiDAR
+        id: p17
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p17
+          ./scripts/run-p17-scene-hardening.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p17/scene-hardening.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p17-scene-hardening.py results/p17/scene-hardening.log \
+            > results/p17/scene-hardening-classification.json
+          cls="$(python3 scripts/classification-field.py results/p17/scene-hardening-classification.json classification)"
+          cat results/p17/scene-hardening-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P17 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p17-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p17-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p17/scene-hardening.log ]] && tail -n 5200 results/p17/scene-hardening.log > "$tmp/scene-hardening-tail.log"
+          [[ -f results/p17/scene-hardening-classification.json ]] && cp results/p17/scene-hardening-classification.json "$tmp/"
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p17_rc":"${{ steps.p17.outputs.rc }}",
+            "p17_classification":"${{ steps.p17.outputs.cls }}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p17
+              rm -f .ci/p17/*
+              cp "$tmp"/* .ci/p17/
+              git add -f .ci/p17
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P17 scene-hardening results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P17 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p17.outputs.rc }}" = "0"
+          test "${{ steps.p17.outputs.cls }}" = "PASS_P17_SCENE_HARDENING"

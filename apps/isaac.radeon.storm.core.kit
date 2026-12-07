@@ -1,0 +1,24 @@
+[package]
+title = "Isaac Radeon Storm Core"
+description = "Minimal Kit + USD + PXR/Storm compatibility gate"
+version = "0.0.1"
+keywords = ["app", "pxr", "storm", "vulkan", "compatibility"]
+
+[dependencies]
+"omni.kit.loop-isaac" = { version = "=1.6.0" }
+"omni.hydra.pxr" = { version = "=1.2.7" }
+"omni.kit.compatibility_mode" = { version = "=1.5.3" }
+"omni.usd" = { version = "=1.16.0" }
+
+[settings]
+renderer.enabled = "pxr"
+renderer.multiGpu.enabled = false
+pxr.rendermode = "HdStormRendererPlugin"
+persistent.exts."omni.kit.compatibility_mode".forceCompatibilityMode = true
+exts."omni.kit.compatibility_mode".enableRendererCompatibilityMode = true
+exts."omni.kit.compatibility_mode".disableRaytracing = true
+exts."omni.kit.compatibility_mode".stormOnly = true
+rtx.hydra.supportMultiTickRate = false
+app.vulkan = true
+app.fastShutdown = true
+app.content.emptyStageOnStart = true

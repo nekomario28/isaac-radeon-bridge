@@ -1,0 +1,101 @@
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RayResults {
+    uvec4 result[]; // hit, tBits, instanceId, reserved
+} rays;
+
+// P18 LiDAR control ABI:
+// 0..2 origin xyz float bits
+// 3 azimuth sample count
+// 4 vertical channel count
+// 5 yaw offset radians float bits
+// 6 max distance float bits
+// 7 tmin float bits
+// 8.. vertical pitch radians float bits
+layout(set = 0, binding = 1, std430) readonly buffer LidarControl {
+    uint words[];
+} control;
+
+struct PointRecord {
+    vec4 xyzRange;   // xyz in stage/world coordinates, w = range
+    uvec4 metadata;  // instance id, source ray index, intensity bits, flags
+};
+
+layout(set = 0, binding = 2, std430) buffer CompactPoints {
+    PointRecord points[];
+} outputPoints;
+
+layout(set = 0, binding = 3, std430) buffer ValidMask {
+    uint words[];
+} validMask;
+
+layout(set = 0, binding = 4, std430) buffer PointMeta {
+    uint hitCount;
+    uint rayCount;
+    uint dropped;
+    uint reserved;
+} meta;
+
+layout(push_constant) uniform Push {
+    uint count;
+} pc;
+
+const float PI = 3.14159265358979323846;
+
+float fword(uint index) {
+    return uintBitsToFloat(control.words[index]);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) {
+        return;
+    }
+
+    uvec4 r = rays.result[i];
+    if (r.x == 0u) {
+        return;
+    }
+
+    uint azimuthSamples = control.words[3u];
+    uint verticalCount = control.words[4u];
+    if (azimuthSamples == 0u || verticalCount == 0u) {
+        atomicAdd(meta.dropped, 1u);
+        return;
+    }
+
+    uint verticalIndex = i / azimuthSamples;
+    uint azimuthIndex = i - verticalIndex * azimuthSamples;
+    if (verticalIndex >= verticalCount) {
+        atomicAdd(meta.dropped, 1u);
+        return;
+    }
+
+    float distance = uintBitsToFloat(r.y);
+    float yaw = fword(5u) + 2.0 * PI * float(azimuthIndex) / float(azimuthSamples);
+    float pitch = fword(8u + verticalIndex);
+    float cp = cos(pitch);
+    vec3 direction = vec3(cp * cos(yaw), cp * sin(yaw), sin(pitch));
+    vec3 origin = vec3(fword(0u), fword(1u), fword(2u));
+    vec3 point = origin + direction * distance;
+
+    uint compactIndex = atomicAdd(meta.hitCount, 1u);
+    if (compactIndex >= pc.count) {
+        atomicAdd(meta.dropped, 1u);
+        return;
+    }
+
+    // Intensity is intentionally a neutral 1.0 until a material/return model is
+    // introduced. Keeping the field in the stable ABI avoids a later stride change.
+    outputPoints.points[compactIndex].xyzRange = vec4(point, distance);
+    outputPoints.points[compactIndex].metadata = uvec4(
+        r.z,
+        i,
+        floatBitsToUint(1.0),
+        1u // bit0 = valid hit
+    );
+
+    atomicOr(validMask.words[i >> 5u], 1u << (i & 31u));
+}

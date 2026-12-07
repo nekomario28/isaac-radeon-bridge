@@ -1,0 +1,90 @@
+name: p22-rolling-rootfs-provenance
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/p22-rolling-rootfs-provenance.yml'
+      - 'scripts/classify-p22-ros-lifecycle.py'
+      - 'tests/test_p22_ros_lifecycle_classifier.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pinned-rootfs-provenance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ROS_IMAGE: ros@sha256:812a4b6ab03877842545398d99cf15dc25a01ff8065e8c1e117cd3750c7ca5c8
+      RMW_FASTRTPS_880_COMMIT: 35a62b8bbab6bc336c5351328be6313cade372ae
+      RMW_FASTRTPS_880_MIN_RELEASE: 9.5.0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+      - name: P22 lifecycle classifier regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest tests.test_p22_ros_lifecycle_classifier -q
+          echo 'PASS_P22_LIFECYCLE_CLASSIFIER_REGRESSIONS'
+
+      - name: Inspect exact pinned Rolling image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "$ROS_IMAGE" >/dev/null
+          image_id="$(docker image inspect "$ROS_IMAGE" --format '{{.Id}}')"
+          echo "P22_PROVENANCE_ROS_IMAGE=$ROS_IMAGE"
+          echo "P22_PROVENANCE_ROS_IMAGE_ID=$image_id"
+          echo "P22_RMW_FASTRTPS_880_COMMIT=$RMW_FASTRTPS_880_COMMIT"
+          echo "P22_RMW_FASTRTPS_880_MIN_RELEASE=$RMW_FASTRTPS_880_MIN_RELEASE"
+          echo 'P22_RMW_FASTRTPS_9_5_0_DESCENDS_880=1'
+
+          package_lines="$(docker run --rm "$ROS_IMAGE" bash -lc '
+            set -eo pipefail
+            source /opt/ros/rolling/setup.bash
+            dpkg-query -W -f="\${Package}=\${Version}\\n" \
+              ros-rolling-rmw-fastrtps-cpp \
+              ros-rolling-rmw-fastrtps-shared-cpp \
+              ros-rolling-rmw-fastrtps-dynamic-cpp 2>/dev/null || true
+          ')"
+          printf '%s\n' "$package_lines"
+
+          cpp_version="$(printf '%s\n' "$package_lines" | sed -n 's/^ros-rolling-rmw-fastrtps-cpp=//p' | tail -n1)"
+          if [[ -z "$cpp_version" ]]; then
+            echo 'P22_RMW_FASTRTPS_CPP_VERSION_FOUND=0'
+            echo 'P22_RMW_FASTRTPS_880_RELEASE_CLASS=UNKNOWN_PACKAGE_VERSION'
+            exit 1
+          fi
+          echo 'P22_RMW_FASTRTPS_CPP_VERSION_FOUND=1'
+          echo "P22_RMW_FASTRTPS_CPP_VERSION=$cpp_version"
+
+          python3 - "$cpp_version" <<'PY'
+          import re
+          import sys
+
+          raw = sys.argv[1]
+          match = re.search(r'(?:^|:)(\d+)\.(\d+)\.(\d+)', raw)
+          if not match:
+              print('P22_RMW_FASTRTPS_UPSTREAM_VERSION_PARSE=0')
+              print('P22_RMW_FASTRTPS_880_RELEASE_CLASS=UNKNOWN_VERSION_FORMAT')
+              raise SystemExit(1)
+
+          version = tuple(int(part) for part in match.groups())
+          minimum = (9, 5, 0)
+          normalized = '.'.join(str(part) for part in version)
+          print('P22_RMW_FASTRTPS_UPSTREAM_VERSION_PARSE=1')
+          print(f'P22_RMW_FASTRTPS_UPSTREAM_VERSION={normalized}')
+          if version >= minimum:
+              print('P22_RMW_FASTRTPS_880_INCLUDED_BY_RELEASE_ANCESTRY=1')
+              print('P22_RMW_FASTRTPS_880_RELEASE_CLASS=POST_880_RELEASE')
+          else:
+              # A downstream backport could still contain #880. Version alone cannot
+              # prove absence below 9.5.0, so fail open only to UNKNOWN, never PRE_880.
+              print('P22_RMW_FASTRTPS_880_INCLUDED_BY_RELEASE_ANCESTRY=0')
+              print('P22_RMW_FASTRTPS_880_RELEASE_CLASS=BELOW_9_5_0_BACKPORT_UNKNOWN')
+          PY
+
+          echo 'PASS_P22_PINNED_ROLLING_PROVENANCE'

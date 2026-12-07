@@ -1,0 +1,121 @@
+# Script map
+
+`scripts/` contains stable milestone entry points, shared infrastructure, and historical diagnostic/repair helpers. Do not assume every script is a supported runtime API.
+
+## Stable milestone & daily-use entry points
+
+For interactive Radeon daily use on `main`:
+
+```text
+run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]
+```
+
+Prefer these for current manual milestone validation:
+
+```text
+run-p10-base-compat.sh
+run-p11-storm-visual-fidelity.sh
+run-p11-storm-dome-separation.sh
+run-p12-dual-scorpion.sh
+run-p13-vulkan-compute.sh
+run-p14-vulkan-ray.sh
+run-p15-scene-ray.sh
+run-p16-persistent-scene.sh
+run-p17-scene-hardening.sh
+run-p18-async-gpu-lidar.sh
+run-p19-gpu-pointcloud.sh
+run-p20-zero-copy-interop.sh
+run-p21-deferred-retirement.sh
+run-p22-linux-native-caps.sh
+run-p22-dmabuf-drm-loans.sh
+run-p22-vulkan-drm-timeline-bridge.sh
+run-p22-phase2-same-allocation.sh
+```
+
+P6–P9 are also preserved as focused CPU-provider sensor runners in their corresponding workflow paths.
+
+Use the matching classifier for structured evidence:
+
+```text
+classify-p10-base-compat.py
+classify-p11-storm-viewport.py
+classify-p11-dome-separation.py
+classify-p12-dual-scorpion.py
+classify-p13-vulkan-compute.py
+classify-p14-vulkan-ray.py
+classify-p15-scene-ray.py
+classify-p16-persistent-scene.py
+classify-p17-scene-hardening.py
+classify-p18-async-gpu-lidar.py
+classify-p19-gpu-pointcloud.py
+classify-p20-zero-copy-interop.py
+classify-p21-deferred-retirement.py
+classify-p22-linux-native-caps.py
+classify-p22-dmabuf-drm-loans.py
+classify-p22-vulkan-drm-timeline-bridge.py
+classify-p22-phase2-same-allocation.py
+classify-p22-ros-lifecycle.py
+```
+
+P6–P21 and the P22 local external-memory/DMA-BUF primitives are merged into `main`. See `docs/CURRENT_STATUS.md`, `docs/CURRENT_P22_FRONTIER.md`, and `docs/CURRENT_P11_FRONTIER.md` for active unmerged frontiers.
+
+## Shared infrastructure
+
+Important shared helpers include:
+
+- `common-env.sh` — common environment, device selection, extension folders, timeout helpers.
+- `bootstrap-vulkan-headers.sh` — exact pinned Vulkan header bootstrap used by GPU gates.
+- `bootstrap-glslang.sh` — exact pinned shader compiler bootstrap used by ray gates.
+- `build-cpu-provider.sh` — CPU prim-data provider build.
+- `prepare-provider-source.sh` — exact pinned Isaac provider source preparation.
+- `prepare-dual-scorpion-upstream.sh` — pinned Dual Scorpion source preparation.
+- `bootstrap-zluda.sh` — pinned/hashed ZLUDA v7-preview.3 bootstrap for the interactive Radeon CUDA-compatibility lane.
+- `ensure-zluda-physx-sm-selection.sh` — builds the pinned one-line-selection ZLUDA fix that rejects PTX targets newer than ZLUDA's advertised CUDA compute capability before choosing a fatbin image.
+- `ensure-zluda-radv-uuid-shim.sh` — builds the bounded HIP UUID interposer (with optional `ISAAC_RADEON_COMPAT_TRACE` JSONL Real→Served logging) used to make Omniverse match the selected RADV and ZLUDA views of the same PCI GPU.
+- `inspect-cuda-fatbins.py` — static NVIDIA fatbin/PTX/cubin container inspector (no CUDA/GPU required) for enumerating embedded SM targets and compression flags in `libPhysXGpu_64.so` or arbitrary binaries.
+- `probe-zluda-attributes.py` — audits ZLUDA CUDA Driver API device identity, UUID matching, and capability-honesty attributes (e.g., `MEMORY_POOLS_SUPPORTED`, VMM, POSIX-FD handles).
+- `probe-zluda-physx-modules.py` — loads the installed PhysX GPU module table (61 modules) and checks `PxGpuGetCudaFunctionTable` (485 functions) through ZLUDA.
+- `probe-zluda-physx-red-f32-equiv.py` — verifies that rewriting PTX `red.global.add.f32` to sink-register `atom.global.add.f32` resolves all 8 remaining red-instruction PhysX kernels (Modules 3 & 44).
+- `ensure-pxr-storm-shadow-shim.sh` — builds `compat/pxr-storm-shadow-shim.cpp`, enabling native OpenUSD 25.11 Hydra Storm dynamic shadow maps (`HdxTaskController::SetEnableShadows`, `UsdLux.ShadowAPI` `shadow:enable` bridge, `HdxShadowParams`, scene `shadowCollection`) and optional stage-lighting mode (`ISAAC_RADEON_STORM_STAGE_LIGHTING=1`).
+- `run-radeon-showcase-demo.sh` / `demo-radeon-full-showcase.py` — interactive real-time Isaac Sim 6.0.1 showcase combining GPU articulated robot arm (`SolverFeatherstone`), 16×16 cloth draping (`SolverVBD`), 768-particle MPM fluid dam-break (`SolverImplicitMPM`), and native 2048×2048 Hydra Storm dynamic cast shadows + normal-mapped backdrop + studio IBL (supports both live GUI and headless `ISAAC_RADEON_DEMO_CAPTURE_DIR` PNG verification).
+- `run-radeon-visual-fidelity.sh` / `probe-radeon-visual-fidelity.py` — 4-check 1280×720 RX 7800 XT Hydra Storm visual fidelity gate verifying PBR color separation + DomeLight IBL, UV checkerboard texture, tangent-space normal-map relief delta, native `UsdLux.ShadowAPI` OFF→ON dynamic cast shadows, and sun-rotation shadow motion.
+- `probe-zluda-isaac-gpu-physx.py` — in-Kit live GPU-PhysX rigid-body drop oracle under ZLUDA (launched via `run-isaac-radeon.sh --exec`).
+- `probe-zluda-newton-gpu-physics.py` — live Newton 1.2.1 (`SolverXPBD`, bundled in Isaac Sim 6.0.1) GPU rigid-body contact simulation oracle on `cuda:0` through Warp + ZLUDA.
+- `probe-zluda-newton-full-physics.py` — 5-domain Newton 1.2.1 GPU physics suite on `cuda:0` via Warp + ZLUDA: rigid stack contact (`SolverXPBD`), articulation PD control (`SolverFeatherstone`), cloth drape & sphere collision (`SolverVBD`), fluid dam-break (`SolverImplicitMPM` eager non-graph loop), and 256-env parallel stepping.
+- `probe-zluda-newton-rl-train.py` — 256-env GPU parallel CartPole reinforcement learning training proof on `cuda:0` via Newton 1.2.1 + Warp 1.16.0 + ZLUDA (on-GPU tanh MLP policy + antithetic NES + Adam convergence verification).
+- `probe-zluda-warp.py` — in-Kit CUDA execution oracle: JIT/launches a small Warp kernel on `cuda:0`, synchronizes it, and validates GPU result readback rather than accepting discovery alone.
+- `probe-zluda-warp-standalone.py` — standalone (no Kit required) Warp + ZLUDA robotics/physics execution suite (scalar, 3D rigid transform, GPU atomics, 10-step ground-contact physics integrator) validated against CPU oracles.
+- `run-vulkan-timeline-submit-bench.sh` / `classify-vulkan-timeline-submit-bench.py` — same-process A/B/C Vulkan timeline-semaphore submission benchmark (`sync` vs `chained` vs `ring2`) with mandatory CPU-oracle parity gating.
+- `run-p19-chained-ab-bench.sh` / `probe-p19-chained-ab.py` — real-device P18+P19 Vulkan Ray Query + PointCloud Compaction A/B/C benchmark (`separate` vs `chained` vs `chained_ring3`) with bit-exact point/summary parity verification.
+
+## Current ray/LiDAR & transport progression
+
+- P15 — scene-scale ray benchmark + in-process Isaac raycast/LiDAR bridge.
+- P16 — persistent per-prim BLAS/TLAS cache and identity-aware sensor adapter.
+- P17 — shared prototype BLAS, USD collision filters, lifetime stress, GPU-generated LiDAR input, and PointInstancer prototype sharing.
+- P18 — loaned GPU-resident LiDAR output frames, timeline completion, GPU summary consumer, and explicit compatibility readback.
+- P19 — GPU LiDAR hit compaction into GPU point-cloud frames + same-device consumer.
+- P20 — external-memory/timeline export for same-device zero-copy consumers with explicit ownership handoff.
+- P21 — timeline-driven deferred retirement and canonical reacquire/reuse authority.
+- P22 local primitives — Linux/Vulkan external-memory capability gates, DMA-BUF/DRM timeline loan contract, and same-allocation OPAQUE_FD↔DMA_BUF parity (two-process ROS `rosidl::BufferBackend` remains an unmerged frontier).
+
+The reusable native backends live under `tools/` and the Kit-side adapters under `experiments/sensory_lite/`; these gates are not merely subprocess benchmarks.
+
+## Diagnostic / reproducibility helpers
+
+Files named `patch-*`, early `probe-*`, `repair-*`, old Storm launch variants, and older provider-pipeline helpers record concrete compatibility investigations. Some are still invoked by workflows or build preparation; others are retained to explain/reproduce earlier fixes.
+
+They should be treated as **diagnostic implementation artifacts**, not as the preferred user-facing command surface.
+
+Do not delete one solely because its name contains an older milestone. Check workflow/build references and the pinned-source transformation chain first.
+
+## Rule for new work
+
+Follow `docs/RESEARCH_FIRST_INTEGRATION_POLICY.md`. For P16 and later, prefer:
+
+1. broad upstream/adjacent-field/historical/paper research before substantial implementation;
+2. one stable `run-pNN-*.sh` entry point;
+3. one structured `classify-pNN-*.py` hard gate;
+4. reusable native/runtime code outside ad-hoc patch scripts where possible;
+5. diagnostic scripts only when they preserve a specific reproducible investigation;
+6. measured evidence in CI before updating the project status documentation.

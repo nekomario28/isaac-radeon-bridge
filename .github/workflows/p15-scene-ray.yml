@@ -1,0 +1,184 @@
+name: p15-scene-ray
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      - '**/*p16*'
+      - '**/*p17*'
+      - '**/*p18*'
+      - '**/*p19*'
+      - '**/*p20*'
+      - '**/*p21*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p15-scene-ray-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p15:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 40
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P15 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          test -f "${ISAAC_ROOT:-$HOME/isaacsim}/apps/isaacsim.exp.base.kit"
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/run-p15-scene-ray.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          for rel in (
+              'scripts/classify-p15-scene-ray.py',
+              'scripts/probe-p15-isaac-ray-backend.py',
+              'experiments/sensory_lite/vulkan_ray_backend.py',
+              'experiments/sensory_lite/raycast_lite.py',
+              'experiments/sensory_lite/lidar_lite.py',
+          ):
+              compile(Path(rel).read_text(encoding='utf-8'), rel, 'exec')
+
+          cpp = Path('tools/p15-scene-ray.cpp').read_text(encoding='utf-8')
+          for token in (
+              'kMeshCount = 8',
+              'kInstanceCount = kInstanceColumns * kInstanceRows',
+              'kFaceSubdivisions = 12',
+              'VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR',
+              'VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR',
+              'makeDivergent',
+              'makeLidar',
+              'P15_SCENE_RAY=',
+          ):
+              assert token in cpp, token
+          for forbidden in ('cuInit(', 'cudaMalloc(', 'hipMalloc('):
+              assert forbidden not in cpp, forbidden
+
+          backend = Path('tools/p15-vulkan-ray-backend.cpp').read_text(encoding='utf-8')
+          for token in ('irv_create', 'irv_set_triangles', 'irv_cast', 'VK_KHR_RAY_QUERY_EXTENSION_NAME'):
+              assert token in backend, token
+
+          query = Path('shaders/p15-ray-query.comp').read_text(encoding='utf-8')
+          raygen = Path('shaders/p15-raygen.rgen').read_text(encoding='utf-8')
+          assert 'RayInput' in query and 'rayQueryInitializeEXT' in query
+          assert 'RayInput' in raygen and 'traceRayEXT' in raygen
+
+          raycast = Path('experiments/sensory_lite/raycast_lite.py').read_text(encoding='utf-8')
+          assert 'ISAAC_RADEON_RAY_BACKEND' in raycast and 'cast_batch' in raycast
+          lidar = Path('experiments/sensory_lite/lidar_lite.py').read_text(encoding='utf-8')
+          assert 'raycast_lite.cast_batch' in lidar
+          print('P15_STATIC_GUARD=PASS')
+          PY
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+          command -v g++
+          command -v git
+          command -v cmake
+          command -v python3
+
+      - name: Clean stale P15 probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pids < <(pgrep -f 'probe-p15-isaac-ray-backend.py' || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale P15 probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          fi
+          rm -rf .runtime
+
+      - name: P15 scene-scale Vulkan ray and Isaac backend
+        id: p15
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p15
+          ./scripts/run-p15-scene-ray.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p15/scene-ray.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p15-scene-ray.py results/p15/scene-ray.log \
+            > results/p15/scene-ray-classification.json
+          cls="$(python3 scripts/classification-field.py results/p15/scene-ray-classification.json classification)"
+          cat results/p15/scene-ray-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P15 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p15-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p15-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p15/scene-ray.log ]] && tail -n 3200 results/p15/scene-ray.log > "$tmp/scene-ray-tail.log"
+          [[ -f results/p15/scene-ray-classification.json ]] && cp results/p15/scene-ray-classification.json "$tmp/"
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p15_rc":"${{ steps.p15.outputs.rc }}",
+            "p15_classification":"${{ steps.p15.outputs.cls }}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p15
+              rm -f .ci/p15/*
+              cp "$tmp"/* .ci/p15/
+              git add -f .ci/p15
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P15 scene-scale Vulkan ray results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P15 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p15.outputs.rc }}" = "0"
+          test "${{ steps.p15.outputs.cls }}" = "PASS_P15_SCENE_SCALE_VULKAN_RAY_ISAAC"

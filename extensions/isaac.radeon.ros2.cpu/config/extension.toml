@@ -1,0 +1,13 @@
+[package]
+version = "0.1.0"
+category = "Simulation"
+title = "Radeon CPU ROS 2 Bridge"
+description = "Minimal CPU-native ROS 2 bridge for Radeon Isaac Sim sessions"
+authors = ["isaac-radeon-bridge"]
+
+[dependencies]
+"isaacsim.core.simulation_manager" = {}
+"omni.kit.viewport.utility" = {}
+
+[[python.module]]
+name = "isaac_radeon_ros2_cpu"

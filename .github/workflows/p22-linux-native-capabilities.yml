@@ -1,0 +1,218 @@
+name: p22-linux-native-capabilities
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      # Phase 2 has its own affected-only hardware gate. Keep the historical
+      # Phase 0/1 capability contract from re-running for transport-overlay work.
+      - 'tools/p22-p21-transport-overlay.cpp'
+      - 'tools/p22-vk-create-device-wrap.cpp'
+      - 'tools/p22-vk-external-memory-wrap.cpp'
+      - 'experiments/sensory_lite/vulkan_scene_cache_p22.py'
+      - 'experiments/sensory_lite/p22_transport_backend.py'
+      - 'scripts/run-p22-phase2-same-allocation.sh'
+      - 'scripts/probe-p22-phase2-same-allocation.py'
+      - 'scripts/classify-p22-phase2-same-allocation.py'
+      - 'tests/test_p22_phase2_same_allocation.py'
+      - '.github/workflows/p22-phase2-same-allocation.yml'
+      # Native two-process and ROS BufferBackend transport are downstream of
+      # the already-proven capability contract and have dedicated correctness gates.
+      - '.github/workflows/p22-rosidl-buffer-backend.yml'
+      - 'experiments/sensory_lite/p22_ros_transport_backend.py'
+      - 'experiments/sensory_lite/vulkan_scene_cache_p22_ros.py'
+      - 'scripts/classify-p22-native-two-process.py'
+      - 'scripts/probe-p22-native-two-process.py'
+      - 'scripts/probe-p22-real-ros-two-process.py'
+      - 'scripts/run-p22-native-two-process.sh'
+      - 'tests/p22_scm_broker_serve.cpp'
+      - 'tests/p22_scm_rights_broker.cpp'
+      - 'tests/p22_vulkan_receiver_process.cpp'
+      - 'tests/test_p22_native_two_process_contract.py'
+      - 'tests/test_p22_real_ros_two_process_contract.py'
+      - 'tests/test_p22_rosidl_buffer_backend_contract.py'
+      - 'tools/p22-rosidl-export-bridge.cpp'
+      - 'ros2/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-p22-capability-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p22-capabilities:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 25
+    env:
+      ISAAC_RADEON_MIN_FREE_GIB: '20'
+      ISAAC_RADEON_TARGET_FREE_GIB: '21'
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate P22 capability and Phase 1 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/run-p22-linux-native-caps.sh
+          bash -n scripts/run-p22-vulkan-drm-timeline-bridge.sh
+          bash -n scripts/run-p22-dmabuf-drm-loans.sh
+          python3 -m py_compile \
+            scripts/classify-p22-linux-native-caps.py \
+            scripts/classify-p22-vulkan-drm-timeline-bridge.py \
+            scripts/classify-p22-dmabuf-drm-loans.py \
+            tests/test_p22_linux_native_caps.py \
+            tests/test_p22_vulkan_drm_timeline_bridge.py \
+            tests/test_p22_dmabuf_drm_loans.py
+          python3 -m unittest \
+            tests.test_p22_linux_native_caps \
+            tests.test_p22_vulkan_drm_timeline_bridge \
+            tests.test_p22_dmabuf_drm_loans -q
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+          command -v g++
+          command -v python3
+          command -v git
+
+      - name: Collect P22 Linux-native capability evidence
+        id: p22
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p22
+          ./scripts/run-p22-linux-native-caps.sh results/p22/linux-native-caps.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p22-linux-native-caps.py results/p22/linux-native-caps.log \
+            > results/p22/linux-native-caps-classification.json
+          cat results/p22/linux-native-caps-classification.json
+          cls="$(python3 scripts/classification-field.py results/p22/linux-native-caps-classification.json classification)"
+          decision="$(python3 scripts/classification-field.py results/p22/linux-native-caps-classification.json decision)"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Probe Vulkan to DRM whole-syncobj timeline bridge
+        id: bridge
+        shell: bash
+        run: |
+          set +e
+          ./scripts/run-p22-vulkan-drm-timeline-bridge.sh \
+            results/p22/vulkan-drm-timeline-bridge.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p22-vulkan-drm-timeline-bridge.py \
+            results/p22/vulkan-drm-timeline-bridge.log \
+            > results/p22/vulkan-drm-timeline-bridge-classification.json
+          cat results/p22/vulkan-drm-timeline-bridge-classification.json
+          cls="$(python3 scripts/classification-field.py results/p22/vulkan-drm-timeline-bridge-classification.json classification)"
+          decision="$(python3 scripts/classification-field.py results/p22/vulkan-drm-timeline-bridge-classification.json decision)"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Exercise DMA-BUF DRM timeline loan contract
+        id: phase1
+        shell: bash
+        run: |
+          set +e
+          ./scripts/run-p22-dmabuf-drm-loans.sh results/p22/dmabuf-drm-loans.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p22-dmabuf-drm-loans.py \
+            results/p22/dmabuf-drm-loans.log \
+            > results/p22/dmabuf-drm-loans-classification.json
+          cat results/p22/dmabuf-drm-loans-classification.json
+          cls="$(python3 scripts/classification-field.py results/p22/dmabuf-drm-loans-classification.json classification)"
+          decision="$(python3 scripts/classification-field.py results/p22/dmabuf-drm-loans-classification.json decision)"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P22 diagnostics
+        if: ${{ always() && steps.p22.outputs.cls != '' && steps.bridge.outputs.cls != '' && steps.phase1.outputs.cls != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p22-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p22-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          for name in \
+            linux-native-caps \
+            vulkan-drm-timeline-bridge \
+            dmabuf-drm-loans; do
+            [[ -f "results/p22/${name}.log" ]] && tail -n 3000 "results/p22/${name}.log" > "$tmp/${name}-tail.log"
+            [[ -f "results/p22/${name}-classification.json" ]] && cp "results/p22/${name}-classification.json" "$tmp/"
+          done
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p22_caps_rc":"${{ steps.p22.outputs.rc }}",
+            "p22_caps_classification":"${{ steps.p22.outputs.cls }}",
+            "p22_caps_decision":"${{ steps.p22.outputs.decision }}",
+            "p22_drm_bridge_rc":"${{ steps.bridge.outputs.rc }}",
+            "p22_drm_bridge_classification":"${{ steps.bridge.outputs.cls }}",
+            "p22_drm_bridge_decision":"${{ steps.bridge.outputs.decision }}",
+            "p22_phase1_rc":"${{ steps.phase1.outputs.rc }}",
+            "p22_phase1_classification":"${{ steps.phase1.outputs.cls }}",
+            "p22_phase1_decision":"${{ steps.phase1.outputs.decision }}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p22
+              rm -f .ci/p22/*
+              cp "$tmp"/* .ci/p22/
+              git add -f .ci/p22
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P22 Linux-native Phase 1 evidence'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P22 Phase 0 and Phase 1 gates
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p22.outputs.rc }}" = "0"
+          test "${{ steps.p22.outputs.cls }}" = "PASS_P22_CAPABILITY_EVIDENCE"
+          test "${{ steps.bridge.outputs.rc }}" = "0"
+          test "${{ steps.bridge.outputs.cls }}" = "PASS_P22_DRM_TIMELINE_BRIDGE_EVIDENCE"
+          test "${{ steps.phase1.outputs.rc }}" = "0"
+          test "${{ steps.phase1.outputs.cls }}" = "PASS_P22_DMABUF_DRM_LOAN_CONTRACT"

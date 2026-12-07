@@ -1,0 +1,242 @@
+name: p6-live-imu
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      - '**/*p13*'
+      - '**/*p14*'
+      - '**/*p15*'
+      - '**/*p16*'
+      - '**/*p17*'
+      - '**/*p18*'
+      - '**/*p19*'
+      - '**/*p20*'
+      - '**/*p21*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-live-imu
+  cancel-in-progress: true
+
+jobs:
+  p6:
+    # Never run arbitrary fork PR code on the self-hosted Isaac machine.
+    # pull_request is used only as a controllable trigger from this same repo.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 25
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          chmod +x scripts/*.sh scripts/*.py
+          echo "runner=${RUNNER_NAME:-unknown}"
+          uname -a
+
+      - name: Clean stale project Kit probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          pattern="$GITHUB_WORKSPACE/apps/isaac.radeon."
+          mapfile -t pids < <(pgrep -f "$pattern" || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale project probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          else
+            echo 'no stale project Kit probes'
+          fi
+          rm -rf .runtime
+
+      - name: Provider quick audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/provider-quick-audit.sh
+
+      - name: Repair and validate v21 provider source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/repair-provider-v21.py
+          git diff --check
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('extensions/isaac.radeon.primdata.cpu/src/cpuPrimDataProvider.cpp')
+          text = p.read_text(encoding='utf-8')
+          text.encode('ascii')
+          for bad in ('retur ok;', 'cr[1]', 'cÆ[2]', 'cV[', 'dwh='):
+              assert bad not in text, bad
+          assert ('dw /= qn;' in text) or ('dw = dw / qn;' in text)
+          print('PROVIDER_V21_SOURCE_GUARD=PASS')
+          PY
+
+      - name: Build v21 CPU provider
+        id: build
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p6
+          ./scripts/bootstrap-usd-dev.sh "${ISAAC_ROOT:-$HOME/isaacsim}" > results/p6/usd-bootstrap.log 2>&1
+          usd_rc=$?
+          ./scripts/prepare-provider-source.sh "$PWD/_deps/isaacsim-source-6.0.1" > results/p6/source.log 2>&1
+          source_rc=$?
+          if [[ $usd_rc -eq 0 && $source_rc -eq 0 ]]; then
+            ISAAC_SOURCE_ROOT="$PWD/_deps/isaacsim-source-6.0.1" \
+              ./scripts/build-cpu-provider.sh "${ISAAC_ROOT:-$HOME/isaacsim}" "$PWD/_deps/usd-release" \
+              > results/p6/build.log 2>&1
+            build_rc=$?
+          else
+            build_rc=99
+          fi
+          set -e
+          cat results/p6/build.log 2>/dev/null || true
+          echo "rc=$build_rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: P4 Raycast regression
+        id: p4
+        if: ${{ steps.build.outputs.rc == '0' }}
+        shell: bash
+        run: |
+          set +e
+          ./scripts/run-cpu-provider-raycast.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p6/raycast.log
+          rc=$?
+          set -e
+          python3 scripts/classify-first-failure.py results/p6/raycast.log > results/p6/raycast-classification.json
+          cls="$(python3 scripts/classification-field.py results/p6/raycast-classification.json classification)"
+          cat results/p6/raycast-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: P5 static IMU regression
+        id: p5
+        if: ${{ steps.p4.outputs.rc == '0' && steps.p4.outputs.cls == 'PASS_CPU_PROVIDER_OFFICIAL_RAYCAST' }}
+        shell: bash
+        run: |
+          set +e
+          ./scripts/run-cpu-provider-imu.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p6/imu-static.log
+          rc=$?
+          set -e
+          python3 scripts/classify-imu-probe.py results/p6/imu-static.log > results/p6/imu-static-classification.json
+          cls="$(python3 scripts/classification-field.py results/p6/imu-static-classification.json classification)"
+          cat results/p6/imu-static-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: P6 live IMU
+        id: p6
+        if: ${{ steps.p5.outputs.rc == '0' && steps.p5.outputs.cls == 'PASS_CPU_PROVIDER_OFFICIAL_IMU_STATIC' }}
+        shell: bash
+        run: |
+          set +e
+          ./scripts/run-cpu-provider-imu-live.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p6/imu-live.log
+          rc=$?
+          set -e
+          python3 scripts/classify-live-imu-probe.py results/p6/imu-live.log > results/p6/imu-live-classification.json
+          cls="$(python3 scripts/classification-field.py results/p6/imu-live-classification.json classification)"
+          cat results/p6/imu-live-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P4-P6 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p6-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+
+          for f in \
+            usd-bootstrap.log source.log build.log \
+            raycast-classification.json imu-static-classification.json imu-live-classification.json; do
+            [[ -f "results/p6/$f" ]] && cp "results/p6/$f" "$tmp/$f"
+          done
+          for spec in 'raycast.log:raycast-tail.log' 'imu-static.log:imu-static-tail.log' 'imu-live.log:imu-live-tail.log'; do
+            src="${spec%%:*}"; out="${spec##*:}"
+            [[ -f "results/p6/$src" ]] && tail -n 700 "results/p6/$src" > "$tmp/$out"
+          done
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "build_rc":"${{ steps.build.outputs.rc }}",
+            "p4_rc":"${{ steps.p4.outputs.rc }}",
+            "p4_classification":"${{ steps.p4.outputs.cls }}",
+            "p5_rc":"${{ steps.p5.outputs.rc }}",
+            "p5_classification":"${{ steps.p5.outputs.cls }}",
+            "p6_rc":"${{ steps.p6.outputs.rc }}",
+            "p6_classification":"${{ steps.p6.outputs.cls }}"
+          }
+          EOF
+
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p6
+              rm -f .ci/p6/*
+              cp "$tmp"/* .ci/p6/
+              git add -f .ci/p6
+              if git diff --cached --quiet; then
+                exit 0
+              fi
+              git commit -m 'Record P4-P6 live IMU gate results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P4-P6 gates
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test '${{ steps.build.outputs.rc }}' = '0'
+          test '${{ steps.p4.outputs.rc }}' = '0'
+          test '${{ steps.p4.outputs.cls }}' = 'PASS_CPU_PROVIDER_OFFICIAL_RAYCAST'
+          test '${{ steps.p5.outputs.rc }}' = '0'
+          test '${{ steps.p5.outputs.cls }}' = 'PASS_CPU_PROVIDER_OFFICIAL_IMU_STATIC'
+          test '${{ steps.p6.outputs.rc }}' = '0'
+          test '${{ steps.p6.outputs.cls }}' = 'PASS_CPU_PROVIDER_OFFICIAL_IMU_LIVE'

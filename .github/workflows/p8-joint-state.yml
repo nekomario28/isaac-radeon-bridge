@@ -1,0 +1,204 @@
+name: p8-joint-state
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      - '**/*p13*'
+      - '**/*p14*'
+      - '**/*p15*'
+      - '**/*p16*'
+      - '**/*p17*'
+      - '**/*p18*'
+      - '**/*p19*'
+      - '**/*p20*'
+      - '**/*p21*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p8-joint-state
+  cancel-in-progress: true
+
+jobs:
+  p8:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 25
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P8 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/prepare-physx-sdk.sh
+          bash -n scripts/build-cpu-provider.sh
+          bash -n scripts/run-cpu-provider-joint-state.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          for rel in (
+              'scripts/patch-provider-articulation.py',
+              'scripts/patch-provider-articulation-after-contact.py',
+              'scripts/probe-cpu-provider-joint-state.py',
+              'scripts/classify-joint-state-probe.py',
+          ):
+              p = Path(rel)
+              compile(p.read_text(encoding='utf-8'), str(p), 'exec')
+          app = Path('apps/isaac.radeon.cpu.provider.joint.state.kit').read_text(encoding='utf-8')
+          assert 'omni.physics.tensors' in app
+          prep = Path('scripts/prepare-physx-sdk.sh').read_text(encoding='utf-8')
+          assert '517a0073715120e114ee055b63b26c95e00d9039' in prep
+          assert 'omni/ovruntime/include/omni/physics/tensors' in prep
+          patch = Path('scripts/patch-provider-articulation.py').read_text(encoding='utf-8')
+          for token in (
+              'P8_ARTICULATION_PROVIDER_ENABLED',
+              'class CpuArticulationDataView',
+              'createSimulationView',
+              'createArticulationView',
+              'getDofProjectedJointForces',
+          ):
+              assert token in patch, token
+          composer = Path('scripts/patch-provider-articulation-after-contact.py').read_text(encoding='utf-8')
+          assert 'P8_ARTICULATION_PROVIDER_PATCH=APPLIED_AFTER_P7' in composer
+          print('P8_STATIC_GUARD=PASS')
+          PY
+          ./scripts/provider-quick-audit.sh
+
+      - name: Clean stale project Kit probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          pattern="$GITHUB_WORKSPACE/apps/isaac.radeon."
+          mapfile -t pids < <(pgrep -f "$pattern" || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale project probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          else
+            echo 'no stale project Kit probes'
+          fi
+          rm -rf .runtime
+
+      - name: Build P8 CPU provider
+        id: build
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p8
+          ./scripts/bootstrap-usd-dev.sh "${ISAAC_ROOT:-$HOME/isaacsim}" > results/p8/usd-bootstrap.log 2>&1
+          usd_rc=$?
+          ./scripts/prepare-provider-source.sh "$PWD/_deps/isaacsim-source-6.0.1" > results/p8/source.log 2>&1
+          source_rc=$?
+          if [[ $usd_rc -eq 0 && $source_rc -eq 0 ]]; then
+            ISAAC_SOURCE_ROOT="$PWD/_deps/isaacsim-source-6.0.1" \
+              ./scripts/build-cpu-provider.sh "${ISAAC_ROOT:-$HOME/isaacsim}" "$PWD/_deps/usd-release" \
+              > results/p8/build.log 2>&1
+            build_rc=$?
+          else
+            build_rc=99
+          fi
+          set -e
+          cat results/p8/build.log 2>/dev/null || true
+          echo "rc=$build_rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: P8 official JointStateSensor
+        id: p8
+        if: ${{ steps.build.outputs.rc == '0' }}
+        shell: bash
+        run: |
+          set +e
+          ./scripts/run-cpu-provider-joint-state.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p8/joint-state.log
+          rc=$?
+          set -e
+          python3 scripts/classify-joint-state-probe.py results/p8/joint-state.log \
+            > results/p8/joint-state-classification.json
+          cls="$(python3 scripts/classification-field.py results/p8/joint-state-classification.json classification)"
+          cat results/p8/joint-state-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P8 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p8-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p8-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+
+          for f in usd-bootstrap.log source.log build.log joint-state-classification.json; do
+            [[ -f "results/p8/$f" ]] && cp "results/p8/$f" "$tmp/$f"
+          done
+          [[ -f results/p8/joint-state.log ]] && tail -n 900 results/p8/joint-state.log > "$tmp/joint-state-tail.log"
+
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "build_rc":"${{ steps.build.outputs.rc }}",
+            "p8_rc":"${{ steps.p8.outputs.rc }}",
+            "p8_classification":"${{ steps.p8.outputs.cls }}"
+          }
+          EOF
+
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p8
+              rm -f .ci/p8/*
+              cp "$tmp"/* .ci/p8/
+              git add .ci/p8
+              if git diff --cached --quiet; then
+                exit 0
+              fi
+              git commit -m 'Record P8 JointStateSensor gate results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P8 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.build.outputs.rc }}" = "0"
+          test "${{ steps.p8.outputs.rc }}" = "0"
+          test "${{ steps.p8.outputs.cls }}" = "PASS_CPU_PROVIDER_OFFICIAL_JOINT_STATE"

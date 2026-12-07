@@ -1,0 +1,93 @@
+name: p22-phase2-same-allocation
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/p22-p21-transport-overlay.cpp'
+      - 'tools/p22-vk-create-device-wrap.cpp'
+      - 'tools/p22-vk-external-memory-wrap.cpp'
+      - 'experiments/sensory_lite/vulkan_scene_cache_p22.py'
+      - 'experiments/sensory_lite/p22_transport_backend.py'
+      - 'scripts/run-p22-phase2-same-allocation.sh'
+      - 'scripts/probe-p22-phase2-same-allocation.py'
+      - 'scripts/classify-p22-phase2-same-allocation.py'
+      - 'tests/test_p22_phase2_same_allocation.py'
+      - '.github/workflows/p22-phase2-same-allocation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isaac-radeon-p22-phase2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  phase2:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 30
+    env:
+      ISAAC_RADEON_MIN_FREE_GIB: '20'
+      ISAAC_RADEON_TARGET_FREE_GIB: '21'
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate Phase 2 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/run-p22-phase2-same-allocation.sh \
+                   scripts/probe-p22-phase2-same-allocation.py \
+                   scripts/classify-p22-phase2-same-allocation.py
+          bash -n scripts/run-p22-phase2-same-allocation.sh
+          python3 -m py_compile \
+            experiments/sensory_lite/vulkan_scene_cache_p22.py \
+            experiments/sensory_lite/p22_transport_backend.py \
+            scripts/probe-p22-phase2-same-allocation.py \
+            scripts/classify-p22-phase2-same-allocation.py \
+            tests/test_p22_phase2_same_allocation.py
+          python3 -m unittest tests.test_p22_phase2_same_allocation -q
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+
+      - name: Exercise same-allocation OPAQUE_FD vs DMA_BUF parity
+        id: phase2
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p22
+          ./scripts/run-p22-phase2-same-allocation.sh \
+            ${ISAAC_ROOT:-$HOME/isaacsim} results/p22/phase2-same-allocation.log
+          rc=$?
+          set -e
+          set +e
+          python3 scripts/classify-p22-phase2-same-allocation.py \
+            results/p22/phase2-same-allocation.log \
+            > results/p22/phase2-same-allocation-classification.json
+          classifier_rc=$?
+          set -e
+          cat results/p22/phase2-same-allocation-classification.json
+          cls="$(python3 scripts/classification-field.py \
+            results/p22/phase2-same-allocation-classification.json classification)"
+          decision="$(python3 scripts/classification-field.py \
+            results/p22/phase2-same-allocation-classification.json decision)"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "classifier_rc=$classifier_rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Enforce Phase 2 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.phase2.outputs.rc }}" = "0"
+          test "${{ steps.phase2.outputs.classifier_rc }}" = "0"
+          test "${{ steps.phase2.outputs.cls }}" = "PASS_P22_PHASE2_SAME_ALLOCATION_PARITY"
+          test "${{ steps.phase2.outputs.decision }}" = "GO_REAL_ROSIDL_BUFFER_BACKEND"

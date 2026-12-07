@@ -1,0 +1,141 @@
+name: p11-storm-dome-separation
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/classify-p11-dome-separation.py'
+      - 'scripts/p11-probe-storm-dome-separation.py'
+      - 'scripts/run-p11-storm-dome-separation.sh'
+      - 'scripts/run-p11-storm-visual-fidelity.sh'
+      - 'tests/test_p11_dome_separation_classifier.py'
+      - '.github/workflows/p11-storm-dome-separation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isaac-radeon-selfhosted-p11-dome-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Validate Dome separation gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/run-p11-storm-visual-fidelity.sh
+          bash -n scripts/run-p11-storm-dome-separation.sh
+          python3 -m py_compile \
+            scripts/classify-p11-dome-separation.py \
+            scripts/p11-probe-storm-dome-separation.py \
+            tests/test_p11_dome_separation_classifier.py
+          python3 tests/test_p11_dome_separation_classifier.py
+          python3 - <<'PY'
+          from pathlib import Path
+          probe = Path('scripts/p11-probe-storm-dome-separation.py').read_text(encoding='utf-8')
+          for token in (
+              'P11_DOME_SEPARATED_LDR_CONTROL',
+              'UsdLux.DomeLight',
+              'dome_illumination_observed',
+              'dome_camera_background_observed',
+              'hdr_dynamic_range_proven',
+              'real_hdri_asset_proven',
+              'PASS_P11_DOME_SEPARATION_EVIDENCE',
+          ):
+              assert token in probe, token
+          print('P11_DOME_SEPARATION_STATIC_GUARD=PASS')
+          PY
+
+  p11-dome-hardware:
+    needs: static
+    # Never run arbitrary fork PR code on the self-hosted Isaac machine.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: self-hosted
+    timeout-minutes: 25
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+      - name: Qualify Isaac installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          chmod +x \
+            scripts/run-p11-storm-visual-fidelity.sh \
+            scripts/run-p11-storm-dome-separation.sh \
+            scripts/p11-probe-storm-dome-separation.py \
+            scripts/classify-p11-dome-separation.py
+
+      - name: Clean stale P11 Dome probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pids < <(pgrep -f 'p11-probe-storm-dome-separation.py' || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale P11 Dome probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          fi
+          rm -rf .runtime/p11-storm-dome-separation results/p11-dome
+
+      - name: P11 RX 7800 XT Storm Dome separation capture
+        id: dome
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p11-dome
+          export ISAAC_RADEON_P11_DOME_OUT_DIR="$PWD/results/p11-dome/captures"
+          ./scripts/run-p11-storm-dome-separation.sh \
+            "${ISAAC_ROOT:-$HOME/isaacsim}" results/p11-dome/storm-dome-separation.log
+          rc=$?
+          set -e
+          cls=FAIL_P11_DOME_SEPARATION_EVIDENCE
+          if [[ -f results/p11-dome/storm-dome-separation.classification.json ]] && \
+             grep -Fq '"classification": "PASS_P11_DOME_SEPARATION_EVIDENCE"' \
+               results/p11-dome/storm-dome-separation.classification.json; then
+            cls=PASS_P11_DOME_SEPARATION_EVIDENCE
+          fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          echo "P11_DOME_HARDWARE_CLASSIFICATION=$cls"
+          exit 0
+
+      - name: Upload Dome separation evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: p11-storm-dome-separation-${{ github.run_id }}
+          path: |
+            results/p11-dome/storm-dome-separation.log
+            results/p11-dome/storm-dome-separation.classification.json
+            results/p11-dome/captures/*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Enforce Dome evidence-complete gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.dome.outputs.rc }}" = "0"
+          test "${{ steps.dome.outputs.cls }}" = "PASS_P11_DOME_SEPARATION_EVIDENCE"
+          log=results/p11-dome/storm-dome-separation.log
+          grep -Eq '^P11_DOME_ILLUMINATION=(OBSERVED|NOT_OBSERVED)$' "$log"
+          grep -Eq '^P11_DOME_CAMERA_BACKGROUND=(OBSERVED|NOT_OBSERVED)$' "$log"
+          test -s results/p11-dome/captures/object-dome-off.png
+          test -s results/p11-dome/captures/object-dome-on.png
+          test -s results/p11-dome/captures/background-dome-off.png
+          test -s results/p11-dome/captures/background-dome-on.png
+          test -s results/p11-dome/captures/latlong-control.png
+          echo 'PASS_P11_DOME_HARDWARE_EVIDENCE_GATE'

@@ -1,0 +1,23 @@
+name: isaac-radeon-static
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - run: chmod +x scripts/*.sh scripts/*.py
+      - name: Provider quick audit
+        run: ./scripts/provider-quick-audit.sh
+      - name: Classifier regressions
+        run: python3 -m unittest tests.test_classifier tests.test_cuda_boundary_classifier tests.test_imu_classifier tests.test_live_imu_classifier tests.test_ci_phase_routing tests.test_p22_ros_lifecycle_classifier -q

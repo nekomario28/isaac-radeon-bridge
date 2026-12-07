@@ -1,0 +1,14 @@
+[package]
+title = "Isaac Radeon CPU Provider Import Probe"
+description = "Minimal app used to load a custom IPrimDataReader provider before experimental.prims"
+version = "0.0.1"
+keywords = ["app", "cpu", "primdata", "provider"]
+
+[dependencies]
+"omni.kit.loop-isaac" = { version = "=1.6.0" }
+"omni.usd" = { version = "=1.16.0" }
+
+[settings]
+app.fastShutdown = true
+app.content.emptyStageOnStart = true
+renderer.multiGpu.enabled = false

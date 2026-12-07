@@ -1,0 +1,176 @@
+name: p14-vulkan-ray
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      - '**/*p15*'
+      - '**/*p16*'
+      - '**/*p17*'
+      - '**/*p18*'
+      - '**/*p19*'
+      - '**/*p20*'
+      - '**/*p21*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p14-vulkan-ray-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p14:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P14 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/bootstrap-glslang.sh
+          bash -n scripts/run-p14-vulkan-ray.sh
+          python3 - <<'PY'
+          from pathlib import Path
+
+          glslang_pin = '3c14556a7001b5138205b7028d848d890e75a3e4'
+          compile(Path('scripts/classify-p14-vulkan-ray.py').read_text(encoding='utf-8'),
+                  'scripts/classify-p14-vulkan-ray.py', 'exec')
+
+          cpp = Path('tools/p14-vulkan-ray.cpp').read_text(encoding='utf-8')
+          for token in (
+              'VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME',
+              'VK_KHR_RAY_QUERY_EXTENSION_NAME',
+              'VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME',
+              'vkCmdBuildAccelerationStructuresKHR',
+              'vkCreateRayTracingPipelinesKHR',
+              'vkCmdTraceRaysKHR',
+              'kRayCounts = {10000u, 100000u, 1000000u}',
+              'analytic_single_triangle',
+              'P14_VULKAN_RAY=',
+          ):
+              assert token in cpp, token
+          for forbidden in ('cuInit(', 'cudaMalloc(', 'hipMalloc('):
+              assert forbidden not in cpp, forbidden
+
+          query = Path('shaders/p14-ray-query.comp').read_text(encoding='utf-8')
+          assert 'GL_EXT_ray_query' in query
+          assert 'rayQueryInitializeEXT' in query
+          assert 'rayQueryProceedEXT' in query
+
+          raygen = Path('shaders/p14-raygen.rgen').read_text(encoding='utf-8')
+          hit = Path('shaders/p14-rayhit.rchit').read_text(encoding='utf-8')
+          assert 'GL_EXT_ray_tracing' in raygen
+          assert 'traceRayEXT' in raygen
+          assert 'gl_HitTEXT' in hit
+
+          bootstrap = Path('scripts/bootstrap-glslang.sh').read_text(encoding='utf-8')
+          assert glslang_pin in bootstrap
+          assert '--target glslang-standalone' in bootstrap
+          assert '-DENABLE_OPT=OFF' in bootstrap
+
+          runner = Path('scripts/run-p14-vulkan-ray.sh').read_text(encoding='utf-8')
+          assert 'bootstrap-vulkan-headers.sh' in runner
+          assert 'bootstrap-glslang.sh' in runner
+          assert '--target-env vulkan1.2' in runner
+          assert '-Wl,-l:libvulkan.so.1' in runner
+
+          manifest = Path('third_party/manifest.lock').read_text(encoding='utf-8')
+          assert glslang_pin in manifest
+          print('P14_STATIC_GUARD=PASS')
+          PY
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+          command -v g++
+          command -v git
+          command -v cmake
+          command -v python3
+
+      - name: P14 RX 7800 XT Vulkan ray benchmark
+        id: p14
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p14
+          ./scripts/run-p14-vulkan-ray.sh results/p14/vulkan-ray.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p14-vulkan-ray.py results/p14/vulkan-ray.log \
+            > results/p14/vulkan-ray-classification.json
+          cls="$(python3 scripts/classification-field.py results/p14/vulkan-ray-classification.json classification)"
+          cat results/p14/vulkan-ray-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P14 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p14-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p14-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p14/vulkan-ray.log ]] && tail -n 2400 results/p14/vulkan-ray.log > "$tmp/vulkan-ray-tail.log"
+          [[ -f results/p14/vulkan-ray-classification.json ]] && \
+            cp results/p14/vulkan-ray-classification.json "$tmp/"
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p14_rc":"${{ steps.p14.outputs.rc }}",
+            "p14_classification":"${{ steps.p14.outputs.cls }}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p14
+              rm -f .ci/p14/*
+              cp "$tmp"/* .ci/p14/
+              git add -f .ci/p14
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P14 Vulkan ray results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P14 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p14.outputs.rc }}" = "0"
+          test "${{ steps.p14.outputs.cls }}" = "PASS_P14_RX7800XT_VULKAN_RAY"

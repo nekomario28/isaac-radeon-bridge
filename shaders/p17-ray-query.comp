@@ -1,0 +1,91 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Binding 1 is intentionally a raw word buffer. In regular mode it contains
+// the exact P15/P16 RayInput ABI (8 float words per ray). In LiDAR mode it
+// contains one compact control block plus vertical angles; the shader generates
+// every ray direction on GPU, so steady-state scans do not upload O(ray_count)
+// input data from Python/CPU.
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, std430) readonly buffer RayWords {
+    uint words[];
+} rayData;
+layout(set = 0, binding = 2, std430) buffer Results {
+    uvec4 values[];
+} results;
+layout(push_constant) uniform Push {
+    uint encodedCount;
+} pc;
+
+const uint LIDAR_MODE = 0x80000000u;
+const float PI = 3.14159265358979323846;
+
+float fword(uint index) { return uintBitsToFloat(rayData.words[index]); }
+
+void main()
+{
+    bool lidarMode = (pc.encodedCount & LIDAR_MODE) != 0u;
+    uint rayCount = pc.encodedCount & ~LIDAR_MODE;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= rayCount) return;
+
+    vec3 origin;
+    vec3 direction;
+    float tmin;
+    float tmax;
+
+    if (!lidarMode) {
+        uint base = i * 8u;
+        origin = vec3(fword(base + 0u), fword(base + 1u), fword(base + 2u));
+        tmin = fword(base + 3u);
+        direction = vec3(fword(base + 4u), fword(base + 5u), fword(base + 6u));
+        tmax = fword(base + 7u);
+    } else {
+        // Header words:
+        // 0..2 origin xyz float bits
+        // 3 azimuth sample count
+        // 4 vertical channel count
+        // 5 yaw offset radians float bits
+        // 6 max distance float bits
+        // 7 tmin float bits
+        // 8.. vertical pitch radians float bits
+        uint azimuthSamples = rayData.words[3u];
+        uint verticalCount = rayData.words[4u];
+        uint verticalIndex = i / azimuthSamples;
+        uint azimuthIndex = i - verticalIndex * azimuthSamples;
+        if (azimuthSamples == 0u || verticalIndex >= verticalCount) {
+            results.values[i] = uvec4(0u);
+            return;
+        }
+        origin = vec3(fword(0u), fword(1u), fword(2u));
+        float yaw = fword(5u) + 2.0 * PI * float(azimuthIndex) / float(azimuthSamples);
+        float pitch = fword(8u + verticalIndex);
+        float cp = cos(pitch);
+        direction = vec3(cp * cos(yaw), cp * sin(yaw), sin(pitch));
+        tmax = fword(6u);
+        tmin = fword(7u);
+    }
+
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query,
+                          topLevelAS,
+                          gl_RayFlagsOpaqueEXT,
+                          0xff,
+                          origin,
+                          tmin,
+                          direction,
+                          tmax);
+    while (rayQueryProceedEXT(query)) { }
+
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        results.values[i] = uvec4(
+            1u,
+            floatBitsToUint(rayQueryGetIntersectionTEXT(query, true)),
+            rayQueryGetIntersectionInstanceCustomIndexEXT(query, true),
+            0u);
+    } else {
+        results.values[i] = uvec4(0u);
+    }
+}

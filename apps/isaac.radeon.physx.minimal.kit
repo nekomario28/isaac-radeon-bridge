@@ -1,0 +1,14 @@
+[package]
+title = "Isaac Radeon PhysX Minimal"
+description = "CPU low-level PhysX scene-query gate without Isaac Base or renderer"
+version = "0.0.1"
+keywords = ["app", "physx", "cpu"]
+
+[dependencies]
+"omni.kit.loop-isaac" = { version = "=1.6.0" }
+"omni.physx" = { version = "=110.1.13" }
+"omni.usd" = { version = "=1.16.0" }
+
+[settings]
+app.fastShutdown = true
+app.content.emptyStageOnStart = true

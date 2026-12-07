@@ -1,0 +1,189 @@
+name: p18-async-gpu-lidar
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      - '**/*p19*'
+      - '**/*p20*'
+      - '**/*p21*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p18-async-gpu-lidar-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p18:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 60
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P18 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          test -f "${ISAAC_ROOT:-$HOME/isaacsim}/apps/isaacsim.exp.base.kit"
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/run-p18-async-gpu-lidar.sh
+          bash -n scripts/repair-isaac-extension-cache.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          for rel in (
+              'scripts/classify-p18-async-gpu-lidar.py',
+              'scripts/probe-p18-async-lidar.py',
+              'experiments/sensory_lite/vulkan_scene_cache_p18.py',
+              'experiments/sensory_lite/vulkan_ray_backend.py',
+              'experiments/sensory_lite/ray_sensor_adapter.py',
+              'tests/test_p18_async_lidar.py',
+          ):
+              compile(Path(rel).read_text(encoding='utf-8'), rel, 'exec')
+
+          cpp = Path('tools/p18-vulkan-ray-backend.cpp').read_text(encoding='utf-8')
+          for token in (
+              'VK_SEMAPHORE_TYPE_TIMELINE', 'VkTimelineSemaphoreSubmitInfo',
+              'vkGetSemaphoreCounterValue', 'vkWaitSemaphores',
+              'irv18_submit_lidar', 'irv18_poll', 'irv18_wait',
+              'irv18_get_summary', 'irv18_readback', 'irv18_release',
+              'irv18_get_stats', 'result_device_address', 'slot->loaned = true',
+              'stale P18 frame sequence', 'frame_pool_allocated_bytes',
+          ):
+              assert token in cpp, token
+          for forbidden in ('cuInit(', 'cudaMalloc(', 'hipMalloc('):
+              assert forbidden not in cpp, forbidden
+
+          shader = Path('shaders/p18-lidar-summary.comp').read_text(encoding='utf-8')
+          for token in ('atomicAdd(summary.hitCount', 'atomicMin(summary.minTBits',
+                        'atomicXor(summary.checksum'):
+              assert token in shader, token
+
+          repair = Path('scripts/repair-isaac-extension-cache.sh').read_text(encoding='utf-8')
+          common = Path('scripts/common-env.sh').read_text(encoding='utf-8')
+          for token in ('isaacsim.anim.robot.schema', 'omni.usd.libs', '--ext-precache-mode'):
+              assert token in repair, token
+          for token in ('isaacsim/prod/6.0',
+                        'https://ovextensionsprod.blob.core.windows.net/exts/isaacsim/prod/6.0/shared'):
+              assert token in common, token
+
+          policy = Path('docs/RESEARCH_FIRST_INTEGRATION_POLICY.md').read_text(encoding='utf-8')
+          research = Path('docs/research/P18_ASYNC_GPU_LIDAR_REUSE.md').read_text(encoding='utf-8')
+          papers = Path('docs/research/P18_PAPER_NOTES.md').read_text(encoding='utf-8')
+          assert 'applies to the whole' in policy
+          for token in ('ROS 2', 'iceoryx', 'DPDK', 'Disruptor', 'Arrow', 'dma-buf'):
+              assert token in research, token
+          for token in ('FastFlow', 'Lamport', 'ipc_shared_ptr'):
+              assert token in papers, token
+          print('P18_STATIC_GUARD=PASS')
+          PY
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+          command -v g++
+          command -v git
+          command -v cmake
+          command -v python3
+
+      - name: Clean stale P18 probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pids < <(pgrep -f 'probe-p18-async-lidar.py' || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale P18 probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          fi
+          rm -rf .runtime
+
+      - name: P18 timeline GPU LiDAR frame pool
+        id: p18
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p18
+          ./scripts/run-p18-async-gpu-lidar.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p18/async-gpu-lidar.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p18-async-gpu-lidar.py results/p18/async-gpu-lidar.log \
+            > results/p18/async-gpu-lidar-classification.json
+          cls="$(python3 scripts/classification-field.py results/p18/async-gpu-lidar-classification.json classification)"
+          cat results/p18/async-gpu-lidar-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P18 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p18-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p18-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p18/async-gpu-lidar.log ]] && tail -n 5600 results/p18/async-gpu-lidar.log > "$tmp/async-gpu-lidar-tail.log"
+          [[ -f results/p18/async-gpu-lidar-classification.json ]] && cp results/p18/async-gpu-lidar-classification.json "$tmp/"
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p18_rc":"${{ steps.p18.outputs.rc }}",
+            "p18_classification":"${{ steps.p18.outputs.cls }}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p18
+              rm -f .ci/p18/*
+              cp "$tmp"/* .ci/p18/
+              git add -f .ci/p18
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P18 async GPU LiDAR results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P18 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p18.outputs.rc }}" = "0"
+          test "${{ steps.p18.outputs.cls }}" = "PASS_P18_ASYNC_GPU_LIDAR"

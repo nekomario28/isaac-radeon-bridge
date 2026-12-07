@@ -1,0 +1,178 @@
+name: p21-deferred-retirement
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p21-retirement-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p21:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 70
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+      ISAAC_RADEON_MIN_FREE_GIB: '20'
+      ISAAC_RADEON_TARGET_FREE_GIB: '21'
+      PYTHONNOUSERSITE: '1'
+      P21_STEADY_IMPORTS: '24'
+      P21_MAX_RETIRE_RECORDS: '64'
+      P21_MAX_RETIRE_BYTES: '67108864'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P21 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          test -f "${ISAAC_ROOT:-$HOME/isaacsim}/apps/isaacsim.exp.base.kit"
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/run-p21-deferred-retirement.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          for rel in (
+              'scripts/classify-p21-deferred-retirement.py',
+              'scripts/probe-p21-deferred-retirement.py',
+              'experiments/sensory_lite/vulkan_scene_cache_p21.py',
+              'experiments/sensory_lite/p21_retirement_backend.py',
+              'tests/test_p21_deferred_retirement.py',
+          ):
+              compile(Path(rel).read_text(encoding='utf-8'), rel, 'exec')
+
+          cpp = Path('tools/p21-vulkan-retirement.cpp').read_text(encoding='utf-8')
+          for token in (
+              '#include "p20-vulkan-zero-copy-interop.cpp"',
+              'SlotClock21', 'externalTimeline', 'retireTimeline',
+              'VK_QUEUE_FAMILY_EXTERNAL', 'signalRetireAfterP18',
+              'buildReplacementMesh21', 'retirePublishedScene',
+              'irv21_export_frame', 'irv21_collect', 'irv21_get_stats',
+          ):
+              assert token in cpp, token
+          for forbidden in ('cuInit(', 'cudaMalloc(', 'hipMalloc(',
+                            'irv18_readback(', 'irv19_readback_points('):
+              assert forbidden not in cpp, forbidden
+
+          wrapper = Path('tools/p21-vk-wait-idle-wrap.cpp').read_text(encoding='utf-8')
+          assert '__wrap_vkDeviceWaitIdle' in wrapper
+          assert 'irv21_device_wait_idle_calls' in wrapper
+
+          research = Path('docs/research/P21_DEFERRED_RETIREMENT_REUSE.md').read_text(
+              encoding='utf-8')
+          for token in ('retire_value', 'per P19 slot', 'VK_QUEUE_FAMILY_EXTERNAL',
+                        'Daxa', 'BLAS', 'TLAS', 'wall-clock timeout'):
+              assert token in research, token
+          print('P21_STATIC_GUARD=PASS')
+          PY
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+          command -v g++
+          command -v git
+          command -v cmake
+          command -v python3
+
+      - name: Clean stale P21 probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pids < <(pgrep -f 'probe-p21-deferred-retirement.py' || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale P21 probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          fi
+          rm -rf .runtime
+
+      - name: P21 timeline deferred retirement
+        id: p21
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p21
+          ./scripts/run-p21-deferred-retirement.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p21/deferred-retirement.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p21-deferred-retirement.py results/p21/deferred-retirement.log \
+            > results/p21/deferred-retirement-classification.json
+          cls="$(python3 scripts/classification-field.py results/p21/deferred-retirement-classification.json classification)"
+          cat results/p21/deferred-retirement-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P21 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p21-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p21-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p21/deferred-retirement.log ]] && tail -n 9000 results/p21/deferred-retirement.log > "$tmp/deferred-retirement-tail.log"
+          [[ -f results/p21/deferred-retirement-classification.json ]] && cp results/p21/deferred-retirement-classification.json "$tmp/"
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p21_rc":"${{ steps.p21.outputs.rc }}",
+            "p21_classification":"${{ steps.p21.outputs.cls }}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p21
+              rm -f .ci/p21/*
+              cp "$tmp"/* .ci/p21/
+              git add -f .ci/p21
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P21 deferred-retirement results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P21 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p21.outputs.rc }}" = "0"
+          test "${{ steps.p21.outputs.cls }}" = "PASS_P21_DEFERRED_RETIREMENT"

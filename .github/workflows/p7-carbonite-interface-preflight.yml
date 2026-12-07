@@ -1,0 +1,50 @@
+name: p7-carbonite-interface-preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isaac-radeon-p7-interface-preflight
+  cancel-in-progress: true
+
+jobs:
+  inspect:
+    runs-on: self-hosted
+    timeout-minutes: 8
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Inspect exact Kit 110 Carbonite descriptor types
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '=== InterfaceDesc definition ==='
+          grep -R -n -E -B 4 -A 28 'struct InterfaceDesc|class InterfaceDesc' \
+            "${ISAAC_ROOT:-$HOME/isaacsim}/kit/dev/include/carb" | head -n 240 || true
+          echo '=== PluginDesc definition ==='
+          grep -R -n -E -B 4 -A 60 'struct PluginDesc|class PluginDesc' \
+            "${ISAAC_ROOT:-$HOME/isaacsim}/kit/dev/include/carb" | head -n 320 || true
+          echo '=== Plugin interface enumeration API ==='
+          grep -n -E -B 6 -A 30 'getPlugins|getPluginDesc|getInterfacesCountEx|InterfaceDesc' \
+            "${ISAAC_ROOT:-$HOME/isaacsim}/kit/dev/include/carb/Framework.h" | tail -n 520 || true
+
+      - name: Inspect Carbonite Python framework in loaded omni.physx app
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.py scripts/*.sh
+          source scripts/common-env.sh
+          isaac_radeon_add_ext_folders "${ISAAC_ROOT:-$HOME/isaacsim}"
+          isaac_radeon_isolated_user_config "$PWD" p7-carbonite-interface
+          isaac_radeon_timeout_args 60000
+          isaac_radeon_process_timeout_args 90
+          "${ISAAC_RADEON_PROCESS_TIMEOUT_CMD[@]}" \
+            "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit" "$PWD/apps/isaac.radeon.physx.minimal.kit" \
+            "${ISAAC_RADEON_USER_ARGS[@]}" \
+            "${ISAAC_RADEON_TIMEOUT_ARGS[@]}" \
+            "${ISAAC_RADEON_EXT_ARGS[@]}" \
+            --exec "$PWD/scripts/probe-carbonite-physx-interface.py"

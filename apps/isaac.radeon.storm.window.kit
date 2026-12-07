@@ -1,0 +1,35 @@
+[package]
+title = "Isaac Radeon Storm Window"
+description = "PXR/Storm compatibility gate with a Kit viewport"
+version = "0.0.1"
+keywords = ["app", "pxr", "storm", "vulkan", "viewport", "compatibility"]
+
+[dependencies]
+"omni.hydra.pxr" = { version = "=1.2.7" }
+"omni.kit.compatibility_mode" = { version = "=1.5.3" }
+"omni.kit.mainwindow" = { version = "=1.0.3" }
+"omni.kit.viewport.utility" = { version = "=2.0.1" }
+"omni.kit.viewport.pxr" = { version = "=107.0.0" }
+"omni.kit.viewport.window" = { version = "=109.0.2" }
+"omni.usd" = { version = "=1.16.0" }
+
+[settings]
+renderer.enabled = "pxr"
+renderer.multiGpu.enabled = false
+pxr.rendermode = "HdStormRendererPlugin"
+persistent.exts."omni.kit.compatibility_mode".forceCompatibilityMode = true
+exts."omni.kit.compatibility_mode".enableRendererCompatibilityMode = true
+exts."omni.kit.compatibility_mode".disableRaytracing = true
+exts."omni.kit.compatibility_mode".stormOnly = true
+rtx.hydra.supportMultiTickRate = false
+app.vulkan = true
+app.fastShutdown = true
+app.content.emptyStageOnStart = true
+app.window.title = "Isaac Radeon Storm Window"
+
+[settings.app.renderer]
+resolution.width = 960
+resolution.height = 540
+skipWhileMinimized = false
+sleepMsOnFocus = 0
+sleepMsOutOfFocus = 0

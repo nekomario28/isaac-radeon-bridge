@@ -1,0 +1,175 @@
+name: p16-persistent-scene
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      - '**/*p17*'
+      - '**/*p18*'
+      - '**/*p19*'
+      - '**/*p20*'
+      - '**/*p21*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p16-persistent-scene-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p16:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 40
+    env:
+      ISAAC_ROOT: ${{ vars.ISAAC_ROOT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P16 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${ISAAC_ROOT:-$HOME/isaacsim}/kit/kit"
+          test -f "${ISAAC_ROOT:-$HOME/isaacsim}/apps/isaacsim.exp.base.kit"
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/run-p16-persistent-scene.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          for rel in (
+              'scripts/classify-p16-persistent-scene.py',
+              'scripts/probe-p16-persistent-scene.py',
+              'experiments/sensory_lite/vulkan_scene_cache.py',
+              'experiments/sensory_lite/vulkan_ray_backend.py',
+              'experiments/sensory_lite/ray_sensor_adapter.py',
+          ):
+              compile(Path(rel).read_text(encoding='utf-8'), rel, 'exec')
+
+          cpp = Path('tools/p16-vulkan-ray-backend.cpp').read_text(encoding='utf-8')
+          for token in (
+              'irv16_set_geometry', 'irv16_set_transform', 'irv16_remove',
+              'irv16_commit', 'irv16_cast', 'irv16_get_stats',
+              'VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR',
+              'VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR',
+              'instanceCustomIndex', 'blasRefits', 'tlasUpdates',
+          ):
+              assert token in cpp, token
+          for forbidden in ('cuInit(', 'cudaMalloc(', 'hipMalloc('):
+              assert forbidden not in cpp, forbidden
+
+          shader = Path('shaders/p16-ray-query.comp').read_text(encoding='utf-8')
+          assert 'rayQueryGetIntersectionInstanceCustomIndexEXT' in shader
+          assert 'rayQueryInitializeEXT' in shader
+
+          cache = Path('experiments/sensory_lite/vulkan_scene_cache.py').read_text(encoding='utf-8')
+          for token in ('Usd.Notice.ObjectsChanged', 'GetResyncedPaths', 'GetChangedInfoOnlyPaths',
+                        'blas_refit_delta', 'tlas_update_delta', 'semantic_id', 'collider_path'):
+              assert token in cache, token
+          print('P16_STATIC_GUARD=PASS')
+          PY
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+          command -v g++
+          command -v git
+          command -v cmake
+          command -v python3
+
+      - name: Clean stale P16 probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pids < <(pgrep -f 'probe-p16-persistent-scene.py' || true)
+          if (( ${#pids[@]} > 0 )); then
+            echo "stale P16 probe pids: ${pids[*]}"
+            for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+            sleep 2
+            for pid in "${pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+            done
+          fi
+          rm -rf .runtime
+
+      - name: P16 persistent Vulkan scene and sensor adapter
+        id: p16
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p16
+          ./scripts/run-p16-persistent-scene.sh "${ISAAC_ROOT:-$HOME/isaacsim}" results/p16/persistent-scene.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p16-persistent-scene.py results/p16/persistent-scene.log \
+            > results/p16/persistent-scene-classification.json
+          cls="$(python3 scripts/classification-field.py results/p16/persistent-scene-classification.json classification)"
+          cat results/p16/persistent-scene-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P16 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p16-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p16-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p16/persistent-scene.log ]] && tail -n 3600 results/p16/persistent-scene.log > "$tmp/persistent-scene-tail.log"
+          [[ -f results/p16/persistent-scene-classification.json ]] && cp results/p16/persistent-scene-classification.json "$tmp/"
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p16_rc":"${{ steps.p16.outputs.rc }}",
+            "p16_classification":"${{ steps.p16.outputs.cls }}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p16
+              rm -f .ci/p16/*
+              cp "$tmp"/* .ci/p16/
+              git add -f .ci/p16
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P16 persistent Vulkan scene results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P16 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p16.outputs.rc }}" = "0"
+          test "${{ steps.p16.outputs.cls }}" = "PASS_P16_PERSISTENT_VULKAN_SCENE_SENSOR_ADAPTER"

@@ -1,0 +1,59 @@
+[package]
+title = "Isaac Radeon Full"
+description = "Daily-use Isaac Sim editor on Radeon using PXR/Storm and CPU-compatible physics paths"
+version = "0.1.0"
+keywords = ["app", "isaac", "radeon", "storm", "vulkan", "physics", "urdf"]
+
+[dependencies]
+"omni.kit.loop-isaac" = { version = "=1.6.0" }
+"omni.hydra.pxr" = { version = "=1.2.7" }
+"omni.kit.compatibility_mode" = { version = "=1.5.3" }
+"omni.kit.mainwindow" = { version = "=1.0.3" }
+"omni.kit.viewport.utility" = { version = "=2.0.1" }
+"omni.kit.viewport.pxr" = { version = "=107.0.0" }
+"omni.kit.viewport.window" = { version = "=109.0.2" }
+"omni.usd" = { version = "=1.16.0" }
+
+"omni.kit.window.stage" = { version = "=2.6.1" }
+"omni.kit.window.property" = { version = "=1.15.1" }
+"omni.kit.window.toolbar" = { version = "=3.0.3" }
+"omni.kit.window.status_bar" = { version = "=0.1.11" }
+"omni.kit.window.content_browser" = { version = "=3.1.8" }
+"omni.kit.window.console" = { version = "=1.1.9" }
+"omni.kit.window.extensions" = { version = "=1.5.10" }
+
+"isaacsim.app.setup" = { version = "=1.12.0" }
+"isaacsim.core.simulation_manager" = { version = "=1.15.6" }
+"isaacsim.asset.importer.urdf" = { version = "=3.11.2" }
+"isaacsim.asset.importer.urdf.ui" = { version = "=1.4.3" }
+
+[settings]
+renderer.enabled = "pxr"
+renderer.multiGpu.enabled = false
+pxr.rendermode = "HdStormRendererPlugin"
+persistent.exts."omni.kit.compatibility_mode".forceCompatibilityMode = true
+exts."omni.kit.compatibility_mode".enableRendererCompatibilityMode = true
+exts."omni.kit.compatibility_mode".disableRaytracing = true
+exts."omni.kit.compatibility_mode".stormOnly = true
+exts."omni.gpu_foundation".startup.skipErrorDialogs = true
+rtx.hydra.supportMultiTickRate = false
+app.vulkan = true
+app.fastShutdown = true
+app.content.emptyStageOnStart = true
+app.window.title = "Isaac Sim — Radeon Storm"
+isaac.startup.create_new_stage = true
+isaac.startup.ros_bridge_extension = ""
+isaac.startup.ros_sim_control_extension = false
+exts."isaacsim.core.simulation_manager".default_engine = "physx"
+
+[settings.app.renderer]
+resolution.width = 1280
+resolution.height = 720
+skipWhileMinimized = false
+sleepMsOnFocus = 0
+sleepMsOutOfFocus = 0
+
+[settings.app.exts.folders]
+'++' = [
+    "${app}/../extensions",
+]

@@ -1,0 +1,187 @@
+name: ci-final-regression
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_head_sha:
+        description: Exact candidate commit SHA. Dispatch this workflow on the candidate branch/ref.
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  final-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Bind immutable candidate ref
+        id: bind
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_HEAD_SHA"
+          test "$GITHUB_SHA" = "$EXPECTED_HEAD_SHA"
+          temp_ref="ci-final/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${EXPECTED_HEAD_SHA:0:12}"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/heads/${temp_ref}" \
+            -f sha="$EXPECTED_HEAD_SHA" >/dev/null
+          echo "temp_ref=${temp_ref}" >> "$GITHUB_OUTPUT"
+          echo "FINAL_CANDIDATE_SHA=$EXPECTED_HEAD_SHA"
+          echo "FINAL_CANDIDATE_REF=$temp_ref"
+
+      - name: Run P6-P22 sequentially
+        id: phases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+          TEMP_REF: ${{ steps.bind.outputs.temp_ref }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/dispatch-phase-workflow.sh
+          : > phase-runs.tsv
+          phases=(
+            'p6:p6-live-imu.yml'
+            'p7:p7-contact.yml'
+            'p8:p8-joint-state.yml'
+            'p9:p9-effort.yml'
+            'p10:p10-base-compat.yml'
+            'p11:p11-storm-viewport.yml'
+            'p12:p12-dual-scorpion.yml'
+            'p13:p13-vulkan-compute.yml'
+            'p14:p14-vulkan-ray.yml'
+            'p15:p15-scene-ray.yml'
+            'p16:p16-persistent-scene.yml'
+            'p17:p17-scene-hardening.yml'
+            'p18:p18-async-gpu-lidar.yml'
+            'p19:p19-gpu-pointcloud.yml'
+            'p20:p20-zero-copy-interop.yml'
+            'p21:p21-deferred-retirement.yml'
+            'p22:p22-linux-native-capabilities.yml'
+          )
+          for item in "${phases[@]}"; do
+            phase="${item%%:*}"
+            workflow="${item#*:}"
+            echo "=== ${phase}: ${workflow} ==="
+            run_id="$(
+              ./scripts/dispatch-phase-workflow.sh "$workflow" "$TEMP_REF" "$EXPECTED_HEAD_SHA" \
+                | tee /dev/stderr \
+                | tail -n 1
+            )"
+            [[ "$run_id" =~ ^[0-9]+$ ]]
+            printf '%s\t%s\t%s\n' "$phase" "$workflow" "$run_id" >> phase-runs.tsv
+          done
+          cat phase-runs.tsv
+
+      - name: Verify exact-head evidence and persist combined index
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+          FINAL_WORKFLOW_RUN_ID: ${{ github.run_id }}
+          FINAL_WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          result_tree="$RUNNER_TEMP/isaac-radeon-final-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "$result_tree"
+          git fetch origin ci-results
+          git worktree prune
+          git worktree add --detach "$result_tree" origin/ci-results
+          cp phase-runs.tsv "$result_tree/phase-runs.tsv"
+          (
+            cd "$result_tree"
+            python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          expected = os.environ["EXPECTED_HEAD_SHA"]
+          dispatched = {}
+          for line in Path("phase-runs.tsv").read_text(encoding="utf-8").splitlines():
+              phase, workflow, run_id = line.split("\t")
+              dispatched[phase] = {"workflow": workflow, "run_id": int(run_id)}
+
+          expected_phases = [f"p{i}" for i in range(6, 23)]
+          if list(dispatched) != expected_phases:
+              raise SystemExit(f"unexpected dispatched phases: {list(dispatched)}")
+
+          gates = {}
+          for phase in expected_phases:
+              meta_path = Path(".ci") / phase / "meta.json"
+              if not meta_path.is_file():
+                  raise SystemExit(f"missing {meta_path}")
+              meta = json.loads(meta_path.read_text(encoding="utf-8"))
+              if meta.get("source_sha") != expected:
+                  raise SystemExit(
+                      f"{phase} source_sha {meta.get('source_sha')} != expected {expected}"
+                  )
+              if int(meta.get("run_id", -1)) != dispatched[phase]["run_id"]:
+                  raise SystemExit(
+                      f"{phase} evidence run_id {meta.get('run_id')} != dispatched {dispatched[phase]['run_id']}"
+                  )
+              classifications = {
+                  key: value for key, value in meta.items() if "classification" in key
+              }
+              if not classifications:
+                  raise SystemExit(f"{phase} missing classification")
+              if any(not str(value).startswith("PASS_") for value in classifications.values()):
+                  raise SystemExit(f"{phase} non-PASS classification: {classifications}")
+              gates[phase] = {
+                  "workflow": dispatched[phase]["workflow"],
+                  "run_id": dispatched[phase]["run_id"],
+                  "runner": meta.get("runner"),
+                  "source_sha": meta.get("source_sha"),
+                  "classification": classifications,
+              }
+
+          payload = {
+              "classification": "PASS_FINAL_P6_P22_EXACT_HEAD",
+              "expected_head_sha": expected,
+              "final_workflow_run_id": int(os.environ["FINAL_WORKFLOW_RUN_ID"]),
+              "final_workflow_run_attempt": int(os.environ["FINAL_WORKFLOW_RUN_ATTEMPT"]),
+              "gates": gates,
+          }
+          out = Path(".ci") / "final" / f"{expected}.json"
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print(json.dumps(payload, indent=2, sort_keys=True))
+          PY
+            rm phase-runs.tsv
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -f ".ci/final/${EXPECTED_HEAD_SHA}.json"
+            if git diff --cached --quiet; then
+              exit 0
+            fi
+            git commit -m "Record exact-head P6-P22 final regression ${EXPECTED_HEAD_SHA}"
+            for attempt in 1 2 3; do
+              git pull --rebase origin ci-results
+              if git push origin HEAD:ci-results; then
+                exit 0
+              fi
+              sleep 2
+            done
+            exit 1
+          )
+          git worktree remove --force "$result_tree"
+
+      - name: Delete immutable candidate ref
+        if: ${{ always() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEMP_REF: ${{ steps.bind.outputs.temp_ref }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${TEMP_REF:-}" ]]; then
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${TEMP_REF}" || true
+          fi

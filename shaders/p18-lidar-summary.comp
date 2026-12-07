@@ -1,0 +1,32 @@
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RayResults {
+    uvec4 result[]; // hit, tBits, instanceId, reserved
+} rays;
+
+layout(set = 0, binding = 1, std430) buffer Summary {
+    uint hitCount;
+    uint minTBits;
+    uint checksum;
+    uint rayCount;
+} summary;
+
+layout(push_constant) uniform Push {
+    uint count;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) {
+        return;
+    }
+    uvec4 r = rays.result[i];
+    if (r.x != 0u) {
+        atomicAdd(summary.hitCount, 1u);
+        // Positive finite ray distances preserve ordering in IEEE-754 uint bits.
+        atomicMin(summary.minTBits, r.y);
+        atomicXor(summary.checksum, (r.z * 0x9e3779b9u) ^ r.y);
+    }
+}

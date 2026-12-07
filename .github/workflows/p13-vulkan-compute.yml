@@ -1,0 +1,176 @@
+name: p13-vulkan-compute
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*p22*'
+      - 'ros2/vulkan_buffer*/**'
+      - '**/*p6*'
+      - '**/*p7*'
+      - '**/*p8*'
+      - '**/*p9*'
+      - '**/*p10*'
+      - '**/*p11*'
+      - '**/*p12*'
+      - '**/*p14*'
+      - '**/*p15*'
+      - '**/*p16*'
+      - '**/*p17*'
+      - '**/*p18*'
+      - '**/*p19*'
+      - '**/*p20*'
+      - '**/*p21*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: isaac-radeon-selfhosted-p13-vulkan-compute-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p13:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+
+      - name: Validate runner and P13 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh scripts/*.py
+          bash -n scripts/run-p13-vulkan-compute.sh
+          bash -n scripts/bootstrap-vulkan-headers.sh
+          python3 - <<'PY'
+          from pathlib import Path
+
+          pin = '0b7f383797fa7be53ae28213e001ae60668ee511'
+          compile(Path('scripts/classify-p13-vulkan-compute.py').read_text(encoding='utf-8'),
+                  'scripts/classify-p13-vulkan-compute.py', 'exec')
+
+          src = Path('tools/p13-vulkan-compute.cpp').read_text(encoding='utf-8')
+          for token in (
+              '0x07230203u',
+              '0x00010300u',
+              'kRx7800XtDevice = 0x747e',
+              'vkCreateComputePipelines',
+              'vkCmdDispatch',
+              'vkGetQueryPoolResults',
+              'P13_VULKAN_COMPUTE=',
+          ):
+              assert token in src, token
+          for forbidden in (
+              '#include <shaderc',
+              '#include <glslang',
+              'system("glslc',
+              'system("glslangValidator',
+          ):
+              assert forbidden not in src, forbidden
+
+          bootstrap = Path('scripts/bootstrap-vulkan-headers.sh').read_text(encoding='utf-8')
+          for token in (
+              'KhronosGroup/Vulkan-Headers.git',
+              pin,
+              'EXPECTED_HEADER_VERSION="360"',
+              'git -C "$DEST" fetch --no-tags --depth=1 origin "$PINNED_SHA"',
+              'VULKAN_HEADERS_BOOTSTRAP=PASS',
+          ):
+              assert token in bootstrap, token
+
+          runner = Path('scripts/run-p13-vulkan-compute.sh').read_text(encoding='utf-8')
+          for token in (
+              'bootstrap-vulkan-headers.sh',
+              '-I"$VULKAN_HEADERS/include"',
+              '-Wl,-l:libvulkan.so.1',
+          ):
+              assert token in runner, token
+
+          manifest = Path('third_party/manifest.lock').read_text(encoding='utf-8')
+          assert pin in manifest
+          assert 'upstream_version = "1.4.360"' in manifest
+          assert 'license = "Apache-2.0 OR MIT"' in manifest
+          print('P13_STATIC_GUARD=PASS')
+          PY
+          source scripts/common-env.sh
+          isaac_radeon_has_pci_id 1002:747e
+          command -v g++
+          command -v git
+
+      - name: P13 RX 7800 XT Vulkan compute and benchmark
+        id: p13
+        shell: bash
+        run: |
+          set +e
+          mkdir -p results/p13
+          ./scripts/run-p13-vulkan-compute.sh results/p13/vulkan-compute.log
+          rc=$?
+          set -e
+          python3 scripts/classify-p13-vulkan-compute.py results/p13/vulkan-compute.log \
+            > results/p13/vulkan-compute-classification.json
+          cls="$(python3 scripts/classification-field.py results/p13/vulkan-compute-classification.json classification)"
+          cat results/p13/vulkan-compute-classification.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cls=$cls" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Persist P13 diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/isaac-radeon-p13-$GITHUB_RUN_ID"
+          result_tree="$RUNNER_TEMP/isaac-radeon-ci-results-p13-$GITHUB_RUN_ID"
+          rm -rf "$tmp" "$result_tree"
+          mkdir -p "$tmp"
+          [[ -f results/p13/vulkan-compute.log ]] && tail -n 1600 results/p13/vulkan-compute.log > "$tmp/vulkan-compute-tail.log"
+          [[ -f results/p13/vulkan-compute-classification.json ]] && \
+            cp results/p13/vulkan-compute-classification.json "$tmp/"
+          cat > "$tmp/meta.json" <<EOF
+          {
+            "source_sha":"${GITHUB_SHA}",
+            "event":"${GITHUB_EVENT_NAME}",
+            "run_id":"${GITHUB_RUN_ID}",
+            "runner":"${RUNNER_NAME:-unknown}",
+            "p13_rc":"${{ steps.p13.outputs.rc }}",
+            "p13_classification":"${{ steps.p13.outputs.cls }}"
+          }
+          EOF
+          pushed=0
+          for attempt in 1 2 3; do
+            git fetch origin ci-results
+            rm -rf "$result_tree"
+            git worktree prune
+            git worktree add --detach "$result_tree" origin/ci-results
+            (
+              cd "$result_tree"
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              mkdir -p .ci/p13
+              rm -f .ci/p13/*
+              cp "$tmp"/* .ci/p13/
+              git add -f .ci/p13
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m 'Record P13 Vulkan compute results'
+              git push origin HEAD:ci-results
+            ) && pushed=1 || pushed=0
+            git worktree remove --force "$result_tree" 2>/dev/null || true
+            [[ "$pushed" = 1 ]] && break
+            sleep 2
+          done
+          test "$pushed" = 1
+
+      - name: Enforce P13 gate
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.p13.outputs.rc }}" = "0"
+          test "${{ steps.p13.outputs.cls }}" = "PASS_P13_RX7800XT_VULKAN_COMPUTE"

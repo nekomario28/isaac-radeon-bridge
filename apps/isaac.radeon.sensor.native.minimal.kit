@@ -1,0 +1,21 @@
+[package]
+title = "Isaac Radeon Native Sensor Minimal"
+description = "Low-level official physics sensor backend probe without experimental.prims Python wrappers"
+version = "0.0.1"
+keywords = ["app", "physx", "sensor", "native", "compatibility"]
+
+[dependencies]
+"omni.kit.loop-isaac" = { version = "=1.6.0" }
+"isaacsim.core.simulation_manager" = { version = "=1.15.6" }
+"isaacsim.robot.schema" = { version = "=6.3.7" }
+"omni.kit.pip_archive" = { version = "=0.0.0" }
+"omni.physx.tensors" = { version = "=110.1.13" }
+"omni.timeline" = { version = "=1.1.0" }
+"omni.usd" = { version = "=1.16.0" }
+"usdrt.scenegraph" = { version = "=7.6.3" }
+
+[settings]
+app.fastShutdown = true
+app.content.emptyStageOnStart = true
+app.window.title = "Isaac Radeon Native Sensor Minimal"
+renderer.multiGpu.enabled = false

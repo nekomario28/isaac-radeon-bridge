@@ -1,0 +1,22 @@
+[core]
+order = -100
+
+[package]
+version = "0.0.1"
+category = "Simulation"
+title = "Isaac Radeon CPU Prim Data Provider"
+description = "Experimental CPU-only IPrimDataReader provider for non-CUDA Isaac Sim bring-up."
+keywords = ["isaac", "radeon", "cpu", "primdata", "physics"]
+readme = "README.md"
+
+[dependencies]
+"omni.usd" = {}
+"isaacsim.core.simulation_manager" = { version = "=1.15.6" }
+"omni.physics.tensors" = {}
+
+[[native.plugin]]
+path = "bin/*.plugin"
+recursive = false
+
+[settings]
+exts."isaac.radeon.primdata.cpu".mode = "raycast-imu-contact-joint-v1"

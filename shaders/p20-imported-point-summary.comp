@@ -1,0 +1,48 @@
+#version 460
+
+layout(local_size_x = 256) in;
+
+struct PointRecord {
+    float x;
+    float y;
+    float z;
+    float range;
+    uint instanceId;
+    uint rayIndex;
+    float intensity;
+    uint flags;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer ImportedPoints {
+    PointRecord point[];
+} points;
+
+layout(set = 0, binding = 1, std430) readonly buffer ImportedMeta {
+    uint hitCount;
+    uint rayCount;
+    uint dropped;
+    uint reserved;
+} sourceMeta;
+
+layout(set = 0, binding = 2, std430) buffer Summary {
+    uint count;
+    uint minRangeBits;
+    uint checksum;
+    uint sourceRayCount;
+} summary;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint count = sourceMeta.hitCount;
+    if (i == 0u) {
+        summary.sourceRayCount = sourceMeta.rayCount;
+    }
+    if (i >= count) {
+        return;
+    }
+    PointRecord p = points.point[i];
+    atomicAdd(summary.count, 1u);
+    uint rangeBits = floatBitsToUint(p.range);
+    atomicMin(summary.minRangeBits, rangeBits);
+    atomicXor(summary.checksum, (p.instanceId * 0x9e3779b9u) ^ rangeBits);
+}

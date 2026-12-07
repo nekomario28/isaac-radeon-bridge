@@ -1,0 +1,13 @@
+_deps/
+build/
+results/
+.runtime/
+*.log
+!.ci/**/*.log
+__pycache__/
+*.pyc
+*.png
+!docs/assets/*.png
+.pytest_cache/
+
+extensions/*/bin/*.so*

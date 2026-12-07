@@ -1,0 +1,44 @@
+name: runner-diagnose-static
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/diagnose-self-hosted-runner.fish'
+      - '.github/workflows/runner-diagnose-static.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+      - name: Install fish
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fish
+
+      - name: Validate read-only runner diagnosis
+        shell: bash
+        run: |
+          set -euo pipefail
+          fish -n scripts/diagnose-self-hosted-runner.fish
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          set +e
+          HOME="$tmp" fish scripts/diagnose-self-hosted-runner.fish > "$tmp/out"
+          rc=$?
+          set -e
+          test "$rc" = 2
+          grep -Fq 'RUNNER_DIAG_ROOT_FOUND=0' "$tmp/out"
+          grep -Fq 'RUNNER_DIAG_CLASSIFICATION=RUNNER_INSTALL_NOT_FOUND' "$tmp/out"
+          ! grep -Eiq 'token|credential|authorization' "$tmp/out"
+          echo RUNNER_DIAG_STATIC=PASS

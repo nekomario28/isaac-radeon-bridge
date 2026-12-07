@@ -1,0 +1,448 @@
+# Current status — Radeon daily-use lane / P22 first frontier / P11 next frontier
+
+Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; hardware receipts remain from their exact 2026-09-16 / 2026-09-17 RX 7800 XT runs). This file is the global routing index; owner-local CURRENT files and immutable research receipts carry the detail.
+
+## Repository & branch inventory (2026-12-08)
+
+- Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
+- Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
+
+### Fresh RX 7800 XT receipts on `main` (2026-12-08)
+
+```text
+GPU: AMD Radeon RX 7800 XT (RADV NAVI32, Mesa 26.3.1, PCI 0000:03:00.0, 1002:747e)
+Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
+
+1. Native OpenUSD 25.11 Hydra Storm dynamic shadow maps + PBR + normal maps: 4/4 PASS
+   bridge: compat/pxr-storm-shadow-shim.cpp (HdxTaskController::SetEnableShadows(true),
+           UsdImagingDelegate::GetLightParamValue("hasShadow" -> "shadow:enable"),
+           HdxShadowParams + orthographic HdxShadowMatrixComputation + scene shadowCollection)
+   gate: scripts/run-radeon-visual-fidelity.sh (1280x720, HdStormRendererPlugin)
+   - native_dynamic_shadows (UsdLux.ShadowAPI False -> True):
+       26,504 darkened px (99.96% of changed, 0 brightened), mean_darkening=95.7, max=157
+   - dynamic_shadow_motion (sun azimuth +38 -> -38 deg):
+       22,279 darkened px (0 brightened), shadow centroid shifted 174.54 px across floor
+   - tangent_normal_map (flat -> relief UsdUVTexture normal map):
+       315,125 changed px, mean_delta=54.1, max_delta=110
+   - pbr_color_separation (crimson cube, satin gold sphere, cobalt cylinder, emerald cone + DomeLight IBL):
+       red=52,346 px, blue=25,413 px, green=1,677 px, gold=1,280 px
+   - daily-use launcher (scripts/run-isaac-radeon.sh) runs ZLUDA UUID shim + Storm shadow bridge together:
+       daily_use_ready=true, UI + URDF + 90-step simulation PASS
+   - interactive multi-physics + shadow showcase (scripts/run-radeon-showcase-demo.sh --no-window):
+       75 GPU steps (2-link Featherstone arm + 289-vert VBD cloth + 768-particle MPM fluid) + 4x 1280x720
+       shadow-mapped Storm captures in 9.14 s, 74,160 changed px start->end, all_pass=true
+
+2. Bundled Newton 1.2.1 GPU physics suite on cuda:0 (Warp 1.16.0 + ZLUDA): 5/5 PASS
+   gate: scripts/probe-zluda-newton-full-physics.py
+   - rigid_stack_contact (SolverXPBD): z_bottom=0.2414 m (exp 0.25), z_top=0.7347 m (exp 0.75), sep=0.4933 m
+   - articulation_control (SolverFeatherstone): q_final=0.5309 rad vs target 0.60 rad (err=0.069)
+   - cloth_drape_collision (SolverVBD, 289 particles over sphere): z_max=0.968 m, z_min=0.017 m, span=0.952 m, all_finite=true
+   - fluid_mpm_dam_break (SolverImplicitMPM, 768 particles, _use_cuda_graph=False eager loop for ZLUDA):
+       z_mean: 0.4250 -> 0.0023 m, xy_spread: 0.1621 -> 0.4285 m, z_min=+3.1e-6 m, all_finite=true
+   - parallel_256_envs (SolverFeatherstone, 256 envs x 60 steps): 1,003,155 env-steps/sec
+
+3. 256-env GPU parallel robot RL training on cuda:0 (Newton 1.2.1 + Warp 1.16.0 + ZLUDA): PASS
+   gate: scripts/probe-zluda-newton-rl-train.py (CartPole, 256 envs, horizon=120, 50 epochs = 1,536,000 env-steps)
+   - throughput: 599,035 env-steps/sec (2.564 s total training wall time)
+   - held-out evaluation: return 30.17 -> 119.43 / 120.0 (+89.26), upright_ratio 0.0% -> 100.0%,
+     mean_abs_angle 6.040 rad -> 0.0135 rad (0.77 deg)
+
+4. PhysX GPU live boundary under ZLUDA (scripts/probe-zluda-isaac-gpu-physx.py): FAIL_ISOLATED
+   - 61/61 modules load, 465/485 kernels resolve (8/20 proven red.global.add.f32, 12/20 .func indirect calls)
+   - First 18 GPU broadphase kernels (radixSort* x16, computeEndPtsHistogram, outputEndPtsHistogram) execute
+     and synchronize cleanly (launch=0, sync=0); exact first runtime fault occurs in initializeSapBox1DLaunch
+     with HSA Memory access fault (Page not present or supervisor privilege).
+   - CPU PhysX remains verified for Isaac Sim editor/ROS 2; Newton 1.2.1 provides verified GPU rigid/joint/cloth/fluid/RL.
+```
+
+## Radeon daily-use lane — real RX 7800 XT + Isaac Sim 6.0.1
+
+The Radeon daily-use app now has evidence-backed editor, robot-control, RGB-camera, and metric-depth paths without loading NVIDIA's CUDA-linked `isaacsim.ros2.bridge` native plugin. Rendering stays on the existing PXR/Storm viewport, physics stays on the CPU-compatible PhysX path, and ROS 2 uses Isaac Sim's bundled Humble `rclpy` runtime.
+
+Fresh local hardware evidence on 2026-09-16:
+
+```text
+GPU: AMD Radeon RX 7800 XT (RADV NAVI32), PCI 1002:747e
+Isaac Sim: 6.0.1
+renderer: HdStormRendererPlugin
+
+/clock external roundtrip: PASS
+  received: 0.050000000, 0.066666667, 0.083333333 s
+  monotonic=true
+
+JointState command semantics on a live CPU PhysX articulation: PASS
+  position: requested 0.6 rad -> 0.5997573137283325 rad
+  velocity: requested 0.4 rad/s -> 0.3999999761581421 rad/s
+  effort: requested 0.05 Nm -> external reading about 0.05000007 Nm with resulting motion
+  named mixed/NaN routing: PASS
+    JointA velocity about +0.3000 rad/s
+    JointB position about 0.3500 rad
+    JointC velocity -0.25 rad/s
+
+Real imported P12 Dual Scorpion ROS 2 command loop: PASS
+  articulation root: /dual_scorpion_left/Geometry/base_link
+  command: joint3 position = 0.4 rad
+  external /joint_states regression: 0.0076676 -> 0.3527676 rad, target_seen=true
+  Isaac final position regression: 0.40267473459243774 rad
+  target held within 0.05 rad for 60 frames
+
+Storm viewport -> SensoryFrame RGB: PASS
+  same active viewport/render product for both captures
+  CameraA: 1280x720 RGBA, SHA-256 18d669c69fdebdbd94a0ee919eb6e834a6da677a75289887540234c74e7d7826
+  CameraB: 1280x720 RGBA, SHA-256 01eb5cea90e6c1e6f5941da5dee703f29df255c1bbc8455e1049bb41181cd369
+  both non-uniform; camera change changed the rendered artifact
+
+Storm RGB -> external ROS 2 compressed image: PASS
+  topic: /camera/image/compressed
+  message: sensor_msgs/CompressedImage
+  frame_id: /World/Camera
+  format: png
+  1280x720, 51737 bytes
+  SHA-256 b41b54c50281b27aeb810756418df057ca69472c7d591cc4fab7c77d2b6cc1aa
+
+Storm RGB -> standard ROS 2 image + CameraInfo: PASS
+  topics: /camera/image_raw + /camera/camera_info
+  image: sensor_msgs/Image, rgba8, 1280x720, step=5120, 3686400 bytes, non-uniform=true
+  camera info: sensor_msgs/CameraInfo, frame_id=/World/Camera, plumb_bob, zero distortion
+  intrinsics: fx=fy=1848.888888888889, cx=640.0, cy=360.0
+  raw / CameraInfo / compressed frame_id, timestamp, and dimensions matched in the external subscriber
+
+Radeon Vulkan visual depth -> standard ROS 2 Image + CameraInfo: PASS
+  topics: /camera/depth/image_raw + /camera/depth/camera_info
+  image: sensor_msgs/Image, 32FC1, 160x90, step=640, 57600 bytes
+  exact metric fixture: stage metersPerUnit=0.01 with camera-facing surfaces at 2.0 m and 4.0 m
+  external result: min=1.9999994039535522 m, max=4.000000953674316 m
+  2.0 m band: 1456 pixels; 4.0 m band: 11616 pixels
+  depth / CameraInfo frame_id, timestamp, and dimensions matched
+  backend: P17 Vulkan ray query over supported visible USD Mesh/Cube/Sphere/Cylinder/Cone/Capsule geometry
+  PointInstancer visual prototypes share BLAS and preserve authored instance IDs across reorder/motion
+  normal --with-ros2 launcher rebuilt stale backend + SPIR-V and repeated the same metric PASS
+
+Storm RGB + Radeon Vulkan depth simultaneous external ROS 2 roundtrip: PASS
+  active camera/frame: /OmniverseKit_Persp
+  RGB: 1280x720 rgba8, 3686400 bytes
+  depth: 160x90 32FC1, finite pixels=13072
+  observed depth range=1.9999994039535522..4.000000953674316 m
+  paired occurrences: 5/5, matching frame IDs and per-modality CameraInfo dimensions
+  paused simulation stamp: [0, 0], paired by occurrence
+  first-to-fifth pair wall span: 4.25955031400008 s
+
+Storm direct-buffer RGB -> standard ROS 2 compressed image: PASS
+  viewport capture source: LdrColor -> in-memory RGBA bytes (no temporary PNG file)
+  compressed topic: /camera/image/compressed
+  observed default-camera PNG: 1280x720, 31822 bytes, valid PNG header/dimensions
+  same run also delivered valid non-uniform rgba8 raw Image and CameraInfo
+
+P12 robot + standard ROS 2 camera in one editor session: PASS
+  active camera: /OmniverseKit_Persp, framed on the imported P12 articulation
+  camera: raw + CameraInfo + compressed roundtrip=true, non-uniform=true, matching stamp/frame/dimensions
+  default-camera intrinsics: fx=fy=1108.5125019853992, cx=640.0, cy=360.0
+  same-session joint3 command: 0.4 rad, external target_seen=true
+  Isaac final joint3: 0.40297460556030273 rad, within 0.05 rad for 60 frames
+
+P12 stage close -> reopen -> robot + ROS 2 continuity: PASS
+  normal USD lifecycle: opened=true, closed=true, stage absent after close=true, reopened=true
+  reopened viewport framed on /dual_scorpion_left/Geometry/base_link
+  reopened /clock external roundtrip=true, monotonic=true
+  reopened camera: raw + CameraInfo + compressed roundtrip=true, non-uniform=true
+  reopened camera frame=/OmniverseKit_Persp, 1280x720 rgba8, matching stamp/frame/dimensions
+  reopened joint3 command: 0.4 rad, external target_seen=true
+  Isaac final joint3: 0.40892326831817627 rad, within 0.05 rad for 60 frames
+
+P12 reopen + robot + RGB + depth in one held editor session: PASS
+  explicit visible integration target authored 1.5 m along the active viewport camera axis
+  joint3 command before camera use: external target_seen=true, 0.0076676 -> 0.3533882 rad
+  RGB: raw + CameraInfo + compressed roundtrip=true, non-uniform=true
+  depth: 160x90 32FC1, finite pixels=5706, non-uniform samples=1830
+  observed depth range=1.2002384662628174..1.593759536743164 m
+  joint3 command after depth use: external target_seen=true, final=0.4046945571899414 rad
+  internal probe: reopened=true, target held within 0.05 rad for 60 frames, 50 s post-target hold complete
+```
+
+The normal interactive launcher is `scripts/run-isaac-radeon.sh`. `--with-ros2` enables `/clock`, on-demand Storm-backed `/camera/image_raw`, `/camera/camera_info`, `/camera/image/compressed`, and on-demand `/camera/depth/image_raw` + `/camera/depth/camera_info`; adding `--with-cpu-provider` also enables `/joint_states` and `joint_command` position/velocity/effort control. The launcher now ensures the P17 Vulkan depth backend and SPIR-V before adding Isaac's bundled Humble libraries to `LD_LIBRARY_PATH`, so a missing/stale depth backend can be rebuilt without contaminating host `git`/`curl` with Isaac's bundled `libssl`. RGB capture is subscriber-driven at 5 Hz by default and now consumes the Storm `LdrColor` viewport capture directly in memory; `/camera/image/compressed` is encoded from those RGBA bytes without a temporary capture file. Depth shares that subscriber-driven cadence and defaults to 160x90. These are compatibility paths rather than high-rate zero-copy camera paths.
+
+The P12 test model preserves the imported joint/link contract but uses explicitly non-physical proxy dynamics, so that result proves the imported-articulation ROS 2 control path rather than physical fidelity of the robot model. Its proxy geometry is `purpose=guide`, so the same-session depth regression intentionally adds a visible fixture instead of treating guide collision proxies as camera-visible geometry. The close/reopen result proves this bounded imported-stage lifecycle and reacquisition path; it does not yet prove arbitrary user stages or every editor lifecycle transition. The RGB path is PXR/Storm viewport capture. The depth path is a Radeon compatibility sensor built from the active USD camera plus P17 Vulkan ray queries; it currently covers visible Mesh/Cube/Sphere/Cylinder/Cone/Capsule geometry and PointInstancer prototypes, and is **not** RTX Camera, Replicator, RTX annotator, arbitrary USD-renderer geometry, normals/IDs, or RTX depth equivalence. This lane also does **not** prove or replace P22 GPU zero-copy transport, READY/COMPLETE ownership, DMA-BUF/timeline import, payload byte/hash correctness across that transport, or cross-host transport.
+
+The repeated camera timeout observed during direct-buffer bring-up was traced to a redundant `next_viewport_frame_async()` pre-wait before `capture_viewport_to_buffer()`. The capture API already schedules its own `LdrColor` capture; removing that extra wait produced a fresh camera-only raw + CameraInfo + PNG roundtrip on the first capture and a fresh 5/5 simultaneous RGB+depth roundtrip. The same held RX 7800 XT session then completed its 90 s fixture lifetime with zero `Radeon ROS 2 Storm camera capture failed` messages and zero `VkResult: TIMEOUT` messages. The Radeon app now sets `omni.gpu_foundation.startup.skipErrorDialogs=true`, so expected non-NVIDIA startup discovery is not presented as a GPU Foundation error dialog. NVIDIA/CUDA discovery messages remain in the raw Kit log as diagnostics, alongside frequent GL interop warnings and the `omni.scene.optimizer.core` missing-`omni.scene` startup error; renderer/startup noise and broader repeated-session/editor lifecycle coverage remain active compatibility work.
+
+## Fresh-main convergence — 2026-09-17
+
+The daily-use implementation was replayed onto fresh `main` and requalified at runtime-source commit `8652419` on the real RX 7800 XT host. This fresh check is deliberately narrower than the complete 2026-09-16 campaign above.
+
+```text
+Radeon app / Storm / URDF / CPU PhysX: PASS
+  MESA_VK_DEVICE_SELECT=1002:747e!
+  renderer=pxr / HdStormRendererPlugin
+  Stage + Property + Content + Console present
+  URDF import=true
+  CPU simulation steps=90
+
+CPU provider native build: PASS
+  P12_JOINTSTATE_AUDIT_SYMBOL=PASS
+  CPU_PROVIDER_CUDA_HARDLINK=NO
+
+ROS 2 CPU joint position external roundtrip: PASS
+  requested=0.6 rad
+  internal final=0.5997573137283325 rad
+  external /joint_states target_seen=true
+
+ROS 2 /clock external roundtrip: PASS
+  0.050000000, 0.066666667, 0.083333333 s
+  monotonic=true
+
+Storm RGB + Radeon Vulkan depth external roundtrip: PASS
+  paired occurrences=5/5
+  RGB=1280x720 rgba8, 3686400 bytes
+  depth=160x90 32FC1, finite pixels=13072
+  observed depth range=1.9999994039535522..4.000000953674316 m
+```
+
+The detailed position/velocity/effort, P12 imported-robot, reopen, and held-session results above remain the 2026-09-16 hardware receipts for the same promoted daily-use implementation. They are not relabeled as new `8652419` hardware executions.
+
+## Current CUDA / ZLUDA boundary
+
+Fresh RX 7800 XT evidence on 2026-09-17 established a second, separate boundary for the normal editor process: ZLUDA v7-preview.3 can expose the Radeon GPU through the CUDA Driver API, but stock ZLUDA reports HIP's UUID while Omniverse `carb.cudainterop` compares against RADV's Vulkan UUID. On this host both identities refer to PCI `0000:03:00.0`, but the UUID byte strings differ. A bounded HIP interposer now rewrites only `hipDeviceGetUuid()` for the PCI-matched device to the exact selected Vulkan UUID after the real HIP call succeeds.
+
+Measured result with `HIP_VISIBLE_DEVICES=0` and the UUID shim:
+
+```text
+cuda:0 = AMD Radeon RX 7800 XT [ZLUDA], 16 GiB
+PhysXFoundation: CUDA device 0 found via Driver API
+queryCudaDeviceOrdinal: CUDA device ordinal: 0
+No CUDA device found for graphics device 0: ABSENT
+CUDA error 35 / 801 in the exercised daily-use path: ABSENT
+RADEON_DAILY_USE_PROBE daily_use_ready=true
+```
+
+The same launcher/runtime also passed a semantic execution oracle rather than discovery alone:
+
+```text
+Warp CUDA available=true
+device=cuda:0 = AMD Radeon RX 7800 XT [ZLUDA]
+kernel: add_one([1, 2, 4, 8])
+GPU readback: [2, 3, 5, 9]
+kernel_pass=true
+```
+
+The reproducible entry point is `scripts/probe-zluda-warp.py`, launched through `scripts/run-isaac-radeon.sh --exec ...`.
+
+Fresh RX 7800 XT evidence on 2026-12-08 extended this boundary with three bounded checks:
+
+```text
+Static fatbin inspection (scripts/inspect-cuda-fatbins.py --max-sm 88 on libPhysXGpu_64.so):
+  total_modules=61, valid_modules=61, modules_with_ptx=61, modules_with_eligible_ptx=61
+  embedded PTX & CUBIN SMs per module: 52, 70, 80, 86, 89, 90, 100, 120
+
+Patched ZLUDA v7-preview.3 PhysX module & function probe (scripts/probe-zluda-physx-modules.py):
+  cuda_init=0, device_get=0, context_create=0
+  loaded=61/61 (modules_ok=true), first_failure=null
+  functions_resolved=465/485 (20 unresolved with CUDA_ERROR_NOT_FOUND=500 concentrated in 4 modules: 3, 17, 22, 44)
+  red.global.add.f32 equivalence proof (scripts/probe-zluda-physx-red-f32-equiv.py):
+    Module 3 (20 rewrites -> computeArtiCOM=0) + Module 44 (58 rewrites -> all 7 iso_*=0) => 473/485 (97.5%)
+    Remaining 12/485 (Modules 17 & 22) isolated to PTX .func + indirect call prototype_N (292 / 136 call sites)
+  full receipt: docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md
+
+Standalone Warp 1.16.0 + ZLUDA physics/robotics suite (scripts/probe-zluda-warp-standalone.py, no Kit required):
+  warp_version=1.16.0, device=AMD Radeon RX 7800 XT [ZLUDA], arch=88, mempool_supported=false (honest fallback)
+  scalar_add_one: PASS ([2.0, 3.0, 5.0, 9.0])
+  rigid_transform_3d (vec3 + quat): PASS (max_abs_error=0.0)
+  atomic_add_1024: PASS (524800.0 == 524800.0)
+  physics_integrator_10step_256bodies (gravity + ground bounce): PASS (max_pos_err=8.94e-8, max_vel_err=3.58e-7)
+
+Vulkan timeline-semaphore submission A/B/C bench (scripts/run-vulkan-timeline-submit-bench.sh):
+  device=AMD Radeon RX 7800 XT (RADV NAVI32), 64 steps x 4096 floats (64 workgroups), 3 interleaved rounds
+  all_oracle_pass=true (max_abs_error=1.55e-6 identical across sync/chained/ring2)
+  sync:    1.821 ms/batch (28.45 us/dispatch)
+  chained: 0.228 ms/batch (3.56 us/dispatch, 8.00x vs sync)
+  ring2:   0.194 ms/batch (3.03 us/dispatch, 9.40x vs sync, 1.18x vs chained)
+
+P18+P19 real Vulkan Ray Query + PointCloud Compaction chained A/B/C bench (scripts/run-p19-chained-ab-bench.sh):
+  device=AMD Radeon RX 7800 XT (RADV NAVI32), 4096 rays x 12-cube scene (1840 hits), 64 frames x 3 rounds
+  bit-exact parity across separate vs chained: p18_summary_exact=true, p19_meta_exact=true, p19_points_exact=true
+  separate (2 submits):      0.547 ms/frame
+  chained (1 submit):        0.327 ms/frame (1.67x vs separate)
+  chained_ring3 (3 slots):   0.110 ms/frame (4.96x vs separate, 2.96x vs chained)
+
+ZLUDA capability & UUID shim audit (scripts/probe-zluda-attributes.py + ISAAC_RADEON_COMPAT_TRACE):
+  device=AMD Radeon RX 7800 XT [ZLUDA], driver_version=13000, pci_bus_id=0000:03:00.0
+  advertised_sm=88, total_mem_bytes=17163091968
+  MEMORY_POOLS_SUPPORTED(115)=0 (honestly disabled)
+  VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED(102)=0
+  HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED(103)=rc:1 (not supported; P20-P22 Vulkan DMA-BUF remains authoritative)
+  SHIM trace: action=rewritten, real_uuid=62656130-3164-6333-3362-313939326534 -> served_uuid=00000000-0300-0000-0000-000000000000
+
+Live restored Isaac Sim 6.0.1 + ZLUDA probes (2026-12-08, /data/isaacsim -> ~/isaacsim):
+  Radeon daily-use (run-isaac-radeon.sh --no-window --exec scripts/probe-radeon-daily-use.py): PASS (rc=0)
+    daily_use_ready=true, renderer=pxr/HdStormRendererPlugin, Stage+Property+Content+Console=true, urdf_imported=true, 90 simulation steps, startup_error_dialogs_suppressed=true
+  In-Kit Warp (run-isaac-radeon.sh --no-window --exec scripts/probe-zluda-warp.py): PASS (rc=0)
+    Omniverse GPU0: AMD Radeon RX 7800 XT (RADV NAVI32), Active=Yes:0, 16368 MB
+    Warp cuda:0: AMD Radeon RX 7800 XT [ZLUDA] (16 GiB, sm_88, mempool not supported)
+    kernel_output=[2.0, 3.0, 5.0, 9.0], kernel_pass=true, SHIM trace events=28
+  Newton 1.2.1 GPU Physics (scripts/probe-zluda-newton-gpu-physics.py --steps 90): PASS (rc=0)
+    newton_version=1.2.1 (bundled in Isaac Sim 6.0.1), warp_version=1.16.0, SolverXPBD on cuda:0
+    0.5 m cube dropped from z=2.0 m onto ground plane: z_final=0.2453 m (expected rest 0.25 m), fell_and_landed=true
+  In-Kit live GPU-PhysX (run-isaac-radeon.sh --no-window --exec scripts/probe-zluda-isaac-gpu-physx.py): FIRST-FAILURE ISOLATED (rc=134)
+    Stage/scene creation + CudaKernelWrangler load completed (same 20 missing functions logged at CudaKernelWrangler.cpp:115)
+    First live simulation step (iface.update_simulation) hit HSA GPU page fault:
+      Memory access fault by GPU node-1 on address 0x7efb67207000. Reason: Page not present or supervisor privilege.
+      (libhsa-runtime64.so.1 abort)
+```
+
+This closes the observed Omniverse Vulkan↔CUDA **device identity mapping** failure for the tested daily-use app, proves in-Kit Warp execution and live Newton 1.2.1 GPU rigid-body contact simulation (`SolverXPBD`) on restored Isaac Sim 6.0.1, and proves that all 61 `libPhysXGpu_64.so` CUDA modules compile and load cleanly into AMDGPU code under the SM-selection-patched ZLUDA v7-preview.3. Live GPU-PhysX simulation is **not** yet working: its exact first runtime failure is now isolated to an HSA GPU memory access fault (`Page not present or supervisor privilege`) on the first `update_simulation` step rather than module loading. GPU-PhysX runtime execution, memory-pool, VMM, POSIX-FD CUDA interop, and RTX semantics remain unproven capability-by-capability boundaries.
+
+For the currently observed low-level PhysX raycast boundary, the native route is closed and remains authoritative. See [`research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) for the 485-kernel and runtime fault audit.
+
+```text
+PASS_LOWLEVEL_PHYSX_RAYCAST
+cuda-avoidable
+-> keep native CPU/Vulkan authority
+-> isolate residual CUDA-linked preload noise
+-> do not admit ZLUDA for this boundary
+```
+
+A `libcuda.so.1` preload failure can still appear from unrelated Isaac components while this bounded CPU PhysX oracle succeeds. No `PASS_ZLUDA_WARP_ORACLE` or `READY_ZLUDA_ISAAC_FIXTURE` was required or reached for this boundary. This does not claim that every Isaac CUDA dependency is avoidable, that ZLUDA works with Isaac Sim, or that general CUDA/GPU PhysX/RTX semantics are available on Radeon.
+
+## Governing boundary
+
+```text
+COMMONIZE MECHANISMS; PRESERVE OWNER TRUTH AND AUTHORITY.
+UNKNOWN != MISSING != FALSE != DENIED.
+```
+
+GPU sensor ownership chain:
+
+```text
+P18 async loaned GPU LiDAR
+-> P19 compaction
+-> P20 external memory/timeline
+-> P21 completion/deferred retirement/reacquire/reuse authority
+-> P22 transport adaptation
+```
+
+P21 remains sole authority for allocation identity, READY/COMPLETE, cancellation, retirement, reacquire, and reuse.
+
+## Priority 1 — P22 canonical ROS Buffer transport
+
+```text
+canonical pointer: docs/CURRENT_P22_FRONTIER.md
+status: archived investigation (P22 local DMA-BUF/timeline primitives are on main; two-process ROS rosidl::BufferBackend remains open future work)
+head: 6dc0f564ef52debad145f54ee49038d6eac2aa9f
+```
+
+The last qualified hardware source reached Gate A's same-UID four-FD relay and failed because stale numeric source cleanup closed newly installed canonical target descriptors. #49 contains only the bounded cleanup repair plus overlap regression; repaired source is not yet requalified.
+
+All five Hosted workflows on exact #49 head remain pre-step. Representative latest jobs:
+
+```text
+descriptor-control        100528638643  steps=null
+isaac-parent static       100528638892  steps=null
+canonical-synthetic       100528638966  steps=null
+hosted-endpoint-control   100528638025  steps=null
+relay-unit                100725831574  steps=[]
+logs unavailable for these jobs
+```
+
+Relay run metadata remains attempt 8. A targeted rerun against an older relay job returned 404 while the jobs endpoint later exposed `100725831574`; do not invent a newer attempt number.
+
+```text
+repository_steps_started=false
+exact Hosted-controlled cause=unproven
+```
+
+Stop further Hosted recovery reruns until a meaningful external state change.
+
+Next sequence:
+
+```text
+Hosted step actually starts
+-> requalify exact #49 affected Hosted gates
+-> Gate A on self-hosted only if Hosted GREEN
+-> Gate B only if Gate A GREEN
+-> preserve exact head/run/job/artifact/log
+-> seal mode=single-lease-gate-b
+-> first-failure only on RED
+```
+
+Current Gate B can close same-allocation ROS transport, DMA-BUF/timeline import, UUID-matched GPU submission, READY/COMPLETE and canonical P21 reacquire/retirement. It **does not** newly prove payload byte/hash correctness or general zero-copy.
+
+Post-GREEN preparation remains non-authoritative:
+
+```text
+branch: prep/p22-post-green-lifecycle-20260903
+head: 6492e949f566bbe0d930e697bb3e7249230d8e4a
+workflow: manual-only
+```
+
+The latest prep adds fail-closed source admission around the already prepared semantic-summary lane:
+
+- `single-lease-gate-b` sealing requires exact positive run/job/artifact IDs at seal time;
+- evidence log/bundle/file paths are repo-rooted and symlink-free;
+- evidence bundle and file-entry schemas require exact key sets;
+- the qualified Gate B head must be an ancestor of the current clean prep head;
+- P21 header/source and backend CMake must retain exact qualified git mode/type/blob OID plus working bytes;
+- direct individual patcher `--apply` is refused; only the admitted helper may inject the scoped guarded-apply marker;
+- caught patch-step failures have byte-snapshot rollback, but this is explicitly not crash-atomic;
+- unresolved failure facts remain `null` instead of being fabricated as false.
+
+Typed source-apply scope:
+
+```text
+source_apply_atomic=false
+source_apply_exception_rollback=true   # admitted path / caught patch failure
+source_apply_crash_atomic=false
+apply_guard_enforced=true
+```
+
+Newest receipt:
+
+```text
+docs/research/P22_POST_GREEN_ADMISSION_HARDENING_2026-09-04.md
+```
+
+No Hosted GREEN or hardware qualification exists for this newest prep cut. None of its mechanisms is promoted before exact single-lease Gate A+B GREEN.
+
+Still forbidden: current RX 7800 XT ROS closure, P21 COMPLETE/reacquire through ROS, GPU semantic-summary parity through ROS, payload byte/hash correctness through ROS, end-to-end zero-copy, cross-host transport, crash-atomic source preparation, or P22 completion.
+
+## Priority 2 — P11 normal-map semantics
+
+```text
+canonical pointer: docs/CURRENT_P11_FRONTIER.md
+status: superseded by `scripts/run-radeon-visual-fidelity.sh` on `main` (normal maps + native 2048x2048 dynamic cast shadows verified on RX 7800 XT)
+head: a1ad6fe4d28be868fb404c946db6368796d579b4
+status: PR closed; source preserved on branch
+```
+
+The ten-file #57 source diff does not overlap main's intervening CURRENT/recovery-doc changes, so no source-head movement is needed while evidence is blocked.
+
+The gate remains:
+
+```text
+real probe
+-> strict classifier
+-> independent artifact-integrity validator
+```
+
+Complete measurement without qualifying effect is typed NEGATIVE. Malformed, contradictory, missing, or artifact-inconsistent evidence is FAIL/UNRESOLVED. The workflow remains manual-only until Hosted recovers and P22 is handled. Do not advance to roughness first.
+
+## Hosted operational boundary
+
+Canonical receipts/docs:
+
+```text
+docs/research/GITHUB_HOSTED_PRESTART_FAILURE_2026-09-03.md
+docs/research/GITHUB_HOSTED_PRESTART_RECOVERY_CHECKLIST_2026-09-03.md
+docs/research/GITHUB_HOSTED_PRESTART_RECHECK_2026-09-04.md
+```
+
+Do not bypass hosted-first qualification by moving newly changed static authority to self-hosted runners.
+
+## Non-goals / forbidden promotion
+
+- no fake CUDA device or fabricated `cuInit()` success;
+- no fabricated RTX renderer capability;
+- no duplicate P22 allocator/lifetime/completion authority;
+- no raw process-local handle integers presented as cross-host transport;
+- no synthetic result promoted to hardware evidence;
+- no prep mechanism promoted before its prerequisite qualified cut;
+- no normal-map/roughness/metallic/opacity claim without its own qualified evidence;
+- no zero-copy claim without measured end-to-end no-payload-copy evidence on the exercised route.
