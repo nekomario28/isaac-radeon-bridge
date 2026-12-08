@@ -33,6 +33,8 @@
 #include "pxr/base/vt/value.h"
 #include "pxr/imaging/hd/aov.h"
 #include "pxr/imaging/hd/camera.h"
+#include "pxr/imaging/hd/extComputation.h"
+#include "pxr/imaging/hd/extComputationUtils.h"
 #include "pxr/imaging/hd/geomSubset.h"
 #include "pxr/imaging/hd/instancer.h"
 #include "pxr/imaging/hd/light.h"
@@ -816,6 +818,7 @@ public:
             | HdChangeTracker::DirtyVisibility
             | HdChangeTracker::DirtyRenderTag
             | HdChangeTracker::DirtyPrimvar
+            | HdChangeTracker::DirtyComputationPrimvarDesc
             | HdChangeTracker::DirtyMaterialId
             | HdChangeTracker::DirtyInstancer
             | HdChangeTracker::DirtyInstanceIndex;
@@ -863,7 +866,49 @@ public:
                 geomDirty = true;
             }
         }
-        if (*dirtyBits & HdChangeTracker::DirtyPoints) {
+        bool pointsFromExtComp = false;
+        bool normalsFromExtComp = false;
+        if (*dirtyBits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyPrimvar | HdChangeTracker::DirtyComputationPrimvarDesc)) {
+            const HdExtComputationPrimvarDescriptorVector compPrimvars =
+                sceneDelegate->GetExtComputationPrimvarDescriptors(id, HdInterpolationVertex);
+            HdExtComputationPrimvarDescriptorVector activeCompPrimvars;
+            activeCompPrimvars.reserve(compPrimvars.size());
+            for (const HdExtComputationPrimvarDescriptor& pv : compPrimvars) {
+                if (pv.name == HdTokens->points ||
+                    pv.name == HdTokens->normals ||
+                    HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, pv.name)) {
+                    activeCompPrimvars.push_back(pv);
+                }
+            }
+            if (!activeCompPrimvars.empty()) {
+                const HdExtComputationUtils::ValueStore valueStore =
+                    HdExtComputationUtils::GetComputedPrimvarValues(activeCompPrimvars, sceneDelegate);
+                auto pit = valueStore.find(HdTokens->points);
+                if (pit != valueStore.end() && pit->second.IsHolding<VtVec3fArray>()) {
+                    const auto& pts = pit->second.UncheckedGet<VtVec3fArray>();
+                    if (!pts.empty()) {
+                        _rawPoints = pts;
+                        pointsFromExtComp = true;
+                        geomDirty = true;
+                    }
+                }
+                auto nit = valueStore.find(HdTokens->normals);
+                if (nit != valueStore.end() && nit->second.IsHolding<VtVec3fArray>()) {
+                    const auto& nrms = nit->second.UncheckedGet<VtVec3fArray>();
+                    if (!nrms.empty()) {
+                        _rawNormals = nrms;
+                        normalsFromExtComp = true;
+                        geomDirty = true;
+                    }
+                }
+            }
+        }
+        if (pointsFromExtComp && !normalsFromExtComp && !_rawNormals.empty()) {
+            // Recompute normals from deformed UsdSkel points instead of keeping stale rest-pose normals
+            _rawNormals.clear();
+            geomDirty = true;
+        }
+        if ((*dirtyBits & HdChangeTracker::DirtyPoints) && !pointsFromExtComp) {
             VtValue val = GetPoints(sceneDelegate);
             if (val.IsHolding<VtVec3fArray>()) {
                 _rawPoints = val.UncheckedGet<VtVec3fArray>();
@@ -872,23 +917,25 @@ public:
         }
         if (*dirtyBits & HdChangeTracker::DirtyPrimvar) {
             // Normals (vertex, uniform/per-face, or face-varying); ignore degenerate all-zero fallback arrays
-            VtValue nVal = GetNormals(sceneDelegate);
-            if (nVal.IsHolding<VtVec3fArray>()) {
-                const auto& cand = nVal.UncheckedGet<VtVec3fArray>();
-                bool hasValidNormal = false;
-                for (const GfVec3f& n : cand) {
-                    const float l2 = n.GetLengthSq();
-                    if (std::isfinite(l2) && l2 > 1e-8f) {
-                        hasValidNormal = true;
-                        break;
+            if (!normalsFromExtComp && !pointsFromExtComp) {
+                VtValue nVal = GetNormals(sceneDelegate);
+                if (nVal.IsHolding<VtVec3fArray>()) {
+                    const auto& cand = nVal.UncheckedGet<VtVec3fArray>();
+                    bool hasValidNormal = false;
+                    for (const GfVec3f& n : cand) {
+                        const float l2 = n.GetLengthSq();
+                        if (std::isfinite(l2) && l2 > 1e-8f) {
+                            hasValidNormal = true;
+                            break;
+                        }
                     }
-                }
-                if (hasValidNormal) {
-                    _rawNormals = cand;
-                    geomDirty = true;
-                } else if (!_rawNormals.empty()) {
-                    _rawNormals.clear();
-                    geomDirty = true;
+                    if (hasValidNormal) {
+                        _rawNormals = cand;
+                        geomDirty = true;
+                    } else if (!_rawNormals.empty()) {
+                        _rawNormals.clear();
+                        geomDirty = true;
+                    }
                 }
             }
 
@@ -2177,6 +2224,7 @@ public:
     const TfTokenVector& GetSupportedSprimTypes() const override {
         static const TfTokenVector types{
             HdPrimTypeTokens->camera,
+            HdPrimTypeTokens->extComputation,
             HdPrimTypeTokens->material,
             HdPrimTypeTokens->distantLight,
             HdPrimTypeTokens->sphereLight,
@@ -2291,6 +2339,7 @@ public:
 
     HdSprim* CreateSprim(TfToken const& typeId, SdfPath const& sprimId) override {
         if (typeId == HdPrimTypeTokens->camera) return new HdCamera(sprimId);
+        if (typeId == HdPrimTypeTokens->extComputation) return new HdExtComputation(sprimId);
         if (typeId == HdPrimTypeTokens->material) return new HdRadeonMaterial(sprimId);
         if (typeId == HdPrimTypeTokens->distantLight ||
             typeId == HdPrimTypeTokens->sphereLight ||

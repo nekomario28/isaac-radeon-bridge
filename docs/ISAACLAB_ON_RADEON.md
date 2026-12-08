@@ -34,6 +34,10 @@ Unmodified official **NVIDIA Isaac Lab `v3.0.0`** runs end-to-end on AMD Radeon 
 | **`Isaac-Velocity-Rough-UnitreeGo2`** | 64 | Newton `1.6.1` + rough terrain curriculum + height scanner + `rsl_rl` PPO | **1,663 steps/sec** (`0.92 s/iter`) | 3 iters / 4,608 steps in **18.96 s** — **PASS** |
 | **`Isaac-Velocity-Rough-AnymalD`** | 64 | Newton `1.6.1` + rough terrain + `RayCaster` height scanner + `rsl_rl` PPO | **1,566 steps/sec** (`0.98 s/iter`) | 3 iters in **10.49 s** — **PASS** |
 | **`Isaac-Velocity-Flat-G1`** | 64 | Newton `1.6.1` Unitree G1 humanoid + `rsl_rl` PPO | **1,381 steps/sec** (`1.11 s/iter`) | 3 iters / 4,608 steps in **18.24 s** — **PASS** |
+| **`Isaac-Lift-Franka`** | 64 | Newton `1.6.1` Franka Panda 7-DoF cube lift + `rsl_rl` PPO | **1,653 steps/sec** | 3 iters in **38.6 s** — **PASS** |
+| **`Isaac-Reach-UR10`** | 64 | Newton `1.6.1` Universal Robots UR10 6-DoF reach + `rsl_rl` PPO | **1,442 steps/sec** (`1.06 s/iter`) | 3 iters / 4,608 steps in **20.58 s** — **PASS** |
+| **`Isaac-Reorient-Cube-Shadow-Direct`** | 64 | Newton `1.6.1` 24-DoF Shadow Dexterous Hand + `rsl_rl` PPO | **1,420 steps/sec** (`0.72 s/iter`) | 3 iters / 3,072 steps in **45.93 s** — **PASS** |
+| **`Isaac-Open-Drawer-Franka`** | 64 | Newton `1.6.1` Franka articulated cabinet drawer + `rsl_rl` PPO | **961 steps/sec** | 3 iters / 18,432 steps in **38.48 s** — **PASS** |
 | **`Isaac-Cartpole-Camera-Direct`** | 32 | `NewtonWarpRenderer` (`96×96` tiled GPU cameras) + CNN PPO | **859 steps/s** (RGB) / **879** (Depth) / **794** (Albedo) | 5 iters in **17.86 s**; **`success_rate: 1.0000`** — **PASS** |
 | **`Isaac-Cartpole-Direct` (`rl_games`)** | 512 | Newton `1.6.1` + `rl_games` PPO (`torch 2.11.0+rocm7.1`) | **61,746 step FPS** (**50,907 total FPS**) | 3 epochs / 32,768 frames in **5.7 s** — **PASS** |
 | **`Isaac-Cartpole-Direct` (`skrl`)** | 64 | Newton `1.6.1` + `skrl 2.1.2` PPO | **3,065 steps/sec** (`47.90 it/s`) | 160 updates in **5.88 s**, checkpoint saved — **PASS** |

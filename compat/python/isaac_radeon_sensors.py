@@ -107,13 +107,19 @@ def _quat_wxyz_to_rot_matrix(q: tuple[float, float, float, float]) -> np.ndarray
     )
 
 
-def _extract_stage_triangles_usd(stage: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _extract_stage_triangles_usd(
+    stage: Any,
+    *,
+    return_prim_paths: bool = False,
+) -> tuple[Any, ...]:
     """Extract world-space triangle vertices (v0, v1, v2) from all visible USD meshes & cubes."""
     from pxr import Gf, UsdGeom  # type: ignore
 
     v0_list: list[np.ndarray] = []
     v1_list: list[np.ndarray] = []
     v2_list: list[np.ndarray] = []
+    tri_pid_list: list[int] = []
+    prim_paths: list[str] = []
 
     xcache = UsdGeom.XformCache()
     for prim in stage.Traverse():
@@ -130,6 +136,8 @@ def _extract_stage_triangles_usd(stage: Any) -> tuple[np.ndarray, np.ndarray, np
             indices = mesh.GetFaceVertexIndicesAttr().Get()
             if not pts or not counts or not indices:
                 continue
+            pid = len(prim_paths) + 1
+            prim_paths.append(str(prim.GetPath()))
             wpts = np.array(
                 [[xform.Transform(Gf.Vec3d(p[0], p[1], p[2]))[k] for k in range(3)] for p in pts],
                 dtype=np.float32,
@@ -142,10 +150,13 @@ def _extract_stage_triangles_usd(stage: Any) -> tuple[np.ndarray, np.ndarray, np
                         v0_list.append(wpts[i0])
                         v1_list.append(wpts[indices[cursor + k]])
                         v2_list.append(wpts[indices[cursor + k + 1]])
+                        tri_pid_list.append(pid)
                 cursor += c
         elif prim.IsA(UsdGeom.Cube):
             cube = UsdGeom.Cube(prim)
             half = float(cube.GetSizeAttr().Get() or 2.0) * 0.5
+            pid = len(prim_paths) + 1
+            prim_paths.append(str(prim.GetPath()))
             local_corners = [
                 (-half, -half, -half), (half, -half, -half), (half, half, -half), (-half, half, -half),
                 (-half, -half, half), (half, -half, half), (half, half, half), (-half, half, half),
@@ -163,15 +174,19 @@ def _extract_stage_triangles_usd(stage: Any) -> tuple[np.ndarray, np.ndarray, np
                 v0_list.append(wc[a])
                 v1_list.append(wc[b])
                 v2_list.append(wc[c])
+                tri_pid_list.append(pid)
 
     if not v0_list:
         empty = np.zeros((0, 3), dtype=np.float32)
+        if return_prim_paths:
+            return empty, empty, empty, np.zeros((0,), dtype=np.int32), []
         return empty, empty, empty
-    return (
-        np.asarray(v0_list, dtype=np.float32),
-        np.asarray(v1_list, dtype=np.float32),
-        np.asarray(v2_list, dtype=np.float32),
-    )
+    v0 = np.asarray(v0_list, dtype=np.float32)
+    v1 = np.asarray(v1_list, dtype=np.float32)
+    v2 = np.asarray(v2_list, dtype=np.float32)
+    if return_prim_paths:
+        return v0, v1, v2, np.asarray(tri_pid_list, dtype=np.int32), prim_paths
+    return v0, v1, v2
 
 
 def raycast_triangles_batch(
@@ -182,12 +197,16 @@ def raycast_triangles_batch(
     v2: np.ndarray,
     min_range: float = 0.05,
     max_range: float = 50.0,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized Moller-Trumbore ray-triangle intersection returning (distances, hit_normals)."""
+    tri_prim_ids: np.ndarray | None = None,
+) -> tuple[Any, ...]:
+    """Vectorized Moller-Trumbore ray-triangle intersection returning (distances, hit_normals[, hit_prim_ids])."""
     n_rays = origins.shape[0]
     dists = np.full((n_rays,), np.inf, dtype=np.float32)
     normals = np.zeros((n_rays, 3), dtype=np.float32)
+    hit_pids = np.full((n_rays,), -1, dtype=np.int32)
     if v0.shape[0] == 0 or n_rays == 0:
+        if tri_prim_ids is not None:
+            return dists, normals, hit_pids
         return dists, normals
 
     e1 = v1 - v0  # (T, 3)
@@ -204,6 +223,7 @@ def raycast_triangles_batch(
         c_e1 = e1[start:end]
         c_e2 = e2[start:end]
         c_n = tri_n[start:end]
+        c_pid = tri_prim_ids[start:end] if tri_prim_ids is not None else None
 
         h = np.cross(directions[:, None, :], c_e2[None, :, :])
         a = np.einsum("rcd,cd->rc", h, c_e1)
@@ -228,8 +248,137 @@ def raycast_triangles_batch(
         if np.any(improved):
             dists[improved] = best_t[improved]
             normals[improved] = c_n[best_idx[improved]]
+            if c_pid is not None:
+                hit_pids[improved] = c_pid[best_idx[improved]]
 
+    # Orient hit normals toward incoming ray direction
+    hit_mask = np.isfinite(dists)
+    if np.any(hit_mask):
+        dot = np.sum(normals * directions, axis=1)
+        flip = hit_mask & (dot > 0.0)
+        normals[flip] = -normals[flip]
+
+    if tri_prim_ids is not None:
+        return dists, normals, hit_pids
     return dists, normals
+
+
+_BBOX_2D_DTYPE = np.dtype([
+    ("semanticId", "<u4"),
+    ("x_min", "<i4"),
+    ("y_min", "<i4"),
+    ("x_max", "<i4"),
+    ("y_max", "<i4"),
+    ("occlusionRatio", "<f4"),
+])
+
+
+def _extract_semantic_label_usd(stage: Any, prim_path: str) -> str:
+    """Resolve USD SemanticsAPI / SemanticsLabelsAPI class label walking up ancestors."""
+    if stage is None or not prim_path:
+        return "unlabeled"
+    try:
+        prim = stage.GetPrimAtPath(prim_path)
+        while prim and prim.IsValid() and str(prim.GetPath()) != "/":
+            # 1. Isaac Sim Semantics.SemanticsAPI (`semantic:<instance>:params:semanticData`)
+            for attr in prim.GetAttributes():
+                name = attr.GetName()
+                if name.startswith("semantic:") and name.endswith(":params:semanticData"):
+                    val = attr.Get()
+                    if val is not None and str(val).strip():
+                        return str(val).strip()
+                if name.startswith("semantics:labels:"):
+                    val = attr.Get()
+                    if val:
+                        if isinstance(val, str):
+                            return val.strip()
+                        try:
+                            first = str(val[0]).strip()
+                            if first:
+                                return first
+                        except Exception:
+                            pass
+            cdata = prim.GetCustomData()
+            if isinstance(cdata, dict):
+                for key in ("semantic_class", "semanticClass", "class"):
+                    if cdata.get(key):
+                        return str(cdata[key]).strip()
+            prim = prim.GetParent()
+    except Exception:
+        pass
+    return "unlabeled"
+
+
+def _compute_normals_from_hit_points(
+    hit_points: np.ndarray,
+    prim_ids: np.ndarray,
+    dirs_world: np.ndarray,
+) -> np.ndarray:
+    """Vectorized world-space surface normals from (H, W, 3) ray hits respecting prim boundaries."""
+    h, w = prim_ids.shape
+    normals = np.zeros((h, w, 3), dtype=np.float32)
+    valid = prim_ids > 0
+    if not np.any(valid):
+        return normals
+
+    dx = np.zeros_like(hit_points)
+    dy = np.zeros_like(hit_points)
+    has_dx = np.zeros((h, w), dtype=bool)
+    has_dy = np.zeros((h, w), dtype=bool)
+
+    if w > 1:
+        same_r = valid[:, :-1] & (prim_ids[:, 1:] == prim_ids[:, :-1])
+        dx[:, :-1] = np.where(same_r[..., None], hit_points[:, 1:] - hit_points[:, :-1], dx[:, :-1])
+        has_dx[:, :-1] |= same_r
+        same_l = valid[:, 1:] & (~has_dx[:, 1:]) & (prim_ids[:, :-1] == prim_ids[:, 1:])
+        dx[:, 1:] = np.where(same_l[..., None], hit_points[:, 1:] - hit_points[:, :-1], dx[:, 1:])
+        has_dx[:, 1:] |= same_l
+
+    if h > 1:
+        same_d = valid[:-1, :] & (prim_ids[1:, :] == prim_ids[:-1, :])
+        dy[:-1, :] = np.where(same_d[..., None], hit_points[1:, :] - hit_points[:-1, :], dy[:-1, :])
+        has_dy[:-1, :] |= same_d
+        same_u = valid[1:, :] & (~has_dy[1:, :]) & (prim_ids[:-1, :] == prim_ids[1:, :])
+        dy[1:, :] = np.where(same_u[..., None], hit_points[1:, :] - hit_points[:-1, :], dy[1:, :])
+        has_dy[1:, :] |= same_u
+
+    raw_n = np.cross(dx, dy)
+    norms = np.linalg.norm(raw_n, axis=-1, keepdims=True)
+    good = valid & has_dx & has_dy & (norms[..., 0] > 1e-7)
+    unit_n = np.where(good[..., None], raw_n / np.maximum(norms, np.float32(1e-8)), np.float32(0.0))
+
+    dirs_hw = dirs_world.reshape(h, w, 3)
+    dot = np.sum(unit_n * dirs_hw, axis=-1)
+    unit_n = np.where((good & (dot > 0.0))[..., None], -unit_n, unit_n)
+
+    # Fallback for 1-px silhouette/isolated hits: face camera ray
+    isolated = valid & (~good)
+    normals = np.where(isolated[..., None], -dirs_hw, unit_n).astype(np.float32)
+    return normals
+
+
+def _compute_tight_bboxes_2d(
+    inst_ids: np.ndarray,
+    inst_to_sem: dict[int, int],
+    inst_to_path: dict[int, str],
+) -> tuple[np.ndarray, list[str]]:
+    """Compute Replicator-compatible bounding_box_2d_tight from per-pixel instance IDs."""
+    rows: list[tuple[int, int, int, int, int, float]] = []
+    paths: list[str] = []
+    unique_ids = np.unique(inst_ids)
+    for raw_id in unique_ids:
+        iid = int(raw_id)
+        if iid <= 0:
+            continue
+        ys, xs = np.nonzero(inst_ids == iid)
+        if xs.size == 0:
+            continue
+        sem_id = int(inst_to_sem.get(iid, 0))
+        rows.append((sem_id, int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()), 0.0))
+        paths.append(inst_to_path.get(iid, ""))
+    if not rows:
+        return np.zeros((0,), dtype=_BBOX_2D_DTYPE), []
+    return np.array(rows, dtype=_BBOX_2D_DTYPE), paths
 
 
 def _resize_rgba_nearest(rgba: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
@@ -273,7 +422,18 @@ class RadeonCamera:
         self._stage: Any = None
         self._prim: Any = None
         self._distance_enabled = False
+        self._distance_to_camera_enabled = False
+        self._normals_enabled = False
+        self._semantic_seg_enabled = False
+        self._instance_id_seg_enabled = False
+        self._instance_seg_enabled = False
+        self._bbox_2d_tight_enabled = False
+        self._pointcloud_enabled = False
+        self._prim_id_enabled = False
         self._override_triangles: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._override_prim_ids: np.ndarray | None = None
+        self._override_prim_paths: list[str] | None = None
+        self._override_semantic_labels: dict[str, str] = {}
         self._p17_backend: Any | None = None
         self._p17_stage: Any | None = None
         self._last_storm_rgba: np.ndarray | None = None
@@ -319,6 +479,35 @@ class RadeonCamera:
 
     def add_distance_to_image_plane_to_frame(self) -> None:
         self._distance_enabled = True
+
+    def add_distance_to_camera_to_frame(self) -> None:
+        self._distance_to_camera_enabled = True
+
+    def add_normals_to_frame(self) -> None:
+        self._normals_enabled = True
+
+    def add_semantic_segmentation_to_frame(self, init_params: dict[str, Any] | None = None) -> None:
+        del init_params
+        self._semantic_seg_enabled = True
+
+    def add_instance_id_segmentation_to_frame(self, init_params: dict[str, Any] | None = None) -> None:
+        del init_params
+        self._instance_id_seg_enabled = True
+
+    def add_instance_segmentation_to_frame(self, init_params: dict[str, Any] | None = None) -> None:
+        del init_params
+        self._instance_seg_enabled = True
+
+    def add_bounding_box_2d_tight_to_frame(self, init_params: dict[str, Any] | None = None) -> None:
+        del init_params
+        self._bbox_2d_tight_enabled = True
+
+    def add_pointcloud_to_frame(self, init_params: dict[str, Any] | None = None) -> None:
+        del init_params
+        self._pointcloud_enabled = True
+
+    def add_prim_id_to_frame(self) -> None:
+        self._prim_id_enabled = True
 
     def set_focal_length(self, value_mm: float) -> None:
         self._focal_length_mm = float(value_mm)
@@ -424,15 +613,26 @@ class RadeonCamera:
         w, h = self.resolution
         self._last_storm_rgba = _resize_rgba_nearest(arr, w, h)
 
-    def _triangles(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if self._override_triangles is not None:
-            return self._override_triangles
-        if self._stage is not None:
-            return _extract_stage_triangles_usd(self._stage)
-        empty = np.zeros((0, 3), dtype=np.float32)
-        return empty, empty, empty
+    async def capture_viewport_rgba_async(self, timeout_s: float = 5.0) -> np.ndarray | None:
+        """Alias for live active Hydra viewport (Storm or HdRadeonPathTracer) RGBA capture."""
+        return await self.capture_storm_rgba_async(timeout_s=timeout_s)
 
-    def _render_raycast_depth_and_rgba(self) -> tuple[np.ndarray, np.ndarray, str]:
+    def _triangles_with_ids(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]:
+        if self._override_triangles is not None:
+            v0, v1, v2 = self._override_triangles
+            n_tri = v0.shape[0]
+            if self._override_prim_ids is not None and len(self._override_prim_ids) == n_tri:
+                pids = np.asarray(self._override_prim_ids, dtype=np.int32)
+            else:
+                pids = np.ones((n_tri,), dtype=np.int32)
+            paths = list(self._override_prim_paths) if self._override_prim_paths is not None else ["/World/OverrideMesh"]
+            return v0, v1, v2, pids, paths
+        if self._stage is not None:
+            return _extract_stage_triangles_usd(self._stage, return_prim_paths=True)
+        empty = np.zeros((0, 3), dtype=np.float32)
+        return empty, empty, empty, np.zeros((0,), dtype=np.int32), []
+
+    def _render_aovs(self) -> dict[str, Any]:
         w, h = self.resolution
         K = self.get_intrinsics_matrix()
         fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
@@ -450,80 +650,298 @@ class RadeonCamera:
 
         t0 = time.perf_counter()
         p17 = self._ensure_p17()
+        backend_name = "radeon-cpu-raycast"
+        dists_euclid: np.ndarray
+        normals_hw: np.ndarray
+        prim_id_hw: np.ndarray
+        id_to_path: dict[int, str] = {}
+
+        used_p17 = False
         if p17 is not None:
             try:
                 origins_arr = np.broadcast_to(origin, dirs_world.shape)
-                raw_dists, raw_hits, _ = p17.cast_batch_numpy(
+                raw_dists, raw_hits, raw_ids = p17.cast_batch_numpy(
                     origins_arr, dirs_world, max_distance=self._max_range, tmin=0.05
                 )
-                dists = np.where(raw_hits != 0, raw_dists, np.float32(np.inf)).astype(np.float32)
-                depth = (dists * z_scale).reshape(h, w).astype(np.float32)
+                hit_mask_flat = raw_hits != 0
+                dists_euclid = np.where(hit_mask_flat, raw_dists, np.float32(np.inf)).astype(np.float32)
                 self._last_ray_ms = (time.perf_counter() - t0) * 1000.0
                 self._last_depth_backend = "vulkan-ray-query-p17"
+                backend_name = (
+                    "radeon-storm-viewport+vulkan-rayquery-p17"
+                    if self._last_storm_rgba is not None
+                    else "vulkan-ray-query-p17"
+                )
 
-                if self._last_storm_rgba is not None:
-                    rgba = _resize_rgba_nearest(self._last_storm_rgba, w, h)
-                    return depth, rgba, "radeon-storm-viewport+vulkan-rayquery-p17"
+                # Build compact deterministic 1..M prim IDs + USD path table
+                raw_ids_hw = np.where(hit_mask_flat, raw_ids.astype(np.int64), -1).reshape(h, w)
+                prim_id_hw = np.full((h, w), -1, dtype=np.int32)
+                raw_to_compact: dict[int, int] = {}
+                next_cid = 1
+                for rpid in np.unique(raw_ids_hw):
+                    irpid = int(rpid)
+                    if irpid < 0:
+                        continue
+                    ident = p17.identity_for_id(irpid)
+                    ppath = str(ident.get("prim_path") or ident.get("collider_path") or f"/Prim_{irpid}")
+                    raw_to_compact[irpid] = next_cid
+                    id_to_path[next_cid] = ppath
+                    prim_id_hw[raw_ids_hw == irpid] = next_cid
+                    next_cid += 1
 
-                # Depth-gradient fallback RGBA when Storm viewport capture wasn't triggered.
-                hit_mask = np.isfinite(depth)
-                norm_d = np.clip(1.0 - np.where(hit_mask, depth, self._max_range) / max(1.0, self._max_range), 0.15, 1.0)
-                rgba = np.zeros((h, w, 4), dtype=np.uint8)
-                rgba[..., 0] = np.where(hit_mask, np.clip(norm_d * 210.0, 0, 255), 24).astype(np.uint8)
-                rgba[..., 1] = np.where(hit_mask, np.clip(norm_d * 220.0, 0, 255), 30).astype(np.uint8)
-                rgba[..., 2] = np.where(hit_mask, np.clip(norm_d * 235.0, 0, 255), 42).astype(np.uint8)
-                rgba[..., 3] = 255
-                return depth, rgba, "vulkan-ray-query-p17"
+                hit_pts_hw = (
+                    origin[None, :] + np.where(hit_mask_flat, raw_dists, np.float32(0.0))[:, None] * dirs_world
+                ).reshape(h, w, 3)
+                normals_hw = _compute_normals_from_hit_points(hit_pts_hw, prim_id_hw, dirs_world)
+                used_p17 = True
             except Exception:
-                pass
+                used_p17 = False
 
-        origins = np.broadcast_to(origin, dirs_world.shape).copy()
-        v0, v1, v2 = self._triangles()
-        dists, normals = raycast_triangles_batch(origins, dirs_world, v0, v1, v2, max_range=self._max_range)
-        depth = (dists * z_scale).reshape(h, w).astype(np.float32)
-        self._last_ray_ms = (time.perf_counter() - t0) * 1000.0
-        self._last_depth_backend = "radeon-cpu-raycast"
+        if not used_p17:
+            origins = np.broadcast_to(origin, dirs_world.shape).copy()
+            v0, v1, v2, tri_pids, prim_paths = self._triangles_with_ids()
+            dists_euclid, normals_flat, hit_pids_flat = raycast_triangles_batch(
+                origins,
+                dirs_world,
+                v0,
+                v1,
+                v2,
+                max_range=self._max_range,
+                tri_prim_ids=tri_pids,
+            )
+            self._last_ray_ms = (time.perf_counter() - t0) * 1000.0
+            self._last_depth_backend = "radeon-cpu-raycast"
+            backend_name = (
+                "radeon-storm-viewport+cpu-raycast"
+                if self._last_storm_rgba is not None
+                else "radeon-cpu-raycast"
+            )
+            normals_hw = normals_flat.reshape(h, w, 3).astype(np.float32)
+            prim_id_hw = hit_pids_flat.reshape(h, w).astype(np.int32)
+            for idx, ppath in enumerate(prim_paths, start=1):
+                id_to_path[idx] = ppath
+
+        depth_plane = (dists_euclid * z_scale).reshape(h, w).astype(np.float32)
+        depth_cam = dists_euclid.reshape(h, w).astype(np.float32)
 
         if self._last_storm_rgba is not None:
             rgba = _resize_rgba_nearest(self._last_storm_rgba, w, h)
-            return depth, rgba, "radeon-storm-viewport+cpu-raycast"
+        else:
+            hit = np.isfinite(depth_plane)
+            light_dir = np.array([0.4, 0.5, 0.76], dtype=np.float32)
+            ndotl = np.clip(np.abs(np.sum(normals_hw * light_dir[None, None, :], axis=-1)), 0.18, 1.0)
+            rgba = np.zeros((h, w, 4), dtype=np.uint8)
+            rgba[..., 0] = np.where(hit, np.clip(ndotl * 210.0, 0, 255), 24).astype(np.uint8)
+            rgba[..., 1] = np.where(hit, np.clip(ndotl * 220.0, 0, 255), 30).astype(np.uint8)
+            rgba[..., 2] = np.where(hit, np.clip(ndotl * 235.0, 0, 255), 42).astype(np.uint8)
+            rgba[..., 3] = 255
 
-        light_dir = np.array([0.4, 0.5, 0.76], dtype=np.float32)
-        ndotl = np.clip(np.abs(np.sum(normals * light_dir[None, :], axis=1)), 0.15, 1.0).reshape(h, w)
-        hit = np.isfinite(depth)
-        rgba = np.zeros((h, w, 4), dtype=np.uint8)
-        rgba[..., 0] = np.where(hit, np.clip(ndotl * 210.0, 0, 255), 24).astype(np.uint8)
-        rgba[..., 1] = np.where(hit, np.clip(ndotl * 220.0, 0, 255), 30).astype(np.uint8)
-        rgba[..., 2] = np.where(hit, np.clip(ndotl * 235.0, 0, 255), 42).astype(np.uint8)
-        rgba[..., 3] = 255
-        return depth, rgba, "radeon-cpu-raycast"
+        # Instance ID segmentation (0 = background, >0 = compact prim ID)
+        inst_id_hw = np.where(prim_id_hw > 0, prim_id_hw, 0).astype(np.uint32)
+        inst_id_labels: dict[str, str] = {"0": "BACKGROUND"}
+        for cid, ppath in id_to_path.items():
+            inst_id_labels[str(cid)] = ppath
+
+        # Semantic segmentation (0 = BACKGROUND, 1..K = USD SemanticsAPI/LabelsAPI classes)
+        sem_hw = np.zeros((h, w), dtype=np.uint32)
+        sem_class_to_id: dict[str, int] = {}
+        sem_id_to_labels: dict[str, dict[str, str]] = {"0": {"class": "BACKGROUND"}}
+        inst_to_sem: dict[int, int] = {}
+        for cid, ppath in id_to_path.items():
+            label = self._override_semantic_labels.get(ppath) or _extract_semantic_label_usd(self._stage, ppath)
+            if label not in sem_class_to_id:
+                sid = len(sem_class_to_id) + 1
+                sem_class_to_id[label] = sid
+                sem_id_to_labels[str(sid)] = {"class": label}
+            sid = sem_class_to_id[label]
+            inst_to_sem[cid] = sid
+            sem_hw[inst_id_hw == cid] = sid
+
+        # World-space 3D pointcloud of hit pixels
+        hit_flat = np.isfinite(dists_euclid)
+        if np.any(hit_flat):
+            pointcloud = (origin[None, :] + dists_euclid[hit_flat, None] * dirs_world[hit_flat]).astype(np.float32)
+        else:
+            pointcloud = np.zeros((0, 3), dtype=np.float32)
+
+        bbox_data, bbox_paths = _compute_tight_bboxes_2d(inst_id_hw, inst_to_sem, id_to_path)
+
+        return {
+            "rgba": rgba,
+            "rgb": rgba[..., :3],
+            "distance_to_image_plane": depth_plane,
+            "distance_to_camera": depth_cam,
+            "normals": normals_hw,
+            "prim_id": prim_id_hw,
+            "instance_id_segmentation": {
+                "data": inst_id_hw,
+                "info": {"idToLabels": inst_id_labels, "backend": backend_name},
+            },
+            "instance_segmentation": {
+                "data": inst_id_hw,
+                "info": {
+                    "idToLabels": inst_id_labels,
+                    "idToSemantics": {
+                        str(cid): sem_id_to_labels.get(str(inst_to_sem.get(cid, 0)), {"class": "unlabeled"})
+                        for cid in id_to_path
+                    },
+                    "backend": backend_name,
+                },
+            },
+            "semantic_segmentation": {
+                "data": sem_hw,
+                "info": {"idToLabels": sem_id_to_labels, "backend": backend_name},
+            },
+            "bounding_box_2d_tight": {
+                "data": bbox_data,
+                "info": {
+                    "idToLabels": sem_id_to_labels,
+                    "primPaths": bbox_paths,
+                    "backend": backend_name,
+                },
+            },
+            "pointcloud": {
+                "data": pointcloud,
+                "info": {"backend": backend_name},
+            },
+            "backend": backend_name,
+        }
+
+    def _render_raycast_depth_and_rgba(self) -> tuple[np.ndarray, np.ndarray, str]:
+        aovs = self._render_aovs()
+        return aovs["distance_to_image_plane"], aovs["rgba"], str(aovs["backend"])
 
     def get_rgba(self) -> np.ndarray:
-        _, rgba, _ = self._render_raycast_depth_and_rgba()
-        return rgba
+        return self._render_aovs()["rgba"]
 
     def get_rgb(self) -> np.ndarray:
         return self.get_rgba()[..., :3].copy()
 
     def get_depth(self) -> np.ndarray:
-        depth, _, _ = self._render_raycast_depth_and_rgba()
-        return depth
+        return self._render_aovs()["distance_to_image_plane"]
 
     def get_distance_to_image_plane(self) -> np.ndarray:
-        return self.get_depth()
+        return self._render_aovs()["distance_to_image_plane"]
+
+    def get_distance_to_camera(self) -> np.ndarray:
+        return self._render_aovs()["distance_to_camera"]
+
+    def get_normals(self) -> np.ndarray:
+        return self._render_aovs()["normals"]
+
+    def get_prim_id(self) -> np.ndarray:
+        return self._render_aovs()["prim_id"]
+
+    def get_semantic_segmentation(self) -> dict[str, Any]:
+        return self._render_aovs()["semantic_segmentation"]
+
+    def get_instance_id_segmentation(self) -> dict[str, Any]:
+        return self._render_aovs()["instance_id_segmentation"]
+
+    def get_instance_segmentation(self) -> dict[str, Any]:
+        return self._render_aovs()["instance_segmentation"]
+
+    def get_bounding_box_2d_tight(self) -> dict[str, Any]:
+        return self._render_aovs()["bounding_box_2d_tight"]
+
+    def get_pointcloud(self) -> np.ndarray:
+        return self._render_aovs()["pointcloud"]["data"]
 
     def get_current_frame(self) -> dict[str, Any]:
-        depth, rgba, backend = self._render_raycast_depth_and_rgba()
+        aovs = self._render_aovs()
         frame: dict[str, Any] = {
-            "rgba": rgba,
-            "rgb": rgba[..., :3],
-            "backend": backend,
+            "rgba": aovs["rgba"],
+            "rgb": aovs["rgb"],
+            "backend": aovs["backend"],
             "depth_backend": self._last_depth_backend,
             "ray_time_ms": round(self._last_ray_ms, 3),
         }
         if self._distance_enabled:
-            frame["distance_to_image_plane"] = depth
+            frame["distance_to_image_plane"] = aovs["distance_to_image_plane"]
+        if self._distance_to_camera_enabled:
+            frame["distance_to_camera"] = aovs["distance_to_camera"]
+        if self._normals_enabled:
+            frame["normals"] = aovs["normals"]
+        if self._prim_id_enabled:
+            frame["prim_id"] = aovs["prim_id"]
+        if self._semantic_seg_enabled:
+            frame["semantic_segmentation"] = aovs["semantic_segmentation"]
+        if self._instance_id_seg_enabled:
+            frame["instance_id_segmentation"] = aovs["instance_id_segmentation"]
+        if self._instance_seg_enabled:
+            frame["instance_segmentation"] = aovs["instance_segmentation"]
+        if self._bbox_2d_tight_enabled:
+            frame["bounding_box_2d_tight"] = aovs["bounding_box_2d_tight"]
+        if self._pointcloud_enabled:
+            frame["pointcloud"] = aovs["pointcloud"]
         return frame
+
+
+class RadeonReplicatorAnnotator:
+    """Replicator-compatible AOV annotator backed by RadeonCamera (Vulkan P17 / Hydra)."""
+
+    SUPPORTED_TYPES: frozenset[str] = frozenset({
+        "rgb",
+        "rgba",
+        "LdrColor",
+        "distance_to_image_plane",
+        "distance_to_camera",
+        "depth",
+        "normals",
+        "prim_id",
+        "semantic_segmentation",
+        "instance_id_segmentation",
+        "instance_segmentation",
+        "bounding_box_2d_tight",
+        "pointcloud",
+    })
+
+    def __init__(self, annotator_name: str, camera: RadeonCamera | None = None) -> None:
+        if annotator_name not in self.SUPPORTED_TYPES:
+            raise ValueError(
+                f"Unsupported Radeon annotator {annotator_name!r}; "
+                f"supported: {sorted(self.SUPPORTED_TYPES)}"
+            )
+        self.name = str(annotator_name)
+        self._camera: RadeonCamera | None = camera
+
+    def attach(self, render_products: Any) -> None:
+        target = render_products[0] if isinstance(render_products, (list, tuple)) and render_products else render_products
+        if isinstance(target, RadeonCamera):
+            self._camera = target
+        elif isinstance(target, str):
+            cam = RadeonCamera(prim_path=target)
+            cam.initialize()
+            self._camera = cam
+        else:
+            raise TypeError(f"Expected RadeonCamera or USD camera prim path, got {type(target).__name__}")
+
+    def detach(self) -> None:
+        self._camera = None
+
+    def get_data(self, device: str = "cpu") -> Any:
+        del device
+        if self._camera is None:
+            raise RuntimeError(f"RadeonReplicatorAnnotator({self.name!r}) is not attached to a camera")
+        aovs = self._camera._render_aovs()
+        if self.name in ("rgba", "LdrColor"):
+            return aovs["rgba"]
+        if self.name == "rgb":
+            return aovs["rgb"]
+        if self.name in ("distance_to_image_plane", "depth"):
+            return aovs["distance_to_image_plane"]
+        if self.name == "distance_to_camera":
+            return aovs["distance_to_camera"]
+        if self.name == "normals":
+            return aovs["normals"]
+        if self.name == "prim_id":
+            return aovs["prim_id"]
+        return aovs[self.name]
+
+
+def create_radeon_annotator(annotator_name: str, camera: RadeonCamera | None = None) -> RadeonReplicatorAnnotator:
+    """Factory matching `omni.replicator.core.AnnotatorRegistry.get_annotator(name)`."""
+    return RadeonReplicatorAnnotator(annotator_name, camera=camera)
 
 
 class RadeonLidar:
@@ -760,6 +1178,8 @@ class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader
     def exec_module(self, module: types.ModuleType) -> None:
         if module.__name__ == "isaacsim.sensors.camera":
             setattr(module, "Camera", RadeonCamera)
+            setattr(module, "RadeonReplicatorAnnotator", RadeonReplicatorAnnotator)
+            setattr(module, "create_radeon_annotator", create_radeon_annotator)
         elif module.__name__ == "isaacsim.sensors.rtx":
             setattr(module, "LidarRtx", RadeonLidar)
         elif module.__name__ == "isaacsim.sensors.experimental.rtx":
@@ -807,6 +1227,8 @@ def install_official_sensor_aliases() -> None:
 
     cam_mod = _ensure_pkg("isaacsim.sensors.camera")
     setattr(cam_mod, "Camera", RadeonCamera)
+    setattr(cam_mod, "RadeonReplicatorAnnotator", RadeonReplicatorAnnotator)
+    setattr(cam_mod, "create_radeon_annotator", create_radeon_annotator)
     rtx_mod = _ensure_pkg("isaacsim.sensors.rtx")
     setattr(rtx_mod, "LidarRtx", RadeonLidar)
     exp_rtx_mod = _ensure_pkg("isaacsim.sensors.experimental.rtx")

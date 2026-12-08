@@ -7,7 +7,7 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
-### Fresh RX 7800 XT receipts on `main` (2026-12-08, `v0.7.0` + Path Tracer v3)
+### Fresh RX 7800 XT receipts on `main` (2026-12-08, `v0.7.1` + Path Tracer v3)
 
 ```text
 GPU: AMD Radeon RX 7800 XT (RADV NAVI32, Mesa 26.3.1, PCI 0000:03:00.0, 1002:747e)
@@ -45,6 +45,13 @@ Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
        Depth (D32_SFLOAT_S8_UINT_X24, min=0.0 max=0.3953 std=0.1493) live readback PASS;
        OpenUSD UsdImagingGL GetRendererAovs() exposes {color, primId, depth, normal, Neye}
        and SetRendererAov() accepts all 8 AOVs (color, depth, cameraDepth, normal, Neye, albedo, primId, instanceId).
+   - UsdSkel hardware-raytraced skinning (scripts/probe-radeon-pathtracer-usdskel.py): PASS (both modes)
+       default Fabric Scene Delegate (_FsdUsdSkelBridge Session Layer): rest mean_x=129.60 -> bent 156.38 (+26.78 px, right 0->1,625 px)
+       --no-fsd native C++ HdExtComputation (HdExtComputationUtils): rest mean_x=129.67 -> bent 156.20 (+26.52 px, right 0->1,539 px)
+   - isaacsim.sensors.camera & Replicator AOVs (scripts/probe-camera-replicator-aovs.py): PASS
+       Vulkan Ray-Query P17 + live HdRadeonPathTracer viewport capture: exact box_depth_min=2.600 m,
+       box_front_normal_y=-1.000, normal_unit_len_median=1.0000, 3 tight 2D bboxes, 10,521 pointcloud pts,
+       USD semantic_segmentation {BACKGROUND, floor, target_box, target_pillar}, 7/7 RadeonReplicatorAnnotators PASS.
    - Peak standalone Vulkan ray-query throughput: 1.56 GRays/s
 
 1. Native OpenUSD 25.11 Hydra Storm dynamic shadow maps + PBR + normal maps: 4/4 PASS
@@ -106,6 +113,16 @@ Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
        Isaac-Velocity-Rough-UnitreeGo2 (terrain curriculum + height scanner): 1,663 steps/s (18.96 s): PASS.
        Isaac-Velocity-Rough-AnymalD (rough terrain + RayCaster): 1,566 steps/s (10.49 s): PASS.
        Isaac-Velocity-Flat-G1 (Unitree G1 humanoid): 1,381 steps/s (18.24 s): PASS.
+     Manipulation & Dexterous Hand (rsl_rl, 64 envs, 3 iters):
+       Isaac-Lift-Franka (Franka Panda 7-DoF cube lift): 1,653 steps/s (38.6 s): PASS.
+       Isaac-Reach-UR10 (Universal Robots UR10 6-DoF reach): 1,442 steps/s (20.58 s): PASS.
+       Isaac-Reorient-Cube-Shadow-Direct (24-DoF Shadow Dexterous Hand): 1,420 steps/s (45.93 s): PASS.
+       Isaac-Open-Drawer-Franka (Franka articulated cabinet drawer): 961 steps/s (38.48 s): PASS.
+     Official Unmodified Isaac Sim 6.0.1 Manipulation, MoveIt & Closed-Loop Nav2:
+       franka/pick_place.py --test --device cuda (all 7 phases on cuda:0 GPU PhysX): PASS (14.4 s).
+       franka/stacking.py --test --device cuda (2-cube stack on cuda:0 GPU PhysX): PASS.
+       isaacsim.ros2.bridge/moveit.py --test (S3 simple_room + franka.usd + ROS 2 ActionGraph): PASS (11.1 s).
+       scripts/probe-nav2-closed-loop-radeon.py (/clock 101, /odom 101, Vulkan P17 /scan 17, wall 1.250 m -> +70.5 deg turn -> 8.0 m clear, 1.086 m travel): nav2_closed_loop_pass=true.
      Additional RL Libraries (Isaac-Cartpole-Direct):
        skrl 2.1.2 PPO (64 envs): 3,065 steps/s (47.90 it/s, 5.88 s, checkpoint saved): PASS.
        stable-baselines3 2.9.2 PPO (64 envs): 3,135 it/s (2,048 timesteps in 3.56 s): PASS.

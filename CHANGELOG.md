@@ -4,10 +4,37 @@ All notable changes to `isaac-radeon-bridge` are documented in this file.
 
 This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 - Single source of truth: [`VERSION`](VERSION).
+- Released tags are immutable (per SemVer Rule 3, published versions are never rewritten or rolled back).
 - During `0.x.y` pre-1.0 development:
-  - `0.x.0` (minor) is reserved for major verified capability milestones.
-  - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
+  - `0.x.y` (patch) absorbs backward-compatible fixes, performance optimizations, shader/material parity, and additive probe/tool improvements (avoiding rapid minor-version inflation).
+  - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
+
+## [0.7.1] - 2026-12-08
+
+Patch release consolidating `HdRadeonPathTracer` v3 performance/parity (`5.5×` faster ReBAR+Half4, mipmaps, AA G-buffer, OmniPBR P0, `UsdSkel` skinning, 8 Robotics AOVs), `RadeonCamera` / Replicator AOVs, ZLUDA Patch `0007`–`0008` (`50/50` PhysX symbols + Vulkan external memory/semaphore interop), `omni.physx.tensors`, Isaac Lab Locomotion/Manipulation/Vision RL/4 RL libraries, official Franka/MoveIt standalone parity, and closed-loop ROS 2 Nav2 verification.
+
+### Added
+- **`UsdSkel` Hardware-Raytraced Skinning (`plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp`, `extensions/isaac.radeon.stage.autoroute/isaac_radeon_stage_autoroute/extension.py`)**:
+  - Added native C++ `HdPrimTypeTokens->extComputation` (`HdExtComputation` + `HdExtComputationUtils::GetComputedPrimvarValues` + `DirtyComputationPrimvarDesc`) in `HdRadeonPathTracer` for OpenUSD `UsdImagingDelegate` / `SimpleSceneDelegate` workflows, plus a zero-overhead Session-Layer `_FsdUsdSkelBridge` in `isaac.radeon.stage.autoroute` for Isaac Sim's default Fabric Scene Delegate (`usdrt::hydra::SceneDelegate`).
+  - Live RX 7800 XT verification (`scripts/probe-radeon-pathtracer-usdskel.py`): PASS in both default FSD (`centroid_dx_px = +26.78 px`, right-half `0 → 1,625 px`) and `--no-fsd` native C++ `HdExtComputation` (`centroid_dx_px = +26.52 px`, right-half `0 → 1,539 px`).
+- **Full Robotics & Replicator AOV Suite on `RadeonCamera` & `HdRadeonPathTracer` (`compat/python/isaac_radeon_sensors.py`, `plugins/hdRadeonPathTracer/`)**:
+  - Exposed 8 Hydra AOVs (`color`, `depth`, `cameraDepth`, `normal`, `Neye`, `albedo`, `primId`, `instanceId`) in `HdRadeonPathTracer` (`scripts/probe-radeon-pathtracer-aovs.py`: `aovs_pass=true`, 8/8 accepted).
+  - Wired `distance_to_camera`, `normals`, `prim_id`, `instance_id_segmentation`, `instance_segmentation`, `semantic_segmentation` (USD `SemanticsAPI` / `SemanticsLabelsAPI`), `bounding_box_2d_tight`, `pointcloud`, and `RadeonReplicatorAnnotator` (`create_radeon_annotator`) onto `isaacsim.sensors.camera.Camera` (`RadeonCamera`) backed by hardware Vulkan Ray-Query P17 + live viewport capture (`scripts/probe-camera-replicator-aovs.py`: `camera_replicator_aovs_pass=true`, exact `2.600 m` depth & `-1.000` normal, 7/7 annotators PASS).
+- **ZLUDA Patches `0007`–`0008` (`compat/zluda-upstream-patches/0007..0008`, `compat/zluda-v7-preview.3-physx-sm-selection.patch`)**:
+  - Patch `0007`: Vulkan ↔ CUDA/HIP zero-copy external memory (`cuImportExternalMemory`, `cuExternalMemoryGetMappedBuffer`, `cuExternalMemoryGetMappedMipmappedArray`, dynamic `dlsym` for PyTorch ROCm 7.1 ABI compatibility) and binary/timeline external semaphore interop via Linux DRM `syncobj` + `hipLaunchHostFunc` (`scripts/probe-zluda-vulkan-external-interop.sh`: `ZLUDA_VULKAN_EXTERNAL_INTEROP=PASS`).
+  - Patch `0008`: `cuStreamQuery` / `cuStreamQuery_ptsz` → `hipStreamQuery`, bringing `libPhysXGpu_64.so` driver symbol coverage to **50/50 (100%)** (`ZLUDA_PATCH_SERIES_VERIFY=PASS count=8`).
+- **Expanded Real-World Robotics Battle-Testing (RX 7800 XT)**:
+  - `omni.physx.tensors` live GPU probe (`scripts/probe-zluda-physx-tensors.py`): `ArticulationView` (`0.75 → 0.749985 rad`, `1.5e-5 rad` err) + `RigidContactView` (`431.40 N` peak force) → `physx_tensors_gpu_pass=true`.
+  - Official unmodified Isaac Lab `v3.0.0` Manipulation, Locomotion, Vision RL & all 4 RL libraries: `Isaac-Lift-Franka` (**1,653 steps/s**), `Isaac-Reach-UR10` (**1,442 steps/s**), `Isaac-Reorient-Cube-Shadow-Direct` (**1,420 steps/s**), `Isaac-Open-Drawer-Franka` (**961 steps/s**), `Isaac-Velocity-Rough-UnitreeGo2` (**1,663 steps/s**), `Isaac-Velocity-Rough-AnymalD` (**1,566 steps/s**), `Isaac-Velocity-Flat-G1` (**1,381 steps/s**), `Isaac-Cartpole-Camera-Direct` Vision CNN (**859–879 steps/s**, `success_rate=1.0000`), `rl_games` (**61,746 step FPS**), `skrl` (**3,065 steps/s**), `stable-baselines3` (**3,135 it/s**).
+  - Official unmodified Isaac Sim 6.0.1 standalone manipulation & ROS 2 MoveIt scripts: `franka/pick_place.py --test --device cuda` (all 7 phases PASS on `cuda:0`), `franka/stacking.py --test --device cuda` (2-cube stack PASS on `cuda:0`), `isaacsim.ros2.bridge/moveit.py --test` (S3 `simple_room.usd` + `franka.usd` + ROS 2 ActionGraph PASS).
+  - Live closed-loop ROS 2 Nav2 navigation (`scripts/probe-nav2-closed-loop-radeon.py`): native `/clock` + `/odom` + `/cmd_vel` + auto-routed Vulkan P17 `/scan` detected wall at `1.250 m`, pivoted `+70.5°` clear to `8.0 m`, and advanced `1.086 m` collision-free (`nav2_closed_loop_pass=true`).
+
+### Improved & Fixed
+- **`HdRadeonPathTracer` ~5.5× Render-Pass Speedup & Visual Parity (`plugins/hdRadeonPathTracer/`, `shaders/`)**:
+  - Fixed `memoryType()` / `makeUploadSsbo()` to prioritize ReBAR VRAM (`DEVICE_LOCAL | HOST_VISIBLE`) over System RAM, and moved ACES tone mapping + `packHalf2x16` (`Float16Vec4`) to GPU (halving readback `14.7 → 7.37 MB`): animated 720p render pass dropped **`~28.5 ms → 5.12 ms/frame`** (`1,250–1,300 MRays/s`, **`38.80 FPS`** full Kit wall clock, `30/30` zero-BLAS TLAS, `0` GL errors).
+  - Eliminated silhouette jaggies via full-SPP/temporal AA-accumulated G-buffers, OIDN `cleanAux=false` (OIDN CPU time `326 → 173 ms`), and `1.5 px` Tent pixel filter.
+  - Added linear-space box-filtered mipmap pyramids + ray-cone trilinear LOD (`sampleTex2DMip`), relaxed HDR radiance clamps, v3 USD asset parity (`HdGeomSubset`, uniform normals, `UsdTransform2d`, alpha cutout, `SpotLight`, auto Y/Z-up, `DomeLight` 3×3 rotation, `purpose="guide"` filter), and OmniPBR/OmniGlass/OmniSurface P0 parity (`enable_emission`, `ORM_texture`, `diffuse_tint`, `bump_factor`, `thin_walled`).
 
 ## [0.7.0] - 2026-12-08
 

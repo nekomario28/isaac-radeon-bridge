@@ -202,7 +202,17 @@ def test_radeon_camera_and_lidar_dropin_adapters() -> None:
 
     cam = mod.RadeonCamera("/World/Cam", resolution=(32, 24), position=[0.0, 0.0, 0.0], orientation=[0.5, 0.5, -0.5, -0.5])
     cam._override_triangles = (v0, v1, v2)
+    cam._override_prim_ids = np.array([1, 1], dtype=np.int32)
+    cam._override_prim_paths = ["/World/TestWall"]
+    cam._override_semantic_labels = {"/World/TestWall": "wall"}
     cam.add_distance_to_image_plane_to_frame()
+    cam.add_distance_to_camera_to_frame()
+    cam.add_normals_to_frame()
+    cam.add_prim_id_to_frame()
+    cam.add_instance_id_segmentation_to_frame()
+    cam.add_semantic_segmentation_to_frame()
+    cam.add_bounding_box_2d_tight_to_frame()
+    cam.add_pointcloud_to_frame()
     frame = cam.get_current_frame()
     assert frame["rgba"].shape == (24, 32, 4)
     assert frame["backend"] == "radeon-cpu-raycast"
@@ -211,6 +221,27 @@ def test_radeon_camera_and_lidar_dropin_adapters() -> None:
     finite = depth[np.isfinite(depth)]
     assert finite.size > 0
     assert abs(float(finite.min()) - 2.0) < 0.05
+    assert frame["distance_to_camera"].shape == (24, 32)
+    assert frame["normals"].shape == (24, 32, 3)
+    hit_normals = frame["normals"][frame["prim_id"] > 0]
+    assert hit_normals.shape[0] > 0
+    assert float(np.median(hit_normals[:, 0])) < -0.95  # Wall faces -X toward camera
+    assert frame["instance_id_segmentation"]["info"]["idToLabels"]["1"] == "/World/TestWall"
+    assert frame["semantic_segmentation"]["info"]["idToLabels"]["1"]["class"] == "wall"
+    bbox = frame["bounding_box_2d_tight"]
+    assert len(bbox["data"]) == 1
+    assert int(bbox["data"][0]["x_max"]) > int(bbox["data"][0]["x_min"])
+    assert int(bbox["data"][0]["y_max"]) > int(bbox["data"][0]["y_min"])
+    assert bbox["info"]["primPaths"] == ["/World/TestWall"]
+    assert frame["pointcloud"]["data"].shape == (int(finite.size), 3)
+
+    # RadeonReplicatorAnnotator attach/get_data parity across key AOVs
+    for aname in ("rgb", "distance_to_image_plane", "normals", "semantic_segmentation", "bounding_box_2d_tight", "pointcloud"):
+        annot = mod.create_radeon_annotator(aname)
+        annot.attach([cam])
+        out = annot.get_data()
+        assert (isinstance(out, dict) and "data" in out) or (isinstance(out, np.ndarray) and out.size > 0)
+        annot.detach()
 
     # Injected Hydra Storm RGBA reports storm+raycast honestly and resizes to camera resolution.
     cam.set_storm_rgba(np.full((12, 16, 4), 180, dtype=np.uint8))

@@ -47,13 +47,13 @@
   <rect x="28" y="88" width="252" height="106" rx="12" fill="#162033" stroke="#10b981" stroke-width="1.5"/>
   <text x="46" y="114" class="kpiLbl">STOCK NVIDIA PHYSX 5 GPU</text>
   <text x="46" y="152" class="kpiNum">485 / 485</text>
-  <text x="46" y="176" class="kpiSub">100.0% kernels compiled &amp; run</text>
+  <text x="46" y="176" class="kpiSub">50/50 cu* symbols • physx.tensors</text>
 
   <!-- KPI 2: Isaac Lab RL -->
   <rect x="298" y="88" width="252" height="106" rx="12" fill="#162033" stroke="#ef4444" stroke-width="1.5"/>
-  <text x="316" y="114" class="kpiLbl">ISAAC LAB v3.0.0 (4,096 ENVS)</text>
+  <text x="316" y="114" class="kpiLbl">ISAAC LAB v3.0.0 (4 RL LIBS)</text>
   <text x="316" y="152" class="kpiNum">228,370/s</text>
-  <text x="316" y="176" class="kpiSub">Cartpole RL • Ant: 17,579/s</text>
+  <text x="316" y="176" class="kpiSub">Locomotion • Manip • Vision CNN</text>
 
   <!-- KPI 3: Newton CUDA Graph -->
   <rect x="568" y="88" width="252" height="106" rx="12" fill="#162033" stroke="#8b5cf6" stroke-width="1.5"/>
@@ -64,8 +64,8 @@
   <!-- KPI 4: Hardware Path Tracer -->
   <rect x="838" y="88" width="254" height="106" rx="12" fill="#162033" stroke="#06b6d4" stroke-width="1.5"/>
   <text x="856" y="114" class="kpiLbl">RADEON PATH TRACER v3</text>
-  <text x="856" y="152" class="kpiNum">1.12 s / 128 SPP</text>
-  <text x="856" y="176" class="kpiSub">Float16 HDR + OIDN • 1.56 GRays/s</text>
+  <text x="856" y="152" class="kpiNum">5.12 ms / 38.8 FPS</text>
+  <text x="856" y="176" class="kpiSub">ReBAR+Half4 (5.5×) • 1,300 MRays/s</text>
 
   <!-- Bottom Left Panel: GPU Acceleration Speedups -->
   <rect x="28" y="214" width="522" height="304" rx="12" fill="#141e30" stroke="#25344f" stroke-width="1.5"/>
@@ -92,31 +92,31 @@
   <rect x="48" y="442" width="214" height="18" rx="5" fill="url(#barPurple)"/>
   <text x="48" y="476" class="barDim">dma-buf Zero-Copy: 0.053 ms (147 B wire)  vs  CPU DDS: 0.113 ms (1.05 MB — 7,133× less)</text>
 
-  <!-- Bottom Right Panel: Radeon Path Tracer v3 Frame Timings -->
+  <!-- Bottom Right Panel: Radeon Path Tracer v3 & Robotics RL Timings -->
   <rect x="570" y="214" width="522" height="304" rx="12" fill="#141e30" stroke="#25344f" stroke-width="1.5"/>
-  <text x="590" y="244" class="sec">RADEON HARDWARE PATH TRACER v3 (1280×720, OIDN + HDR)</text>
+  <text x="590" y="244" class="sec">PATH TRACER v3 (1280×720) &amp; ISAAC LAB ROBOTICS RL</text>
 
-  <!-- Scene 1: Robotics Lab / Studio Optics (128 SPP + OIDN) -->
-  <text x="590" y="276" class="barLbl">Robotics Lab &amp; Studio Optics (128 SPP + Veach MIS + OIDN)</text>
-  <text x="1072" y="276" text-anchor="end" class="barVal">1.12 s / 1.33 s</text>
+  <!-- Scene 1: Animated 6-DOF Arm (ReBAR + GPU Half4 ACES) -->
+  <text x="590" y="276" class="barLbl">Animated 6-DOF Arm + 7 Tex + HDRI (2 SPP + A-Trous)</text>
+  <text x="1072" y="276" text-anchor="end" class="barVal">5.12 ms (5.5× faster)</text>
   <rect x="590" y="286" width="482" height="18" rx="5" fill="#1e293b"/>
-  <rect x="590" y="286" width="445" height="18" rx="5" fill="url(#barGreen)"/>
-  <text x="590" y="320" class="barDim">Float16 Linear HDR AOV • 0 Mesa GL 1282 errors • 1.56 GRays/s peak</text>
+  <rect x="590" y="286" width="460" height="18" rx="5" fill="url(#barGreen)"/>
+  <text x="590" y="320" class="barDim">38.8 FPS Kit wall • 1,250–1,300 MRays/s • 30/30 zero-BLAS TLAS • 0 GL errors</text>
 
-  <!-- Scene 2: Real TurtleBot3 Lime CAD USD (GeomSubsets) -->
-  <text x="590" y="354" class="barLbl">Real TurtleBot3 Lime CAD USD (35 meshes, GeomSubsets, 128 SPP)</text>
-  <text x="1072" y="354" text-anchor="end" class="barVal">1.93 s total</text>
+  <!-- Scene 2: Real TurtleBot3 Lime CAD USD (AA G-buf + OIDN) -->
+  <text x="590" y="354" class="barLbl">Real TurtleBot3 Lime CAD USD (35 meshes, 128 SPP + OIDN)</text>
+  <text x="1072" y="354" text-anchor="end" class="barVal">1.91 s total</text>
   <rect x="590" y="364" width="482" height="18" rx="5" fill="#1e293b"/>
-  <rect x="590" y="364" width="370" height="18" rx="5" fill="url(#barCyan)"/>
-  <text x="590" y="398" class="barDim">Multi-material subsets + uniform normals + guide-collider filter + OIDN</text>
+  <rect x="590" y="364" width="380" height="18" rx="5" fill="url(#barCyan)"/>
+  <text x="590" y="398" class="barDim">AA G-buf + 1.5px Tent + mipmaps + UsdSkel + Robotics AOVs (8/8 accepted)</text>
 
-  <!-- Scene 3: Textured + Normal-Mapped + Radiance HDRI + Animated TLAS -->
-  <text x="590" y="432" class="barLbl">Textured + Normal + .hdr DomeLight (7 textures, 2D CDF, 128 SPP)</text>
-  <text x="1072" y="432" text-anchor="end" class="barVal">2.45 s total</text>
+  <!-- Scene 3: Isaac Lab Manipulation + Locomotion + Vision CNN -->
+  <text x="590" y="432" class="barLbl">Isaac Lab v3.0 (64 envs: Go2 / Franka Lift / UR10 / Shadow)</text>
+  <text x="1072" y="432" text-anchor="end" class="barVal">1,420–1,663 steps/s</text>
   <rect x="590" y="442" width="482" height="18" rx="5" fill="#1e293b"/>
-  <rect x="590" y="442" width="310" height="18" rx="5" fill="url(#barRed)"/>
-  <text x="590" y="476" class="barDim">30/30 zero-BLAS-rebuild animated TLAS updates • Alpha cutout &amp; SpotLight</text>
+  <rect x="590" y="442" width="335" height="18" rx="5" fill="url(#barRed)"/>
+  <text x="590" y="476" class="barDim">rl_games 61.7k/s • Vision CNN 859–879/s • Franka Pick-Place/Stack/Nav2 PASS</text>
 
-  <text x="28" y="544" class="foot">Reproducible via ./python.sh scripts/verify-radeon-pathtracer-v2.py, scripts/verify-isaaclab-e2e.sh &amp; ros2/packages/</text>
-  <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.7.0</text>
+  <text x="28" y="544" class="foot">Reproducible via ./python.sh scripts/verify-radeon-pathtracer-v2.py, scripts/run-isaaclab-radeon.sh &amp; probe-*.py</text>
+  <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.7.1</text>
 </svg>

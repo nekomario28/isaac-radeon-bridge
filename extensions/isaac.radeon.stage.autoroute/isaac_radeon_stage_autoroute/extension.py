@@ -44,6 +44,120 @@ def _ensure_compat_python_path() -> None:
             sys.path.insert(0, str(c))
 
 
+class _FsdUsdSkelBridge:
+    """Evaluates UsdSkel skinning into the Session Layer when Fabric Scene Delegate is active.
+
+    OpenUSD's UsdImagingDelegate skins meshes via HdExtComputation (handled natively in
+    HdRadeonPathTracer C++), whereas Isaac Sim's default Fabric Scene Delegate
+    (`usdrt::hydra::SceneDelegate`) omits HdExtComputation primvars for UsdSkel.
+    This bridge has zero overhead on stages without UsdSkel.Root prims and never
+    mutates source USD layers.
+    """
+
+    def __init__(self) -> None:
+        self._stage_id: int | None = None
+        self._prim_count: int = -1
+        self._last_timecode: float | None = None
+        self._rest_points: dict[str, object] = {}
+        self._bindings: list[tuple[object, object, str]] = []
+        self._has_skel: bool = False
+
+    def reset(self) -> None:
+        self._stage_id = None
+        self._prim_count = -1
+        self._last_timecode = None
+        self._rest_points.clear()
+        self._bindings.clear()
+        self._has_skel = False
+
+    def _scan_stage(self, stage) -> None:
+        from pxr import Usd, UsdGeom, UsdSkel
+
+        self._rest_points.clear()
+        self._bindings.clear()
+        self._has_skel = False
+        self._last_timecode = None
+
+        skel_roots = [p for p in stage.Traverse() if p.IsActive() and p.IsA(UsdSkel.Root)]
+        if not skel_roots:
+            return
+
+        cache = UsdSkel.Cache()
+        for root_prim in skel_roots:
+            root = UsdSkel.Root(root_prim)
+            cache.Populate(root, Usd.TraverseInstanceProxies())
+            for binding in cache.ComputeSkelBindings(root, Usd.TraverseInstanceProxies()):
+                skel = binding.GetSkeleton()
+                sq = cache.GetSkelQuery(skel)
+                if not sq:
+                    continue
+                for skin_q in binding.GetSkinningTargets():
+                    mesh_prim = skin_q.GetPrim()
+                    if not mesh_prim or not mesh_prim.IsA(UsdGeom.Mesh):
+                        continue
+                    pts_attr = UsdGeom.Mesh(mesh_prim).GetPointsAttr()
+                    rest = pts_attr.Get(Usd.TimeCode.Default())
+                    if not rest:
+                        continue
+                    mpath = str(mesh_prim.GetPath())
+                    self._rest_points[mpath] = rest
+                    self._bindings.append((sq, skin_q, mpath))
+        self._has_skel = bool(self._bindings)
+
+    def sync(self, stage, time_sec: float) -> bool:
+        if stage is None or os.environ.get("ISAAC_RADEON_DISABLE_USDSKEL_FSD", "0") == "1":
+            return False
+        try:
+            import carb.settings
+
+            if not bool(carb.settings.get_settings().get("/app/useFabricSceneDelegate")):
+                return False
+        except Exception:
+            pass
+
+        stage_id = id(stage)
+        # Fast-path rescan only when stage object or prim count changes.
+        if stage_id != self._stage_id:
+            self._stage_id = stage_id
+            self._prim_count = sum(1 for _ in stage.Traverse())
+            self._scan_stage(stage)
+        elif not self._has_skel:
+            cur_count = sum(1 for _ in stage.Traverse())
+            if cur_count != self._prim_count:
+                self._prim_count = cur_count
+                self._scan_stage(stage)
+
+        if not self._has_skel:
+            return False
+
+        from pxr import Usd, UsdGeom, Vt
+
+        tcps = float(stage.GetTimeCodesPerSecond() or 24.0)
+        tc = round(float(time_sec) * tcps, 4)
+        if self._last_timecode is not None and abs(tc - self._last_timecode) < 1e-4:
+            return False
+        self._last_timecode = tc
+
+        sess = stage.GetSessionLayer()
+        updated = False
+        with Usd.EditContext(stage, sess):
+            for sq, skin_q, mpath in self._bindings:
+                prim = stage.GetPrimAtPath(mpath)
+                if not prim or not prim.IsValid():
+                    continue
+                rest = self._rest_points.get(mpath)
+                if not rest:
+                    continue
+                xforms = sq.ComputeSkinningTransforms(tc)
+                if not xforms:
+                    continue
+                out_pts = Vt.Vec3fArray(rest)
+                if skin_q.ComputeSkinnedPoints(xforms, out_pts, tc):
+                    UsdGeom.Mesh(prim).GetPointsAttr().Set(out_pts)
+                    updated = True
+        return updated
+
+
 class RadeonStageAutoRouteExtension(omni.ext.IExt):
     def on_startup(self, _ext_id: str) -> None:
         self._stage_sub = None
@@ -51,6 +165,7 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         self._update_sub = None
         self._last_key: tuple[str, int] | None = None
         self._router = RadeonOgSensorRouter()
+        self._skel_bridge = _FsdUsdSkelBridge()
         self._playing = False
 
         if os.environ.get("ISAAC_RADEON_DISABLE_AUTOROUTE", "0") == "1":
@@ -82,6 +197,7 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
 
     def on_shutdown(self) -> None:
         self._router.stop()
+        self._skel_bridge.reset()
         self._stage_sub = None
         self._timeline_sub = None
         self._update_sub = None
@@ -96,14 +212,17 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
             self._last_key = None
             self._playing = False
             self._router.stop()
+            self._skel_bridge.reset()
             return
         if event.type in (opened, loaded):
+            self._skel_bridge.reset()
             asyncio.ensure_future(self._route_current_stage_async())
 
     def _on_timeline_event(self, event) -> None:
         play_ev = int(omni.timeline.TimelineEventType.PLAY)
         stop_ev = int(omni.timeline.TimelineEventType.STOP)
         pause_ev = int(omni.timeline.TimelineEventType.PAUSE)
+        time_ev = int(omni.timeline.TimelineEventType.CURRENT_TIME_CHANGED)
         if event.type == play_ev:
             self._playing = True
             if os.environ.get("ISAAC_RADEON_AUTOROUTE_ROS2", "1") != "0":
@@ -115,17 +234,26 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
             self._playing = False
             if event.type == stop_ev:
                 self._router.stop()
+        elif event.type == time_ev:
+            try:
+                ctx = omni.usd.get_context()
+                stage = ctx.get_stage() if ctx is not None else None
+                tl = omni.timeline.get_timeline_interface()
+                if stage is not None and tl is not None:
+                    self._skel_bridge.sync(stage, float(tl.get_current_time()))
+            except Exception:
+                pass
 
     def _on_update(self, _event) -> None:
-        if not self._playing or not self._router._active:
-            return
         try:
             ctx = omni.usd.get_context()
             stage = ctx.get_stage() if ctx is not None else None
             tl = omni.timeline.get_timeline_interface()
-            if stage is None or tl is None or not tl.is_playing():
-                return
-            self._router.step(stage, float(tl.get_current_time()))
+            if stage is not None and tl is not None:
+                if self._skel_bridge._has_skel or self._skel_bridge._stage_id != id(stage):
+                    self._skel_bridge.sync(stage, float(tl.get_current_time()))
+                if self._playing and self._router._active and tl.is_playing():
+                    self._router.step(stage, float(tl.get_current_time()))
         except Exception as exc:
             carb.log_warn(f"[isaac.radeon.stage.autoroute] sensor publish tick warning: {exc}")
 

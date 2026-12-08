@@ -135,6 +135,19 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "diffuse_tint" in cpp
     assert "bump_factor" in cpp
     assert "thin_walled" in cpp
+    assert "HdExtComputationUtils::GetComputedPrimvarValues" in cpp
+    assert "HdPrimTypeTokens->extComputation" in cpp
+    assert "DirtyComputationPrimvarDesc" in cpp
+
+    ext_py = (
+        ROOT
+        / "extensions"
+        / "isaac.radeon.stage.autoroute"
+        / "isaac_radeon_stage_autoroute"
+        / "extension.py"
+    ).read_text(encoding="utf-8")
+    assert "_FsdUsdSkelBridge" in ext_py
+    assert "ComputeSkinnedPoints" in ext_py
 
     oidn_hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
     assert "libOpenImageDenoise.so.2" in oidn_hdr
