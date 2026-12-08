@@ -1,0 +1,109 @@
+# Copyright 2026 isaac-radeon-bridge contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Offline & static verification tests for the v0.5.0 AMD Radeon Hardware Path
+Tracer (HdRadeonPathTracer), SVG architecture/benchmark visuals, and upstream
+ZLUDA 6-patch series."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_pathtracer_pluginfo_schema() -> None:
+    plug_path = ROOT / "plugins" / "hdRadeonPathTracer" / "plugInfo.json"
+    data = json.loads(plug_path.read_text(encoding="utf-8"))
+    plugins = data["Plugins"]
+    assert len(plugins) == 1
+    p = plugins[0]
+    assert p["Name"] == "hdRadeonPathTracer"
+    assert p["LibraryPath"] == "./libhdRadeonPathTracer.so"
+    types = p["Info"]["Types"]
+    assert "HdRadeonRendererPlugin" in types
+    assert "HdRendererPlugin" in types["HdRadeonRendererPlugin"]["bases"]
+    assert types["HdRadeonRendererPlugin"]["displayName"] == "Radeon Path Tracer"
+
+
+def test_pathtracer_shader_compiles_with_glslang() -> None:
+    shader = ROOT / "shaders" / "radeon-pathtracer.comp"
+    text = shader.read_text(encoding="utf-8")
+    assert "#extension GL_EXT_ray_query : require" in text
+    assert "sampleGGX_VNDF" in text
+    assert "F_Dielectric" in text
+    assert "traceShadowTransmittance" in text
+    assert "acesToneMap" in text
+
+    glslang = shutil.which("glslangValidator")
+    if glslang is None:
+        pytest.skip("glslangValidator not installed on test runner")
+    with tempfile.TemporaryDirectory() as tmp:
+        out_spv = Path(tmp) / "radeon-pathtracer.comp.spv"
+        proc = subprocess.run(
+            [glslang, "-V", "--target-env", "vulkan1.2", str(shader), "-o", str(out_spv)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert out_spv.stat().st_size > 4096
+
+
+def test_pathtracer_vulkan_engine_has_no_single_gpu_hardcode() -> None:
+    hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+    assert "0x1002" in hdr  # AMD vendor preference
+    assert "0x747e" not in hdr.lower()  # Must support all RDNA2/3/3.5/4 GPUs, not hardcode RX 7800 XT
+    assert "VK_KHR_RAY_QUERY_EXTENSION_NAME" in hdr
+    assert "VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME" in hdr
+
+
+def test_launcher_and_env_wire_pathtracer_plugin() -> None:
+    env_sh = (ROOT / "scripts" / "radeon-compat-env.sh").read_text(encoding="utf-8")
+    assert "PXR_PLUGINPATH_NAME" in env_sh
+    assert "libhdRadeonPathTracer.so" in env_sh
+
+    isaac_sh = (ROOT / "isaac-sim.sh").read_text(encoding="utf-8")
+    assert "--radeon-pathtracer" in isaac_sh
+    assert "HdRadeonRendererPlugin" in isaac_sh
+    assert "ensure-hd-radeon-pathtracer.sh" in isaac_sh
+
+    build_sh = ROOT / "scripts" / "ensure-hd-radeon-pathtracer.sh"
+    assert build_sh.exists()
+    assert build_sh.stat().st_mode & 0o111
+
+
+def test_svg_charts_and_showcase_assets_valid() -> None:
+    for svg_name in ("api-coverage-map.svg", "benchmarks-rx7800xt.svg"):
+        svg_path = ROOT / "docs" / "assets" / svg_name
+        assert svg_path.exists(), f"Missing {svg_path}"
+        tree = ET.parse(svg_path)
+        root_el = tree.getroot()
+        assert root_el.tag.endswith("svg")
+        assert "viewBox" in root_el.attrib
+
+    for png_name in (
+        "radeon-pathtracer-studio-rx7800xt.png",
+        "radeon-pathtracer-robot-rx7800xt.png",
+    ):
+        png_path = ROOT / "docs" / "assets" / png_name
+        assert png_path.exists(), f"Missing {png_path}"
+        raw = png_path.read_bytes()
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+        assert len(raw) > 100_000
+
+
+def test_zluda_upstream_six_patch_series_complete() -> None:
+    patch_dir = ROOT / "compat" / "zluda-upstream-patches"
+    patches = sorted(p.name for p in patch_dir.glob("000*.patch"))
+    assert len(patches) == 6
+    assert (patch_dir / "README.md").exists()
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for name in patches:
+        assert name in readme

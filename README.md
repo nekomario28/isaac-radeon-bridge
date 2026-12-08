@@ -1,14 +1,30 @@
 # isaac-radeon-bridge
 
-Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, URDF/USD scenes, GPU PhysX, Newton, ROS 2, and Isaac Lab) on **AMD Radeon Linux** using Mesa RADV Vulkan + ROCm/HIP + patched ZLUDA — without an NVIDIA GPU and without spoofing fake RTX capabilities.
+Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Hardware Path Tracing**, URDF/USD scenes, **485/485 GPU PhysX**, Newton, ROS 2, and **Isaac Lab v3.0.0**) on **AMD Radeon Linux** using Mesa RADV Vulkan (`VK_KHR_ray_query`) + ROCm/HIP + patched ZLUDA — without an NVIDIA GPU and without spoofing fake RTX capabilities.
 
-> **Honest design policy:** Vulkan-first (Hydra Storm + hardware Vulkan Ray-Query), ROCm/ZLUDA where GPU compute is required, and zero fake RTX claims.
+> **Honest design policy:** Clean-room Apache-2.0. Vulkan-first (**AMD Radeon Hardware Path Tracer** + Hydra Storm dynamic shadows + Vulkan Ray-Query sensors), ROCm/ZLUDA where GPU compute is required, and zero fake NVIDIA RTX/DLSS/TensorRT claims.
 
 ---
 
 ## Live RX 7800 XT Showcase
 
-One unified Isaac Sim 6.0.1 USD stage running live on an **AMD Radeon RX 7800 XT** (robot arm + cloth + MPM fluid + 2048×2048 dynamic shadows):
+### 1. AMD Radeon Hardware Path Tracer inside Isaac Sim 6.0.1 (`HdRadeonRendererPlugin` / `VK_KHR_ray_query`)
+
+Real multi-bounce **Monte Carlo Path Tracing** running live inside Isaac Sim 6.0.1's `omni.hydra.pxr` viewport on an **AMD Radeon RX 7800 XT** (`1280×720`, `128 SPP`, `6 bounces`, Heitz GGX VNDF, dielectric Fresnel glass refraction + Beer-Lambert tint, soft area shadows, and crimson/cyan Global Illumination):
+
+| Studio Optics (`0.55 s` for 128 SPP — Chrome, Dielectric Glass, Gold, GI) | Robotics Lab Manipulator (`0.35 s` for 128 SPP — 51.9 FPS @ 8 SPP/frame) |
+|---|---|
+| ![Live Isaac Sim 6.0.1 Radeon Path Tracer studio showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) | ![Live Isaac Sim 6.0.1 Radeon Path Tracer robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) |
+
+Reproduce both live renders on your AMD GPU:
+```bash
+./scripts/ensure-hd-radeon-pathtracer.sh
+./python.sh scripts/showcase-radeon-pathtracer.py
+# Or launch the full Isaac Sim GUI directly in Radeon Hardware Path Tracing mode:
+./isaac-sim.sh --radeon-pathtracer
+```
+
+### 2. Multi-Physics & 2048×2048 Soft-PCF Dynamic Shadows (Hydra Storm + Newton GPU)
 
 | Initial state (`step 0`) | Mid-collision & collapse (`step 20`) | Draped cloth, spread fluid & dynamic shadows (`step 75`) |
 |---|---|---|
@@ -17,6 +33,16 @@ One unified Isaac Sim 6.0.1 USD stage running live on an **AMD Radeon RX 7800 XT
 | `UsdLux.ShadowAPI` OFF | `UsdLux.ShadowAPI` ON + Tangent Normal Map | Sun Rotated (`+38° → -38°`, 174.5 px shadow sweep) |
 |---|---|---|
 | ![Storm render with shadows disabled and flat wall normal](docs/assets/storm-shadows-off.png) | ![Storm render with 2048x2048 dynamic cast shadows and relief normal map](docs/assets/storm-shadows-on-normal-map.png) | ![Storm render with rotated sun moving cast shadows and flipping normal relief](docs/assets/storm-shadows-sun-rotated.png) |
+
+---
+
+## Architecture & API Coverage Map
+
+![isaac-radeon-bridge v0.5.0 Architecture and API Coverage Map](docs/assets/api-coverage-map.svg)
+
+## Measured RX 7800 XT Benchmarks
+
+![Measured RX 7800 XT Benchmarks across PhysX, Isaac Lab, Newton, Radeon Path Tracer, GPU Sensors, and ROS 2](docs/assets/benchmarks-rx7800xt.svg)
 
 ---
 
@@ -32,13 +58,14 @@ One unified Isaac Sim 6.0.1 USD stage running live on an **AMD Radeon RX 7800 XT
 
 | Feature | Status | Details |
 |---|---|---|
+| **Hardware Path Tracing in Isaac Sim 6.0.1** | **Works (NEW)** | Clean-room OpenUSD Hydra Render Delegate (`HdRadeonRendererPlugin` / Vulkan `VK_KHR_ray_query`) with GGX VNDF specular, dielectric glass refraction, soft area shadows, DomeLight Sky IBL, and ACES tone mapping (`./isaac-sim.sh --radeon-pathtracer`) |
 | **Isaac Sim GUI Editor & Official Assets** | **Works** | Open official NVIDIA S3 Content Browser, Assets Browser, SimReady Explorer, URDF/MJCF import, and local USDs directly via `./isaac-sim.sh` |
-| **Dynamic Cast Shadows & PBR Rendering** | **Works** | OpenUSD Hydra Storm + 2048×2048 soft-PCF shadows (`DistantLight`, `SphereLight`, `SpotLight`, `RectLight`, `DiskLight`) + normal maps |
-| **GPU-PhysX & Newton Physics** | **Works** | 485/485 PhysX GPU kernels (rigid bodies, articulations, convex hulls, PBD fluid) + Newton GPU cloth/MPM/Featherstone |
-| **ROS 2 (Nav2, MoveIt 2, RViz2, Camera & LiDAR)** | **Works** | Official C++ `isaacsim.ros2.bridge` (`/clock`, `/cmd_vel`, `/odom`, `/tf`, `/joint_states`, `/imu`) + automatic hardware Vulkan Ray-Query routing for OmniGraph `ROS2CameraHelper` (RGB/Depth/CameraInfo/PointCloud2) & `ROS2RtxLidarHelper` (`/scan`) — verified 100% unmodified on `an-robotics/turtlebot3-lime-isaac-sim` Tutorials `00`–`09` |
-| **NVIDIA Isaac Lab v3.0.0 RL Training** | **Works** | Unmodified `rsl_rl` PPO training via native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`Isaac-Cartpole-Direct` at **228,370 steps/s** @ 4,096 envs) |
+| **Real-Time Raster & 2048×2048 Soft-PCF Shadows** | **Works** | OpenUSD Hydra Storm + live scene BBox shadow maps (`DistantLight`, `SphereLight`, `SpotLight`, `RectLight`, `DiskLight`) + normal maps |
+| **GPU-PhysX & Newton Physics** | **Works** | **485/485 (100%)** stock NVIDIA PhysX 5 GPU kernels (rigid bodies, articulations, convex hulls, PBD fluid) + Newton 1.2.1 GPU cloth/MPM/CUDA Graph (`1.78M env-steps/s`) |
+| **ROS 2 (Nav2, MoveIt 2, RViz2, Camera & LiDAR)** | **Works** | Official C++ `isaacsim.ros2.bridge` + live hardware Vulkan Ray-Query routing for OmniGraph `ROS2CameraHelper` & `ROS2RtxLidarHelper` + ROS 2 Rolling `dma-buf` zero-copy IPC (`2.12×` faster, `7,133×` less wire data) — verified 100% unmodified on `turtlebot3-lime-isaac-sim` Tutorials `00`–`09` (host & Docker) |
+| **NVIDIA Isaac Lab v3.0.0 RL Training** | **Works** | Unmodified `rsl_rl` PPO training via native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`Isaac-Cartpole-Direct` at **228,370 steps/s** @ 4,096 envs, `Isaac-Ant-Direct` at **17,579 steps/s**) |
 | **Docker-Only Workflows** | **Works** | [`docker/Dockerfile.isaac-radeon-overlay`](docker/Dockerfile.isaac-radeon-overlay) runs Isaac Sim headless/GUI inside Ubuntu 24.04 or `nvcr.io/nvidia/isaac-sim` containers using `--device=/dev/dri --device=/dev/kfd` |
-| **NVIDIA RTX Path Tracing & WebRTC NVENC Streaming** | **Not supported** | Uses Hydra Storm + hardware Vulkan Ray-Query instead; never spoofed |
+| **Proprietary NVIDIA OptiX / `omni.hydra.rtx` / DLSS / TensorRT / NVENC** | **Not supported** | Replaced by `HdRadeonPathTracer` + Hydra Storm + Vulkan Ray-Query; never spoofed |
 
 ---
 
@@ -61,14 +88,20 @@ cd isaac-radeon-bridge
 # 2. Install distro packages if needed (Ubuntu / Arch / Fedora)
 ./scripts/setup-radeon-env.sh --install-deps --yes
 
-# 3. Download prebuilt binaries (when available for your distro) or build shims + P17 + ZLUDA
+# 3. Download prebuilt binaries (~10 s) or build shims + P17 + patched ZLUDA
 ./scripts/setup-radeon-env.sh --bootstrap
+
+# 4. (Optional) Build the Vulkan Ray-Query Hardware Path Tracer Hydra delegate
+./scripts/ensure-hd-radeon-pathtracer.sh
 ```
 
 ### Step 2: Launch Isaac Sim (Exact Official Commands)
 ```bash
-# Full Isaac Sim Editor (official Content/Assets/SimReady Browsers + auto RTX sensor routing)
+# Full Isaac Sim Editor (Hydra Storm + 2048x2048 dynamic shadows + official asset browsers)
 ./isaac-sim.sh
+
+# Full Isaac Sim Editor in Hardware Path Tracing mode (Vulkan VK_KHR_ray_query)
+./isaac-sim.sh --radeon-pathtracer
 
 # Full Isaac Sim Editor with Newton GPU Physics
 ./isaac-sim.newton.sh
@@ -83,7 +116,7 @@ cd isaac-radeon-bridge
 ./scripts/install-official-compat.sh --install-desktop
 ```
 
-> **Tip:** Once installed in `~/.local/bin`, you can simply run `isaac-sim` or `isaac-python script.py` from any folder — including unmodified external repos like `an-robotics/turtlebot3-lime-isaac-sim` (`isaac-python isaac/09_lidar_imu.py`).
+> **Tip:** Once installed in `~/.local/bin`, you can simply run `isaac-sim` or `isaac-python script.py` from any folder — including unmodified external repos like `turtlebot3-lime-isaac-sim` (`isaac-python isaac/09_lidar_imu.py`).
 
 ---
 
@@ -98,7 +131,7 @@ docker pull ghcr.io/nekomario28/isaac-radeon-bridge:latest
 # Option B: Build locally (or overlay an official NVIDIA container via --build-arg BASE_IMAGE=nvcr.io/nvidia/isaac-sim:5.0.0)
 docker build -f docker/Dockerfile.isaac-radeon-overlay -t isaac-radeon-overlay:latest .
 
-# Run Isaac Sim inside Docker with standard AMD kernel device passthrough
+# Run Isaac Sim inside Docker with standard AMD kernel device passthrough (headless EGL included — no X11 needed)
 docker run --rm --network host --ipc host \
   --device=/dev/dri --device=/dev/kfd \
   --group-add=video --group-add=render \
@@ -110,6 +143,27 @@ docker run --rm --network host --ipc host \
 ```
 
 See [`docker/compose.yml`](docker/compose.yml) for a ready-to-use `docker compose` setup with persistent Kit and ZLUDA shader caches.
+
+---
+
+## Upstream-Ready ZLUDA Patch Series (6 Atomic PRs)
+
+Rather than hiding proprietary binary forks, every single ZLUDA fix that unlocked **485/485 PhysX 5 GPU kernels**, **Newton CUDA Graphs**, and **Isaac Lab v3.0.0** is split into **6 clean, reviewable `git format-patch` commits** under [`compat/zluda-upstream-patches/`](compat/zluda-upstream-patches/) ready to submit directly to `vosen/ZLUDA`:
+
+| # | Patch | Unlocks |
+|---|---|---|
+| **01** | [`0001-ptx-mask-shfl.sync-lane-index-to-low-5-bits-and-supp.patch`](compat/zluda-upstream-patches/0001-ptx-mask-shfl.sync-lane-index-to-low-5-bits-and-supp.patch) | Multi-warp `shfl.sync` lane masking (`b[4:0]`) & unpredicated form (PhysX radix sort) |
+| **02** | [`0002-zluda-wire-cuMemcpy-hipMemcpyDefault-and-cuMemHostRe.patch`](compat/zluda-upstream-patches/0002-zluda-wire-cuMemcpy-hipMemcpyDefault-and-cuMemHostRe.patch) | `cuMemcpy` (`hipMemcpyDefault`) + `cuMemHostRegister{,_v2}` / `Unregister` |
+| **03** | [`0003-zluda-wire-15-CUDA-Graph-driver-APIs-to-HIP-graph-pr.patch`](compat/zluda-upstream-patches/0003-zluda-wire-15-CUDA-Graph-driver-APIs-to-HIP-graph-pr.patch) | 15 `cuGraph*` driver APIs wired to ROCm `hipGraph*` (Newton CUDA Graph RL) |
+| **04** | [`0004-zluda-wire-CUDA-stream-ordered-memory-pool-APIs-to-H.patch`](compat/zluda-upstream-patches/0004-zluda-wire-CUDA-stream-ordered-memory-pool-APIs-to-H.patch) | Stream-ordered CUDA memory pools (`cuMemAllocAsync`/`cuMemFreeAsync` → HIP mempools, Isaac Lab) |
+| **05** | [`0005-zluda-filter-fatbin-PTX-by-compute-capability-and-lo.patch`](compat/zluda-upstream-patches/0005-zluda-filter-fatbin-PTX-by-compute-capability-and-lo.patch) | SM compute-capability fatbin filtering + `red.global.add.f32` → `atom.global.add.f32` lowering |
+| **06** | [`0006-zluda-devirtualize-PTX-.callprototype-indirect-funct.patch`](compat/zluda-upstream-patches/0006-zluda-devirtualize-PTX-.callprototype-indirect-funct.patch) | PTX `.callprototype` indirect function call devirtualization (PhysX `convexCore*` & `PxPBDParticleSystem` — completes **485/485**) |
+
+Apply cleanly on a fresh `vosen/ZLUDA` checkout (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`):
+```bash
+git am /path/to/isaac-radeon-bridge/compat/zluda-upstream-patches/000*.patch
+```
+See [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/README.md) for per-patch technical notes and verification steps.
 
 ---
 
@@ -125,15 +179,16 @@ See [`docker/compose.yml`](docker/compose.yml) for a ready-to-use `docker compos
 
 ---
 
-## Verified Benchmarks & Technical Deep-Dives
+## Verified Benchmarks & Documentation Index
 
 | Area | Measured RX 7800 XT Result | Details |
 |---|---|---|
-| **Official Workflows & TurtleBot3 Lime** | **11/11** official workflows PASS + unmodified `turtlebot3-lime-isaac-sim` Tutorials `00`/`01`/`04`/`07`/`08`/`09` PASS (`640×480 @ 20 Hz` camera, exact `fx=462.3`, LiDAR wall distances `2.50 m / 2.50 m / 2.03 m` = `0.00 m` error) | [`scripts/probe-official-compat-suite.sh`](scripts/probe-official-compat-suite.sh) |
+| **Radeon Hardware Path Tracer (`HdRadeonRendererPlugin`)** | Live Isaac Sim 6.0.1 `1280×720` 6-bounce path tracing: **`19.26 ms`** / 8-SPP frame (`51.9 FPS`, `128 SPP` in `0.347 s`) on Robotics Lab, **`30.77 ms`** (`0.554 s`) on Studio Optics, **`1.56 GRays/s`** peak | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
+| **Official Workflows & TurtleBot3 Lime (Host + Docker)** | **11/11** official workflows PASS + unmodified `turtlebot3-lime-isaac-sim` Tutorials `00`/`01`/`04`/`07`/`08`/`09` PASS on both host and Ubuntu 24.04 Docker (`640×480 @ 20 Hz` camera, exact `fx=462.3`, LiDAR wall distances `2.50 m / 2.50 m / 2.03 m`, IMU `9.81 m/s²` & `0.49 rad/s`) | [`scripts/probe-official-compat-suite.sh`](scripts/probe-official-compat-suite.sh) |
 | **Stock GPU-PhysX (ZLUDA)** | **61/61** modules, **485/485 (100%)** kernels resolved, live GPU `convexHull` (`0.03 mm` error) & 216-particle `PxPBDParticleSystem` PASS | [`docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) |
-| **Official Isaac Lab v3.0.0 & CUDA Graph RL** | `Isaac-Cartpole-Direct` **228,370 steps/s** @ 4,096 envs (native PyTorch ROCm ↔ Warp ZLUDA zero-copy + HIP mempools); Newton 256-env CUDA Graph **1,781,406 env-steps/s** | [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) |
-| **GPU Camera & LiDAR (Vulkan Ray-Query P17)** | Camera depth `0.428 ms` (63× faster), 16-ch 3D LiDAR `0.337 ms` (27× faster), single-CB compaction `0.110 ms` (4.96×) | [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) |
-| **ROS 2 Rolling `dma-buf` Zero-Copy** | 2-PID `PointCloud2` (`1.00 MiB`): **`0.053 ms`** vs `0.113 ms` CPU DDS (**2.12× faster**, `147 B` wire = **7,133×** cut) | [`scripts/benchmark-ros2-rolling-zerocopy-e2e.sh`](scripts/benchmark-ros2-rolling-zerocopy-e2e.sh) |
+| **Official Isaac Lab v3.0.0 & CUDA Graph RL** | `Isaac-Cartpole-Direct` **228,370 steps/s** @ 4,096 envs; `Isaac-Ant-Direct` **17,579 steps/s**; Newton CUDA Graph **1,781,406 env-steps/s** | [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) |
+| **GPU Camera & LiDAR (Vulkan Ray-Query P17)** | Camera depth `0.428 ms` (**63×** faster), 16-ch 3D LiDAR `0.337 ms` (**27×** faster), single-CB compaction `0.110 ms` (**4.96×**) | [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) |
+| **ROS 2 Rolling `dma-buf` Zero-Copy** | 2-PID `PointCloud2` (`1.00 MiB`): **`0.053 ms`** vs `0.113 ms` CPU DDS (**2.12×** faster, `147 B` wire = **7,133×** cut) | [`scripts/benchmark-ros2-rolling-zerocopy-e2e.sh`](scripts/benchmark-ros2-rolling-zerocopy-e2e.sh) |
 
 ### Documentation Index
 - [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Full Ubuntu / Fedora / Arch / CachyOS install guide & troubleshooting

@@ -1,0 +1,93 @@
+# Copyright 2026 isaac-radeon-bridge contributors
+# SPDX-License-Identifier: Apache-2.0
+
+cmake_minimum_required(VERSION 3.20)
+project(hdRadeonPathTracer LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(ISAAC_RADEON_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
+include("${ISAAC_RADEON_REPO_ROOT}/cmake/IsaacUsdRuntime.cmake")
+isaac_require_usd_libs(usd_hd usd_hf usd_plug usd_sdf usd_tf usd_vt usd_gf usd_python usd_boost)
+
+if(NOT DEFINED RADEON_PT_SPV_PATH)
+    set(RADEON_PT_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer.comp.spv")
+endif()
+
+add_library(
+    hdRadeonPathTracer
+    SHARED
+        hdRadeonPathTracer.cpp
+)
+
+target_compile_definitions(
+    hdRadeonPathTracer
+    PRIVATE
+        MFB_PACKAGE_NAME=hdRadeonPathTracer
+        MFB_ALT_PACKAGE_NAME=hdRadeonPathTracer
+        MFB_PACKAGE_MODULE=HdRadeonPathTracer
+)
+
+target_compile_options(
+    hdRadeonPathTracer
+    PRIVATE
+        -O3
+        -Wall
+        -Wextra
+        -Wno-missing-field-initializers
+)
+
+target_include_directories(
+    hdRadeonPathTracer
+    PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}"
+        "${ISAAC_RADEON_REPO_ROOT}/_deps/Vulkan-Headers/include"
+        "${USD_DEV_ROOT}/include"
+        "${PY_INCLUDE_DIR}"
+)
+
+target_link_directories(
+    hdRadeonPathTracer
+    PRIVATE
+        "${USD_RUNTIME_LIB_DIR}"
+)
+
+target_link_libraries(
+    hdRadeonPathTracer
+    PRIVATE
+        "-Wl,--no-as-needed"
+        usd_hd
+        usd_hf
+        usd_tf
+        usd_sdf
+        usd_plug
+        usd_vt
+        usd_gf
+        usd_python
+        usd_boost
+        "${ISAAC_PYTHON_LIBRARY}"
+        "-Wl,--as-needed"
+        "-Wl,-l:libvulkan.so.1"
+        dl
+        pthread
+        "-Wl,-z,defs"
+)
+
+set_target_properties(
+    hdRadeonPathTracer
+    PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugin"
+        BUILD_RPATH "${USD_RUNTIME_LIB_DIR};${ISAAC_PYTHON_LIB_DIR}"
+)
+
+add_custom_command(
+    TARGET hdRadeonPathTracer
+    POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${CMAKE_CURRENT_SOURCE_DIR}/plugInfo.json"
+        "${CMAKE_BINARY_DIR}/plugin/plugInfo.json"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${RADEON_PT_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer.comp.spv"
+)

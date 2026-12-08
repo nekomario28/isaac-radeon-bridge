@@ -194,4 +194,14 @@ isaac_radeon_configure_runtime_env() {
       esac
     fi
   fi
+
+  # Register AMD Radeon Vulkan Ray-Query Hardware Path Tracer Hydra delegate when built.
+  local pt_plugin_dir="${ISAAC_RADEON_PT_BUILD_DIR:-$root/build/hd-radeon-pathtracer}/plugin"
+  if [[ -f "$pt_plugin_dir/libhdRadeonPathTracer.so" && -f "$pt_plugin_dir/plugInfo.json" ]]; then
+    export ISAAC_RADEON_PATHTRACER_PLUGIN_DIR="$pt_plugin_dir"
+    case ":${PXR_PLUGINPATH_NAME:-}:" in
+      *":$pt_plugin_dir:"*) ;;
+      *) export PXR_PLUGINPATH_NAME="$pt_plugin_dir${PXR_PLUGINPATH_NAME:+:$PXR_PLUGINPATH_NAME}" ;;
+    esac
+  fi
 }

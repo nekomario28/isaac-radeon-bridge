@@ -1,0 +1,22 @@
+{
+    "Plugins": [
+        {
+            "Info": {
+                "Types": {
+                    "HdRadeonRendererPlugin": {
+                        "bases": [
+                            "HdRendererPlugin"
+                        ],
+                        "displayName": "Radeon Path Tracer",
+                        "priority": 0
+                    }
+                }
+            },
+            "LibraryPath": "./libhdRadeonPathTracer.so",
+            "Name": "hdRadeonPathTracer",
+            "ResourcePath": ".",
+            "Root": ".",
+            "Type": "library"
+        }
+    ]
+}
