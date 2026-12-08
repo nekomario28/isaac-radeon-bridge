@@ -9,6 +9,27 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.4.0] - 2026-12-08
+
+Seamless external NVIDIA Isaac Sim asset auto-routing, one-command URDF/USD launch flags, ROS 2 sidecar containerization, and unified user-space CLI / desktop / fish integration.
+
+### Added
+- **External USD RTX Inspector & Auto-Router (`compat/python/usd_rtx_router.py`, `scripts/radeon-usd-compat.py`)**:
+  - Automatically inspects any standard published NVIDIA Isaac Sim USD scene (e.g., TurtleBot3, Nova Carter, warehouse demos) and classifies OmniGraph nodes into **native Radeon-compatible ROS 2 nodes** (`ROS2PublishClock`, `ROS2SubscribeTwist`, `ROS2PublishJointState`, `ROS2PublishOdometry`, `ROS2PublishTransformTree`, etc.) vs **NVIDIA RTX-only sensor nodes** (`ROS2RtxLidarHelper`, `ROS2CameraHelper`, `IsaacCreateRenderProduct`, `IsaacCreateRTXLidarScanBuffer`, etc.).
+  - Extracts exact ROS 2 topic names, frame IDs, articulation base prims, and LiDAR prims to emit a ready-to-use `isaac.radeon.ros2.cpu` YAML config (`emit-config`).
+  - Supports both **non-destructive sublayered `.usda` overlay generation** (`./scripts/radeon-usd-compat.py route scene.usd -o scene.radeon.usda --emit-config bridge.yaml`) and **live in-place stage routing** while enabling `UsdLux.ShadowAPI` dynamic shadows.
+- **Seamless `./isaac-sim.sh` & `./python.sh` Convenience Flags**:
+  - `./isaac-sim.sh --open <scene.usd>`: opens any standard NVIDIA USD stage inside Kit, automatically routes RTX sensor nodes to `isaac.radeon.ros2.cpu` (hardware Vulkan Ray-Query + Hydra Storm) with discovered topic names, enables dynamic shadows, and preserves all native C++ ROS 2 OmniGraph nodes intact.
+  - `./isaac-sim.sh --urdf <robot.urdf> [--ros2-bridge]`: creates a shadowed studio stage with ground plane + physics scene and imports the URDF directly via official `isaacsim.asset.importer.urdf`.
+  - `./isaac-sim.sh --sensor-compat` / `./python.sh --sensor-compat`: one-flag opt-in activation of the `ISAAC_RADEON_SENSOR_COMPAT=1` Vulkan Ray-Query `Camera` / `LidarRtx` Python import hook.
+- **One-Command ROS 2 Sidecar (`scripts/run-ros2-sidecar.sh`)**:
+  - Launches Ubuntu/ROS 2 (`humble`, `jazzy`, `kilted`, `rolling`) Docker containers with `--network host`, `--ipc host`, X11 + `/dev/dri` GPU forwarding, auto-generated FastDDS UDPv4 profile, and optional `--ws <dir> --build` workspace mounting so Arch/CachyOS/Fedora users can run external Nav2 / MoveIt 2 / RViz2 stacks directly against host `./isaac-sim.sh`.
+- **Unified `isaac-radeon` CLI, Desktop Launcher & Fish Shell Completions**:
+  - Added [`scripts/isaac-radeon-cli.sh`](scripts/isaac-radeon-cli.sh) (`sim`, `newton`, `open`, `urdf`, `python`, `inspect-usd`, `route-usd`, `ros2-sidecar`, `lab`, `doctor`, `version`).
+  - Expanded [`scripts/install-official-compat.sh`](scripts/install-official-compat.sh) with `--install-desktop`, `--install-fish`, and `--install-all-user` (installing `isaac-radeon`, `isaac-sim`, `isaac-python` in `~/.local/bin`, an XDG `.desktop` launcher with Newton quick-action, and Fish completions, all cleanly removable via `--uninstall`).
+- **Offline CI Test Suite (`tests/test_seamless_compat.py`)**:
+  - Added unit tests covering USD RTX classification/routing, YAML config generation, `./isaac-sim.sh --open/--urdf/--sensor-compat` forwarding, `run-ros2-sidecar.sh --dry-run`, `isaac-radeon` CLI, and full `--install-all-user` / `--uninstall` roundtrip.
+
 ## [0.3.1] - 2026-12-08
 
 Performance tuning & RDNA4 workstation/consumer PCI ID accuracy patch release.

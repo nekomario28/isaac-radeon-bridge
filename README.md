@@ -32,6 +32,7 @@ One unified USD stage running simultaneously on **AMD Radeon RX 7800 XT** (`./sc
 
 | Area | Status | Measured RX 7800 XT Result | Entry Point |
 |---|---|---|---|
+| **Seamless External USD / URDF Auto-Routing & ROS 2 Sidecar** | Proven | `./isaac-sim.sh --open <scene.usd>` auto-classifies & routes RTX-only OmniGraph sensor nodes (`ROS2RtxLidarHelper`, `ROS2CameraHelper`, `IsaacCreateRenderProduct`) to `isaac.radeon.ros2.cpu` (preserving native ROS 2 nodes + exact topics/frames + enabling `ShadowAPI`); `./isaac-sim.sh --urdf <robot.urdf>` imports straight onto a shadowed stage; `scripts/run-ros2-sidecar.sh` pairs Humble/Jazzy/Kilted/Rolling Docker Nav2/MoveIt 2/RViz2 with host Radeon Isaac Sim | `isaac-radeon` / `./isaac-sim.sh --open` |
 | **100% Official CLI & Script Parity** | Proven | All official launchers (`./isaac-sim.sh`, `./isaac-sim.newton.sh`, `./isaac-sim.fabric.sh`, `./isaac-sim.streaming.sh`, `./jupyter_notebook.sh`, `./warmup.sh`, `./clear_caches.sh`, `./python.sh`, `setup_{python,ros}_env.sh`) + **11/11 unmodified NVIDIA Isaac Sim 6.0.1 workflows PASS** + vectorized GPU Vulkan Ray-Query `Camera`/`LidarRtx` drop-in adapters (`ISAAC_RADEON_SENSOR_COMPAT=1`: `0.428 ms` camera depth = **63× faster**, `0.337 ms` 16-ch LiDAR = **27× faster**) | `./isaac-sim.sh` / `./python.sh` |
 | **Interactive Editor & URDF** | Proven | Kit 110 Stage/Property/Content/Console UI + URDF/MJCF import + startup dialog suppression | `./isaac-sim.sh` |
 | **Hydra Storm Rendering** | Proven | PBR (`diffuseColor`, `roughness`, `metallic`), UV textures, DomeLight IBL, tangent normal maps (`315,125 px` relief delta), native 2048×2048 soft-PCF dynamic shadows with live scene BBox auto-fit (`center=[18.9,-12.4,1.1]` off-center PASS) & multi-light `DistantLight` + `SphereLight` (`89,550` + `76,415` darkened px, `0` brightened) | `./scripts/run-radeon-visual-fidelity.sh` |
@@ -75,9 +76,22 @@ Use the **exact same commands and unmodified official Python scripts** as NVIDIA
 source ./setup_python_env.sh
 source ./setup_ros_env.sh
 
-# Optional: install reversible drop-in wrappers inside $ISAAC_ROOT (backs up *.nvidia-orig) or ~/.local/bin
-./scripts/install-official-compat.sh --install-user-bin
+# Optional: install unified CLI (`isaac-radeon`, `isaac-sim`, `isaac-python`), .desktop launcher & Fish completions
+./scripts/install-official-compat.sh --install-all-user
 # ./scripts/install-official-compat.sh --install-in-isaac   # reversible via --uninstall
+
+# Open ANY published NVIDIA Isaac Sim USD scene with automatic RTX sensor routing + dynamic shadows
+./isaac-sim.sh --open /path/to/published_scene.usd --ros2-bridge
+
+# Import any URDF directly onto a shadowed studio stage
+./isaac-sim.sh --urdf /path/to/robot.urdf --ros2-bridge
+
+# Inspect or generate a non-destructive Radeon overlay .usda + bridge YAML offline
+./scripts/radeon-usd-compat.py inspect /path/to/published_scene.usd
+./scripts/radeon-usd-compat.py route /path/to/published_scene.usd -o scene.radeon.usda --emit-config bridge.yaml
+
+# Run external Ubuntu/ROS 2 (Humble/Jazzy/Kilted/Rolling) Nav2/MoveIt 2/RViz2 sidecar against host Isaac Sim
+./scripts/run-ros2-sidecar.sh --distro humble --domain 31 --ws ~/ros2_ws --build
 
 # Verify all 11 unmodified official workflows live on your Radeon GPU
 ./scripts/probe-official-compat-suite.sh

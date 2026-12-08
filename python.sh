@@ -29,6 +29,9 @@ for arg in "$@"; do
     --no-ros-env)
       no_ros_env=true
       ;;
+    --sensor-compat)
+      export ISAAC_RADEON_SENSOR_COMPAT=1
+      ;;
     *)
       filtered_args+=("$arg")
       ;;
