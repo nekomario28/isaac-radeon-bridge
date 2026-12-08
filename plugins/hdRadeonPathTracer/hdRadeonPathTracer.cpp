@@ -639,10 +639,11 @@ public:
             if (lr.typeId == HdPrimTypeTokens->domeLight) {
                 float domeScale = 1.0f;
                 if (lr.hdriTexId >= 0) {
-                    domeScale = (power > 50.0f) ? std::clamp(power / 1000.0f, 0.1f, 6.0f)
-                                                : std::clamp(power, 0.1f, 6.0f);
+                    domeScale = (power > 50.0f) ? std::clamp(power / 1000.0f, 0.1f, 3.0f)
+                                                : std::clamp(power, 0.1f, 3.0f);
                 } else {
-                    domeScale = std::clamp(power * 0.002f + (power < 20.0f ? power * 0.55f : 0.0f), 0.1f, 3.0f);
+                    domeScale = (power > 50.0f) ? std::clamp(power / 1000.0f, 0.2f, 2.0f)
+                                                : std::clamp(power * 0.55f, 0.1f, 2.5f);
                 }
                 domeTint = {
                     lr.color[0] * domeScale,
@@ -662,9 +663,18 @@ public:
             GfVec3d dirZ = lr.transform.TransformDir(GfVec3d(0.0, 0.0, 1.0));
             if (dirZ.GetLengthSq() > 1e-12) dirZ.Normalize();
             GfVec3d rightX = lr.transform.TransformDir(GfVec3d(1.0, 0.0, 0.0));
+            const float scaleX = std::max(float(rightX.GetLength()), 1e-4f);
             if (rightX.GetLengthSq() > 1e-12) rightX.Normalize();
             GfVec3d upY = lr.transform.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+            const float scaleY = std::max(float(upY.GetLength()), 1e-4f);
             if (upY.GetLengthSq() > 1e-12) upY.Normalize();
+            const float scaleR = 0.5f * (scaleX + scaleY);
+
+            auto normAreaIntensity = [](float p) -> float {
+                if (p > 1000.0f) return std::clamp(p / 4000.0f, 0.2f, 25.0f);
+                if (p > 200.0f) return std::clamp(p / 1000.0f, 0.1f, 25.0f);
+                return std::clamp(p, 0.1f, 80.0f);
+            };
 
             if (lr.typeId == HdPrimTypeTokens->distantLight) {
                 gl.posDirType[0] = float(dirZ[0]);
@@ -682,9 +692,8 @@ public:
                 gl.posDirType[1] = float(pos[1]);
                 gl.posDirType[2] = float(pos[2]);
                 gl.posDirType[3] = 1.0f;
-                const float normI = (power > 200.0f) ? (power / 1000.0f) : power;
-                gl.colorIntensity[3] = std::clamp(normI, 0.1f, 80.0f);
-                gl.sizeParams[0] = std::max(lr.radius, 0.05f);
+                gl.colorIntensity[3] = normAreaIntensity(power);
+                gl.sizeParams[0] = std::max(lr.radius * scaleR, 0.05f);
                 gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
@@ -694,10 +703,9 @@ public:
                 gl.posDirType[1] = float(pos[1]);
                 gl.posDirType[2] = float(pos[2]);
                 gl.posDirType[3] = 2.0f;
-                const float normI = (power > 200.0f) ? (power / 1000.0f) : power;
-                gl.colorIntensity[3] = std::clamp(normI, 0.1f, 80.0f);
-                gl.sizeParams[0] = std::max(lr.width, 0.05f);
-                gl.sizeParams[1] = std::max(lr.height, 0.05f);
+                gl.colorIntensity[3] = normAreaIntensity(power);
+                gl.sizeParams[0] = std::max(lr.width * scaleX, 0.05f);
+                gl.sizeParams[1] = std::max(lr.height * scaleY, 0.05f);
                 gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
@@ -707,9 +715,8 @@ public:
                 gl.posDirType[1] = float(pos[1]);
                 gl.posDirType[2] = float(pos[2]);
                 gl.posDirType[3] = 3.0f;
-                const float normI = (power > 200.0f) ? (power / 1000.0f) : power;
-                gl.colorIntensity[3] = std::clamp(normI, 0.1f, 80.0f);
-                gl.sizeParams[0] = std::max(lr.radius, 0.05f);
+                gl.colorIntensity[3] = normAreaIntensity(power);
+                gl.sizeParams[0] = std::max(lr.radius * scaleR, 0.05f);
                 gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;

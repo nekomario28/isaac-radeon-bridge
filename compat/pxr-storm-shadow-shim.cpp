@@ -685,6 +685,7 @@ static int g_logged_shadow_params = 0;
 static int g_logged_shadow_collection = 0;
 static int g_logged_stage_lighting = 0;
 static std::atomic<bool> g_scene_light_seen{false};
+static std::atomic<bool> g_non_dome_light_seen{false};
 
 static int find_libs_cb(struct dl_phdr_info *info, size_t /*size*/, void * /*data*/) {
     if (!info->dlpi_name) return 0;
@@ -903,7 +904,7 @@ void _ZN35pxrInternal_v0_25_11__pxrReserved__24GlfSimpleLightingContext9SetLight
     void *self, const void *lights_vec) {
     resolve_symbols();
     if (!g_real_glf_set_lights) return;
-    if (stage_lighting_only_by_env() && g_scene_light_seen.load(std::memory_order_relaxed) &&
+    if (stage_lighting_only_by_env() && g_non_dome_light_seen.load(std::memory_order_relaxed) &&
         lights_vec && g_glf_is_cam_light) {
         const auto *vec_ptrs = reinterpret_cast<const void *const *>(lights_vec);
         const void *begin = vec_ptrs[0];
@@ -1010,6 +1011,14 @@ RawVtValue *_ZNK35pxrInternal_v0_25_11__pxrReserved__9HdStLight3GetERKNS_7TfToke
 
     g_real_hdst_light_get(sret, self, token);
     g_scene_light_seen.store(true, std::memory_order_relaxed);
+    if (g_tokens_ready && same_token(token, &g_tok_params) &&
+        g_ti_glf_light && g_glf_is_dome &&
+        sret->info != 0 &&
+        (sret->info & ~7ULL) == reinterpret_cast<uintptr_t>(g_ti_glf_light) &&
+        sret->storage != nullptr &&
+        !g_glf_is_dome(sret->storage)) {
+        g_non_dome_light_seen.store(true, std::memory_order_relaxed);
+    }
     if (!shadows_enabled_by_env() || !g_tokens_ready) {
         return sret;
     }

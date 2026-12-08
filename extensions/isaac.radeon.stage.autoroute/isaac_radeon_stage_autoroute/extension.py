@@ -158,12 +158,61 @@ class _FsdUsdSkelBridge:
         return updated
 
 
+def _normalize_storm_photometric_lights(stage) -> int:
+    """Normalize Omniverse photometric light intensities in Session Layer for Hydra Storm.
+
+    NVIDIA RTX scenes author DomeLight intensity ~1000 and RectLight/SphereLight ~15000+,
+    expecting RTX auto-exposure. OpenUSD Hydra Storm has no auto-exposure and clips every
+    surface to (255, 255, 255) pure white unless normalized. Never mutates source USD layers.
+    """
+    if stage is None:
+        return 0
+    try:
+        import carb.settings
+
+        if str(carb.settings.get_settings().get("/pxr/rendermode") or "") != "HdStormRendererPlugin":
+            return 0
+    except Exception:
+        return 0
+
+    from pxr import Usd
+
+    adjusted = 0
+    sess = stage.GetSessionLayer()
+    with Usd.EditContext(stage, sess):
+        for prim in stage.Traverse():
+            if not prim.IsActive():
+                continue
+            ptype = str(prim.GetTypeName() or "")
+            if "Light" not in ptype:
+                continue
+            for attr_name in ("inputs:intensity", "intensity"):
+                if not prim.HasAttribute(attr_name):
+                    continue
+                val = prim.GetAttribute(attr_name).Get()
+                if not isinstance(val, (int, float)):
+                    continue
+                v = float(val)
+                new_v = None
+                if ptype == "DomeLight" and v > 20.0:
+                    new_v = max(0.25, min(1.2, v / 1000.0))
+                elif ptype == "DistantLight" and v > 50.0:
+                    new_v = max(0.5, min(4.0, v / 1000.0))
+                elif ptype in ("RectLight", "SphereLight", "DiskLight", "CylinderLight") and v > 200.0:
+                    new_v = max(0.5, min(5.0, v / 4000.0))
+                if new_v is not None:
+                    prim.GetAttribute(attr_name).Set(new_v)
+                    adjusted += 1
+    return adjusted
+
+
 class RadeonStageAutoRouteExtension(omni.ext.IExt):
     def on_startup(self, _ext_id: str) -> None:
         self._stage_sub = None
         self._timeline_sub = None
         self._update_sub = None
         self._last_key: tuple[str, int] | None = None
+        self._last_storm_light_key: tuple[int, int] | None = None
         self._router = RadeonOgSensorRouter()
         self._skel_bridge = _FsdUsdSkelBridge()
         self._playing = False
@@ -171,6 +220,20 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         if os.environ.get("ISAAC_RADEON_DISABLE_AUTOROUTE", "0") == "1":
             return
         _ensure_compat_python_path()
+
+        # Schedule native HdRadeonPathTracer activation after viewport init (unless caller forced Storm).
+        self._want_pathtracer = False
+        try:
+            want_pt = os.environ.get("ISAAC_RADEON_PATHTRACER", "")
+            auto_pt = os.environ.get("ISAAC_RADEON_AUTO_PATHTRACER", "0") == "1"
+            cli_storm = any("HdStormRendererPlugin" in str(a) for a in sys.argv)
+            if want_pt == "1" or (auto_pt and want_pt != "0" and not cli_storm):
+                plugin_dirs = [p for p in os.environ.get("PXR_PLUGINPATH_NAME", "").split(":") if p]
+                if any((Path(d) / "libhdRadeonPathTracer.so").is_file() for d in plugin_dirs):
+                    self._want_pathtracer = True
+                    asyncio.ensure_future(self._activate_pathtracer_async())
+        except Exception:
+            pass
 
         ctx = omni.usd.get_context()
         if ctx is not None:
@@ -249,6 +312,11 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
             ctx = omni.usd.get_context()
             stage = ctx.get_stage() if ctx is not None else None
             tl = omni.timeline.get_timeline_interface()
+            if stage is not None:
+                lkey = (id(stage), sum(1 for _ in stage.Traverse()))
+                if lkey != self._last_storm_light_key:
+                    self._last_storm_light_key = lkey
+                    _normalize_storm_photometric_lights(stage)
             if stage is not None and tl is not None:
                 if self._skel_bridge._has_skel or self._skel_bridge._stage_id != id(stage):
                     self._skel_bridge.sync(stage, float(tl.get_current_time()))
@@ -256,6 +324,22 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
                     self._router.step(stage, float(tl.get_current_time()))
         except Exception as exc:
             carb.log_warn(f"[isaac.radeon.stage.autoroute] sensor publish tick warning: {exc}")
+
+    async def _activate_pathtracer_async(self) -> None:
+        try:
+            app = omni.kit.app.get_app()
+            if app is not None:
+                await app.next_update_async()
+                await app.next_update_async()
+            import carb.settings
+
+            s = carb.settings.get_settings()
+            # Force change notification so omni.hydra.pxr switches the active viewport delegate.
+            if str(s.get("/pxr/rendermode") or "") == "HdRadeonRendererPlugin":
+                s.set("/pxr/rendermode", "HdStormRendererPlugin")
+            s.set("/pxr/rendermode", "HdRadeonRendererPlugin")
+        except Exception:
+            pass
 
     async def _route_current_stage_async(self) -> None:
         try:
