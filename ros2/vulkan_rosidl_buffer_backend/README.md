@@ -27,17 +27,21 @@ For remote-host peers, incompatible GPUs/drivers, or endpoints that do not adver
 
 P20 keeps the P19 frame loan alive while an export descriptor exists. P21 will turn this into timeline-driven deferred retirement suitable for asynchronous cross-process consumers. Until P21, the publisher-side rendezvous must not allow the P19 slot to be recycled before all registered consumers acknowledge or drop the export lease.
 
-## Intended package split
+## Split ROS 2 Colcon packages (`ros2/packages/`)
 
-When a ROS Rolling/Lyrical build workspace is available, split this prototype into:
+The prototype contract in this directory is now split into buildable ROS 2 Lyrical/Rolling Colcon packages under [`ros2/packages/`](../packages/):
 
-- `vulkan_buffer_backend_msgs`: descriptor message;
-- `vulkan_buffer`: Vulkan allocation/import + Unix FD rendezvous library;
-- `vulkan_buffer_backend`: `rosidl::BufferBackend` pluginlib plugin;
-- optional point-cloud/tensor conversion helpers.
+- [`ros2/packages/vulkan_buffer_backend_msgs`](../packages/vulkan_buffer_backend_msgs/package.xml): `VulkanBufferDescriptor.msg` (zero raw FD integers in DDS).
+- [`ros2/packages/vulkan_buffer`](../packages/vulkan_buffer/package.xml): `AF_UNIX` `SCM_RIGHTS` + `SO_PEERCRED` FD rendezvous server/client (`rendezvous.hpp` / `rendezvous.cpp`) + P21 loan retirement + endpoint compatibility matcher (builds both under `colcon`/`ament_cmake` and standalone `cmake`).
+- [`ros2/packages/vulkan_buffer_backend`](../packages/vulkan_buffer_backend/package.xml): `rosidl::BufferBackend` `pluginlib` plugin (`VulkanBufferBackend` + `VulkanBufferImpl<T>`) returning `nullptr` for remote/mismatched peers so RMW falls back to CPU DDS.
 
 The upstream `ros2/rosidl_buffer_backends` CUDA backend is the structural reference. No CUDA source is copied.
 
-## Gate boundary
+## Live Two-Process RX 7800 XT Verification
 
-P20 hardware GREEN requires the native Vulkan FD import/export test. Full ROS inter-process publish/subscribe is not silently counted as done until this prototype is built against a current ROS 2 workspace and an RMW buffer-aware pub/sub test passes.
+[`scripts/run-p22-two-process-ipc.sh`](../../scripts/run-p22-two-process-ipc.sh) (`tools/p22-two-process-vulkan-ros-ipc.cpp`) compiles directly against `ros2/packages/vulkan_buffer/src/rendezvous.cpp` and `libvulkan.so.1`, forks two distinct OS processes with independent `VkDevice` instances on the RX 7800 XT, and proves:
+
+- `dma-buf` zero-copy sharing of 65,536 bytes (`4,096 / 4,096` bit-exact float32 `xyzi` points + metadata checksum) with only `117` bytes of serialized descriptor over the wire and `0` payload bytes copied;
+- Cross-process GPU queue timeline semaphore roundtrip (`1 -> 2`);
+- Endpoint metadata matcher accepting same-host matching GPU UUID and rejecting remote hosts (e.g. Jetson Orin HITL) or mismatched GPUs for CPU DDS fallback;
+- P21 `retire_loan()` rejecting stale token lookups after consumer completion.

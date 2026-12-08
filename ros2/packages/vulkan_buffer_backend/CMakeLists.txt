@@ -1,0 +1,37 @@
+cmake_minimum_required(VERSION 3.16)
+project(vulkan_buffer_backend LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(ament_cmake REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(rosidl_buffer REQUIRED)
+find_package(rosidl_buffer_backend REQUIRED)
+find_package(vulkan_buffer REQUIRED)
+find_package(vulkan_buffer_backend_msgs REQUIRED)
+
+add_library(vulkan_buffer_backend SHARED
+  src/vulkan_buffer_backend.cpp
+)
+target_include_directories(vulkan_buffer_backend PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+)
+ament_target_dependencies(vulkan_buffer_backend
+  pluginlib
+  rosidl_buffer
+  rosidl_buffer_backend
+  vulkan_buffer
+  vulkan_buffer_backend_msgs
+)
+
+pluginlib_export_plugin_description_file(rosidl_buffer_backend vulkan_buffer_backend_plugins.xml)
+
+install(TARGETS vulkan_buffer_backend
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+install(DIRECTORY include/ DESTINATION include)
+ament_package()

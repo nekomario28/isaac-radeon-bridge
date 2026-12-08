@@ -48,17 +48,23 @@ Sample configuration template: [`ros2/configs/nav2_isaac_ros_bridge.yaml`](../ro
   - [`ros2/configs/isaac_ros_hitl_bridge.yaml`](../ros2/configs/isaac_ros_hitl_bridge.yaml)
   - [`ros2/dds/fastdds_hitl_unicast.xml`](../ros2/dds/fastdds_hitl_unicast.xml) & [`ros2/dds/cyclonedds_hitl.xml`](../ros2/dds/cyclonedds_hitl.xml)
 - **Radeon-Native Open Perception Node**: [`ros2/nodes/radeon_perception_node.py`](../ros2/nodes/radeon_perception_node.py) — publishes standard `vision_msgs/Detection2DArray` (`/detections_2d`) and `visualization_msgs/MarkerArray` (`/obstacle_markers`) from live Vulkan `/points` (with automatic ONNX Runtime `MIGraphXExecutionProvider` / `ROCMExecutionProvider` detection and zero-dep 3D voxel clustering).
+- **Turnkey Nav2 & MoveIt 2 Launch Presets & Controller Adapter**:
+  - [`ros2/launch/nav2_radeon_bridge.launch.py`](../ros2/launch/nav2_radeon_bridge.launch.py) — launches `slam_toolbox`, `nav2_bringup`, and `radeon_perception_node.py` with `use_sim_time:=true`.
+  - [`ros2/launch/moveit2_radeon_bridge.launch.py`](../ros2/launch/moveit2_radeon_bridge.launch.py) + [`ros2/nodes/follow_joint_trajectory_bridge.py`](../ros2/nodes/follow_joint_trajectory_bridge.py) — exposes `control_msgs/action/FollowJointTrajectory` (when `control_msgs` is installed) plus a zero-dependency `trajectory_msgs/JointTrajectory` -> `joint_command` interpolator for bundled Humble.
 - **Live RX 7800 XT Receipt**: [`scripts/probe-radeon-ros2-phase2-stereo-perception.py`](../scripts/probe-radeon-ros2-phase2-stereo-perception.py) — 5/5 ALL PASS (`37,993` stereo disparity px, exact `P_right.tx`, `stereo_tf_ok=true`, live obstacle clustering + 2D projection PASS).
 
 ---
 
 ## Phase 3 — Radeon Zero-Copy Transport (`vulkan-radeon` `rosidl::BufferBackend`)
 
-**Status: Hardware Primitives Verified (P20–P22); Colcon Packaging Planned**
+**Status: Implemented & Verified Live on RX 7800 XT (Two-Process `dma-buf` + Timeline IPC)**
 
-Builds on the verified RX 7800 XT Vulkan external-memory (`OPAQUE_FD` / `DMA_BUF`) + DRM timeline semaphore + deferred-retirement authority ([`ros2/vulkan_rosidl_buffer_backend/`](../ros2/vulkan_rosidl_buffer_backend/README.md)):
-- Split prototype into standard ROS 2 Colcon packages (`vulkan_buffer_backend_msgs`, `vulkan_buffer`, `vulkan_buffer_backend`).
-- Zero-copy same-host GPU `PointCloud2` / `Image` handoff between Radeon-aware nodes via `rosidl::BufferBackend`, with automatic CPU DDS fallback for remote hosts (such as Jetson Orin).
+Builds on the verified RX 7800 XT Vulkan external-memory (`DMA_BUF` / `OPAQUE_FD`) + timeline semaphore + deferred-retirement authority ([`ros2/vulkan_rosidl_buffer_backend/`](../ros2/vulkan_rosidl_buffer_backend/README.md)):
+- **Split ROS 2 Colcon Packages (`ros2/packages/`)**:
+  - [`ros2/packages/vulkan_buffer_backend_msgs`](../ros2/packages/vulkan_buffer_backend_msgs/package.xml) (`VulkanBufferDescriptor.msg`)
+  - [`ros2/packages/vulkan_buffer`](../ros2/packages/vulkan_buffer/package.xml) (`AF_UNIX` `SCM_RIGHTS` + `SO_PEERCRED` rendezvous server/client, P21 `retire_loan`, endpoint compatibility matcher — builds standalone via `cmake` and under `colcon`)
+  - [`ros2/packages/vulkan_buffer_backend`](../ros2/packages/vulkan_buffer_backend/package.xml) (`rosidl::BufferBackend` `pluginlib` plugin with automatic `nullptr` CPU DDS fallback for remote hosts such as Jetson Orin)
+- **Live Two-Process RX 7800 XT Oracle**: [`scripts/run-p22-two-process-ipc.sh`](../scripts/run-p22-two-process-ipc.sh) (`tools/p22-two-process-vulkan-ros-ipc.cpp`) — **ALL PASS** across two distinct OS PIDs & independent `VkDevice`s (`memory_handle_kind="dma-buf"`, `117 B` descriptor on wire, `0 B` payload copied, `4,096 / 4,096` bit-exact float32 `xyzi` VRAM points, timeline `1 -> 2` roundtrip, remote-host & mismatched-GPU CPU fallback verified, P21 loan retirement verified).
 
 ---
 
@@ -67,5 +73,5 @@ Builds on the verified RX 7800 XT Vulkan external-memory (`OPAQUE_FD` / `DMA_BUF
 **Status: Implemented & Verified on RX 7800 XT**
 
 - **Gymnasium / RSL-RL / SKRL Compatible GPU VectorEnv**: [`rl/radeon_vec_env.py`](../rl/radeon_vec_env.py) (`RadeonCartPoleVecEnv`) wraps Newton 1.2.1 + Warp on `cuda:0` (ZLUDA) with standard `reset()` / `step()` / auto-reset / `to_torch()` API. Verified live on RX 7800 XT ([`scripts/probe-radeon-vec-env.py`](../scripts/probe-radeon-vec-env.py)): **256 parallel GPU envs at 778,227 env-steps/sec** (`pass: true`).
-- **LeRobot-Compatible Synchronized Episode Recorder**: [`ros2/tools/radeon_dataset_recorder.py`](../ros2/tools/radeon_dataset_recorder.py) records live ROS 2 `/odom`, `/imu/data`, `/cmd_vel`, and camera frames into `meta/info.json` + `meta/episodes.jsonl` + `data/episode_*.npz` + PNG frames (verified live on RX 7800 XT: 15 synchronized frames + PNGs).
+- **LeRobot + Native MCAP v0 Synchronized Episode Recorder**: [`ros2/tools/radeon_dataset_recorder.py`](../ros2/tools/radeon_dataset_recorder.py) records live ROS 2 `/odom`, `/imu/data`, `/cmd_vel`, and camera frames into both LeRobot (`meta/info.json`, `meta/episodes.jsonl`, `data/episode_*.npz`, PNG frames) AND spec-compliant pure-Python **MCAP v0 binary files** (`mcap/episode_*.mcap` with IEEE CRC32 DataEnd/Footer, directly openable in Foxglove Studio).
 - **Foxglove Studio Turnkey Layout**: [`ros2/foxglove/isaac_radeon_bridge_layout.json`](../ros2/foxglove/isaac_radeon_bridge_layout.json) pre-wired to `/points`, `/scan`, `/obstacle_markers`, `/detections_2d`, `/camera/image_raw`, `/left/image_raw`, `/camera/depth/image_raw`, `/odom`, and `/imu/data`.

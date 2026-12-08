@@ -1,0 +1,8 @@
+<library path="vulkan_buffer_backend">
+  <class
+    name="vulkan_buffer_backend::VulkanBufferBackend"
+    type="isaac_radeon::ros2::VulkanBufferBackend"
+    base_class_type="rosidl::BufferBackend">
+    <description>AMD Radeon Vulkan DMA-BUF / opaque-FD + timeline semaphore zero-copy rosidl::BufferBackend plugin.</description>
+  </class>
+</library>
