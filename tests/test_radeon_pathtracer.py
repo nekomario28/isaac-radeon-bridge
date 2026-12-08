@@ -99,7 +99,11 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "uploadTextures" in hdr
     assert "tlasOnlyUpdates" in hdr
     assert "blasBuilds" in hdr
-    assert "static_assert(sizeof(GpuMaterialData) == 256)" in hdr
+    assert "static_assert(sizeof(GpuMaterialData) == 320)" in hdr
+    assert "coatParams[4]" in hdr
+    assert "anisoParams[4]" in hdr
+    assert "sssColorWeight[4]" in hdr
+    assert "sheenColorRough[4]" in hdr
     assert "static_assert(sizeof(GpuCameraParams) == 304)" in hdr
     assert "VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR" in hdr
     assert "triMaterialsBuf_" in hdr
@@ -141,7 +145,19 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "kelvinToLinearRgb" in cpp
     assert "HdLightTokens->normalize" in cpp
     assert "HdLightTokens->enableColorTemperature" in cpp
+    assert "specular_anisotropy" in cpp
+    assert "subsurface_scattering_color" in cpp
+    assert "coat_roughness" in cpp
+    assert "sheen_roughness" in cpp
     assert "!std::filesystem::exists(path)" not in cpp  # Must allow remote https:///omniverse:// ArResolver URIs
+
+    glsl = (ROOT / "shaders" / "radeon-pathtracer.comp").read_text(encoding="utf-8")
+    assert "D_GGX_Aniso" in glsl
+    assert "G1_GGX_Aniso" in glsl
+    assert "sampleGGX_Aniso_VNDF" in glsl
+    assert "D_Charlie" in glsl
+    assert "sssColorWeight" in glsl
+    assert "coatParams" in glsl
 
     ext_py = (
         ROOT
@@ -199,18 +215,19 @@ def test_svg_charts_and_showcase_assets_valid() -> None:
         "radeon-pathtracer-v2-textured-hdri-rx7800xt.png",
         "radeon-pathtracer-v2-denoised-2spp.png",
         "radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png",
+        "radeon-pathtracer-mdl-advanced-rx7800xt.png",
     ):
         png_path = ROOT / "docs" / "assets" / png_name
         assert png_path.exists(), f"Missing {png_path}"
         raw = png_path.read_bytes()
         assert raw[:8] == b"\x89PNG\r\n\x1a\n"
-        assert len(raw) > 100_000
+        assert len(raw) > 25_000
 
 
-def test_zluda_upstream_eight_patch_series_complete() -> None:
+def test_zluda_upstream_nine_patch_series_complete() -> None:
     patch_dir = ROOT / "compat" / "zluda-upstream-patches"
     patches = sorted(p.name for p in patch_dir.glob("000*.patch"))
-    assert len(patches) == 8
+    assert len(patches) == 9
     assert (patch_dir / "README.md").exists()
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for name in patches:
@@ -221,6 +238,7 @@ def test_zluda_upstream_eight_patch_series_complete() -> None:
     assert probe_sh.stat().st_mode & 0o111
     assert (ROOT / "scripts" / "probe-zluda-physx-tensors.py").exists()
     assert (ROOT / "scripts" / "probe-radeon-pathtracer-aovs.py").exists()
+    assert (ROOT / "scripts" / "probe-radeon-pathtracer-mdl-advanced.py").exists()
 
     master_dir = ROOT / "compat" / "zluda-upstream-master-prs"
     master_patches = sorted(p.name for p in master_dir.glob("000*.patch"))

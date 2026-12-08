@@ -79,6 +79,12 @@ if [[ ! -f "$PLUGIN_SO" \
   cmake --build "$BUILD_DIR" -j"$(nproc)" >/dev/null
 fi
 
+# Always sync freshly compiled SPIR-V shaders & plugInfo.json into plugin/ even when C++ sources were unchanged
+mkdir -p "$PLUGIN_DIR"
+cp -f "$ROOT/plugins/hdRadeonPathTracer/plugInfo.json" "$PLUGIN_DIR/plugInfo.json"
+cp -f "$SPV_OUT" "$PLUGIN_DIR/radeon-pathtracer.comp.spv"
+cp -f "$DENOISE_SPV_OUT" "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv"
+
 [[ -f "$PLUGIN_SO" && -f "$PLUGIN_DIR/plugInfo.json" && -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" && -f "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" ]] || {
   echo "HdRadeonPathTracer build artifacts incomplete under $PLUGIN_DIR" >&2
   exit 4

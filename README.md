@@ -20,6 +20,10 @@ Film-grade multi-bounce **Monte Carlo Path Tracing** running live inside Isaac S
 |---|---|
 | ![Live Isaac Sim 6.0.1 Radeon Path Tracer studio showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) | ![Live Isaac Sim 6.0.1 Radeon Path Tracer robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) |
 
+**Advanced MDL / MaterialX BSDFs** (Left → Right: Anisotropic Brushed Metal · Backlit Subsurface Scattering · Dual-Lobe Tinted Clearcoat · Charlie Sheen Velvet — live RX 7800 XT `HdRadeonRendererPlugin`):
+
+![Live Isaac Sim 6.0.1 Radeon Path Tracer advanced MDL/MaterialX BSDF showcase on RX 7800 XT](docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png)
+
 Reproduce all live renders & the 30-frame zero-BLAS-rebuild animation benchmark on your AMD GPU:
 ```bash
 ./scripts/ensure-hd-radeon-pathtracer.sh
@@ -44,7 +48,7 @@ Reproduce all live renders & the 30-frame zero-BLAS-rebuild animation benchmark 
 
 ## Architecture & API Coverage Map
 
-![isaac-radeon-bridge v0.7.1 Architecture and API Coverage Map](docs/assets/api-coverage-map.svg)
+![isaac-radeon-bridge v0.7.2 Architecture and API Coverage Map](docs/assets/api-coverage-map.svg)
 
 ## Measured RX 7800 XT Benchmarks
 
@@ -64,7 +68,7 @@ Reproduce all live renders & the 30-frame zero-BLAS-rebuild animation benchmark 
 
 | Feature | Status | Details |
 |---|---|---|
-| **Hardware Path Tracing in Isaac Sim 6.0.1** | **Works (v3)** | Clean-room OpenUSD Hydra Render Delegate (`HdRadeonRendererPlugin` / Vulkan `VK_KHR_ray_query`) with ReBAR VRAM upload, GPU ACES + `packHalf2x16` Float16 HDR (`~5.12 ms/frame` @ 720p, **1,250–1,300 MRays/s**, **38.8 FPS** end-to-end Kit), linear-space trilinear mipmaps, **`UsdSkel` skinning** (native C++ `HdExtComputation` + FSD bridge), 8 Robotics AOVs (`depth`/`cameraDepth`/`normal`/`albedo`/`primId`/`instanceId`), OmniPBR/Glass/Surface parity, 2D-CDF `.hdr`/`.exr` DomeLight IBL, zero-BLAS-rebuild animated TLAS, and Intel OIDN 2.x + A-Trous denoiser (`./isaac-sim.sh --radeon-pathtracer`) |
+| **Hardware Path Tracing in Isaac Sim 6.0.1** | **Works (v3)** | Clean-room OpenUSD Hydra Render Delegate (`HdRadeonRendererPlugin` / Vulkan `VK_KHR_ray_query`) with ReBAR VRAM upload, GPU ACES + `packHalf2x16` Float16 HDR (`~5.12 ms/frame` @ 720p, **1,250–1,300 MRays/s**, **38.8 FPS** end-to-end Kit), linear-space trilinear mipmaps, **`UsdSkel` skinning** (native C++ `HdExtComputation` + FSD bridge), 8 Robotics AOVs, **advanced MDL/MaterialX BSDFs** (Anisotropic GGX metal, backlit SSS, dual-lobe Clearcoat, Charlie Sheen velvet), remote S3/`ArResolver` HDRI/textures, `UsdLux` `normalize` + `colorTemperature`, zero-BLAS-rebuild TLAS, and Intel OIDN 2.x + A-Trous denoiser (auto-enabled across `./isaac-sim.sh` / `./python.sh`; `--storm` opt-out) |
 | **Isaac Sim GUI Editor & Official Assets** | **Works** | Open official NVIDIA S3 Content Browser, Assets Browser, SimReady Explorer, URDF/MJCF import, and local USDs directly via `./isaac-sim.sh` |
 | **Real-Time Raster & 2048×2048 Soft-PCF Shadows** | **Works** | OpenUSD Hydra Storm + live scene BBox shadow maps (`DistantLight`, `SphereLight`, `SpotLight`, `RectLight`, `DiskLight`) + normal maps |
 | **GPU-PhysX, `omni.physx.tensors` & Newton Physics** | **Works** | **485/485 (100%)** stock NVIDIA PhysX 5 GPU kernels (**50/50** `libPhysXGpu_64.so` driver symbols, `ArticulationView` + `RigidContactView` GPU tensors, unmodified Franka Pick-Place & Stacking on `cuda:0`) + Newton 1.2.1 GPU cloth/MPM/CUDA Graph (`1.78M env-steps/s`) |
@@ -163,6 +167,7 @@ Rather than hiding proprietary binary forks, every single ZLUDA fix that unlocke
 | **06** | [`0006-zluda-devirtualize-PTX-.callprototype-indirect-funct.patch`](compat/zluda-upstream-patches/0006-zluda-devirtualize-PTX-.callprototype-indirect-funct.patch) | PTX `.callprototype` indirect function call devirtualization (PhysX `convexCore*` & `PxPBDParticleSystem` — completes **485/485**) |
 | **07** | [`0007-zluda-wire-Vulkan-external-memory-semaphore-mipmapped.patch`](compat/zluda-upstream-patches/0007-zluda-wire-Vulkan-external-memory-semaphore-mipmapped.patch) | Vulkan ↔ CUDA/HIP zero-copy `cuImportExternalMemory` / `MappedBuffer` / `MappedMipmappedArray`, `cuMipmappedArray*`, `cu{Import,Signal,Wait,Destroy}ExternalSemaphore*` (HIP + Linux DRM syncobj binary/timeline fallback), `cuLaunchHostFunc*`, and `cuMemcpy{2D,3D}Async_v2*` |
 | **08** | [`0008-zluda-wire-cuStreamQuery-for-PhysX-async-polling.patch`](compat/zluda-upstream-patches/0008-zluda-wire-cuStreamQuery-for-PhysX-async-polling.patch) | `cuStreamQuery` / `cuStreamQuery_ptsz` → `hipStreamQuery` (**50/50** `libPhysXGpu_64.so` symbols + `omni.physx.tensors` async polling) |
+| **09** | [`0009-zluda-implement-cuStreamGetId-Ctx-Device-Flags.patch`](compat/zluda-upstream-patches/0009-zluda-implement-cuStreamGetId-Ctx-Device-Flags.patch) | `cuStreamGetId{,_ptsz}`, `cuStreamGetCtx{,_ptsz}`, `cuStreamGetDevice{,_ptsz}`, `cuStreamGetFlags{,_ptsz}` (eliminates Warp `get_stream_id` / `radix_sort` warnings) |
 
 Apply cleanly on a fresh `vosen/ZLUDA` checkout (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`):
 ```bash

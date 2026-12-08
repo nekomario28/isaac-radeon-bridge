@@ -36,13 +36,17 @@ struct MaterialData {
     vec4 albedoMetallic;      // rgb = linear albedo, a = metallic [0..1]
     vec4 roughnessIorTrans;   // x = roughness [0.02..1], y = ior, z = transmission [0..1], w = clearcoat [0..1]
     vec4 emissiveStrength;    // rgb = linear emissive, a = strength
-    vec4 glassTintPad;        // rgb = glass absorption tint, a = specularWeight
+    vec4 glassTintPad;        // rgb = glass absorption tint, a = bumpFactor
     ivec4 texIds;             // x = albedoTex, y = normalTex, z = roughnessTex, w = metallicTex (-1 = none)
     int opacityTexId;         // -1 = none
     float opacityConst;       // scalar opacity fallback
     float opacityThreshold;   // alpha cutout threshold
-    uint opacityFlags;        // bit0=cutout, bits1..2=monoMode, bit3=hasAuthoredDiffuse
-    vec4 uvXform[10];         // 5 slots (albedo, normal, roughness, metallic, opacity) x 2 rows
+    uint opacityFlags;        // bit0=cutout, bits1..2=monoMode, bit3=hasAuthoredDiffuse, bit4=flipU, bit5=flipV, bit6=thinWalled
+    vec4 uvXform[10];         // 5 slots (albedo, normal, roughness, metallic, opacity) x 2 rows; slot4.w = (sssRadius, sssAniso)
+    vec4 coatParams;          // rgb = coatColor, a = coatRoughness
+    vec4 anisoParams;         // x = anisotropy [-0.98..0.98], y = anisoRotRad, z = coatIor, w = sheenWeight
+    vec4 sssColorWeight;      // rgb = subsurfaceColor, a = subsurfaceWeight [0..1]
+    vec4 sheenColorRough;     // rgb = sheenColor, a = sheenRoughness [0.05..1]
 };
 
 struct LightData {
@@ -297,7 +301,29 @@ vec3 sampleCosineHemisphere(vec3 n, inout uint rng) {
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
 }
 
-// ── Exact Smith GGX Microfacet Helpers (matches Heitz 2018 VNDF) ─────────────
+// ── Advanced Surface BSDF Parameters (Aniso GGX + Clearcoat + SSS + Sheen) ───
+struct SurfaceBSDF {
+    vec3 albedo;
+    float metallic;
+    float ax;
+    float ay;
+    vec3 T;
+    vec3 B;
+    float clearcoat;
+    float coatAlpha;
+    float coatF0;
+    vec3 coatColor;
+    float sssWeight;
+    vec3 sssColor;
+    float sssRadius;
+    float sheenWeight;
+    vec3 sheenColor;
+    float sheenRough;
+    float coatProb;
+    float specProb;
+};
+
+// ── Exact Smith GGX (Isotropic & Anisotropic) + Charlie Sheen Helpers ────────
 float D_GGX(float NdotH, float alpha) {
     float a2 = alpha * alpha;
     float d = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
@@ -314,23 +340,51 @@ float G_Smith(float NdotV, float NdotL, float alpha) {
     return G1_GGX(NdotV, alpha) * G1_GGX(NdotL, alpha);
 }
 
+float D_GGX_Aniso(vec3 H, vec3 N, vec3 T, vec3 B, float ax, float ay) {
+    float NdotH = max(dot(N, H), 0.0);
+    float TdotH = dot(T, H) / max(ax, 1e-4);
+    float BdotH = dot(B, H) / max(ay, 1e-4);
+    float d = TdotH * TdotH + BdotH * BdotH + NdotH * NdotH;
+    return 1.0 / max(PI * ax * ay * d * d, 1e-7);
+}
+
+float G1_GGX_Aniso(vec3 W, vec3 N, vec3 T, vec3 B, float ax, float ay) {
+    float NdotW = max(dot(N, W), 1e-5);
+    float tx = dot(T, W) * ax;
+    float by = dot(B, W) * ay;
+    float lambda = 0.5 * (-1.0 + sqrt(1.0 + (tx * tx + by * by) / (NdotW * NdotW)));
+    return 1.0 / (1.0 + lambda);
+}
+
+// Estevez & Kulla (2017) Charlie Microfiber Sheen NDF for cloth/velvet/elastomer
+float D_Charlie(float NdotH, float sheenRough) {
+    float invR = 1.0 / max(sheenRough * sheenRough, 0.02);
+    float cos2h = NdotH * NdotH;
+    float sin2h = max(1.0 - cos2h, 0.0078125);
+    return (2.0 + invR) * pow(sin2h, invR * 0.5) / (2.0 * PI);
+}
+
 float misPowerHeuristic(float pdfA, float pdfB) {
     float a2 = pdfA * pdfA;
     float b2 = pdfB * pdfB;
     return a2 / max(a2 + b2, 1e-12);
 }
 
-float evalBrdfPdf(vec3 N, vec3 V, vec3 L, float roughness, float specProb) {
+float evalBrdfPdf(vec3 N, vec3 V, vec3 L, SurfaceBSDF bsdf) {
     float NdotL = max(dot(N, L), 0.0);
     float NdotV = max(dot(N, V), 1e-5);
     if (NdotL <= 0.0) return 0.0;
     vec3 H = normalize(V + L);
     float NdotH = max(dot(N, H), 0.0);
-    float alpha = max(roughness * roughness, 0.0016);
-    // Exact VNDF reflection PDF: D(H) * G1(V) / (4 * NdotV)
-    float pdfSpec = (D_GGX(NdotH, alpha) * G1_GGX(NdotV, alpha)) / max(4.0 * NdotV, 1e-6);
+    // Exact Anisotropic VNDF reflection PDF: D(H) * G1(V) / (4 * NdotV)
+    float pdfSpec = (D_GGX_Aniso(H, N, bsdf.T, bsdf.B, bsdf.ax, bsdf.ay) *
+                     G1_GGX_Aniso(V, N, bsdf.T, bsdf.B, bsdf.ax, bsdf.ay)) / max(4.0 * NdotV, 1e-6);
+    float pdfCoat = (bsdf.coatProb > 0.0)
+        ? ((D_GGX(NdotH, bsdf.coatAlpha) * G1_GGX(NdotV, bsdf.coatAlpha)) / max(4.0 * NdotV, 1e-6))
+        : 0.0;
     float pdfDiff = NdotL * INV_PI;
-    return specProb * pdfSpec + (1.0 - specProb) * pdfDiff;
+    float diffProb = max(1.0 - bsdf.coatProb - bsdf.specProb, 0.0);
+    return bsdf.coatProb * pdfCoat + bsdf.specProb * pdfSpec + diffProb * pdfDiff;
 }
 
 vec3 F_Schlick(float cosTheta, vec3 F0) {
@@ -348,12 +402,10 @@ float F_Dielectric(float cosThetaI, float etaI, float etaT) {
     return clamp(0.5 * (rPar * rPar + rPer * rPer), 0.0, 1.0);
 }
 
-// Heitz (2018) GGX Visible Normal Distribution Function (VNDF) sampling
-vec3 sampleGGX_VNDF(vec3 N, vec3 V, float alpha, inout uint rng) {
-    vec3 t, b;
-    buildBasis(N, t, b);
-    vec3 Ve = vec3(dot(V, t), dot(V, b), max(dot(V, N), 1e-4));
-    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+// Heitz (2018) Anisotropic GGX Visible Normal Distribution Function (VNDF) sampling
+vec3 sampleGGX_Aniso_VNDF(vec3 N, vec3 T, vec3 B, vec3 V, float ax, float ay, inout uint rng) {
+    vec3 Ve = vec3(dot(V, T), dot(V, B), max(dot(V, N), 1e-4));
+    vec3 Vh = normalize(vec3(ax * Ve.x, ay * Ve.y, Ve.z));
     float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
     vec3 T1 = (lensq > 1e-7) ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
     vec3 T2 = cross(Vh, T1);
@@ -366,11 +418,18 @@ vec3 sampleGGX_VNDF(vec3 N, vec3 V, float alpha, inout uint rng) {
     t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
 
     vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
-    vec3 Ne = normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
-    return normalize(t * Ne.x + b * Ne.y + N * Ne.z);
+    vec3 Ne = normalize(vec3(ax * Nh.x, ay * Nh.y, max(0.0, Nh.z)));
+    return normalize(T * Ne.x + B * Ne.y + N * Ne.z);
 }
 
-vec3 evalCookTorranceBRDF(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic, float roughness) {
+// Isotropic GGX VNDF wrapper (used for dielectric glass & clearcoat layer)
+vec3 sampleGGX_VNDF(vec3 N, vec3 V, float alpha, inout uint rng) {
+    vec3 t, b;
+    buildBasis(N, t, b);
+    return sampleGGX_Aniso_VNDF(N, t, b, V, alpha, alpha, rng);
+}
+
+vec3 evalCookTorranceBRDF(vec3 N, vec3 V, vec3 L, SurfaceBSDF bsdf) {
     float NdotL = max(dot(N, L), 0.0);
     float NdotV = max(dot(N, V), 1e-5);
     if (NdotL <= 0.0) return vec3(0.0);
@@ -378,16 +437,37 @@ vec3 evalCookTorranceBRDF(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic, f
     float NdotH = max(dot(N, H), 0.0);
     float VdotH = max(dot(V, H), 0.0);
 
-    float alpha = max(roughness * roughness, 0.0016);
-    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F0 = mix(vec3(0.04), bsdf.albedo, bsdf.metallic);
     vec3 F = F_Schlick(VdotH, F0);
-    float D = D_GGX(NdotH, alpha);
-    float G = G_Smith(NdotV, NdotL, alpha);
+    float D = D_GGX_Aniso(H, N, bsdf.T, bsdf.B, bsdf.ax, bsdf.ay);
+    float G = G1_GGX_Aniso(V, N, bsdf.T, bsdf.B, bsdf.ax, bsdf.ay) *
+              G1_GGX_Aniso(L, N, bsdf.T, bsdf.B, bsdf.ax, bsdf.ay);
 
     vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-6);
-    vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
-    vec3 diff = kd * albedo * INV_PI;
-    return diff + spec;
+    vec3 kd = (vec3(1.0) - F) * (1.0 - bsdf.metallic);
+    float diffScale = (1.0 - bsdf.sssWeight * 0.55) * (1.0 - bsdf.sheenWeight * 0.25);
+    vec3 diff = kd * bsdf.albedo * INV_PI * diffScale;
+
+    vec3 baseLobe = diff + spec;
+
+    // Grazing-angle Charlie sheen lobe (velvet / cloth / soft-touch polymer)
+    if (bsdf.sheenWeight > 1e-4) {
+        float Dc = D_Charlie(NdotH, bsdf.sheenRough);
+        float denom = max(4.0 * (NdotL + NdotV - NdotL * NdotV), 0.12);
+        baseLobe += bsdf.sheenWeight * bsdf.sheenColor * (Dc / denom) * (1.0 - bsdf.metallic);
+    }
+
+    // Physical dual-lobe dielectric clearcoat on top of base layer
+    if (bsdf.clearcoat > 1e-4) {
+        vec3 Fc = F_Schlick(VdotH, vec3(bsdf.coatF0)) * bsdf.clearcoat;
+        float Dc = D_GGX(NdotH, bsdf.coatAlpha);
+        float Gc = G_Smith(NdotV, NdotL, bsdf.coatAlpha);
+        vec3 coatSpec = (Dc * Gc * Fc) / max(4.0 * NdotV * NdotL, 1e-6);
+        vec3 coatAtten = mix(vec3(1.0), bsdf.coatColor * (vec3(1.0) - Fc), bsdf.clearcoat);
+        return baseLobe * coatAtten + coatSpec;
+    }
+
+    return baseLobe;
 }
 
 // ── Sky / HDRI DomeLight Environment Evaluation ──────────────────────────────
@@ -645,8 +725,8 @@ vec3 evalAreaLightIntersection(
 
 // ── Next Event Estimation (MIS-Weighted Direct Lighting from All USD Lights) ─
 vec3 evalDirectLighting(
-    vec3 P, vec3 N, vec3 V,
-    vec3 albedo, float metallic, float roughness, float specProb,
+    vec3 P, vec3 N, vec3 Ng, vec3 V,
+    SurfaceBSDF bsdf,
     inout uint rng) {
     vec3 direct = vec3(0.0);
     uint numLights = min(uCam.counts.x, 64u);
@@ -727,9 +807,6 @@ vec3 evalDirectLighting(
             useMis = true;
         }
 
-        float NdotL = dot(N, lDir);
-        if (NdotL <= 0.0) continue;
-
         float coneAtten = 1.0;
         if (L.sizeParams.z > 0.0 && L.sizeParams.z < PI) {
             vec3 spotAxis = (ltype == 0)
@@ -739,16 +816,51 @@ vec3 evalDirectLighting(
             if (coneAtten <= 1e-5) continue;
         }
 
+        float NdotL = dot(N, lDir);
+        if (NdotL <= 0.0) {
+            // Physical backlit Subsurface Scattering (thickness-aware Beer-Lambert slab transmittance)
+            if (bsdf.sssWeight > 0.01 && bsdf.metallic < 0.99) {
+                float backDot = max(-NdotL, 0.0);
+                vec3 backOrig = P - Ng * EPS * 4.0;
+                float maxProbe = min(lDist, max(bsdf.sssRadius * 8.0, 0.08));
+                rayQueryEXT rqSss;
+                rayQueryInitializeEXT(rqSss, uTlas, gl_RayFlagsOpaqueEXT, 0xFF, backOrig, EPS, lDir, maxProbe);
+                while (rayQueryProceedEXT(rqSss)) {}
+                if (rayQueryGetIntersectionTypeEXT(rqSss, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    float dSlab = rayQueryGetIntersectionTEXT(rqSss, true);
+                    vec3 exitPos = backOrig + lDir * (dSlab + EPS * 4.0);
+                    float remDist = max(lDist - dSlab - EPS * 4.0, EPS);
+                    vec3 visBack = traceShadowTransmittance(exitPos, lDir, remDist);
+                    if (max(visBack.r, max(visBack.g, visBack.b)) > 0.0) {
+                        vec3 sigma = (vec3(1.0) - clamp(bsdf.sssColor, vec3(0.02), vec3(0.99))) / max(bsdf.sssRadius, 0.004);
+                        vec3 beer = exp(-sigma * dSlab);
+                        float wrapBack = 0.25 + 0.75 * backDot;
+                        vec3 sssContrib = bsdf.sssWeight * (1.0 - bsdf.metallic) * bsdf.sssColor * beer * li * visBack * wrapBack * coneAtten * INV_PI;
+                        float cLum = dot(sssContrib, vec3(0.2126, 0.7152, 0.0722));
+                        if (cLum > 24.0) sssContrib *= (24.0 / cLum);
+                        direct += sssContrib;
+                    }
+                }
+            }
+            continue;
+        }
+
         vec3 vis = traceShadowTransmittance(P + N * EPS * 2.0, lDir, lDist);
         if (max(vis.r, max(vis.g, vis.b)) <= 0.0) continue;
 
-        vec3 f = evalCookTorranceBRDF(N, V, lDir, albedo, metallic, roughness);
+        vec3 f = evalCookTorranceBRDF(N, V, lDir, bsdf);
         float wMis = 1.0;
         if (useMis) {
-            float pdfBrdf = evalBrdfPdf(N, V, lDir, roughness, specProb);
+            float pdfBrdf = evalBrdfPdf(N, V, lDir, bsdf);
             wMis = misPowerHeuristic(pdfLight, pdfBrdf);
         }
         vec3 contrib = f * li * vis * NdotL * wMis * coneAtten;
+        // Front-side subsurface wrap scatter softens terminator & tints penumbra with sssColor
+        if (bsdf.sssWeight > 0.01 && bsdf.metallic < 0.99) {
+            float wrap = clamp(0.35 + bsdf.sssRadius * 1.5, 0.35, 0.75);
+            float wrapTerm = max(0.0, (NdotL + wrap) / ((1.0 + wrap) * (1.0 + wrap)));
+            contrib += bsdf.sssWeight * (1.0 - bsdf.metallic) * 0.55 * bsdf.sssColor * li * vis * wrapTerm * wMis * coneAtten * INV_PI;
+        }
         // Soft firefly guard on extreme direct grazing spikes
         float cLum = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
         if (cLum > 40.0) contrib *= (40.0 / cLum);
@@ -764,8 +876,8 @@ vec3 evalDirectLighting(
             if (NdotL > 0.0) {
                 vec3 vis = traceShadowTransmittance(P + N * EPS * 2.0, hDir, 1e5);
                 if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
-                    vec3 f = evalCookTorranceBRDF(N, V, hDir, albedo, metallic, roughness);
-                    float pdfBrdf = evalBrdfPdf(N, V, hDir, roughness, specProb);
+                    vec3 f = evalCookTorranceBRDF(N, V, hDir, bsdf);
+                    float pdfBrdf = evalBrdfPdf(N, V, hDir, bsdf);
                     float wMis = misPowerHeuristic(hPdf, pdfBrdf);
                     vec3 contrib = (f * hRad * vis * NdotL * wMis) / max(hPdf, 1e-6);
                     float cLum = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
@@ -1021,15 +1133,19 @@ void main() {
                 }
             }
             float bumpFactor = materials[matId].glassTintPad.w;
-            if (mTexIds.y >= 0 && bumpFactor > 1e-4) {
-                // Build triangle tangent-bitangent frame from transformed UV derivatives
-                vec2 tuv0 = applyUvXform(matId, 1, uv0);
-                vec2 tuv1 = applyUvXform(matId, 1, uv1);
-                vec2 tuv2 = applyUvXform(matId, 1, uv2);
+            vec4 mAniso = materials[matId].anisoParams;
+            float anisotropy = clamp(mAniso.x, -0.98, 0.98);
+            bool needTangentFrame = (mTexIds.y >= 0 && bumpFactor > 1e-4) || (abs(anisotropy) > 1e-3);
+            vec3 surfT, surfB;
+            if (needTangentFrame) {
+                // Build triangle tangent-bitangent frame from UV derivatives
+                int uvSlot = (mTexIds.y >= 0) ? 1 : 0;
+                vec2 tuv0 = applyUvXform(matId, uvSlot, uv0);
+                vec2 tuv1 = applyUvXform(matId, uvSlot, uv1);
+                vec2 tuv2 = applyUvXform(matId, uvSlot, uv2);
                 vec2 duv1 = tuv1 - tuv0;
                 vec2 duv2 = tuv2 - tuv0;
                 float det = duv1.x * duv2.y - duv1.y * duv2.x;
-                vec3 T, B;
                 if (abs(det) > 1e-7) {
                     float invDet = 1.0 / det;
                     vec3 tLocal = (e1 * duv2.y - e2 * duv1.y) * invDet;
@@ -1038,28 +1154,34 @@ void main() {
                         inst.modelRow1.xyz,
                         inst.modelRow2.xyz
                     ));
-                    T = modelMat * tLocal;
-                    T = T - Nface * dot(T, Nface);
-                    float tLen = length(T);
+                    surfT = modelMat * tLocal;
+                    surfT = surfT - Nface * dot(surfT, Nface);
+                    float tLen = length(surfT);
                     if (tLen > 1e-6) {
-                        T /= tLen;
-                        B = cross(Nface, T);
+                        surfT /= tLen;
+                        surfB = cross(Nface, surfT);
                     } else {
-                        buildBasis(Nface, T, B);
+                        buildBasis(Nface, surfT, surfB);
                     }
                 } else {
-                    buildBasis(Nface, T, B);
+                    buildBasis(Nface, surfT, surfB);
                 }
-                if ((mOpFlags & 16u) != 0u) T = -T;
-                if ((mOpFlags & 32u) != 0u) B = -B;
-                uvec4 tm1 = texMeta[mTexIds.y];
-                float lod1 = log2(max(uvFootprint * float(max(tm1.y, tm1.z)), 1.0)) + bounceLodBias;
-                vec3 mapN = sampleTex2DMip(mTexIds.y, applyUvXform(matId, 1, uv), false, lod1).xyz * 2.0 - 1.0;
-                mapN.xy *= bumpFactor;
-                vec3 perturbed = normalize(T * mapN.x + B * mapN.y + Nface * max(mapN.z, 0.15));
-                if (dot(perturbed, NgFace) > 0.05) {
-                    Nface = perturbed;
+                if ((mOpFlags & 16u) != 0u) surfT = -surfT;
+                if ((mOpFlags & 32u) != 0u) surfB = -surfB;
+                if (mTexIds.y >= 0 && bumpFactor > 1e-4) {
+                    uvec4 tm1 = texMeta[mTexIds.y];
+                    float lod1 = log2(max(uvFootprint * float(max(tm1.y, tm1.z)), 1.0)) + bounceLodBias;
+                    vec3 mapN = sampleTex2DMip(mTexIds.y, applyUvXform(matId, 1, uv), false, lod1).xyz * 2.0 - 1.0;
+                    mapN.xy *= bumpFactor;
+                    vec3 perturbed = normalize(surfT * mapN.x + surfB * mapN.y + Nface * max(mapN.z, 0.15));
+                    if (dot(perturbed, NgFace) > 0.05) {
+                        Nface = perturbed;
+                        surfT = normalize(surfT - Nface * dot(surfT, Nface));
+                        surfB = normalize(cross(Nface, surfT));
+                    }
                 }
+            } else {
+                buildBasis(Nface, surfT, surfB);
             }
 
             if (bounce == 0u) {
@@ -1123,53 +1245,149 @@ void main() {
                 continue;
             }
 
-            // Smooth deterministic clearcoat + Path Space Regularization on indirect bounces
-            float effRough = mix(roughness, 0.06, clearcoat * 0.35);
+            // ── Subsurface Volume Exit Bounce (!entering on an SSS medium) ─
+            vec4 mSss = materials[matId].sssColorWeight;
+            float sssWeight = clamp(mSss.w, 0.0, 1.0);
+            float sssRadius = max(materials[matId].uvXform[8].w, 0.004);
+            if (!entering && sssWeight > 0.01 && metallic < 0.99) {
+                vec3 sigma = (vec3(1.0) - clamp(mSss.rgb, vec3(0.02), vec3(0.99))) / sssRadius;
+                throughput *= exp(-sigma * tHit) * mSss.rgb;
+                vec3 outN = -NgFace;
+                rayOrig = hitPos + outN * EPS * 3.0;
+                rayDir = sampleCosineHemisphere(outN, rng);
+                prevWasDelta = false;
+                prevBrdfPdf = max(dot(outN, rayDir), 1e-4) * INV_PI;
+                continue;
+            }
+
+            // ── Build Full Advanced SurfaceBSDF (Aniso GGX + Dual Clearcoat + SSS + Sheen) ─
+            float effRough = roughness;
             if (bounce > 0u) {
                 effRough = max(effRough, minBounceRoughness);
             }
+            float aspect = sqrt(max(1.0 - 0.9 * abs(anisotropy), 0.05));
+            float alphaBase = max(effRough * effRough, 0.0016);
+            float ax = (anisotropy >= 0.0) ? max(alphaBase / aspect, 0.0016) : max(alphaBase * aspect, 0.0016);
+            float ay = (anisotropy >= 0.0) ? max(alphaBase * aspect, 0.0016) : max(alphaBase / aspect, 0.0016);
+
+            vec3 T_aniso = surfT;
+            vec3 B_aniso = surfB;
+            if (abs(anisotropy) > 1e-3 && abs(mAniso.y) > 1e-4) {
+                float cR = cos(mAniso.y);
+                float sR = sin(mAniso.y);
+                T_aniso = normalize(surfT * cR + surfB * sR);
+                B_aniso = normalize(cross(Nface, T_aniso));
+            }
+
+            vec4 mCoat = materials[matId].coatParams;
+            float coatRough = clamp(mCoat.w, 0.01, 1.0);
+            if (bounce > 0u) {
+                coatRough = max(coatRough, minBounceRoughness * 0.5);
+            }
+            float coatIor = clamp(mAniso.z, 1.05, 2.5);
+            float coatF0 = (coatIor - 1.0) / (coatIor + 1.0);
+            coatF0 *= coatF0;
+
+            vec4 mSheen = materials[matId].sheenColorRough;
+            float NdotV_s = max(dot(Nface, V), 1e-4);
+            float Fc_view = clearcoat * F_Schlick(NdotV_s, vec3(coatF0)).r;
+            float coatProb = (clearcoat > 1e-4) ? clamp(Fc_view * 1.4, 0.08 * clearcoat, 0.55) : 0.0;
 
             vec3 F0 = mix(vec3(0.04), albedo, metallic);
-            vec3 F_view = F_Schlick(max(dot(Nface, V), 0.0), F0);
+            vec3 F_view = F_Schlick(NdotV_s, F0);
             float fMax = max(F_view.r, max(F_view.g, F_view.b));
-            float specProb = clamp(mix(max(fMax, 0.15), 1.0, metallic) + clearcoat * 0.20, 0.15, 1.0);
+            float baseSpecFrac = clamp(mix(max(fMax, 0.15), 1.0, metallic), 0.15, 1.0);
+            float specProb = (1.0 - coatProb) * baseSpecFrac;
 
-            // ── Direct Lighting (Veach MIS-Weighted NEE) ─────────────────────
-            vec3 direct = evalDirectLighting(hitPos, Nface, V, albedo, metallic, effRough, specProb, rng);
+            SurfaceBSDF bsdf;
+            bsdf.albedo = albedo;
+            bsdf.metallic = metallic;
+            bsdf.ax = ax;
+            bsdf.ay = ay;
+            bsdf.T = T_aniso;
+            bsdf.B = B_aniso;
+            bsdf.clearcoat = clearcoat;
+            bsdf.coatAlpha = max(coatRough * coatRough, 0.0016);
+            bsdf.coatF0 = coatF0;
+            bsdf.coatColor = mCoat.rgb;
+            bsdf.sssWeight = sssWeight;
+            bsdf.sssColor = mSss.rgb;
+            bsdf.sssRadius = sssRadius;
+            bsdf.sheenWeight = clamp(mAniso.w, 0.0, 1.0);
+            bsdf.sheenColor = mSheen.rgb;
+            bsdf.sheenRough = clamp(mSheen.w, 0.05, 1.0);
+            bsdf.coatProb = coatProb;
+            bsdf.specProb = specProb;
+
+            // ── Direct Lighting (Veach MIS-Weighted NEE + Backlit SSS) ───────
+            vec3 direct = evalDirectLighting(hitPos, Nface, NgFace, V, bsdf, rng);
             if (bounce > 0u) {
                 float dLum = dot(direct, vec3(0.2126, 0.7152, 0.0722));
                 if (dLum > 10.0) direct *= (10.0 / dLum);
             }
             sampleRad += throughput * direct;
 
-            // ── Indirect Bounce Importance Sampling (Exact Smith-GGX VNDF) ───
+            // ── Indirect Bounce Importance Sampling (Clearcoat / Aniso GGX / Diffuse+SSS) ─
+            float uLobe = rand01(rng);
             vec3 nextDir = vec3(0.0);
-            if (rand01(rng) < specProb) {
-                float alpha = max(effRough * effRough, 0.0016);
-                vec3 H = sampleGGX_VNDF(Nface, V, alpha, rng);
+            vec3 nextOrig = hitPos + NgFace * EPS * 2.0;
+            vec3 coatAttenView = (clearcoat > 1e-4)
+                ? mix(vec3(1.0), mCoat.rgb * (1.0 - Fc_view), clearcoat)
+                : vec3(1.0);
+
+            if (uLobe < coatProb) {
+                vec3 H = sampleGGX_VNDF(Nface, V, bsdf.coatAlpha, rng);
+                vec3 L = reflect(-V, H);
+                float NdotL = dot(Nface, L);
+                if (NdotL <= 0.0) break;
+                float VdotH = max(dot(V, H), 0.0);
+                vec3 Fc = F_Schlick(VdotH, vec3(coatF0)) * clearcoat;
+                float G1L = G1_GGX(NdotL, bsdf.coatAlpha);
+                throughput *= (Fc * G1L) / max(coatProb, 1e-4);
+                nextDir = normalize(L);
+                prevWasDelta = (coatRough < 0.035);
+                if (coatRough > 0.18) {
+                    minBounceRoughness = max(minBounceRoughness, 0.20);
+                }
+            } else if (uLobe < coatProb + specProb) {
+                vec3 H = sampleGGX_Aniso_VNDF(Nface, T_aniso, B_aniso, V, ax, ay, rng);
                 vec3 L = reflect(-V, H);
                 float NdotL = dot(Nface, L);
                 if (NdotL <= 0.0) break;
                 float VdotH = max(dot(V, H), 0.0);
                 vec3 F = F_Schlick(VdotH, F0);
-                float G1L = G1_GGX(NdotL, alpha);
-                throughput *= (F * G1L) / specProb;
+                float G1L = G1_GGX_Aniso(L, Nface, T_aniso, B_aniso, ax, ay);
+                throughput *= (coatAttenView * F * G1L) / max(specProb, 1e-4);
                 nextDir = normalize(L);
-                prevWasDelta = (effRough < 0.035);
+                prevWasDelta = (effRough < 0.035 && abs(anisotropy) < 0.05);
                 if (effRough > 0.18) {
                     minBounceRoughness = max(minBounceRoughness, 0.25);
                 }
             } else {
-                vec3 L = sampleCosineHemisphere(Nface, rng);
-                vec3 kd = (vec3(1.0) - F_view) * (1.0 - metallic);
-                throughput *= (kd * albedo) / max(1.0 - specProb, 1e-4);
-                nextDir = L;
-                prevWasDelta = false;
+                float diffProb = max(1.0 - coatProb - specProb, 1e-4);
+                vec3 kd = coatAttenView * (vec3(1.0) - F_view) * (1.0 - metallic);
+                if (sssWeight > 0.01 && rand01(rng) < sssWeight * 0.45) {
+                    // Enter translucent medium for random-walk subsurface transmission
+                    vec3 inDir = sampleCosineHemisphere(-Nface, rng);
+                    throughput *= (kd * mSss.rgb) / diffProb;
+                    nextOrig = hitPos - NgFace * EPS * 3.0;
+                    nextDir = inDir;
+                    prevWasDelta = true;
+                } else {
+                    vec3 L = sampleCosineHemisphere(Nface, rng);
+                    vec3 diffTint = mix(albedo, mSss.rgb, sssWeight * 0.45);
+                    if (bsdf.sheenWeight > 1e-4) {
+                        diffTint = mix(diffTint, mSheen.rgb, bsdf.sheenWeight * 0.20 * pow(1.0 - NdotV_s, 3.0));
+                    }
+                    throughput *= (kd * diffTint) / diffProb;
+                    nextDir = L;
+                    prevWasDelta = false;
+                }
                 minBounceRoughness = max(minBounceRoughness, 0.30);
             }
 
-            prevBrdfPdf = prevWasDelta ? 0.0 : evalBrdfPdf(Nface, V, nextDir, effRough, specProb);
-            rayOrig = hitPos + NgFace * EPS * 2.0;
+            prevBrdfPdf = prevWasDelta ? 0.0 : evalBrdfPdf(Nface, V, nextDir, bsdf);
+            rayOrig = nextOrig;
             rayDir = nextDir;
 
             if (bounce >= 2u) {

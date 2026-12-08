@@ -108,7 +108,7 @@
   <text x="1072" y="354" text-anchor="end" class="barVal">1.91 s total</text>
   <rect x="590" y="364" width="482" height="18" rx="5" fill="#1e293b"/>
   <rect x="590" y="364" width="380" height="18" rx="5" fill="url(#barCyan)"/>
-  <text x="590" y="398" class="barDim">AA G-buf + 1.5px Tent + mipmaps + UsdSkel + Robotics AOVs (8/8 accepted)</text>
+  <text x="590" y="398" class="barDim">Aniso GGX + SSS + Clearcoat + Sheen + Remote S3 HDRI + UsdSkel + 8 AOVs</text>
 
   <!-- Scene 3: Isaac Lab Manipulation + Locomotion + Vision CNN -->
   <text x="590" y="432" class="barLbl">Isaac Lab v3.0 (64 envs: Go2 / Franka Lift / UR10 / Shadow)</text>
@@ -118,5 +118,5 @@
   <text x="590" y="476" class="barDim">rl_games 61.7k/s • Vision CNN 859–879/s • Franka Pick-Place/Stack/Nav2 PASS</text>
 
   <text x="28" y="544" class="foot">Reproducible via ./python.sh scripts/verify-radeon-pathtracer-v2.py, scripts/run-isaaclab-radeon.sh &amp; probe-*.py</text>
-  <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.7.1</text>
+  <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.7.2</text>
 </svg>

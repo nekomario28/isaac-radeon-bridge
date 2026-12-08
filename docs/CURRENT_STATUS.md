@@ -7,7 +7,11 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
-### Fresh RX 7800 XT receipts on `main` (2026-12-08, `v0.7.1` + Path Tracer v3)
+### Fresh RX 7800 XT receipts on `main` (2026-12-08, `v0.7.2` + Path Tracer v3 + ZLUDA Patch 0009)
+
+- **Advanced MDL / MaterialX BSDFs (`scripts/probe-radeon-pathtracer-mdl-advanced.py`)**: 4/4 PASS (`mdl_advanced_pass=true`) on RX 7800 XT (`aniso_rot0_aspect=1.5759` vs `rot90=1.1930`, `sss_red_gain=+0.3673` / `R/B=2.781`, `coat_p99=0.9294` vs `0.8405`, `sheen_lum=0.1344` vs `0.1075`; `docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png`).
+- **Remote NVIDIA S3 / `ArResolver` Textures & 4K HDRI**: verified live in unmodified `./python.sh` on `simple_room.usd + franka.usd` (`abandoned_parking_4k.hdr` 2048×1024 Linear HDR loaded directly via `HioImage` + `ArResolver`, `pct_white=0.0%`).
+- **ZLUDA Patch 0009 (`cuStreamGetId` / `cuStreamGetCtx` / `cuStreamGetDevice` / `cuStreamGetFlags`)**: verified live in `Isaac-Lift-Franka` (`rsl_rl` PPO, 64 envs) with zero `get_stream_id` (801) or `radix_sort_pairs_device` (101) warnings (`ZLUDA_PATCH_SERIES_VERIFY=PASS count=9`).
 
 ```text
 GPU: AMD Radeon RX 7800 XT (RADV NAVI32, Mesa 26.3.1, PCI 0000:03:00.0, 1002:747e)

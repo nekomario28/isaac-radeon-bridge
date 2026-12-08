@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 670" width="1120" height="670" role="img" aria-label="isaac-radeon-bridge v0.7.1 Architecture and API Coverage Map">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 670" width="1120" height="670" role="img" aria-label="isaac-radeon-bridge v0.7.2 Architecture and API Coverage Map">
   <defs>
     <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0b1020"/>
@@ -36,7 +36,7 @@
 
   <!-- Header -->
   <rect x="28" y="24" width="6" height="44" rx="3" fill="url(#accentRed)"/>
-  <text x="46" y="45" class="title">isaac-radeon-bridge v0.7.1 — Architecture &amp; API Coverage Map</text>
+  <text x="46" y="45" class="title">isaac-radeon-bridge v0.7.2 — Architecture &amp; API Coverage Map</text>
   <text x="46" y="65" class="subtitle">Clean-room Apache-2.0 Linux Compatibility Stack for NVIDIA Isaac Sim 6.0.1 on AMD Radeon (RDNA2 / RDNA3 / RDNA3.5 / RDNA4)</text>
 
   <!-- Legend -->
@@ -65,8 +65,8 @@
   <rect x="424" y="224" width="112" height="22" rx="11" fill="#22c55e"/>
   <text x="480" y="239" text-anchor="middle" class="badgeText">LIVE IN ISAAC 6</text>
   <text x="44" y="262" class="mono">HdRadeonRendererPlugin  →  VK_KHR_ray_query + OIDN 2.x + UsdSkel</text>
-  <text x="44" y="283" class="cardBody">• 5.12 ms/frame (1,250+ MRays/s, 38.8 FPS Kit) • Trilinear mipmaps + OmniPBR P0</text>
-  <text x="44" y="301" class="cardBody">• Zero-BLAS TLAS (30/30) + AA G-buffer + UsdSkel (FSD &amp; HdExtComputation)</text>
+  <text x="44" y="283" class="cardBody">• 5.12 ms/frame (1,250+ MRays/s, 38.8 FPS Kit) • Aniso GGX, SSS, Clearcoat, Sheen</text>
+  <text x="44" y="301" class="cardBody">• Zero-BLAS TLAS (30/30) + Remote S3 HDRI + UsdSkel (FSD &amp; HdExtComputation)</text>
   <text x="44" y="319" class="cardBody">• 8 Robotics AOVs (color/depth/cameraDepth/normal/albedo/primId/instanceId)</text>
 
   <!-- Card 2B: Hydra Storm + Dynamic Shadows -->
@@ -132,6 +132,6 @@
   <text x="586" y="602" class="cardBody">• NVIDIA OptiX / omni.hydra.rtx → Replaced by HdRadeonPathTracer + Hydra Storm</text>
   <text x="586" y="620" class="cardBody">• DLSS / TensorRT / NVENC / NVDEC → Unsupported (use ROCm MIGraphX / VA-API)</text>
 
-  <text x="28" y="656" class="foot">isaac-radeon-bridge v0.7.1 • Apache-2.0 Clean-Room • Linux Native (Arch/CachyOS, Ubuntu 24.04, Fedora, Docker)</text>
+  <text x="28" y="656" class="foot">isaac-radeon-bridge v0.7.2 • Apache-2.0 Clean-Room • Linux Native (Arch/CachyOS, Ubuntu 24.04, Fedora, Docker)</text>
   <text x="1092" y="656" text-anchor="end" class="foot">github.com/nekomario28/isaac-radeon-bridge</text>
 </svg>

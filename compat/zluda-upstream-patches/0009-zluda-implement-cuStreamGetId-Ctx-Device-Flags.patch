@@ -1,0 +1,154 @@
+From 83aef245638095f348195d05f68ac68dce0b907c Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge <isaac-radeon-bridge@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 23:22:41 +0900
+Subject: [PATCH] zluda: implement cuStreamGetId, cuStreamGetCtx,
+ cuStreamGetDevice & cuStreamGetFlags
+
+Eliminates Warp 1.17 CUDA error 801 (get_stream_id) and radix_sort stream query failures in Isaac Lab / Newton manipulation tasks while staying ABI-portable across ROCm 6.4/7.1/10.2.
+---
+ zluda/src/impl/stream.rs | 93 +++++++++++++++++++++++++++++++++++++++-
+ zluda/src/lib.rs         |  8 ++++
+ 2 files changed, 99 insertions(+), 2 deletions(-)
+
+diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
+index d283756..d24ea57 100644
+--- a/zluda/src/impl/stream.rs
++++ b/zluda/src/impl/stream.rs
+@@ -1,4 +1,36 @@
++use cuda_types::cuda::{CUcontext, CUresult};
+ use hip_runtime_sys::*;
++use rustc_hash::FxHashMap;
++use std::sync::{LazyLock, Mutex};
++
++struct StreamIdRegistry {
++    next_id: u64,
++    map: FxHashMap<usize, u64>,
++}
++
++static STREAM_IDS: LazyLock<Mutex<StreamIdRegistry>> = LazyLock::new(|| {
++    Mutex::new(StreamIdRegistry {
++        next_id: 3,
++        map: FxHashMap::default(),
++    })
++});
++
++fn lookup_or_assign_stream_id(stream: hipStream_t) -> u64 {
++    let key = stream.0 as usize;
++    if key <= 2 {
++        return key as u64;
++    }
++    if let Ok(mut reg) = STREAM_IDS.lock() {
++        if let Some(&id) = reg.map.get(&key) {
++            return id;
++        }
++        let id = reg.next_id;
++        reg.next_id = reg.next_id.wrapping_add(1).max(3);
++        reg.map.insert(key, id);
++        return id;
++    }
++    key as u64
++}
+ 
+ pub(crate) fn synchronize(stream: hipStream_t) -> hipError_t {
+     unsafe { hipStreamSynchronize(stream) }
+@@ -12,8 +44,58 @@ pub(crate) fn query_ptsz(stream: hipStream_t) -> hipError_t {
+     unsafe { hipStreamQuery(stream) }
+ }
+ 
++pub(crate) fn get_id(
++    stream: hipStream_t,
++    stream_id: *mut ::core::ffi::c_ulonglong,
++) -> hipError_t {
++    if stream_id.is_null() {
++        return hipError_t::ErrorInvalidValue;
++    }
++    unsafe {
++        *stream_id = lookup_or_assign_stream_id(stream) as ::core::ffi::c_ulonglong;
++    }
++    hipError_t::Success
++}
++
++pub(crate) fn get_id_ptsz(
++    stream: hipStream_t,
++    stream_id: *mut ::core::ffi::c_ulonglong,
++) -> hipError_t {
++    get_id(stream, stream_id)
++}
++
++pub(crate) fn get_flags(stream: hipStream_t, flags: &mut ::core::ffi::c_uint) -> hipError_t {
++    unsafe { hipStreamGetFlags(stream, flags as *mut _) }
++}
++
++pub(crate) fn get_flags_ptsz(stream: hipStream_t, flags: &mut ::core::ffi::c_uint) -> hipError_t {
++    get_flags(stream, flags)
++}
++
++pub(crate) fn get_device(_stream: hipStream_t, device: &mut hipDevice_t) -> CUresult {
++    *device = super::context::get_current_device()?;
++    Ok(())
++}
++
++pub(crate) fn get_device_ptsz(stream: hipStream_t, device: &mut hipDevice_t) -> CUresult {
++    get_device(stream, device)
++}
++
++pub(crate) fn get_context(_stream: hipStream_t, pctx: &mut CUcontext) -> CUresult {
++    *pctx = super::context::get_current_context()?;
++    Ok(())
++}
++
++pub(crate) fn get_ctx_ptsz(stream: hipStream_t, pctx: &mut CUcontext) -> CUresult {
++    get_context(stream, pctx)
++}
++
+ pub(crate) fn create(stream: *mut hipStream_t, flags: ::core::ffi::c_uint) -> hipError_t {
+-    unsafe { hipStreamCreateWithFlags(stream, flags) }
++    let err = unsafe { hipStreamCreateWithFlags(stream, flags) };
++    if err == hipError_t::Success && !stream.is_null() {
++        let _ = lookup_or_assign_stream_id(unsafe { *stream });
++    }
++    err
+ }
+ 
+ pub(crate) fn create_with_priority(
+@@ -21,10 +103,17 @@ pub(crate) fn create_with_priority(
+     flags: ::core::ffi::c_uint,
+     priority: ::core::ffi::c_int,
+ ) -> hipError_t {
+-    unsafe { hipStreamCreateWithPriority(stream, flags, priority) }
++    let err = unsafe { hipStreamCreateWithPriority(stream, flags, priority) };
++    if err == hipError_t::Success && !stream.is_null() {
++        let _ = lookup_or_assign_stream_id(unsafe { *stream });
++    }
++    err
+ }
+ 
+ pub(crate) fn destroy_v2(stream: hipStream_t) -> hipError_t {
++    if let Ok(mut reg) = STREAM_IDS.lock() {
++        reg.map.remove(&(stream.0 as usize));
++    }
+     unsafe { hipStreamDestroy(stream) }
+ }
+ 
+diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
+index fb375ca..8e967cc 100644
+--- a/zluda/src/lib.rs
++++ b/zluda/src/lib.rs
+@@ -242,6 +242,14 @@ cuda_macros::cuda_function_declarations!(
+             cuStreamEndCapture,
+             cuStreamGetCaptureInfo_v2,
+             cuStreamGetCaptureInfo_v3,
++            cuStreamGetCtx,
++            cuStreamGetCtx_ptsz,
++            cuStreamGetDevice,
++            cuStreamGetDevice_ptsz,
++            cuStreamGetFlags,
++            cuStreamGetFlags_ptsz,
++            cuStreamGetId,
++            cuStreamGetId_ptsz,
+             cuStreamIsCapturing,
+             cuStreamQuery,
+             cuStreamQuery_ptsz,
+-- 
+2.56.1
+

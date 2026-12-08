@@ -19,8 +19,8 @@ shopt -s nullglob
 PATCHES=("$PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
 shopt -u nullglob
 
-if [[ "${#PATCHES[@]}" -ne 8 ]]; then
-  echo "Expected 8 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
+if [[ "${#PATCHES[@]}" -ne 9 ]]; then
+  echo "Expected 9 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
   exit 1
 fi
 

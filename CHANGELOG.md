@@ -10,6 +10,27 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.2] - 2026-12-08
+
+Patch release adding ZLUDA Patch `0009` (`cuStreamGetId` / `cuStreamGetCtx` / `cuStreamGetDevice` / `cuStreamGetFlags`), physical advanced MDL & MaterialX BSDF lobes in `HdRadeonPathTracer` (Anisotropic GGX metal, backlit Subsurface Scattering, dual-lobe tinted Clearcoat, Charlie Sheen velvet), remote NVIDIA S3 / `ArResolver` texture & 4K HDRI loading, `UsdLux` photometric light scale / `normalize` / `colorTemperature`, Storm photometric normalization, and unified default launcher renderer selection.
+
+### Added
+- **ZLUDA Patch `0009` (`compat/zluda-upstream-patches/0009-zluda-implement-cuStreamGetId-Ctx-Device-Flags.patch`)**:
+  - Implemented `cuStreamGetId{,_ptsz}`, `cuStreamGetCtx{,_ptsz}`, `cuStreamGetDevice{,_ptsz}`, and `cuStreamGetFlags{,_ptsz}` in ZLUDA (process-wide monotonic stream ID registry + current context/device resolution, ABI-portable across ROCm 6.4/7.1/10.2).
+  - Eliminated `Warp CUDA error 801 (get_stream_id)` and `Warp CUDA error 101 (radix_sort_pairs_device)` in live RX 7800 XT Isaac Lab `Isaac-Lift-Franka` training (`ZLUDA_PATCH_SERIES_VERIFY=PASS count=9`).
+- **Advanced Custom MDL & MaterialX BSDFs in `HdRadeonPathTracer` (`plugins/hdRadeonPathTracer/`, `shaders/radeon-pathtracer.comp`)**:
+  - Extended `GpuMaterialData` (`256 → 320 bytes`) and `HdRadeonMaterial::Sync` with full `OmniSurface` / `OmniPBR` / `UsdPreviewSurface` / MaterialX (`ND_standard_surface`, `ND_open_pbr_surface`) parameter support:
+    - **Anisotropic GGX Microfacet Metal/Dielectric**: Heitz (2018) Anisotropic GGX VNDF (`sampleGGX_Aniso_VNDF`, `D_GGX_Aniso`, `G1_GGX_Aniso`) with rotated UV tangent frames (`specular_anisotropy`, `specular_rotation` / `anisotropy_rotation`).
+    - **Subsurface Scattering (SSS)**: thickness-aware Beer-Lambert backlit slab transmittance + front-side wrap scatter + multi-bounce random-walk volume transmission (`subsurface_weight`, `subsurface_scattering_color`, `subsurface_scale` / `subsurface_radius`).
+    - **Dual-Lobe Tinted Clearcoat**: dedicated isotropic GGX dielectric coat layer with authored `coat_roughness`, `coat_ior`, `coat_color` attenuation, and exact MIS PDF (`coat_weight` / `clearcoat`).
+    - **Charlie Sheen Velvet/Cloth**: Estevez & Kulla (2017) `D_Charlie` grazing-angle microfiber lobe (`sheen` / `sheen_weight`, `sheen_color`, `sheen_roughness`).
+  - Live RX 7800 XT A/B verification (`scripts/probe-radeon-pathtracer-mdl-advanced.py`): 4/4 PASS (`aniso_rot0=1.576` vs `rot90=1.193`, `sss_red_gain=+0.367` / `R/B=2.78`, `coat_p99=0.929` vs `0.841`, `sheen_lum=0.134` vs `0.108`; `docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png`).
+
+### Fixed & Cleaned Up
+- **Remote NVIDIA S3 / `omniverse://` / `.usdz` Texture & HDRI Loading (`plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp`)**: removed the filesystem-only `std::filesystem::exists(path)` gate in `loadTextureHio()` so OpenUSD `HioImage` + `ArResolver` loads remote assets directly (verified live with S3 `abandoned_parking_4k.hdr` 2048×1024 Linear HDR).
+- **Photometric Blowout & `UsdLux` Light Physics (`hdRadeonPathTracer.cpp`, `compat/pxr-storm-shadow-shim.cpp`, `extension.py`)**: applied world transform scale to `RectLight`/`SphereLight`/`DiskLight`, added `UsdLux` `inputs:normalize` + Planckian `colorTemperature`, added Storm-only Session Layer photometric normalization, and fixed Storm synthetic headlight suppression on DomeLight-only scenes (`pct_white`: `100.0% → 0.0%` on official Franka & MoveIt scenes).
+- **Unified Launcher Renderer Selection & Build Sync (`scripts/radeon-compat-env.sh`, `isaac-sim.sh`, `isaac-sim.newton.sh`, `python.sh`, `scripts/ensure-hd-radeon-pathtracer.sh`)**: unified `--radeon-pathtracer` / `--storm` and auto-enabling `HdRadeonRendererPlugin` when built; fixed `ensure-hd-radeon-pathtracer.sh` to unconditionally sync compiled `.spv` shaders into `plugin/`; dropped 3 unreferenced bringup scripts and dead `g_scene_light_seen`.
+
 ## [0.7.1] - 2026-12-08
 
 Patch release consolidating `HdRadeonPathTracer` v3 performance/parity (`5.5×` faster ReBAR+Half4, mipmaps, AA G-buffer, OmniPBR P0, `UsdSkel` skinning, 8 Robotics AOVs), `RadeonCamera` / Replicator AOVs, ZLUDA Patch `0007`–`0008` (`50/50` PhysX symbols + Vulkan external memory/semaphore interop), `omni.physx.tensors`, Isaac Lab Locomotion/Manipulation/Vision RL/4 RL libraries, official Franka/MoveIt standalone parity, and closed-loop ROS 2 Nav2 verification.

@@ -65,15 +65,21 @@ struct alignas(16) GpuMaterialData {
     //   slot1: aux0=albedoDesaturation (0.0)
     //   slot2: aux0=roughnessTexInfluence (1.0), aux1=roughnessChannel (1.0=.g)
     //   slot3: aux0=metallicTexInfluence (1.0),  aux1=metallicChannel (2.0=.b)
+    //   slot4: aux0=sssRadius (0.05),            aux1=sssAnisotropy (0.0)
     float uvXform[40] = {
         1.0f, 0.0f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f,
         1.0f, 0.0f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 2.0f,
-        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.05f, 0.0f, 1.0f, 0.0f, 0.0f,
     };
+    // Advanced MDL / OmniSurface / MaterialX BSDF lobes (64 bytes, 16-byte aligned)
+    float coatParams[4] = {1.0f, 1.0f, 1.0f, 0.04f};       // 256: rgb=coatColor, w=coatRoughness
+    float anisoParams[4] = {0.0f, 0.0f, 1.5f, 0.0f};       // 272: x=anisotropy [-0.98..0.98], y=anisoRotRad, z=coatIor, w=sheenWeight
+    float sssColorWeight[4] = {1.0f, 1.0f, 1.0f, 0.0f};    // 288: rgb=sssColor, w=sssWeight [0..1]
+    float sheenColorRough[4] = {1.0f, 1.0f, 1.0f, 0.5f};   // 304: rgb=sheenColor, w=sheenRoughness [0.05..1]
 };
-static_assert(sizeof(GpuMaterialData) == 256);
+static_assert(sizeof(GpuMaterialData) == 320);
 
 struct alignas(16) GpuLightData {
     float posDirType[4] = {0.4f, 0.6f, 0.7f, 0.0f}; // w: 0=Distant,1=Sphere,2=Rect,3=Disk,4=Dome

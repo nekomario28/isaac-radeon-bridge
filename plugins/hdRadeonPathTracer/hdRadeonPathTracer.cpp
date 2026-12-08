@@ -1360,6 +1360,26 @@ public:
             int roughChannel = 1; // .g (ORM & grayscale compatible)
             int metalChannel = 2; // .b (ORM & grayscale compatible)
 
+            // Advanced MDL / OmniSurface / MaterialX BSDF state
+            float baseWeight = 1.0f;
+            bool hasEnableCoat = false;
+            bool enableCoat = true;
+            float coatRoughness = 0.04f;
+            float coatColor[3] = {1.0f, 1.0f, 1.0f};
+            float coatIor = 1.5f;
+            float anisotropy = 0.0f;
+            float anisoRotationRad = 0.0f;
+            bool hasEnableSss = false;
+            bool enableSss = true;
+            float sssWeight = 0.0f;
+            float sssColor[3] = {1.0f, 1.0f, 1.0f};
+            bool hasSssColor = false;
+            float sssRadius = 0.05f;
+            float sssAnisotropy = 0.0f;
+            float sheenWeight = 0.0f;
+            float sheenColor[3] = {1.0f, 1.0f, 1.0f};
+            float sheenRoughness = 0.5f;
+
             VtValue val = sceneDelegate->GetMaterialResource(id);
             if (val.IsHolding<HdMaterialNetworkMap>()) {
                 const auto& netMap = val.UncheckedGet<HdMaterialNetworkMap>();
@@ -1594,18 +1614,25 @@ public:
                                 extractBool(pVal, flipTangentV);
                             } else if (k == "thin_walled") {
                                 extractBool(pVal, thinWalled);
-                            } else if (k == "glass_color" || k == "absorption_color") {
+                            } else if (k == "glass_color" || k == "absorption_color" || k == "transmission_color") {
                                 extractVec3(pVal, mat.glassTintPad);
-                                mat.roughnessIorTrans[2] = 1.0f;
-                                hasExplicitTransmission = true;
+                                if (k != "transmission_color") {
+                                    mat.roughnessIorTrans[2] = 1.0f;
+                                    hasExplicitTransmission = true;
+                                }
+                            } else if (k == "base") {
+                                extractFloat(pVal, baseWeight);
                             } else if (k == "metallic" || k == "metallic_constant" || k == "metalness") {
                                 extractFloat(pVal, mat.albedoMetallic[3]);
                             } else if (k == "roughness" || k == "reflection_roughness_constant" ||
-                                       k == "frosting_roughness" || k == "specular_reflection_roughness") {
+                                       k == "frosting_roughness" || k == "specular_reflection_roughness" ||
+                                       k == "specular_roughness") {
                                 extractFloat(pVal, mat.roughnessIorTrans[0]);
-                            } else if (k == "ior" || k == "glass_ior" || k == "specular_reflection_ior") {
+                            } else if (k == "ior" || k == "glass_ior" || k == "specular_reflection_ior" ||
+                                       k == "specular_IOR" || k == "specular_ior") {
                                 extractFloat(pVal, mat.roughnessIorTrans[1]);
-                            } else if (k == "transmission" || k == "specular_transmission") {
+                            } else if (k == "transmission" || k == "specular_transmission" ||
+                                       k == "transmission_weight") {
                                 if (extractFloat(pVal, mat.roughnessIorTrans[2])) {
                                     hasExplicitTransmission = true;
                                 }
@@ -1616,11 +1643,58 @@ public:
                                 }
                             } else if (k == "opacityThreshold") {
                                 extractFloat(pVal, previewOpacityThreshold);
-                            } else if (k == "clearcoat" || k == "coat_weight") {
+                            } else if (k == "enable_coat" || k == "enable_clearcoat") {
+                                if (extractBool(pVal, enableCoat)) hasEnableCoat = true;
+                            } else if (k == "clearcoat" || k == "coat_weight" || k == "coat") {
                                 extractFloat(pVal, mat.roughnessIorTrans[3]);
+                            } else if (k == "clearcoatRoughness" || k == "coat_roughness" ||
+                                       k == "clearcoat_roughness") {
+                                extractFloat(pVal, coatRoughness);
+                            } else if (k == "coat_color" || k == "clearcoat_color" || k == "coat_tint") {
+                                extractVec3(pVal, coatColor);
+                            } else if (k == "coat_ior" || k == "coat_IOR" || k == "clearcoat_ior") {
+                                extractFloat(pVal, coatIor);
+                            } else if (k == "anisotropy" || k == "specular_reflection_anisotropy" ||
+                                       k == "specular_anisotropy" || k == "specular_roughness_anisotropy" ||
+                                       k == "anisotropy_level") {
+                                extractFloat(pVal, anisotropy);
+                            } else if (k == "anisotropy_rotation" || k == "specular_reflection_anisotropy_rotation" ||
+                                       k == "specular_rotation" || k == "specular_roughness_anisotropy_rotation") {
+                                float rotVal = 0.0f;
+                                if (extractFloat(pVal, rotVal)) {
+                                    constexpr float kPi = 3.14159265358979323846f;
+                                    // OmniSurface / MaterialX standard_surface encode rotation in [0..1] turns;
+                                    // values > 1 are interpreted as degrees.
+                                    anisoRotationRad = (std::fabs(rotVal) <= 1.0f)
+                                        ? (rotVal * 2.0f * kPi)
+                                        : (rotVal * (kPi / 180.0f));
+                                }
+                            } else if (k == "enable_subsurface") {
+                                if (extractBool(pVal, enableSss)) hasEnableSss = true;
+                            } else if (k == "subsurface" || k == "subsurface_weight") {
+                                extractFloat(pVal, sssWeight);
+                            } else if (k == "subsurface_color" || k == "subsurface_scattering_color" ||
+                                       k == "subsurface_transmission_color") {
+                                if (extractVec3(pVal, sssColor)) hasSssColor = true;
+                            } else if (k == "subsurface_radius" || k == "subsurface_scale") {
+                                float rVec[3] = {0.0f, 0.0f, 0.0f};
+                                float rScalar = 0.0f;
+                                if (extractVec3(pVal, rVec)) {
+                                    sssRadius = (rVec[0] + rVec[1] + rVec[2]) / 3.0f;
+                                } else if (extractFloat(pVal, rScalar)) {
+                                    sssRadius = rScalar;
+                                }
+                            } else if (k == "subsurface_anisotropy" || k == "subsurface_scattering_anisotropy") {
+                                extractFloat(pVal, sssAnisotropy);
+                            } else if (k == "sheen" || k == "sheen_weight" || k == "fuzz_weight") {
+                                extractFloat(pVal, sheenWeight);
+                            } else if (k == "sheen_color" || k == "fuzz_color") {
+                                extractVec3(pVal, sheenColor);
+                            } else if (k == "sheen_roughness" || k == "fuzz_roughness") {
+                                extractFloat(pVal, sheenRoughness);
                             } else if (k == "enable_emission") {
                                 if (extractBool(pVal, enableEmission)) hasEnableEmission = true;
-                            } else if (k == "emission_weight") {
+                            } else if (k == "emission_weight" || k == "emission") {
                                 if (extractFloat(pVal, emissionWeight)) hasEmissionWeight = true;
                             } else if (k == "emissiveColor" || k == "emissive_color" || k == "emission_color") {
                                 if (extractVec3(pVal, mat.emissiveStrength)) {
@@ -1700,6 +1774,47 @@ public:
             mat.uvXform[2 * 8 + 7] = static_cast<float>(std::clamp(roughChannel, 0, 3));
             mat.uvXform[3 * 8 + 3] = std::clamp(metalTexInfluence, 0.0f, 1.0f);
             mat.uvXform[3 * 8 + 7] = static_cast<float>(std::clamp(metalChannel, 0, 3));
+            mat.uvXform[4 * 8 + 3] = std::clamp(sssRadius, 0.002f, 5.0f);
+            mat.uvXform[4 * 8 + 7] = std::clamp(sssAnisotropy, -0.85f, 0.85f);
+
+            // Pack MaterialX base weight + advanced BSDF lobes (Clearcoat, Anisotropy, SSS, Sheen)
+            if (baseWeight != 1.0f) {
+                const float bw = std::clamp(baseWeight, 0.0f, 1.0f);
+                mat.albedoMetallic[0] *= bw;
+                mat.albedoMetallic[1] *= bw;
+                mat.albedoMetallic[2] *= bw;
+            }
+            if (hasEnableCoat && !enableCoat) {
+                mat.roughnessIorTrans[3] = 0.0f;
+            }
+            mat.coatParams[0] = std::clamp(coatColor[0], 0.0f, 1.0f);
+            mat.coatParams[1] = std::clamp(coatColor[1], 0.0f, 1.0f);
+            mat.coatParams[2] = std::clamp(coatColor[2], 0.0f, 1.0f);
+            mat.coatParams[3] = std::clamp(coatRoughness, 0.01f, 1.0f);
+
+            mat.anisoParams[0] = std::clamp(anisotropy, -0.98f, 0.98f);
+            mat.anisoParams[1] = anisoRotationRad;
+            mat.anisoParams[2] = std::clamp(coatIor, 1.05f, 2.5f);
+            mat.anisoParams[3] = std::clamp(sheenWeight, 0.0f, 1.0f);
+
+            if (hasEnableSss && !enableSss) {
+                sssWeight = 0.0f;
+            }
+            const float clampedSssW = std::clamp(sssWeight, 0.0f, 1.0f);
+            if (!hasSssColor) {
+                sssColor[0] = mat.albedoMetallic[0];
+                sssColor[1] = mat.albedoMetallic[1];
+                sssColor[2] = mat.albedoMetallic[2];
+            }
+            mat.sssColorWeight[0] = std::clamp(sssColor[0], 0.0f, 1.0f);
+            mat.sssColorWeight[1] = std::clamp(sssColor[1], 0.0f, 1.0f);
+            mat.sssColorWeight[2] = std::clamp(sssColor[2], 0.0f, 1.0f);
+            mat.sssColorWeight[3] = clampedSssW;
+
+            mat.sheenColorRough[0] = std::clamp(sheenColor[0], 0.0f, 1.0f);
+            mat.sheenColorRough[1] = std::clamp(sheenColor[1], 0.0f, 1.0f);
+            mat.sheenColorRough[2] = std::clamp(sheenColor[2], 0.0f, 1.0f);
+            mat.sheenColorRough[3] = std::clamp(sheenRoughness, 0.05f, 1.0f);
 
             // Resolve alpha cutout vs dielectric glass semantics:
             //  - Cutout when OmniPBR enable_opacity, UsdPreviewSurface opacityThreshold > 0, or opacity texture bound
