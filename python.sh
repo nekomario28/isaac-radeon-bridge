@@ -44,15 +44,7 @@ done
 
 # shellcheck source=setup_python_env.sh
 source "$ROOT/setup_python_env.sh"
-
-if [[ -n "$force_pathtracer" ]]; then
-  export ISAAC_RADEON_PATHTRACER="$force_pathtracer"
-elif [[ -z "${ISAAC_RADEON_PATHTRACER:-}" && -f "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" ]]; then
-  # Prefer native HdRadeonPathTracer when built: renders OmniPBR.mdl prototype
-  # assets (e.g. Franka Panda) and Omniverse photometric lights accurately where
-  # Pixar Hydra Storm blows out to white or drops MDL prototypes. Opt out with --storm.
-  export ISAAC_RADEON_AUTO_PATHTRACER=1
-fi
+isaac_radeon_apply_renderer_mode "$ROOT" "$force_pathtracer"
 
 # Auto-wire bundled ROS 2 shared libraries (matching official isaac-sim.sh) so
 # unmodified isaacsim.ros2.bridge standalone scripts work out-of-the-box on any Linux distro.

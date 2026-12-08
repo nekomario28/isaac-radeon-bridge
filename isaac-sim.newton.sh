@@ -13,6 +13,7 @@ export OLD_PYTHONPATH="${PYTHONPATH:-}"
 
 no_ros_env=false
 with_ros2=false
+force_pathtracer=""
 kit_args=()
 
 for arg in "$@"; do
@@ -27,6 +28,12 @@ for arg in "$@"; do
     --with-ros2)
       with_ros2=true
       ;;
+    --radeon-pathtracer)
+      force_pathtracer="1"
+      ;;
+    --storm)
+      force_pathtracer="0"
+      ;;
     *)
       kit_args+=("$arg")
       ;;
@@ -36,6 +43,13 @@ done
 # shellcheck source=scripts/radeon-compat-env.sh
 source "$ROOT/scripts/radeon-compat-env.sh"
 isaac_radeon_configure_runtime_env "$ROOT"
+isaac_radeon_apply_renderer_mode "$ROOT" "$force_pathtracer"
+
+if [[ "${ISAAC_RADEON_PATHTRACER:-}" == "1" || "${ISAAC_RADEON_AUTO_PATHTRACER:-0}" == "1" ]]; then
+  kit_args+=("--/pxr/rendermode=HdRadeonRendererPlugin")
+elif [[ "${ISAAC_RADEON_PATHTRACER:-}" == "0" ]]; then
+  kit_args+=("--/pxr/rendermode=HdStormRendererPlugin")
+fi
 
 if [[ "$no_ros_env" == false && -f "$ROOT/setup_ros_env.sh" ]]; then
   # shellcheck source=setup_ros_env.sh

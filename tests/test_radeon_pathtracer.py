@@ -138,6 +138,10 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "HdExtComputationUtils::GetComputedPrimvarValues" in cpp
     assert "HdPrimTypeTokens->extComputation" in cpp
     assert "DirtyComputationPrimvarDesc" in cpp
+    assert "kelvinToLinearRgb" in cpp
+    assert "HdLightTokens->normalize" in cpp
+    assert "HdLightTokens->enableColorTemperature" in cpp
+    assert "!std::filesystem::exists(path)" not in cpp  # Must allow remote https:///omniverse:// ArResolver URIs
 
     ext_py = (
         ROOT
@@ -148,6 +152,8 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     ).read_text(encoding="utf-8")
     assert "_FsdUsdSkelBridge" in ext_py
     assert "ComputeSkinnedPoints" in ext_py
+    assert "_normalize_storm_photometric_lights" in ext_py
+    assert "_activate_pathtracer_async" in ext_py
 
     oidn_hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
     assert "libOpenImageDenoise.so.2" in oidn_hdr

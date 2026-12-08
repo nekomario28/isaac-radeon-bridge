@@ -228,8 +228,31 @@ inline std::string toLowerCopy(std::string s) {
 }
 
 inline bool isLinearHdrExtension(const std::string& path) {
-    const std::string ext = toLowerCopy(std::filesystem::path(path).extension().string());
+    const size_t qpos = path.find_first_of("?#");
+    const std::string clean = (qpos == std::string::npos) ? path : path.substr(0, qpos);
+    const std::string ext = toLowerCopy(std::filesystem::path(clean).extension().string());
     return ext == ".hdr" || ext == ".exr" || ext == ".pic" || ext == ".pfm";
+}
+
+inline GfVec3f kelvinToLinearRgb(float kelvin) {
+    // Tanner Helland blackbody approximation converted to linear RGB (normalized at D65 ~6500K).
+    const float t = std::clamp(kelvin, 1000.0f, 15000.0f) / 100.0f;
+    float r, g, b;
+    if (t <= 66.0f) {
+        r = 1.0f;
+        g = std::clamp((99.4708025861f * std::log(std::max(t, 1.0f)) - 161.1195681661f) / 255.0f, 0.0f, 1.0f);
+        b = (t <= 19.0f)
+            ? 0.0f
+            : std::clamp((138.5177312231f * std::log(t - 10.0f) - 305.0447927307f) / 255.0f, 0.0f, 1.0f);
+    } else {
+        r = std::clamp((329.698727446f * std::pow(t - 60.0f, -0.1332047592f)) / 255.0f, 0.0f, 1.0f);
+        g = std::clamp((288.1221695283f * std::pow(t - 60.0f, -0.0755148492f)) / 255.0f, 0.0f, 1.0f);
+        b = 1.0f;
+    }
+    auto toLin = [](float c) {
+        return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    return GfVec3f(toLin(r), toLin(g), toLin(b));
 }
 
 inline std::string extractAssetPathString(const VtValue& v) {
@@ -249,10 +272,10 @@ bool loadTextureHio(
     bool isSrgb,
     bool flipVertical,
     radeon_pt::TextureInput& outTex) {
-    if (path.empty() || !std::filesystem::exists(path)) {
+    if (path.empty()) {
         return false;
     }
-
+    // Allow local paths, USDZ package paths, and remote https:///omniverse:// URIs via ArResolver.
     HioImageSharedPtr img = HioImage::OpenForReading(
         path,
         /*subimage=*/0,
@@ -432,6 +455,7 @@ struct LightRecord {
     float height = 1.0f;
     float coneHalfAngleRad = 0.0f; // 0 = no cone shaping
     float coneSoftness = 0.0f;     // [0..1]
+    bool normalize = false;        // UsdLux inputs:normalize (constant flux regardless of area)
     int32_t hdriTexId = -1;
     bool visible = true;
 };
@@ -670,10 +694,15 @@ public:
             if (upY.GetLengthSq() > 1e-12) upY.Normalize();
             const float scaleR = 0.5f * (scaleX + scaleY);
 
-            auto normAreaIntensity = [](float p) -> float {
-                if (p > 1000.0f) return std::clamp(p / 4000.0f, 0.2f, 25.0f);
-                if (p > 200.0f) return std::clamp(p / 1000.0f, 0.1f, 25.0f);
-                return std::clamp(p, 0.1f, 80.0f);
+            auto normAreaIntensity = [](float p, float area, bool normalizeArea) -> float {
+                float v;
+                if (p > 1000.0f) v = std::clamp(p / 4000.0f, 0.2f, 25.0f);
+                else if (p > 200.0f) v = std::clamp(p / 1000.0f, 0.1f, 25.0f);
+                else v = std::clamp(p, 0.1f, 80.0f);
+                if (normalizeArea && area > 1e-4f) {
+                    v = std::clamp(v / area, 0.05f, 80.0f);
+                }
+                return v;
             };
 
             if (lr.typeId == HdPrimTypeTokens->distantLight) {
@@ -692,8 +721,9 @@ public:
                 gl.posDirType[1] = float(pos[1]);
                 gl.posDirType[2] = float(pos[2]);
                 gl.posDirType[3] = 1.0f;
-                gl.colorIntensity[3] = normAreaIntensity(power);
-                gl.sizeParams[0] = std::max(lr.radius * scaleR, 0.05f);
+                const float rWorld = std::max(lr.radius * scaleR, 0.05f);
+                gl.colorIntensity[3] = normAreaIntensity(power, 3.14159265f * rWorld * rWorld, lr.normalize);
+                gl.sizeParams[0] = rWorld;
                 gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
@@ -703,9 +733,11 @@ public:
                 gl.posDirType[1] = float(pos[1]);
                 gl.posDirType[2] = float(pos[2]);
                 gl.posDirType[3] = 2.0f;
-                gl.colorIntensity[3] = normAreaIntensity(power);
-                gl.sizeParams[0] = std::max(lr.width * scaleX, 0.05f);
-                gl.sizeParams[1] = std::max(lr.height * scaleY, 0.05f);
+                const float wWorld = std::max(lr.width * scaleX, 0.05f);
+                const float hWorld = std::max(lr.height * scaleY, 0.05f);
+                gl.colorIntensity[3] = normAreaIntensity(power, wWorld * hWorld, lr.normalize);
+                gl.sizeParams[0] = wWorld;
+                gl.sizeParams[1] = hWorld;
                 gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
@@ -715,8 +747,9 @@ public:
                 gl.posDirType[1] = float(pos[1]);
                 gl.posDirType[2] = float(pos[2]);
                 gl.posDirType[3] = 3.0f;
-                gl.colorIntensity[3] = normAreaIntensity(power);
-                gl.sizeParams[0] = std::max(lr.radius * scaleR, 0.05f);
+                const float rWorld = std::max(lr.radius * scaleR, 0.05f);
+                gl.colorIntensity[3] = normAreaIntensity(power, 3.14159265f * rWorld * rWorld, lr.normalize);
+                gl.sizeParams[0] = rWorld;
                 gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
@@ -1782,6 +1815,16 @@ public:
         VtValue cVal = sceneDelegate->GetLightParamValue(id, HdLightTokens->color);
         if (cVal.IsHolding<GfVec3f>()) {
             lr.color = cVal.UncheckedGet<GfVec3f>();
+        }
+        VtValue enCt = sceneDelegate->GetLightParamValue(id, HdLightTokens->enableColorTemperature);
+        if (enCt.IsHolding<bool>() && enCt.UncheckedGet<bool>()) {
+            const float ct = readFloat(HdLightTokens->colorTemperature, 6500.0f);
+            const GfVec3f tint = kelvinToLinearRgb(ct);
+            lr.color = GfVec3f(lr.color[0] * tint[0], lr.color[1] * tint[1], lr.color[2] * tint[2]);
+        }
+        VtValue normVal = sceneDelegate->GetLightParamValue(id, HdLightTokens->normalize);
+        if (normVal.IsHolding<bool>()) {
+            lr.normalize = normVal.UncheckedGet<bool>();
         }
         lr.intensity = readFloat(HdLightTokens->intensity, 1.0f);
         lr.exposure = readFloat(HdLightTokens->exposure, 0.0f);

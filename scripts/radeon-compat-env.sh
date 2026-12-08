@@ -205,3 +205,21 @@ isaac_radeon_configure_runtime_env() {
     esac
   fi
 }
+
+isaac_radeon_apply_renderer_mode() {
+  # Unified renderer selection shared across ./isaac-sim.sh, ./isaac-sim.newton.sh, and ./python.sh.
+  # Arg 1: repo root; Arg 2: explicit flag ("1" for --radeon-pathtracer, "0" for --storm, "" for auto).
+  local root="${1:-$(isaac_radeon_resolve_repo_root)}"
+  local explicit="${2:-}"
+  if [[ -n "$explicit" ]]; then
+    export ISAAC_RADEON_PATHTRACER="$explicit"
+    if [[ "$explicit" == "0" ]]; then
+      unset ISAAC_RADEON_AUTO_PATHTRACER
+    fi
+  elif [[ -z "${ISAAC_RADEON_PATHTRACER:-}" ]]; then
+    local pt_so="${ISAAC_RADEON_PT_BUILD_DIR:-$root/build/hd-radeon-pathtracer}/plugin/libhdRadeonPathTracer.so"
+    if [[ -f "$pt_so" ]]; then
+      export ISAAC_RADEON_AUTO_PATHTRACER=1
+    fi
+  fi
+}
