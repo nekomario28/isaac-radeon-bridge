@@ -1,0 +1,308 @@
+From 634d94facf428946ddd6f2241e1d53dc4f9792a5 Mon Sep 17 00:00:00 2001
+From: nekomario28 <206304251+nekomario28@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:51:52 +0900
+Subject: [PATCH] ptx: implement red atomic reduction instruction
+
+---
+ ptx/src/pass/insert_post_saturation.rs        |  1 +
+ .../instruction_mode_to_global_mode/mod.rs    |  1 +
+ ptx/src/pass/llvm/emit.rs                     | 34 ++++++--
+ ptx/src/test/ll/red_add_float.ll              | 37 +++++++++
+ ptx/src/test/spirv_run/mod.rs                 |  1 +
+ ptx/src/test/spirv_run/red_add_float.ptx      | 23 ++++++
+ ptx_parser/src/ast.rs                         | 11 +++
+ ptx_parser/src/lib.rs                         | 77 +++++++++++++++++++
+ 8 files changed, 178 insertions(+), 7 deletions(-)
+ create mode 100644 ptx/src/test/ll/red_add_float.ll
+ create mode 100644 ptx/src/test/spirv_run/red_add_float.ptx
+
+diff --git a/ptx/src/pass/insert_post_saturation.rs b/ptx/src/pass/insert_post_saturation.rs
+index ed65876..89c9f93 100644
+--- a/ptx/src/pass/insert_post_saturation.rs
++++ b/ptx/src/pass/insert_post_saturation.rs
+@@ -76,6 +76,7 @@ fn run_instruction<'input>(
+         | ast::Instruction::MadExtended { .. }
+         | ast::Instruction::And { .. }
+         | ast::Instruction::Atom { .. }
++        | ast::Instruction::Red { .. }
+         | ast::Instruction::AtomCas { .. }
+         | ast::Instruction::BarWarp { .. }
+         | ast::Instruction::Bar { .. }
+diff --git a/ptx/src/pass/instruction_mode_to_global_mode/mod.rs b/ptx/src/pass/instruction_mode_to_global_mode/mod.rs
+index 598a8e1..f9fb020 100644
+--- a/ptx/src/pass/instruction_mode_to_global_mode/mod.rs
++++ b/ptx/src/pass/instruction_mode_to_global_mode/mod.rs
+@@ -2172,6 +2172,7 @@ fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
+         | ast::Instruction::CvtPack { .. }
+         | ast::Instruction::Cvta { .. }
+         | ast::Instruction::Atom { .. }
++        | ast::Instruction::Red { .. }
+         | ast::Instruction::Mul24 { .. }
+         | ast::Instruction::Nanosleep { .. }
+         | ast::Instruction::AtomCas { .. }
+diff --git a/ptx/src/pass/llvm/emit.rs b/ptx/src/pass/llvm/emit.rs
+index 079a801..21909a3 100644
+--- a/ptx/src/pass/llvm/emit.rs
++++ b/ptx/src/pass/llvm/emit.rs
+@@ -692,6 +692,7 @@ impl<'a> MethodEmitContext<'a> {
+             ast::Instruction::Rsqrt { data, arguments } => self.emit_rsqrt(data, arguments),
+             ast::Instruction::Selp { data, arguments } => self.emit_selp(data, arguments),
+             ast::Instruction::Atom { data, arguments } => self.emit_atom(data, arguments),
++            ast::Instruction::Red { data, arguments } => self.emit_red(data, arguments),
+             ast::Instruction::AtomCas { data, arguments } => self.emit_atom_cas(data, arguments),
+             ast::Instruction::Div { data, arguments } => self.emit_div(data, arguments),
+             ast::Instruction::Neg { data, arguments } => self.emit_neg(data, arguments),
+@@ -1323,14 +1324,15 @@ impl<'a> MethodEmitContext<'a> {
+         Ok(())
+     }
+ 
+-    fn emit_atom(
++    fn emit_atomic_rmw(
+         &mut self,
+         data: ast::AtomDetails,
+-        arguments: ast::AtomArgs<SpirvWord>,
+-    ) -> Result<(), TranslateError> {
++        src1: SpirvWord,
++        src2: SpirvWord,
++    ) -> Result<LLVMValueRef, TranslateError> {
+         let builder = self.builder;
+-        let src1 = self.resolver.value(arguments.src1)?;
+-        let src2 = self.resolver.value(arguments.src2)?;
++        let src1 = self.resolver.value(src1)?;
++        let src2 = self.resolver.value(src2)?;
+         let op = match data.op {
+             ast::AtomicOp::And => LLVMZludaAtomicRMWBinOp::LLVMZludaAtomicRMWBinOpAnd,
+             ast::AtomicOp::Or => LLVMZludaAtomicRMWBinOp::LLVMZludaAtomicRMWBinOpOr,
+@@ -1351,7 +1353,7 @@ impl<'a> MethodEmitContext<'a> {
+             ast::AtomicOp::FloatMin => LLVMZludaAtomicRMWBinOp::LLVMZludaAtomicRMWBinOpFMin,
+             ast::AtomicOp::FloatMax => LLVMZludaAtomicRMWBinOp::LLVMZludaAtomicRMWBinOpFMax,
+         };
+-        self.resolver.register(arguments.dst, unsafe {
++        Ok(unsafe {
+             LLVMZludaBuildAtomicRMW(
+                 builder,
+                 op,
+@@ -1360,7 +1362,25 @@ impl<'a> MethodEmitContext<'a> {
+                 get_scope(data.scope)?,
+                 get_ordering(data.semantics),
+             )
+-        });
++        })
++    }
++
++    fn emit_atom(
++        &mut self,
++        data: ast::AtomDetails,
++        arguments: ast::AtomArgs<SpirvWord>,
++    ) -> Result<(), TranslateError> {
++        let result = self.emit_atomic_rmw(data, arguments.src1, arguments.src2)?;
++        self.resolver.register(arguments.dst, result);
++        Ok(())
++    }
++
++    fn emit_red(
++        &mut self,
++        data: ast::AtomDetails,
++        arguments: ast::RedArgs<SpirvWord>,
++    ) -> Result<(), TranslateError> {
++        let _ = self.emit_atomic_rmw(data, arguments.src1, arguments.src2)?;
+         Ok(())
+     }
+ 
+diff --git a/ptx/src/test/ll/red_add_float.ll b/ptx/src/test/ll/red_add_float.ll
+new file mode 100644
+index 0000000..f0b0625
+--- /dev/null
++++ b/ptx/src/test/ll/red_add_float.ll
+@@ -0,0 +1,37 @@
++; Function Attrs: denormal_fpenv(preservesign)
++define amdgpu_kernel void @red_add_float(ptr addrspace(4) byref(i64) %"42", ptr addrspace(4) byref(i64) %"43") #0 {
++  %"44" = alloca i64, align 8, addrspace(5)
++  %"45" = alloca i64, align 8, addrspace(5)
++  %"46" = alloca float, align 4, addrspace(5)
++  %"47" = alloca float, align 4, addrspace(5)
++  br label %1
++
++1:                                                ; preds = %0
++  br label %"41"
++
++"41":                                             ; preds = %1
++  %2 = load i64, ptr addrspace(4) %"42", align 8
++  store i64 %2, ptr addrspace(5) %"44", align 8
++  %3 = load i64, ptr addrspace(4) %"43", align 8
++  store i64 %3, ptr addrspace(5) %"45", align 8
++  %4 = load i64, ptr addrspace(5) %"44", align 8
++  %"58" = inttoptr i64 %4 to ptr
++  %5 = load float, ptr %"58", align 4
++  store float %5, ptr addrspace(5) %"46", align 4
++  %6 = load i64, ptr addrspace(5) %"44", align 8
++  %"59" = inttoptr i64 %6 to ptr
++  %"40" = getelementptr inbounds i8, ptr %"59", i64 4
++  %7 = load float, ptr %"40", align 4
++  store float %7, ptr addrspace(5) %"47", align 4
++  %8 = load i64, ptr addrspace(5) %"45", align 8
++  %9 = load float, ptr addrspace(5) %"46", align 4
++  %"60" = inttoptr i64 %8 to ptr addrspace(1)
++  store float %9, ptr addrspace(1) %"60", align 4
++  %10 = load i64, ptr addrspace(5) %"45", align 8
++  %11 = load float, ptr addrspace(5) %"47", align 4
++  %"61" = inttoptr i64 %10 to ptr addrspace(1)
++  %12 = atomicrmw fadd ptr addrspace(1) %"61", float %11 syncscope("agent-one-as") monotonic, align 4
++  ret void
++}
++
++attributes #0 = { denormal_fpenv(preservesign) "amdgpu-ieee"="false" "amdgpu-unsafe-fp-atomics"="true" "no-trapping-math"="true" "target-features"="+wavefrontsize32,-wavefrontsize64,+cumode,+precise-memory" "uniform-work-group-size"="true" }
+diff --git a/ptx/src/test/spirv_run/mod.rs b/ptx/src/test/spirv_run/mod.rs
+index c22726b..2dd7734 100644
+--- a/ptx/src/test/spirv_run/mod.rs
++++ b/ptx/src/test/spirv_run/mod.rs
+@@ -377,6 +377,7 @@ test_ptx!(add_tuning, [2u64], [3u64]);
+ test_ptx!(add_non_coherent, [3u64], [4u64]);
+ test_ptx!(sign_extend, [-1i16], [-1i32]);
+ test_ptx_with_32!(atom_add_float, [1.25f32, 0.5f32], [1.25f32, 1.75f32]);
++test_ptx!(red_add_float, [1.25f32, 0.5f32], [1.75f32]);
+ test_ptx!(
+     setp_nan,
+     [
+diff --git a/ptx/src/test/spirv_run/red_add_float.ptx b/ptx/src/test/spirv_run/red_add_float.ptx
+new file mode 100644
+index 0000000..1bdb400
+--- /dev/null
++++ b/ptx/src/test/spirv_run/red_add_float.ptx
+@@ -0,0 +1,23 @@
++.version 6.5
++.target sm_60
++.address_size 64
++
++.visible .entry red_add_float(
++    .param .u64 input,
++    .param .u64 output
++)
++{
++    .reg .u64 in_addr;
++    .reg .u64 out_addr;
++    .reg .f32 temp1;
++    .reg .f32 temp2;
++
++    ld.param.u64 in_addr, [input];
++    ld.param.u64 out_addr, [output];
++
++    ld.f32 temp1, [in_addr];
++    ld.f32 temp2, [in_addr+4];
++    st.global.f32 [out_addr], temp1;
++    red.global.add.f32 [out_addr], temp2;
++    ret;
++}
+diff --git a/ptx_parser/src/ast.rs b/ptx_parser/src/ast.rs
+index ca0a2c6..64f4cdd 100644
+--- a/ptx_parser/src/ast.rs
++++ b/ptx_parser/src/ast.rs
+@@ -108,6 +108,17 @@ ptx_parser_macros::generate_instruction_type!(
+                 src2: T,
+             }
+         },
++        Red {
++            type: &data.type_,
++            data: AtomDetails,
++            arguments<T>: {
++                src1: {
++                    repr: T,
++                    space: { data.space },
++                },
++                src2: T,
++            }
++        },
+         AtomCas {
+             type: Type::Scalar(data.type_),
+             data: AtomCasDetails,
+diff --git a/ptx_parser/src/lib.rs b/ptx_parser/src/lib.rs
+index 16ec787..5cf3d52 100644
+--- a/ptx_parser/src/lib.rs
++++ b/ptx_parser/src/lib.rs
+@@ -3680,6 +3680,83 @@ derive_parser!(
+     StateSpace =                    { .global };
+     RawAtomicOp =                   { .exch };
+ 
++    // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-red
++    red{.sem}{.scope}{.space}.op{.level::cache_hint}.type                                       [a], b{, cache_policy} => {
++        if level_cache_hint || cache_policy.is_some() {
++            state.errors.push(PtxError::Todo("red instruction with cache policy/cache hints".to_string()));
++        }
++        ast::Instruction::Red {
++            data: AtomDetails {
++                semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
++                scope: scope.unwrap_or(MemScope::Gpu),
++                space: space.unwrap_or(StateSpace::Generic),
++                op: ast::AtomicOp::new(op, type_.kind()),
++                type_: type_.into()
++            },
++            arguments: RedArgs { src1: a, src2: b }
++        }
++    }
++    red{.sem}{.scope}{.global}.float_op{.level::cache_hint}.vec_32_bit.f32                      [a], b{, cache_policy} => {
++        if level_cache_hint || cache_policy.is_some() {
++            state.errors.push(PtxError::Todo("red float operation on f32 with cache policy/cache hints".to_string()));
++        }
++        ast::Instruction::Red {
++            data: AtomDetails {
++                semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
++                scope: scope.unwrap_or(MemScope::Gpu),
++                space: global.unwrap_or(StateSpace::Generic),
++                op: ast::AtomicOp::new(float_op, f32.kind()),
++                type_: ast::Type::Vector(vec_32_bit.len().get(), f32)
++            },
++            arguments: RedArgs { src1: a, src2: b }
++        }
++    }
++    red{.sem}{.scope}{.global}.float_op.noftz{.level::cache_hint}{.vec_16_bit}.half_word_type   [a], b{, cache_policy} => {
++        if level_cache_hint || cache_policy.is_some() {
++            state.errors.push(PtxError::Todo("red float operation on f16/bf16 with cache policy/cache hints".to_string()));
++        }
++        ast::Instruction::Red {
++            data: AtomDetails {
++                semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
++                scope: scope.unwrap_or(MemScope::Gpu),
++                space: global.unwrap_or(StateSpace::Generic),
++                op: ast::AtomicOp::new(float_op, half_word_type.kind()),
++                type_: ast::Type::maybe_vector(vec_16_bit, half_word_type)
++            },
++            arguments: RedArgs { src1: a, src2: b }
++        }
++    }
++    red{.sem}{.scope}{.global}.float_op.noftz{.level::cache_hint}{.vec_32_bit}.packed_type      [a], b{, cache_policy} => {
++        if level_cache_hint || cache_policy.is_some() {
++            state.errors.push(PtxError::Todo("red float operation on packed types with cache policy/cache hints".to_string()));
++        }
++        ast::Instruction::Red {
++            data: AtomDetails {
++                semantics: sem.map(Into::into).unwrap_or(AtomSemantics::Relaxed),
++                scope: scope.unwrap_or(MemScope::Gpu),
++                space: global.unwrap_or(StateSpace::Generic),
++                op: ast::AtomicOp::new(float_op, packed_type.kind()),
++                type_: ast::Type::maybe_vector(vec_32_bit, packed_type)
++            },
++            arguments: RedArgs { src1: a, src2: b }
++        }
++    }
++    .space: StateSpace =            { .global, .shared{::cta, ::cluster} };
++    .sem: AtomSemantics =           { .relaxed, .release };
++    .scope: MemScope =              { .cta, .cluster, .gpu, .sys };
++    .op: RawAtomicOp =              { .and, .or, .xor,
++                                      .add, .inc, .dec,
++                                      .min, .max };
++    .level::cache_hint =            { .L2::cache_hint };
++    .type: ScalarType =             { .b32, .b64, .u32, .u64, .s32, .s64, .f32, .f64 };
++    .half_word_type: ScalarType =   { .f16, .bf16 };
++    .packed_type: ScalarType =      { .f16x2, .bf16x2 };
++    .vec_16_bit: VectorPrefix =     { .v2, .v4, .v8 };
++    .vec_32_bit:  VectorPrefix =    { .v2, .v4 };
++    .float_op: RawAtomicOp =        { .add, .min, .max };
++    ScalarType =                    { .f32 };
++    StateSpace =                    { .global };
++
+     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#integer-arithmetic-instructions-div
+     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#floating-point-instructions-div
+     div.type  d, a, b => {
+-- 
+2.56.1
+

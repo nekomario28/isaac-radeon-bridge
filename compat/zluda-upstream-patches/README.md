@@ -1,6 +1,8 @@
 # Upstream-Ready ZLUDA Patch Series
 
-This directory decomposes [`../zluda-v7-preview.3-physx-sm-selection.patch`](../zluda-v7-preview.3-physx-sm-selection.patch) into **6 atomic, upstream-PR-ready `git format-patch` commits** targeting ZLUDA upstream base commit `af8a3b185660460a6ea1f4c7925bdafd30dcefcd` (`v7-preview.3`).
+This directory decomposes [`../zluda-v7-preview.3-physx-sm-selection.patch`](../zluda-v7-preview.3-physx-sm-selection.patch) into **6 atomic `git format-patch` commits** targeting ZLUDA `v7-preview.3` (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`).
+
+> **For upstream PR submission against latest `vosen/ZLUDA` `master` (`eb89ae3` / `v7-preview.21`)**: see [`../zluda-upstream-master-prs/`](../zluda-upstream-master-prs/), which includes submitted PR [vosen/ZLUDA#707](https://github.com/vosen/ZLUDA/pull/707), drops the already-upstreamed `shfl.sync` fix, adds `#[test_cuda]` / `test_ptx!` tests, and replaces the `red.global.add.f32` string rewrite with a proper `ptx_parser` + LLVM `atomicrmw` implementation.
 
 Applying patches `0001`–`0006` in order produces a **byte-for-byte identical** source tree to `compat/zluda-v7-preview.3-physx-sm-selection.patch`.
 
