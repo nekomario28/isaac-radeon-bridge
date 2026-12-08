@@ -9,6 +9,20 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.3.1] - 2026-12-08
+
+Performance tuning & RDNA4 workstation/consumer PCI ID accuracy patch release.
+
+### Added & Improved
+- **AMD Radeon AI PRO R9700 (32 GB) & RDNA4 Exact PCI ID Classification**:
+  - Separated Navi 48 (`gfx1201`: **`1002:7551`** Radeon AI PRO R9700 32 GB, **`1002:7550`** RX 9070 / 9070 XT / 9070 GRE) from Navi 44 (**`gfx1200`**, **`1002:7590`** RX 9060 / 9060 XT) across [`scripts/common-env.sh`](scripts/common-env.sh), [`scripts/setup-radeon-env.sh`](scripts/setup-radeon-env.sh), [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md), and [`tests/test_rdna_arch_matrix.py`](tests/test_rdna_arch_matrix.py).
+- **27×–63× Faster GPU Camera & 3D LiDAR Drop-In Adapters (Zero-Loop NumPy/ctypes Bridge)**:
+  - Added vectorized `cast_batch_numpy()` and `lidar_scan_gpu_numpy()` on `VulkanSceneBackendP17` ([`experiments/sensory_lite/vulkan_scene_cache_p17.py`](experiments/sensory_lite/vulkan_scene_cache_p17.py)) and wired [`compat/python/isaac_radeon_sensors.py`](compat/python/isaac_radeon_sensors.py) directly to contiguous float32 buffers with zero per-ray Python loops.
+  - Live RX 7800 XT measurements: Camera depth (64×48, 3,072 rays) **`26.97 ms → 0.428 ms` (63.0× speedup)**; 16-channel 3D LiDAR (5,760 rays) **`9.15 ms → 0.337 ms` (27.1× speedup)** with zero CUDA errors.
+- **ZLUDA HIP Stream-Ordered Memory Pools (`hipMallocAsync` / `hipFreeAsync`) & `cuGraphNodeGetType`**:
+  - Wired `CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED`, `cuDevice{GetDefault,Get,Set}MemPool`, `cuMemAlloc{,FromPool}Async{,_ptsz}`, `cuMemFreeAsync{,_ptsz}`, `cuMemPool{GetAttribute,SetAttribute,TrimTo}`, and `cuGraphNodeGetType` to ROCm HIP (`compat/zluda-v7-preview.3-physx-sm-selection.patch` and 6-patch upstream series in [`compat/zluda-upstream-patches/`](compat/zluda-upstream-patches/README.md)).
+  - Verified Warp `mempool enabled` + 50× CUDA Graph replay with in-capture `wp.empty()` allocations (`in_graph_alloc_50x_ok=true`) and **11.1× Isaac Lab `v3.0.0` throughput scaling** (`Isaac-Cartpole-Direct` @ 4,096 envs: **228,370 steps/sec**, 20 PPO iters / 1.31M steps in `9.34 s`).
+
 ## [0.3.0] - 2026-12-08
 
 Major engineering milestone hardening multi-generation AMD Radeon support (**RDNA2 / RDNA3 / RDNA3.5 / RDNA4**), refining **Hydra Storm `SpotLight` / `RectLight` / `DiskLight` shadow projection**, and decomposing our ZLUDA fixes into **5 clean, upstream-PR-ready patches**.

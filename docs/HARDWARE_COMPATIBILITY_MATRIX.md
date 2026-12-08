@@ -12,7 +12,9 @@ Want to add your GPU? Run `./isaac-sim.compatibility_check.sh` and `./scripts/pr
 | Radeon RX 7700 XT / 7600 | RDNA3 (`gfx1101`/`gfx1102`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | RX 7600 may require `HSA_OVERRIDE_GFX_VERSION=11.0.2` |
 | Radeon RX 6700 XT / 6800 XT / 6900 XT | RDNA2 (`gfx1030`/`gfx1031`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | May require `HSA_OVERRIDE_GFX_VERSION=10.3.0` |
 | Radeon 890M / 8060S (Strix / Strix Halo) | RDNA3.5 (`gfx1150`/`gfx1151`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Unified memory iGPU |
-| Radeon RX 9070 / 9070 XT | RDNA4 (`gfx1201`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Requires ROCm 6.4+ & Mesa 25.0+ |
+| Radeon AI PRO R9700 (32 GB) | RDNA4 (`gfx1201`, `1002:7551`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | 32 GB VRAM workstation Navi 48; requires Linux 6.14+ / Mesa 25.0+ / ROCm 6.4+ |
+| Radeon RX 9070 / 9070 XT | RDNA4 (`gfx1201`, `1002:7550`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Requires Linux 6.14+ / Mesa 25.0+ / ROCm 6.4+ |
+| Radeon RX 9060 / 9060 XT | RDNA4 (`gfx1200`, `1002:7590`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Navi 44 (`gfx1200`); requires Linux 6.14+ / Mesa 25.0+ / ROCm 6.4+ |
 
 ## Legend
 - **PASS**: Verified live on physical hardware with structured assertion markers and zero tracebacks.

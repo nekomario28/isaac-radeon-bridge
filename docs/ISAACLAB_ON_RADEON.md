@@ -28,9 +28,12 @@ Unmodified official **NVIDIA Isaac Lab `v3.0.0`** runs end-to-end on AMD Radeon 
 
 | Task | Envs | Physics / Policy | Throughput | Convergence & Timing |
 |---|---|---|---|---|
+| **`Isaac-Cartpole-Direct`** | **4,096** | Newton `1.6.1` (`newton_mjwarp`) + HIP mempool + `rsl_rl 5.5.1` PPO (`torch 2.11.0+rocm7.1`) | **228,370 steps/sec** (`0.143 s` collection) | 20 iters / 1.31M steps in **9.34 s**; mean reward converged to **`+1.04`**, episode len **`131.2`** |
 | **`Isaac-Cartpole-Direct`** | 256 | Newton `1.6.1` (`newton_mjwarp`) + `rsl_rl 5.5.1` PPO (`torch 2.11.0+rocm7.1`) | **20,628 steps/sec** (`0.20 s/iter`) | 30 iters / 122,880 steps in **7.36 s**; mean reward converged to **`+1.83`**, episode len **`122.5`** |
 | **`Isaac-Ant-Direct`** | 256 | Newton `1.6.1` (`newton_mjwarp`) + `rsl_rl 5.5.1` PPO (`torch 2.11.0+rocm7.1`) | **17,579 steps/sec** | 15 iters in **11.77 s**; mean episode len climbed monotonically `138.5 → 307.5` |
-| **PyTorch ↔ Warp Interop** | — | `wp.from_torch()` in-place GPU kernel on `cuda:0` | Zero-copy shared VRAM pointer | **PASS** (`TORCH_ROCM_WARP_ZLUDA_INTEROP=PASS`) |
+| **PyTorch ↔ Warp Interop** | — | `wp.from_torch()` in-place GPU kernel on `cuda:0` + HIP mempool in CUDA Graph | Zero-copy shared VRAM pointer | **PASS** (`TORCH_ROCM_WARP_ZLUDA_INTEROP=PASS`, `in_graph_alloc_50x_ok=true`) |
+
+> **High-VRAM Tuning Tip (16 GB RX 7800 XT / 24 GB RX 7900 XTX / 32 GB Radeon AI PRO R9700):** Scaling `--num_envs` from `256` to `4096` increases throughput **11.1×** on RX 7800 XT (`20.6k → 228.4k steps/s`) by saturating all 60 CUs and amortizing eager dispatch overhead. On 32 GB cards such as **AMD Radeon AI PRO R9700 (`gfx1201`)**, `--num_envs 8192`–`16384` can be used for even higher sample throughput.
 
 ## Notes & Known Requirements
 

@@ -1,6 +1,6 @@
-From ade3d493771a0e2f945d6d04c78e00e2b11db860 Mon Sep 17 00:00:00 2001
+From 8442176c3606d1dbfe75441094e50f4ad79e80c2 Mon Sep 17 00:00:00 2001
 From: isaac-radeon-bridge contributors <maintainers@isaac-radeon-bridge.local>
-Date: Tue, 8 Dec 2026 13:23:47 +0900
+Date: Tue, 8 Dec 2026 13:39:55 +0900
 Subject: [PATCH] zluda: wire cuMemcpy (hipMemcpyDefault) and
  cuMemHostRegister/Unregister
 
@@ -9,12 +9,12 @@ cuMemHostRegister, cuMemHostRegister_v2, and cuMemHostUnregister to
 hipHostRegister / hipHostUnregister, eliminating CUDA_ERROR_NOT_SUPPORTED (801)
 in callers using unified-addressing copies and pinned host registration.
 ---
- zluda/src/impl/memory.rs | 33 +++++++++++++++++++++++++++++++++
+ zluda/src/impl/memory.rs | 34 ++++++++++++++++++++++++++++++++++
  zluda/src/lib.rs         |  4 ++++
- 2 files changed, 37 insertions(+)
+ 2 files changed, 38 insertions(+)
 
 diff --git a/zluda/src/impl/memory.rs b/zluda/src/impl/memory.rs
-index 800fad6..f7f9076 100644
+index 800fad6..c0afe80 100644
 --- a/zluda/src/impl/memory.rs
 +++ b/zluda/src/impl/memory.rs
 @@ -239,6 +239,19 @@ pub(crate) unsafe fn copy_dto_d_async_v2(
@@ -37,7 +37,7 @@ index 800fad6..f7f9076 100644
  pub(crate) unsafe fn copy_async(
      dst: hipDeviceptr_t,
      src: hipDeviceptr_t,
-@@ -330,3 +343,23 @@ pub(crate) unsafe fn copy_dto_d_v2(
+@@ -330,3 +343,24 @@ pub(crate) unsafe fn copy_dto_d_v2(
  pub(crate) unsafe fn copy_3d_v2(memcpy: HIP_MEMCPY3D) -> hipError_t {
      hipDrvMemcpy3D(&memcpy)
  }
@@ -61,6 +61,7 @@ index 800fad6..f7f9076 100644
 +pub(crate) unsafe fn host_unregister(p: *mut ::core::ffi::c_void) -> hipError_t {
 +    hipHostUnregister(p)
 +}
++
 diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
 index 54e1598..328754f 100644
 --- a/zluda/src/lib.rs

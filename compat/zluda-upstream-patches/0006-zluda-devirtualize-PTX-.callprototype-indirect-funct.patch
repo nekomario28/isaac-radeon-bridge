@@ -1,6 +1,6 @@
-From 3a14cb55d8429753b0c6694683a297ac34837631 Mon Sep 17 00:00:00 2001
+From 46d895a996f2c7f4720c739740bcd0bcd9c7665a Mon Sep 17 00:00:00 2001
 From: isaac-radeon-bridge contributors <maintainers@isaac-radeon-bridge.local>
-Date: Tue, 8 Dec 2026 13:23:47 +0900
+Date: Tue, 8 Dec 2026 13:39:55 +0900
 Subject: [PATCH] zluda: devirtualize PTX .callprototype indirect function
  calls
 

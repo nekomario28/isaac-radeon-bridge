@@ -1,23 +1,22 @@
-From 7d48a6653e69c4344fc0a41b205d8064c8546930 Mon Sep 17 00:00:00 2001
+From e7ec20d929e09659192e3182026ee3437ea11394 Mon Sep 17 00:00:00 2001
 From: isaac-radeon-bridge contributors <maintainers@isaac-radeon-bridge.local>
-Date: Tue, 8 Dec 2026 13:23:47 +0900
-Subject: [PATCH] zluda: wire 14 CUDA Graph driver APIs to HIP graph primitives
+Date: Tue, 8 Dec 2026 13:39:55 +0900
+Subject: [PATCH] zluda: wire 15 CUDA Graph driver APIs to HIP graph primitives
 
 Implements cuGraphGetRootNodes, cuGraphGetEdges{,_v2}, cuGraphNodeGetDependencies{,_v2},
-cuGraphNodeGetDependentNodes{,_v2}, cuGraphInstantiate{,_v2,WithParams,WithParams_ptsz},
-cuGraphUpload{,_ptsz}, and cuGraphLaunch_ptsz via ROCm hipGraph* APIs, enabling
-hardware CUDA Graph capture and replay in Warp / Newton workloads.
+cuGraphNodeGetDependentNodes{,_v2}, cuGraphNodeGetType, cuGraphInstantiate{,_v2,WithParams,WithParams_ptsz},
+cuGraphUpload{,_ptsz}, and cuGraphLaunch_ptsz via ROCm hipGraph* APIs.
 ---
- zluda/src/impl/graph.rs | 149 ++++++++++++++++++++++++++++++++++++++++
- zluda/src/lib.rs        |  14 ++++
- zluda_common/src/lib.rs |   2 +
- 3 files changed, 165 insertions(+)
+ zluda/src/impl/graph.rs | 156 ++++++++++++++++++++++++++++++++++++++++
+ zluda/src/lib.rs        |  15 ++++
+ zluda_common/src/lib.rs |   3 +
+ 3 files changed, 174 insertions(+)
 
 diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
-index 9776c16..76b8c98 100644
+index 9776c16..5480be7 100644
 --- a/zluda/src/impl/graph.rs
 +++ b/zluda/src/impl/graph.rs
-@@ -68,6 +68,96 @@ pub(crate) unsafe fn get_nodes(
+@@ -68,6 +68,103 @@ pub(crate) unsafe fn get_nodes(
      hipGraphGetNodes(graph, nodes, num_nodes)
  }
  
@@ -91,6 +90,13 @@ index 9776c16..76b8c98 100644
 +    hipGraphNodeGetDependentNodes(node, dependent_nodes, num_dependent_nodes)
 +}
 +
++pub(crate) unsafe fn node_get_type(
++    node: hipGraphNode_t,
++    node_type: *mut hipGraphNodeType,
++) -> hipError_t {
++    hipGraphNodeGetType(node, node_type)
++}
++
 +pub(crate) unsafe fn instantiate(
 +    graph_exec: *mut hipGraphExec_t,
 +    graph: hipGraph_t,
@@ -114,7 +120,7 @@ index 9776c16..76b8c98 100644
  pub(crate) unsafe fn instantiate_with_flags(
      graph_exec: *mut hipGraphExec_t,
      graph: hipGraph_t,
-@@ -76,6 +166,65 @@ pub(crate) unsafe fn instantiate_with_flags(
+@@ -76,6 +173,65 @@ pub(crate) unsafe fn instantiate_with_flags(
      hipGraphInstantiateWithFlags(graph_exec, graph, flags)
  }
  
@@ -181,10 +187,10 @@ index 9776c16..76b8c98 100644
 +    hipGraphLaunch(graph_exec, stream)
 +}
 diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
-index 328754f..5c07837 100644
+index 328754f..6625ebc 100644
 --- a/zluda/src/lib.rs
 +++ b/zluda/src/lib.rs
-@@ -127,9 +127,23 @@ cuda_macros::cuda_function_declarations!(
+@@ -127,9 +127,24 @@ cuda_macros::cuda_function_declarations!(
              cuGraphDestroy,
              cuGraphExecDestroy,
              cuGraphExecUpdate_v2,
@@ -203,13 +209,14 @@ index 328754f..5c07837 100644
 +            cuGraphNodeGetDependencies_v2,
 +            cuGraphNodeGetDependentNodes,
 +            cuGraphNodeGetDependentNodes_v2,
++            cuGraphNodeGetType,
 +            cuGraphUpload,
 +            cuGraphUpload_ptsz,
              cuInit,
              cuKernelGetAttribute,
              cuKernelGetFunction,
 diff --git a/zluda_common/src/lib.rs b/zluda_common/src/lib.rs
-index 5a701ac..181a371 100644
+index 5a701ac..df052f6 100644
 --- a/zluda_common/src/lib.rs
 +++ b/zluda_common/src/lib.rs
 @@ -228,6 +228,8 @@ from_cuda_nop!(
@@ -221,6 +228,14 @@ index 5a701ac..181a371 100644
      cublasMath_t,
      nvmlDevice_t,
      nvmlProcessInfo_v1_t,
+@@ -271,6 +273,7 @@ from_cuda_transmute!(
+     CUgraph => hipGraph_t,
+     CUstreamCaptureMode => hipStreamCaptureMode,
+     CUgraphNode => hipGraphNode_t,
++    CUgraphNodeType => hipGraphNodeType,
+     CUgraphExec => hipGraphExec_t,
+     cublasLtMatmulDesc_t => hipblasLtMatmulDesc_t,
+     cublasLtMatmulPreference_t => hipblasLtMatmulPreference_t,
 -- 
 2.56.1
 

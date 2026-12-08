@@ -89,9 +89,15 @@ classify_amd_pci_id() {
   local dev_hex="${1,,}"
   dev_hex="${dev_hex#0x}"
   case "$dev_hex" in
-    # RDNA4 (Navi 4x / RX 9000)
-    7550|7551|7590)
-      echo "RDNA4|gfx1201|RX 9070 / Navi 48 (ROCm 6.4+ / 7.x native)"
+    # RDNA4 (Navi 48 / Navi 44: Radeon AI PRO R9700, RX 9070 / 9060 series)
+    7551)
+      echo "RDNA4|gfx1201|Radeon AI PRO R9700 32 GB (Navi 48, ROCm 6.4+ / 7.x native)"
+      ;;
+    7550)
+      echo "RDNA4|gfx1201|RX 9070 / 9070 XT / 9070 GRE (Navi 48, ROCm 6.4+ / 7.x native)"
+      ;;
+    7590)
+      echo "RDNA4|gfx1200|RX 9060 / 9060 XT (Navi 44, ROCm 6.4+ / 7.x native)"
       ;;
     # RDNA3 (Navi 31/32/33 / RX 7000)
     744c|7448|745e)

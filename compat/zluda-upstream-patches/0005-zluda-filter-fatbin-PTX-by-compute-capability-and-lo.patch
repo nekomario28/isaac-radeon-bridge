@@ -1,6 +1,6 @@
-From 2dfb68009bb4e65e4229425510959b1f15aa848c Mon Sep 17 00:00:00 2001
+From 80ea70e5f8dda4c3d0c08bac17304a6a880c8d87 Mon Sep 17 00:00:00 2001
 From: isaac-radeon-bridge contributors <maintainers@isaac-radeon-bridge.local>
-Date: Tue, 8 Dec 2026 13:23:47 +0900
+Date: Tue, 8 Dec 2026 13:39:55 +0900
 Subject: [PATCH] zluda: filter fatbin PTX by compute capability and lower
  red.global.add.f32
 

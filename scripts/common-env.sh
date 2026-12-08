@@ -106,8 +106,12 @@ isaac_radeon_classify_pci_device() {
   # Format: TIER|ARCH|GFX|HSA_OVERRIDE|LABEL
   # TIER: 1=discrete RDNA4/3/2, 2=RDNA3.5/3 APU (use if no dGPU), 3=basic iGPU
   case "$dev_hex" in
-    7550|7551|7590)
-      echo "1|RDNA4|gfx1201||RX 9070 / Navi 48" ;;
+    7551)
+      echo "1|RDNA4|gfx1201||Radeon AI PRO R9700 (32 GB, Navi 48)" ;;
+    7550)
+      echo "1|RDNA4|gfx1201||RX 9070 / 9070 XT / 9070 GRE (Navi 48)" ;;
+    7590)
+      echo "1|RDNA4|gfx1200||RX 9060 / 9060 XT (Navi 44)" ;;
     744c|7448|745e)
       echo "1|RDNA3|gfx1100||RX 7900 / W7900" ;;
     747e|7470|7479)

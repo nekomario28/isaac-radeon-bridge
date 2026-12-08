@@ -46,9 +46,21 @@ def _run_selector(tmp_path: Path, lspci_output: str, extra_env: dict[str, str] |
     ("name", "lspci_line", "expected_mesa", "expected_hsa"),
     [
         (
+            "RDNA4_AI_PRO_R9700_32GB_gfx1201",
+            "03:00.0 VGA compatible controller [0300]: AMD Radeon AI PRO R9700 [1002:7551]",
+            "1002:7551!",
+            "",
+        ),
+        (
             "RDNA4_RX_9070_XT_gfx1201",
             "03:00.0 VGA compatible controller [0300]: AMD Navi 48 [1002:7550]",
             "1002:7550!",
+            "",
+        ),
+        (
+            "RDNA4_RX_9060_XT_gfx1200",
+            "03:00.0 VGA compatible controller [0300]: AMD Navi 44 [1002:7590]",
+            "1002:7590!",
             "",
         ),
         (

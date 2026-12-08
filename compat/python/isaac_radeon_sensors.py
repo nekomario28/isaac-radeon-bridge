@@ -452,13 +452,11 @@ class RadeonCamera:
         p17 = self._ensure_p17()
         if p17 is not None:
             try:
-                origins_list = [tuple(float(v) for v in origin)] * dirs_world.shape[0]
-                dirs_list = [tuple(float(v) for v in d) for d in dirs_world]
-                hits = p17.cast_batch(origins_list, dirs_list, max_distance=self._max_range, tmin=0.05)
-                dists = np.array(
-                    [float(item["distance"]) if item.get("hit") else np.inf for item in hits],
-                    dtype=np.float32,
+                origins_arr = np.broadcast_to(origin, dirs_world.shape)
+                raw_dists, raw_hits, _ = p17.cast_batch_numpy(
+                    origins_arr, dirs_world, max_distance=self._max_range, tmin=0.05
                 )
+                dists = np.where(raw_hits != 0, raw_dists, np.float32(np.inf)).astype(np.float32)
                 depth = (dists * z_scale).reshape(h, w).astype(np.float32)
                 self._last_ray_ms = (time.perf_counter() - t0) * 1000.0
                 self._last_depth_backend = "vulkan-ray-query-p17"
@@ -638,30 +636,23 @@ class RadeonLidar:
             try:
                 is_identity_rot = bool(np.allclose(rot, np.eye(3, dtype=np.float32), atol=1e-4))
                 if is_identity_rot:
-                    # Fast GPU-native rotary pattern shader (no host ray upload).
-                    scan = p17.lidar_scan_gpu(
-                        tuple(float(v) for v in origin),
+                    # Fast GPU-native rotary pattern shader + zero-loop NumPy readback.
+                    raw_dists, raw_hits, _ = p17.lidar_scan_gpu_numpy(
+                        origin,
                         azimuth_samples=self.horizontal_samples,
-                        vertical_angles=tuple(float(v) for v in el_deg),
+                        vertical_angles=el_deg,
                         max_distance=self.max_range,
                         yaw_offset_deg=-180.0,
                         tmin=self.min_range,
                     )
-                    dists = np.array(
-                        [float(item["distance"]) if item.get("hit") else np.inf for item in scan["hits"]],
-                        dtype=np.float32,
-                    )
+                    dists = np.where(raw_hits != 0, raw_dists, np.float32(np.inf)).astype(np.float32)
                     backend_name = "vulkan-ray-query-p17-gpu-lidar"
                 else:
-                    origins_list = [tuple(float(v) for v in origin)] * dirs_world.shape[0]
-                    dirs_list = [tuple(float(v) for v in d) for d in dirs_world]
-                    hits = p17.cast_batch(
-                        origins_list, dirs_list, max_distance=self.max_range, tmin=self.min_range
+                    origins_arr = np.broadcast_to(origin, dirs_world.shape)
+                    raw_dists, raw_hits, _ = p17.cast_batch_numpy(
+                        origins_arr, dirs_world, max_distance=self.max_range, tmin=self.min_range
                     )
-                    dists = np.array(
-                        [float(item["distance"]) if item.get("hit") else np.inf for item in hits],
-                        dtype=np.float32,
-                    )
+                    dists = np.where(raw_hits != 0, raw_dists, np.float32(np.inf)).astype(np.float32)
                     backend_name = "vulkan-ray-query-p17"
             except Exception:
                 dists = None

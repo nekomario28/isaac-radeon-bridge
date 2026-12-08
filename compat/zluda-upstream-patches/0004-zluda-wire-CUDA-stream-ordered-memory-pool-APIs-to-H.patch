@@ -1,0 +1,213 @@
+From 12d759cf758284fa300342f33530ed8b2615a6d7 Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge contributors <maintainers@isaac-radeon-bridge.local>
+Date: Tue, 8 Dec 2026 13:39:55 +0900
+Subject: [PATCH] zluda: wire CUDA stream-ordered memory pool APIs to HIP
+ mempools
+
+Queries hipDeviceAttributeMemoryPoolsSupported for CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED
+and wires cuDevice{GetDefault,Get,Set}MemPool, cuMemAlloc{,FromPool}Async{,_ptsz},
+cuMemFreeAsync{,_ptsz}, and cuMemPool{GetAttribute,SetAttribute,TrimTo} to ROCm HIP.
+---
+ zluda/src/impl/device.rs | 32 +++++++++++++++++-
+ zluda/src/impl/memory.rs | 70 ++++++++++++++++++++++++++++++++++++++++
+ zluda/src/lib.rs         | 12 +++++++
+ zluda_common/src/lib.rs  |  2 ++
+ 4 files changed, 115 insertions(+), 1 deletion(-)
+
+diff --git a/zluda/src/impl/device.rs b/zluda/src/impl/device.rs
+index 03ad364..3f03dd2 100644
+--- a/zluda/src/impl/device.rs
++++ b/zluda/src/impl/device.rs
+@@ -91,8 +91,17 @@ pub(crate) fn get_attribute(
+             *pi = 32;
+             return Ok(());
+         }
++        CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED => {
++            unsafe {
++                hipDeviceGetAttribute(
++                    pi,
++                    hipDeviceAttribute_t::hipDeviceAttributeMemoryPoolsSupported,
++                    dev_idx,
++                )?;
++            }
++            return Ok(());
++        }
+         CUdevice_attribute::CU_DEVICE_ATTRIBUTE_TCC_DRIVER
+-        | CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED
+         | CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMPOOL_SUPPORTED_HANDLE_TYPES
+         | CUdevice_attribute::CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED
+         | CUdevice_attribute::CU_DEVICE_ATTRIBUTE_NUMA_CONFIG
+@@ -561,6 +570,27 @@ pub(crate) unsafe fn get_p_c_i_bus_id(
+     hipDeviceGetPCIBusId(pci_bus_id, len, dev)
+ }
+ 
++pub(crate) unsafe fn get_default_memory_pool(
++    pool_out: *mut hipMemPool_t,
++    dev: hipDevice_t,
++) -> hipError_t {
++    hipDeviceGetDefaultMemPool(pool_out, dev)
++}
++
++pub(crate) unsafe fn get_memory_pool(
++    pool: *mut hipMemPool_t,
++    dev: hipDevice_t,
++) -> hipError_t {
++    hipDeviceGetMemPool(pool, dev)
++}
++
++pub(crate) unsafe fn set_memory_pool(
++    dev: hipDevice_t,
++    pool: hipMemPool_t,
++) -> hipError_t {
++    hipDeviceSetMemPool(dev, pool)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use crate::tests::CudaApi;
+diff --git a/zluda/src/impl/memory.rs b/zluda/src/impl/memory.rs
+index c0afe80..a6cc003 100644
+--- a/zluda/src/impl/memory.rs
++++ b/zluda/src/impl/memory.rs
+@@ -364,3 +364,73 @@ pub(crate) unsafe fn host_unregister(p: *mut ::core::ffi::c_void) -> hipError_t
+     hipHostUnregister(p)
+ }
+ 
++pub(crate) unsafe fn alloc_async(
++    dptr: *mut hipDeviceptr_t,
++    bytesize: usize,
++    stream: hipStream_t,
++) -> hipError_t {
++    hipMallocAsync(dptr.cast::<*mut ::core::ffi::c_void>(), bytesize, stream)
++}
++
++pub(crate) unsafe fn alloc_async_ptsz(
++    dptr: *mut hipDeviceptr_t,
++    bytesize: usize,
++    stream: hipStream_t,
++) -> hipError_t {
++    hipMallocAsync(dptr.cast::<*mut ::core::ffi::c_void>(), bytesize, stream)
++}
++
++pub(crate) unsafe fn alloc_from_pool_async(
++    dptr: *mut hipDeviceptr_t,
++    bytesize: usize,
++    pool: hipMemPool_t,
++    stream: hipStream_t,
++) -> hipError_t {
++    hipMallocFromPoolAsync(dptr.cast::<*mut ::core::ffi::c_void>(), bytesize, pool, stream)
++}
++
++pub(crate) unsafe fn alloc_from_pool_async_ptsz(
++    dptr: *mut hipDeviceptr_t,
++    bytesize: usize,
++    pool: hipMemPool_t,
++    stream: hipStream_t,
++) -> hipError_t {
++    hipMallocFromPoolAsync(dptr.cast::<*mut ::core::ffi::c_void>(), bytesize, pool, stream)
++}
++
++pub(crate) unsafe fn free_async(
++    dptr: hipDeviceptr_t,
++    stream: hipStream_t,
++) -> hipError_t {
++    hipFreeAsync(dptr.0, stream)
++}
++
++pub(crate) unsafe fn free_async_ptsz(
++    dptr: hipDeviceptr_t,
++    stream: hipStream_t,
++) -> hipError_t {
++    hipFreeAsync(dptr.0, stream)
++}
++
++pub(crate) unsafe fn pool_trim_to(
++    pool: hipMemPool_t,
++    min_bytes_to_keep: usize,
++) -> hipError_t {
++    hipMemPoolTrimTo(pool, min_bytes_to_keep)
++}
++
++pub(crate) unsafe fn pool_set_attribute(
++    pool: hipMemPool_t,
++    attr: hipMemPoolAttr,
++    value: *mut ::core::ffi::c_void,
++) -> hipError_t {
++    hipMemPoolSetAttribute(pool, attr, value)
++}
++
++pub(crate) unsafe fn pool_get_attribute(
++    pool: hipMemPool_t,
++    attr: hipMemPoolAttr,
++    value: *mut ::core::ffi::c_void,
++) -> hipError_t {
++    hipMemPoolGetAttribute(pool, attr, value)
++}
+diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
+index 6625ebc..ddfe786 100644
+--- a/zluda/src/lib.rs
++++ b/zluda/src/lib.rs
+@@ -94,7 +94,9 @@ cuda_macros::cuda_function_declarations!(
+             cuDeviceGet,
+             cuDeviceGetAttribute,
+             cuDeviceGetCount,
++            cuDeviceGetDefaultMemPool,
+             cuDeviceGetLuid,
++            cuDeviceGetMemPool,
+             cuDeviceGetName,
+             cuDeviceGetPCIBusId,
+             cuDeviceGetProperties,
+@@ -107,6 +109,7 @@ cuda_macros::cuda_function_declarations!(
+             cuDevicePrimaryCtxRetain,
+             cuDevicePrimaryCtxSetFlags_v2,
+             cuDevicePrimaryCtxSetFlags,
++            cuDeviceSetMemPool,
+             cuDeviceTotalMem_v2,
+             cuDriverGetVersion,
+             cuEventCreate,
+@@ -157,6 +160,10 @@ cuda_macros::cuda_function_declarations!(
+             cuLibraryLoadData,
+             cuLibraryUnload,
+             cuMemAlloc_v2,
++            cuMemAllocAsync,
++            cuMemAllocAsync_ptsz,
++            cuMemAllocFromPoolAsync,
++            cuMemAllocFromPoolAsync_ptsz,
+             cuMemAllocPitch_v2,
+             cuMemcpy,
+             cuMemcpy2D_v2,
+@@ -173,6 +180,8 @@ cuda_macros::cuda_function_declarations!(
+             cuMemcpyHtoD_v2,
+             cuMemcpyHtoDAsync_v2,
+             cuMemFree_v2,
++            cuMemFreeAsync,
++            cuMemFreeAsync_ptsz,
+             cuMemFreeHost,
+             cuMemGetAddressRange_v2,
+             cuMemGetAllocationGranularity,
+@@ -182,6 +191,9 @@ cuda_macros::cuda_function_declarations!(
+             cuMemHostRegister,
+             cuMemHostRegister_v2,
+             cuMemHostUnregister,
++            cuMemPoolGetAttribute,
++            cuMemPoolSetAttribute,
++            cuMemPoolTrimTo,
+             cuMemRetainAllocationHandle,
+             cuMemsetD16_v2,
+             cuMemsetD16Async,
+diff --git a/zluda_common/src/lib.rs b/zluda_common/src/lib.rs
+index df052f6..d76d0e4 100644
+--- a/zluda_common/src/lib.rs
++++ b/zluda_common/src/lib.rs
+@@ -275,6 +275,8 @@ from_cuda_transmute!(
+     CUgraphNode => hipGraphNode_t,
+     CUgraphNodeType => hipGraphNodeType,
+     CUgraphExec => hipGraphExec_t,
++    CUmemoryPool => hipMemPool_t,
++    CUmemPool_attribute => hipMemPoolAttr,
+     cublasLtMatmulDesc_t => hipblasLtMatmulDesc_t,
+     cublasLtMatmulPreference_t => hipblasLtMatmulPreference_t,
+     cublasLtMatrixLayout_t => hipblasLtMatrixLayout_t,
+-- 
+2.56.1
+
