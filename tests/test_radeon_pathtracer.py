@@ -60,6 +60,10 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "albBright" in text
     assert "bumpFactor" in text
     assert "isThinWalled" in text
+    assert "sampleTex2DMip" in text
+    assert "packHalf2x16" in text
+    assert "OutIdsBuf" in text
+    assert "pixelSpread" in text
 
     denoise_shader = ROOT / "shaders" / "radeon-pathtracer-denoise.comp"
     denoise_text = denoise_shader.read_text(encoding="utf-8")
@@ -67,6 +71,7 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "gbufNormalDepth" in denoise_text
     assert "gbufAlbedo" in denoise_text
     assert "acesToneMap" in denoise_text
+    assert "packHalf2x16" in denoise_text
 
     glslang = shutil.which("glslangValidator")
     if glslang is None:
@@ -99,6 +104,10 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR" in hdr
     assert "triMaterialsBuf_" in hdr
     assert "displayColorsBuf_" in hdr
+    assert "stageHalfBuf_" in hdr
+    assert "outIdsBuf_" in hdr
+    assert "stageIdsBuf_" in hdr
+    assert "VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT" in hdr
 
     cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
     assert "HioImage::OpenForReading" in cpp
@@ -107,6 +116,13 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "radeon-pathtracer-denoise.comp.spv" in cpp
     assert "HdFormatFloat16Vec4" in cpp
     assert "WriteLinearRgba4" in cpp
+    assert "WriteHalfRgba4" in cpp
+    assert "WriteVec4" in cpp
+    assert "WriteInt32" in cpp
+    assert "HdAovTokens->cameraDepth" in cpp
+    assert "HdAovTokens->normal" in cpp
+    assert "HdAovTokens->primId" in cpp
+    assert "HdAovTokens->instanceId" in cpp
     assert "GetGeomSubsets" in cpp
     assert "DecodeFaceIndexFromCoarseFaceParam" in cpp
     assert "UsdTransform2d" in cpp
@@ -172,10 +188,10 @@ def test_svg_charts_and_showcase_assets_valid() -> None:
         assert len(raw) > 100_000
 
 
-def test_zluda_upstream_seven_patch_series_complete() -> None:
+def test_zluda_upstream_eight_patch_series_complete() -> None:
     patch_dir = ROOT / "compat" / "zluda-upstream-patches"
     patches = sorted(p.name for p in patch_dir.glob("000*.patch"))
-    assert len(patches) == 7
+    assert len(patches) == 8
     assert (patch_dir / "README.md").exists()
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for name in patches:
@@ -184,6 +200,8 @@ def test_zluda_upstream_seven_patch_series_complete() -> None:
     probe_sh = ROOT / "scripts" / "probe-zluda-vulkan-external-interop.sh"
     assert probe_sh.exists()
     assert probe_sh.stat().st_mode & 0o111
+    assert (ROOT / "scripts" / "probe-zluda-physx-tensors.py").exists()
+    assert (ROOT / "scripts" / "probe-radeon-pathtracer-aovs.py").exists()
 
     master_dir = ROOT / "compat" / "zluda-upstream-master-prs"
     master_patches = sorted(p.name for p in master_dir.glob("000*.patch"))

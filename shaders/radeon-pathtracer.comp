@@ -86,7 +86,7 @@ layout(std430, binding = 7, set = 0) buffer AccumBuf {
 };
 
 layout(std430, binding = 8, set = 0) writeonly buffer OutColorBuf {
-    uint outRgba8[];
+    uvec2 outHalfRgba4[];
 };
 
 layout(std430, binding = 9, set = 0) writeonly buffer OutDepthBuf {
@@ -137,6 +137,10 @@ layout(std430, binding = 17, set = 0) readonly buffer DisplayColorsBuf {
     vec4 displayColors[];
 };
 
+layout(std430, binding = 18, set = 0) writeonly buffer OutIdsBuf {
+    ivec2 outIds[]; // x = primId, y = instanceId (-1 on sky)
+};
+
 const float PI = 3.14159265359;
 const float INV_PI = 0.31830988618;
 const float EPS = 1e-4;
@@ -159,13 +163,15 @@ vec3 srgbToLinear3(vec3 c) {
     return mix(lo, hi, greaterThan(c, vec3(0.04045)));
 }
 
-vec4 sampleTex2D(int texId, vec2 uv, bool clampV) {
-    if (texId < 0 || texId >= uCam.hdriParams.y) return vec4(1.0);
-    uvec4 meta = texMeta[texId];
-    uint offset = meta.x;
-    uint tw = max(meta.y, 1u);
-    uint th = max(meta.z, 1u);
-
+vec4 sampleTex2DLevel(uint baseOffset, uint baseW, uint baseH, uint lvl, vec2 uv, bool clampV) {
+    uint offset = baseOffset;
+    uint tw = baseW;
+    uint th = baseH;
+    for (uint l = 0u; l < lvl; ++l) {
+        offset += tw * th;
+        tw = max(tw >> 1u, 1u);
+        th = max(th >> 1u, 1u);
+    }
     float fu = fract(uv.x) * float(tw) - 0.5;
     float fv = (clampV ? clamp(uv.y, 0.0, 1.0) : fract(uv.y)) * float(th) - 0.5;
 
@@ -183,12 +189,38 @@ vec4 sampleTex2D(int texId, vec2 uv, bool clampV) {
     vec4 c10 = texPixels[offset + iy0 * tw + ix1];
     vec4 c01 = texPixels[offset + iy1 * tw + ix0];
     vec4 c11 = texPixels[offset + iy1 * tw + ix1];
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
 
-    vec4 res = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+vec4 sampleTex2DMip(int texId, vec2 uv, bool clampV, float lod) {
+    if (texId < 0 || texId >= uCam.hdriParams.y) return vec4(1.0);
+    uvec4 meta = texMeta[texId];
+    uint offset = meta.x;
+    uint tw = max(meta.y, 1u);
+    uint th = max(meta.z, 1u);
+    uint mipCount = max((meta.w >> 8u) & 0xFFu, 1u);
+
+    vec4 res;
+    if (mipCount <= 1u || lod <= 0.001) {
+        res = sampleTex2DLevel(offset, tw, th, 0u, uv, clampV);
+    } else {
+        float clampedLod = clamp(lod, 0.0, float(mipCount - 1u));
+        uint lvl0 = uint(floor(clampedLod));
+        uint lvl1 = min(lvl0 + 1u, mipCount - 1u);
+        float frac = clampedLod - float(lvl0);
+        vec4 s0 = sampleTex2DLevel(offset, tw, th, lvl0, uv, clampV);
+        res = (frac > 0.001 && lvl1 != lvl0)
+            ? mix(s0, sampleTex2DLevel(offset, tw, th, lvl1, uv, clampV), frac)
+            : s0;
+    }
     if ((meta.w & 1u) != 0u) {
         res.rgb = srgbToLinear3(clamp(res.rgb, 0.0, 1.0));
     }
     return res;
+}
+
+vec4 sampleTex2D(int texId, vec2 uv, bool clampV) {
+    return sampleTex2DMip(texId, uv, clampV, 0.0);
 }
 
 vec2 applyUvXform(uint matId, int slot, vec2 uv) {
@@ -719,7 +751,7 @@ vec3 evalDirectLighting(
         vec3 contrib = f * li * vis * NdotL * wMis * coneAtten;
         // Soft firefly guard on extreme direct grazing spikes
         float cLum = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
-        if (cLum > 12.0) contrib *= (12.0 / cLum);
+        if (cLum > 40.0) contrib *= (40.0 / cLum);
         direct += contrib;
     }
 
@@ -737,7 +769,7 @@ vec3 evalDirectLighting(
                     float wMis = misPowerHeuristic(hPdf, pdfBrdf);
                     vec3 contrib = (f * hRad * vis * NdotL * wMis) / max(hPdf, 1e-6);
                     float cLum = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
-                    if (cLum > 10.0) contrib *= (10.0 / cLum);
+                    if (cLum > 32.0) contrib *= (32.0 / cLum);
                     direct += contrib;
                 }
             }
@@ -784,8 +816,12 @@ void main() {
 
     vec3 frameRadiance = vec3(0.0);
     float primaryDepth = 1.0;
+    ivec2 primaryIds = ivec2(-1, -1);
     vec4 frameNormalDist = vec4(0.0);
     vec4 frameAlbedoRough = vec4(0.0);
+    // Analytical vertical pixel spread angle for ray-cone texture mip LOD
+    float projScaleY = max(abs(uCam.invProj[1][1]), 0.1);
+    float pixelSpread = (2.0 * projScaleY) / max(float(uCam.dims.y), 1.0);
 
     // Per-pixel Cranley-Patterson hash shift for Martin Roberts R2 QMC sequence
     uint shiftSeed = (gid.x * 374761393u) ^ (gid.y * 668265263u) | 1u;
@@ -848,7 +884,7 @@ void main() {
                     rayOrig, rayDir, geomT, false, prevBrdfPdf, prevWasDelta, hitLightT);
                 if (hitLightT < geomT) {
                     float lLum = dot(lightRad, vec3(0.2126, 0.7152, 0.0722));
-                    if (lLum > 10.0) lightRad *= (10.0 / lLum);
+                    if (bounce > 0u && lLum > 16.0) lightRad *= (16.0 / lLum);
                     sampleRad += throughput * lightRad;
                     break;
                 }
@@ -869,7 +905,7 @@ void main() {
                         }
                     }
                     float eLum = dot(envRad, vec3(0.2126, 0.7152, 0.0722));
-                    if (eLum > 10.0) envRad *= (10.0 / eLum);
+                    if (bounce > 0u && eLum > 16.0) envRad *= (16.0 / eLum);
                 }
                 sampleRad += throughput * envRad;
                 break;
@@ -932,9 +968,22 @@ void main() {
             float transmission = clamp(mRghIor.z, 0.0, 1.0);
             float clearcoat = clamp(mRghIor.w, 0.0, 1.0);
 
-            // Sample bound 2D UV textures with per-slot UsdTransform2d / OmniPBR UV transforms
+            // Analytical ray-cone UV footprint LOD for mipmapped texture sampling (eliminates distant shimmer)
+            float triWorldArea = max(length(cross(e1, e2)), 1e-8);
+            vec2 duv1Base = uv1 - uv0;
+            vec2 duv2Base = uv2 - uv0;
+            float triUvArea = abs(duv1Base.x * duv2Base.y - duv1Base.y * duv2Base.x);
+            float coneDiam = tHit * pixelSpread / max(abs(dot(NgFace, -rayDir)), 0.2);
+            float uvFootprint = coneDiam * sqrt(max(triUvArea, 1e-10) / triWorldArea);
+            float bounceLodBias = (bounce > 0u) ? (1.0 + roughness * 2.5) : 0.0;
+
+            // Sample bound 2D UV textures with per-slot UsdTransform2d / OmniPBR UV transforms & mip LOD
             if (mTexIds.x >= 0) {
-                vec3 texRgb = sampleTex2D(mTexIds.x, applyUvXform(matId, 0, uv), false).rgb;
+                uvec4 tm0 = texMeta[mTexIds.x];
+                float xformScale = sqrt(max(abs(materials[matId].uvXform[0].x * materials[matId].uvXform[1].y -
+                                                materials[matId].uvXform[0].y * materials[matId].uvXform[1].x), 1e-6));
+                float lod0 = log2(max(uvFootprint * xformScale * float(max(tm0.y, tm0.z)), 1.0)) + bounceLodBias;
+                vec3 texRgb = sampleTex2DMip(mTexIds.x, applyUvXform(matId, 0, uv), false, lod0).rgb;
                 float albBright = materials[matId].uvXform[0].w;
                 float albAdd = materials[matId].uvXform[1].w;
                 float albDesat = materials[matId].uvXform[2].w;
@@ -946,14 +995,18 @@ void main() {
                 albedo *= texRgb;
             }
             if (mTexIds.z >= 0) {
-                vec4 rt = sampleTex2D(mTexIds.z, applyUvXform(matId, 2, uv), false);
+                uvec4 tm2 = texMeta[mTexIds.z];
+                float lod2 = log2(max(uvFootprint * float(max(tm2.y, tm2.z)), 1.0)) + bounceLodBias;
+                vec4 rt = sampleTex2DMip(mTexIds.z, applyUvXform(matId, 2, uv), false, lod2);
                 int rCh = int(materials[matId].uvXform[5].w + 0.5);
                 float rSample = (rCh == 0) ? rt.r : ((rCh == 1) ? rt.g : ((rCh == 2) ? rt.b : rt.a));
                 float rInfl = clamp(materials[matId].uvXform[4].w, 0.0, 1.0);
                 roughness = clamp(mix(roughness, rSample, rInfl), 0.02, 1.0);
             }
             if (mTexIds.w >= 0) {
-                vec4 mt = sampleTex2D(mTexIds.w, applyUvXform(matId, 3, uv), false);
+                uvec4 tm3 = texMeta[mTexIds.w];
+                float lod3 = log2(max(uvFootprint * float(max(tm3.y, tm3.z)), 1.0)) + bounceLodBias;
+                vec4 mt = sampleTex2DMip(mTexIds.w, applyUvXform(matId, 3, uv), false, lod3);
                 int mCh = int(materials[matId].uvXform[7].w + 0.5);
                 float mSample = (mCh == 0) ? mt.r : ((mCh == 1) ? mt.g : ((mCh == 2) ? mt.b : mt.a));
                 float mInfl = clamp(materials[matId].uvXform[6].w, 0.0, 1.0);
@@ -999,7 +1052,9 @@ void main() {
                 }
                 if ((mOpFlags & 16u) != 0u) T = -T;
                 if ((mOpFlags & 32u) != 0u) B = -B;
-                vec3 mapN = sampleTex2D(mTexIds.y, applyUvXform(matId, 1, uv), false).xyz * 2.0 - 1.0;
+                uvec4 tm1 = texMeta[mTexIds.y];
+                float lod1 = log2(max(uvFootprint * float(max(tm1.y, tm1.z)), 1.0)) + bounceLodBias;
+                vec3 mapN = sampleTex2DMip(mTexIds.y, applyUvXform(matId, 1, uv), false, lod1).xyz * 2.0 - 1.0;
                 mapN.xy *= bumpFactor;
                 vec3 perturbed = normalize(T * mapN.x + B * mapN.y + Nface * max(mapN.z, 0.15));
                 if (dot(perturbed, NgFace) > 0.05) {
@@ -1011,6 +1066,7 @@ void main() {
                 if (s == 0u) {
                     vec4 clipP = uCam.viewProj * vec4(hitPos, 1.0);
                     primaryDepth = clamp((clipP.z / max(abs(clipP.w), 1e-6)) * 0.5 + 0.5, 0.0, 1.0);
+                    primaryIds = ivec2(int(round(inst.normalRow0.w)), int(round(inst.normalRow1.w)));
                 }
                 frameNormalDist += vec4(Nface, tHit);
                 frameAlbedoRough += vec4(albedo, roughness);
@@ -1022,7 +1078,7 @@ void main() {
                 vec3 em = mEmissive.rgb * mEmissive.a;
                 if (bounce > 0u) {
                     float emLum = dot(em, vec3(0.2126, 0.7152, 0.0722));
-                    if (emLum > 4.0) em *= (4.0 / emLum);
+                    if (emLum > 10.0) em *= (10.0 / emLum);
                 }
                 sampleRad += throughput * em;
             }
@@ -1082,7 +1138,7 @@ void main() {
             vec3 direct = evalDirectLighting(hitPos, Nface, V, albedo, metallic, effRough, specProb, rng);
             if (bounce > 0u) {
                 float dLum = dot(direct, vec3(0.2126, 0.7152, 0.0722));
-                if (dLum > 5.0) direct *= (5.0 / dLum);
+                if (dLum > 10.0) direct *= (10.0 / dLum);
             }
             sampleRad += throughput * direct;
 
@@ -1124,8 +1180,8 @@ void main() {
         }
 
         float lum = dot(sampleRad, vec3(0.2126, 0.7152, 0.0722));
-        if (lum > 14.0) {
-            sampleRad *= (14.0 / lum);
+        if (lum > 64.0) {
+            sampleRad *= (64.0 / lum);
         }
         if (any(isnan(sampleRad)) || any(isinf(sampleRad))) {
             sampleRad = vec3(0.0);
@@ -1148,9 +1204,11 @@ void main() {
     gbufNormalDepth[pixelIdx] = mix(prevND, frameNormalDist, alphaBlend);
     gbufAlbedo[pixelIdx] = mix(prevAR, frameAlbedoRough, alphaBlend);
 
-    vec3 exposed = avgLin * max(uCam.envParams.a, 0.01);
-    vec3 mapped = linearToSrgb(acesToneMap(exposed));
-    uvec4 rgba = uvec4(clamp(mapped * 255.0 + 0.5, 0.0, 255.0), 255u);
-    outRgba8[pixelIdx] = rgba.r | (rgba.g << 8u) | (rgba.b << 16u) | (rgba.a << 24u);
+    if (uCam.hdriParams.z == 0) {
+        vec3 exposed = avgLin * max(uCam.envParams.a, 0.01);
+        vec3 tm = acesToneMap(exposed);
+        outHalfRgba4[pixelIdx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
+    }
     outDepth[pixelIdx] = primaryDepth;
+    outIds[pixelIdx] = primaryIds;
 }

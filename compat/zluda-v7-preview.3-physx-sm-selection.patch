@@ -1889,8 +1889,27 @@ index f49c724..df50bb1 100644
                      Ok(ast) => {
                          if ast.invalid_directives == 0 {
                              return ControlFlow::Break((src, ast));
+diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
+index 2af0dbd..d283756 100644
+--- a/zluda/src/impl/stream.rs
++++ b/zluda/src/impl/stream.rs
+@@ -4,6 +4,14 @@ pub(crate) fn synchronize(stream: hipStream_t) -> hipError_t {
+     unsafe { hipStreamSynchronize(stream) }
+ }
+ 
++pub(crate) fn query(stream: hipStream_t) -> hipError_t {
++    unsafe { hipStreamQuery(stream) }
++}
++
++pub(crate) fn query_ptsz(stream: hipStream_t) -> hipError_t {
++    unsafe { hipStreamQuery(stream) }
++}
++
+ pub(crate) fn create(stream: *mut hipStream_t, flags: ::core::ffi::c_uint) -> hipError_t {
+     unsafe { hipStreamCreateWithFlags(stream, flags) }
+ }
 diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
-index 54e1598..5ad1f69 100644
+index 54e1598..fb375ca 100644
 --- a/zluda/src/lib.rs
 +++ b/zluda/src/lib.rs
 @@ -89,12 +89,16 @@ cuda_macros::cuda_function_declarations!(
@@ -2020,7 +2039,16 @@ index 54e1598..5ad1f69 100644
              cuStreamBeginCapture_v2,
              cuStreamCreate,
              cuStreamCreateWithPriority,
-@@ -206,6 +254,8 @@ cuda_macros::cuda_function_declarations!(
+@@ -195,6 +243,8 @@ cuda_macros::cuda_function_declarations!(
+             cuStreamGetCaptureInfo_v2,
+             cuStreamGetCaptureInfo_v3,
+             cuStreamIsCapturing,
++            cuStreamQuery,
++            cuStreamQuery_ptsz,
+             cuStreamSynchronize,
+             cuStreamWaitEvent,
+             cuTexObjectCreate,
+@@ -206,6 +256,8 @@ cuda_macros::cuda_function_declarations!(
              cuTexRefSetFlags,
              cuTexRefSetFormat,
              cuThreadExchangeStreamCaptureMode,

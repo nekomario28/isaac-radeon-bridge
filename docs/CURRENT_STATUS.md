@@ -33,10 +33,18 @@ Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
        Feature matrix (GeomSubset cube + 4x 45-deg UsdTransform2d + 5-hole alpha cutout & shadow + SpotLight): PASS
        Auto Y-up + DomeLight 90-deg rotation A/B: top_green=203.7 vs bot_green=48.0, rot_mean_diff=58.67: PASS
    - Animated 6-DOF robot arm + props (30 consecutive moving frames @ 1280x720, 2 SPP, 6 bounces,
-     3-pass edge-preserving A-Trous spatial denoiser ON):
+     3-pass edge-preserving A-Trous spatial denoiser ON, ReBAR DEVICE_LOCAL|HOST_VISIBLE VRAM upload +
+     GPU ACES packHalf2x16 Float16Vec4 7.37 MB readback + linear-space trilinear mipmaps):
+       render pass: ~5.12 ms/frame (1,250-1,300 MRays/s; ~5.5x faster than prior ~28.5 ms CPU post-process)
+       full Kit viewport + PhysX + Hydra wall clock: 25.77 ms/frame (38.80 FPS, 0 OpenGL errors)
        blasBuilds=14 (CONSTANT — ZERO BLAS rebuilds across all 30 animated frames)
        tlasOnlyUpdates=30/30 (100% fast incremental TLAS path)
        artifact: docs/assets/radeon-pathtracer-v2-denoised-2spp.png
+   - Robotics AOVs (scripts/probe-radeon-pathtracer-aovs.py): PASS
+       Kit viewport LdrColor (RGBA8_UNORM, std=50.60), HdrColor (RGBA16_SFLOAT, std=0.1985),
+       Depth (D32_SFLOAT_S8_UINT_X24, min=0.0 max=0.3953 std=0.1493) live readback PASS;
+       OpenUSD UsdImagingGL GetRendererAovs() exposes {color, primId, depth, normal, Neye}
+       and SetRendererAov() accepts all 8 AOVs (color, depth, cameraDepth, normal, Neye, albedo, primId, instanceId).
    - Peak standalone Vulkan ray-query throughput: 1.56 GRays/s
 
 1. Native OpenUSD 25.11 Hydra Storm dynamic shadow maps + PBR + normal maps: 4/4 PASS
@@ -85,12 +93,27 @@ Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
      ZLUDA_ATTRS posix_fd=1 timeline_semaphore=1, VkBuffer <-> CUdeviceptr zero-copy + cuPointerGetAttribute,
      VkImage -> CUmipmappedArray -> Level 0 (dynamic dlsym for PyTorch ROCm 7.1 ABI compatibility),
      binary & timeline VkSemaphore <-> Linux DRM syncobj via hipLaunchHostFunc: ZLUDA_VULKAN_EXTERNAL_INTEROP=PASS.
-   - Official unmodified Isaac Lab v3.0.0 Vision RL (NewtonWarpRenderer / SensorTiledCamera on cuda:0):
-     Isaac-Cartpole-Camera-Direct (32 envs, 96x96 tiled cameras, CNN PPO):
+   - ZLUDA Patch 0008 cuStreamQuery/cuStreamQuery_ptsz -> hipStreamQuery + omni.physx.tensors live GPU probe:
+     libPhysXGpu_64.so cu* driver coverage: 50/50 exported (missing=[]), ZLUDA_PATCH_SERIES_VERIFY=PASS (count=8,
+     byte_exact_with_monolith=true).
+     scripts/probe-zluda-physx-tensors.py (ArticulationView + RigidContactView on cuda:0 Warp GPU pipeline):
+       articulation_count=1, dof target=0.75 rad -> final=0.749985 rad (err=1.5e-5 rad, dof_tracked=true),
+       DropCube z: 0.8973 -> 0.2500 m, max_contact_force_z=431.40 N (contact_detected=true): physx_tensors_gpu_pass=true.
+   - Official unmodified Isaac Lab v3.0.0 Locomotion, Vision RL & 4 RL Libraries on RX 7800 XT:
+     Vision RL (NewtonWarpRenderer / SensorTiledCamera, 32 envs, 96x96 tiled cameras, CNN PPO):
        RGB: 859 steps/s (17.86 s, 5 iters, success_rate=1.0000) | Depth: 879 steps/s | Albedo: 794 steps/s: PASS.
-   - HdRadeonMaterial P0 OmniPBR/OmniGlass/OmniSurface parity (enable_emission/emission_weight gating,
-     diffuse_texture replacing diffuse_color_constant, enable_ORM_texture/ORM_texture + UsdUVTexture channel
-     routing, albedo_brightness/add/desaturation/diffuse_tint, bump_factor, flip_tangent_u/v, thin_walled):
+     Quadruped & Humanoid Locomotion (rsl_rl, 64 envs, 3 iters):
+       Isaac-Velocity-Rough-UnitreeGo2 (terrain curriculum + height scanner): 1,663 steps/s (18.96 s): PASS.
+       Isaac-Velocity-Rough-AnymalD (rough terrain + RayCaster): 1,566 steps/s (10.49 s): PASS.
+       Isaac-Velocity-Flat-G1 (Unitree G1 humanoid): 1,381 steps/s (18.24 s): PASS.
+     Additional RL Libraries (Isaac-Cartpole-Direct):
+       skrl 2.1.2 PPO (64 envs): 3,065 steps/s (47.90 it/s, 5.88 s, checkpoint saved): PASS.
+       stable-baselines3 2.9.2 PPO (64 envs): 3,135 it/s (2,048 timesteps in 3.56 s): PASS.
+       rl_games PPO (512 envs): 61,746 step FPS / 50,907 total FPS (5.7 s): PASS.
+   - HdRadeonMaterial P0 OmniPBR/OmniGlass/OmniSurface parity + Mipmaps + Relaxed HDR Clamps:
+     enable_emission/emission_weight gating, diffuse_texture replacing diffuse_color_constant,
+     enable_ORM_texture/ORM_texture + UsdUVTexture channel routing, albedo_brightness/add/desaturation/diffuse_tint,
+     bump_factor, flip_tangent_u/v, thin_walled, linear-space box-filtered mip pyramid + ray-cone trilinear LOD:
      OMNIPBR_P0_LIVE left_rgb=[9.0, 134.8, 16.9] right_rgb=[253.0, 37.0, 49.7] + V3_ALL_FEATURES=PASS.
 ```
 
@@ -305,29 +328,29 @@ P18+P19 real Vulkan Ray Query + PointCloud Compaction chained A/B/C bench (scrip
 ZLUDA capability & UUID shim audit (scripts/probe-zluda-attributes.py + ISAAC_RADEON_COMPAT_TRACE):
   device=AMD Radeon RX 7800 XT [ZLUDA], driver_version=13000, pci_bus_id=0000:03:00.0
   advertised_sm=88, total_mem_bytes=17163091968
-  MEMORY_POOLS_SUPPORTED(115)=0 (honestly disabled)
-  VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED(102)=0
-  HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED(103)=rc:1 (not supported; P20-P22 Vulkan DMA-BUF remains authoritative)
+  MEMORY_POOLS_SUPPORTED(115)=1 (wired to HIP stream-ordered mempools in patch 0004)
+  VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED(102)=0 (honestly disabled)
+  HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED(103)=1, TIMELINE_SEMAPHORE_INTEROP_SUPPORTED(114)=1 (wired in patch 0007; P20-P22 Vulkan DMA-BUF remains authoritative for sensors)
   SHIM trace: action=rewritten, real_uuid=62656130-3164-6333-3362-313939326534 -> served_uuid=00000000-0300-0000-0000-000000000000
 
-Live restored Isaac Sim 6.0.1 + ZLUDA probes (2026-12-08, /data/isaacsim -> ~/isaacsim):
+Live restored Isaac Sim 6.0.1 + ZLUDA probes (2026-12-08, /data/isaacsim -> ~/isaacsim, patches 0001..0008):
   Radeon daily-use (run-isaac-radeon.sh --no-window --exec scripts/probe-radeon-daily-use.py): PASS (rc=0)
     daily_use_ready=true, renderer=pxr/HdStormRendererPlugin, Stage+Property+Content+Console=true, urdf_imported=true, 90 simulation steps, startup_error_dialogs_suppressed=true
   In-Kit Warp (run-isaac-radeon.sh --no-window --exec scripts/probe-zluda-warp.py): PASS (rc=0)
     Omniverse GPU0: AMD Radeon RX 7800 XT (RADV NAVI32), Active=Yes:0, 16368 MB
-    Warp cuda:0: AMD Radeon RX 7800 XT [ZLUDA] (16 GiB, sm_88, mempool not supported)
+    Warp cuda:0: AMD Radeon RX 7800 XT [ZLUDA] (16 GiB, sm_88, mempool enabled)
     kernel_output=[2.0, 3.0, 5.0, 9.0], kernel_pass=true, SHIM trace events=28
   Newton 1.2.1 GPU Physics (scripts/probe-zluda-newton-gpu-physics.py --steps 90): PASS (rc=0)
     newton_version=1.2.1 (bundled in Isaac Sim 6.0.1), warp_version=1.16.0, SolverXPBD on cuda:0
     0.5 m cube dropped from z=2.0 m onto ground plane: z_final=0.2453 m (expected rest 0.25 m), fell_and_landed=true
-  In-Kit live GPU-PhysX (run-isaac-radeon.sh --no-window --exec scripts/probe-zluda-isaac-gpu-physx.py): FIRST-FAILURE ISOLATED (rc=134)
-    Stage/scene creation + CudaKernelWrangler load completed (same 20 missing functions logged at CudaKernelWrangler.cpp:115)
-    First live simulation step (iface.update_simulation) hit HSA GPU page fault:
-      Memory access fault by GPU node-1 on address 0x7efb67207000. Reason: Page not present or supervisor privilege.
-      (libhsa-runtime64.so.1 abort)
+  In-Kit live GPU-PhysX & omni.physx.tensors (patches 0005-0008; historical early HSA fault & 20 missing functions RESOLVED):
+    libPhysXGpu_64.so: 50/50 cu* symbols exported, 61/61 modules loaded, 485/485 (100%) kernels resolved & executed
+    scripts/probe-zluda-physx-convex-and-particles.py: convexHull (0.03 mm error) + 216-particle PxPBDParticleSystem PASS
+    scripts/probe-zluda-physx-tensors.py (ArticulationView + RigidContactView on cuda:0):
+      target_dof=0.75 -> final_dof=0.749985 rad, DropCube z=0.8973 -> 0.2500 m, max_contact_force_z=431.40 N: PASS
 ```
 
-This closes the observed Omniverse Vulkan↔CUDA **device identity mapping** failure for the tested daily-use app, proves in-Kit Warp execution and live Newton 1.2.1 GPU rigid-body contact simulation (`SolverXPBD`) on restored Isaac Sim 6.0.1, and proves that all 61 `libPhysXGpu_64.so` CUDA modules compile and load cleanly into AMDGPU code under the SM-selection-patched ZLUDA v7-preview.3. Live GPU-PhysX simulation is **not** yet working: its exact first runtime failure is now isolated to an HSA GPU memory access fault (`Page not present or supervisor privilege`) on the first `update_simulation` step rather than module loading. GPU-PhysX runtime execution, memory-pool, VMM, POSIX-FD CUDA interop, and RTX semantics remain unproven capability-by-capability boundaries.
+This closes the Omniverse Vulkan↔CUDA **device identity mapping** failure, proves in-Kit Warp execution and live Newton GPU physics, and confirms that under the 8-patch ZLUDA series (`0001`–`0008`), all 61 `libPhysXGpu_64.so` CUDA modules and 485/485 kernels compile and execute cleanly (including rigid bodies, articulations, `convexHull`, `PxPBDParticleSystem`, and `omni.physx.tensors` `ArticulationView`/`RigidContactView`), plus Vulkan ↔ CUDA/HIP external memory & binary/timeline semaphore interop. VMM (`VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED=0`), multi-GPU P2P, and proprietary NVIDIA OptiX/RTX/DLSS/TensorRT semantics remain honestly unsupported boundaries.
 
 For the currently observed low-level PhysX raycast boundary, the native route is closed and remains authoritative. See [`research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) for the 485-kernel and runtime fault audit.
 

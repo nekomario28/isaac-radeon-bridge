@@ -125,6 +125,8 @@ struct MeshInput {
     std::shared_ptr<const std::vector<uint32_t>> triMaterialIds; // optional per-triangle GPU material indices
     std::shared_ptr<const std::vector<float>> displayColors;     // optional rgb per input vertex (3 * numVerts)
     bool materialBound = true;
+    int32_t primId = 0;
+    int32_t instanceId = 0;
     float transform[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // row-major 3x4
 };
 
@@ -164,33 +166,83 @@ public:
         std::vector<float> pixels;
 
         if (textures.empty()) {
-            meta = {0u, 1u, 1u, 0u};
+            meta = {0u, 1u, 1u, (1u << 8u)};
             pixels = {1.0f, 1.0f, 1.0f, 1.0f};
             textureCount_ = 0;
             envTexId_ = -1;
         } else {
+            auto srgbToLin = [](float c) -> float {
+                c = std::clamp(c, 0.0f, 1.0f);
+                return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+            };
             meta.reserve(textures.size() * 4);
             size_t totalTexels = 0;
             for (const auto& t : textures) {
-                totalTexels += size_t(std::max(t.width, 1u)) * size_t(std::max(t.height, 1u));
+                totalTexels += size_t(std::max(t.width, 1u)) * size_t(std::max(t.height, 1u)) * 3u / 2u + 16u;
             }
             pixels.reserve(totalTexels * 4);
-            for (const auto& t : textures) {
+            for (size_t ti = 0; ti < textures.size(); ++ti) {
+                const auto& t = textures[ti];
                 const uint32_t w = std::max(t.width, 1u);
                 const uint32_t h = std::max(t.height, 1u);
                 const uint32_t offset = static_cast<uint32_t>(pixels.size() / 4);
+                const bool isHdri = (static_cast<int32_t>(ti) == hdriEnvTexId);
+                const size_t expected = size_t(w) * size_t(h) * 4u;
+
+                // Convert base level to linear once at upload (eliminates per-texel pow() in shader
+                // and ensures energy-conserving linear box-filter mipmaps!)
+                std::vector<float> curLevel(expected, 1.0f);
+                if (t.rgba32f.size() == expected) {
+                    if (t.isSrgb) {
+                        for (size_t p = 0; p < size_t(w) * size_t(h); ++p) {
+                            curLevel[p * 4 + 0] = srgbToLin(t.rgba32f[p * 4 + 0]);
+                            curLevel[p * 4 + 1] = srgbToLin(t.rgba32f[p * 4 + 1]);
+                            curLevel[p * 4 + 2] = srgbToLin(t.rgba32f[p * 4 + 2]);
+                            curLevel[p * 4 + 3] = t.rgba32f[p * 4 + 3];
+                        }
+                    } else {
+                        curLevel = t.rgba32f;
+                    }
+                }
+
+                pixels.insert(pixels.end(), curLevel.begin(), curLevel.end());
+                uint32_t mipCount = 1u;
+                // Build full box-filtered mip chain for non-HDRI 2D textures (zero distant shimmer)
+                if (!isHdri && (w >= 2u || h >= 2u)) {
+                    uint32_t cw = w, ch = h;
+                    while ((cw > 1u || ch > 1u) && mipCount < 16u) {
+                        const uint32_t nw = std::max(cw >> 1u, 1u);
+                        const uint32_t nh = std::max(ch >> 1u, 1u);
+                        std::vector<float> nextLevel(size_t(nw) * size_t(nh) * 4u, 0.0f);
+                        for (uint32_t y = 0; y < nh; ++y) {
+                            const uint32_t sy0 = std::min(y * 2u, ch - 1u);
+                            const uint32_t sy1 = std::min(y * 2u + 1u, ch - 1u);
+                            for (uint32_t x = 0; x < nw; ++x) {
+                                const uint32_t sx0 = std::min(x * 2u, cw - 1u);
+                                const uint32_t sx1 = std::min(x * 2u + 1u, cw - 1u);
+                                const size_t i00 = (size_t(sy0) * cw + sx0) * 4u;
+                                const size_t i10 = (size_t(sy0) * cw + sx1) * 4u;
+                                const size_t i01 = (size_t(sy1) * cw + sx0) * 4u;
+                                const size_t i11 = (size_t(sy1) * cw + sx1) * 4u;
+                                const size_t di = (size_t(y) * nw + x) * 4u;
+                                for (int c = 0; c < 4; ++c) {
+                                    nextLevel[di + c] = 0.25f * (
+                                        curLevel[i00 + c] + curLevel[i10 + c] +
+                                        curLevel[i01 + c] + curLevel[i11 + c]);
+                                }
+                            }
+                        }
+                        pixels.insert(pixels.end(), nextLevel.begin(), nextLevel.end());
+                        curLevel = std::move(nextLevel);
+                        cw = nw;
+                        ch = nh;
+                        mipCount += 1u;
+                    }
+                }
                 meta.push_back(offset);
                 meta.push_back(w);
                 meta.push_back(h);
-                meta.push_back(t.isSrgb ? 1u : 0u);
-                const size_t expected = size_t(w) * size_t(h) * 4;
-                if (t.rgba32f.size() == expected) {
-                    pixels.insert(pixels.end(), t.rgba32f.begin(), t.rgba32f.end());
-                } else {
-                    for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
-                        pixels.insert(pixels.end(), {1.0f, 1.0f, 1.0f, 1.0f});
-                    }
-                }
+                meta.push_back((mipCount & 0xFFu) << 8u); // bit0=0 (already linear), bits8..15=mipCount
             }
             textureCount_ = static_cast<int32_t>(textures.size());
             envTexId_ = (hdriEnvTexId >= 0 && hdriEnvTexId < textureCount_) ? hdriEnvTexId : -1;
@@ -565,7 +617,8 @@ public:
 
             const uint32_t instId = static_cast<uint32_t>(instInfos.size());
             const uint32_t instFlags = instanceInfoFlags(m);
-            GpuInstanceData info = makeInstanceInfo(bg.indexOffset, bg.vertexOffset, m.materialId, mats.size(), instFlags, m.transform);
+            GpuInstanceData info = makeInstanceInfo(
+                bg.indexOffset, bg.vertexOffset, m.materialId, mats.size(), instFlags, m.transform, m.primId, m.instanceId);
             instInfos.push_back(info);
 
             VkAccelerationStructureInstanceKHR vkInst{};
@@ -649,7 +702,13 @@ public:
         float* outDepth = nullptr,
         bool enableDenoise = true,
         float* outLinearRgba4 = nullptr,
-        uint32_t targetMaxSamples = 128u) {
+        uint32_t targetMaxSamples = 128u,
+        uint16_t* outHalfRgba4 = nullptr,
+        float* outNormal4 = nullptr,
+        float* outAlbedo4 = nullptr,
+        int32_t* outPrimId = nullptr,
+        int32_t* outInstanceId = nullptr,
+        float* outLinearDepth = nullptr) {
         if (!sceneReady_ || width == 0 || height == 0) return;
 
         ensureRenderTargets(width, height);
@@ -657,7 +716,7 @@ public:
         const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
         const bool allowOidn = enableDenoise && oidn_.available() && denoiserMode_ != "atrous" && denoiserMode_ != "off";
         // Run Intel OIDN AI Denoiser on converged final frames (and every 64 SPP checkpoint),
-        // while keeping 65-FPS Vulkan A-Trous for fast interactive & progressive frames!
+        // while keeping fast GPU-packed Float16 ACES + Vulkan A-Trous for interactive & progressive frames!
         const bool isConvergedFrame = (targetMaxSamples > 0u && nextAccumSamples >= targetMaxSamples);
         const bool isOidnCheckpoint = isConvergedFrame || (nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
         const bool useOidn = allowOidn && (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
@@ -747,10 +806,19 @@ public:
             }
         }
 
-        // Copy linear HDR buffers to host-cached staging for OIDN AI Denoiser or direct linear Float16/32 AOV
+        // Fast GPU-packed Float16Vec4 readback (7.37 MB @ 720p, zero CPU ACES/GfHalf stall!)
+        // vs Float32 linear HDR staging only when OIDN or explicit Float32 AOVs are requested.
+        const bool needHalfCopy = !useOidn && (outHalfRgba4 != nullptr || (outRgba8 != nullptr && outLinearRgba4 == nullptr));
         const bool needLinearCopy = useOidn || (outLinearRgba4 != nullptr);
-        const VkDeviceSize vec4Bytes = VkDeviceSize(width) * VkDeviceSize(height) * 4u * sizeof(float);
-        if (needLinearCopy) {
+        const bool needNormalCopy = useOidn || (outNormal4 != nullptr) || (outLinearDepth != nullptr);
+        const bool needAlbedoCopy = useOidn || (outAlbedo4 != nullptr);
+        const bool needIdsCopy = (outPrimId != nullptr) || (outInstanceId != nullptr);
+        const VkDeviceSize nPixDev = VkDeviceSize(width) * VkDeviceSize(height);
+        const VkDeviceSize vec4Bytes = nPixDev * 4u * sizeof(float);
+        const VkDeviceSize halfBytes = nPixDev * 4u * sizeof(uint16_t);
+        const VkDeviceSize idsBytes = nPixDev * 2u * sizeof(int32_t);
+
+        if (needHalfCopy || needLinearCopy || needNormalCopy || needAlbedoCopy || needIdsCopy) {
             VkMemoryBarrier cmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             cmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             cmb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -760,16 +828,29 @@ public:
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0, 1, &cmb, 0, nullptr, 0, nullptr);
 
-            VkBufferCopy copyReg{0, 0, vec4Bytes};
-            VkBuffer srcColor = accumBuf_.buffer;
-            if (useAtrous) {
-                // pass 0 -> ping, pass 1 -> pong, pass 2 -> ping
-                srcColor = (atrousPasses == 2) ? denoisePongBuf_.buffer : denoisePingBuf_.buffer;
+            if (needHalfCopy) {
+                VkBufferCopy hReg{0, 0, halfBytes};
+                vkCmdCopyBuffer(cmd_, outColorBuf_.buffer, stageHalfBuf_.buffer, 1, &hReg);
             }
-            vkCmdCopyBuffer(cmd_, srcColor, stageColorBuf_.buffer, 1, &copyReg);
-            if (useOidn) {
+            if (needLinearCopy) {
+                VkBufferCopy copyReg{0, 0, vec4Bytes};
+                VkBuffer srcColor = accumBuf_.buffer;
+                if (useAtrous) {
+                    srcColor = (atrousPasses == 2) ? denoisePongBuf_.buffer : denoisePingBuf_.buffer;
+                }
+                vkCmdCopyBuffer(cmd_, srcColor, stageColorBuf_.buffer, 1, &copyReg);
+            }
+            if (needAlbedoCopy) {
+                VkBufferCopy copyReg{0, 0, vec4Bytes};
                 vkCmdCopyBuffer(cmd_, gbufAlbedoBuf_.buffer, stageAlbedoBuf_.buffer, 1, &copyReg);
+            }
+            if (needNormalCopy) {
+                VkBufferCopy copyReg{0, 0, vec4Bytes};
                 vkCmdCopyBuffer(cmd_, gbufNormalDepthBuf_.buffer, stageNormalBuf_.buffer, 1, &copyReg);
+            }
+            if (needIdsCopy) {
+                VkBufferCopy idReg{0, 0, idsBytes};
+                vkCmdCopyBuffer(cmd_, outIdsBuf_.buffer, stageIdsBuf_.buffer, 1, &idReg);
             }
         }
 
@@ -794,6 +875,41 @@ public:
             const float s = (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
             return static_cast<uint8_t>(std::clamp(s * 255.0f + 0.5f, 0.0f, 255.0f));
         };
+        auto floatToHalfBits = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            const uint32_t sign = (u >> 16u) & 0x8000u;
+            const int32_t exp = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127 + 15;
+            uint32_t mant = u & 0x007FFFFFu;
+            if (exp <= 0) {
+                if (exp < -10) return static_cast<uint16_t>(sign);
+                mant = (mant | 0x00800000u) >> static_cast<uint32_t>(1 - exp);
+                return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13u));
+            }
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | ((mant + 0x00001000u) >> 13u));
+        };
+        auto halfBitsToFloat = [](uint16_t h) -> float {
+            const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16u;
+            const uint32_t exp = (h >> 10u) & 0x1Fu;
+            const uint32_t mant = h & 0x03FFu;
+            uint32_t u = 0;
+            if (exp == 0u) {
+                if (mant == 0u) {
+                    u = sign;
+                } else {
+                    float v = std::ldexp(static_cast<float>(mant), -24);
+                    return (sign != 0u) ? -v : v;
+                }
+            } else if (exp == 31u) {
+                u = sign | 0x7F800000u | (mant << 13u);
+            } else {
+                u = sign | ((exp + 112u) << 23u) | (mant << 13u);
+            }
+            float out = 0.0f;
+            std::memcpy(&out, &u, sizeof(out));
+            return out;
+        };
 
         bool oidnRan = false;
         const float* linearSrc = nullptr;
@@ -816,6 +932,20 @@ public:
         }
 
         const float effExp = std::max(exposure, 0.01f);
+        if (outHalfRgba4) {
+            if (!useOidn && needHalfCopy) {
+                invalidate(stageHalfBuf_);
+                std::memcpy(outHalfRgba4, stageHalfBuf_.mapped, nPix * 4u * sizeof(uint16_t));
+            } else if (linearSrc) {
+                constexpr uint16_t kHalfOne = 0x3C00u;
+                for (size_t i = 0; i < nPix; ++i) {
+                    outHalfRgba4[i * 4 + 0] = floatToHalfBits(acesTonemapScalar(linearSrc[i * 4 + 0] * effExp));
+                    outHalfRgba4[i * 4 + 1] = floatToHalfBits(acesTonemapScalar(linearSrc[i * 4 + 1] * effExp));
+                    outHalfRgba4[i * 4 + 2] = floatToHalfBits(acesTonemapScalar(linearSrc[i * 4 + 2] * effExp));
+                    outHalfRgba4[i * 4 + 3] = kHalfOne;
+                }
+            }
+        }
         if (outLinearRgba4 && linearSrc) {
             for (size_t i = 0; i < nPix; ++i) {
                 outLinearRgba4[i * 4 + 0] = acesTonemapScalar(linearSrc[i * 4 + 0] * effExp);
@@ -825,21 +955,64 @@ public:
             }
         }
         if (outRgba8) {
-            if (oidnRan && linearSrc) {
+            if (linearSrc) {
                 for (size_t i = 0; i < nPix; ++i) {
                     outRgba8[i * 4 + 0] = linToSrgbByte(acesTonemapScalar(linearSrc[i * 4 + 0] * effExp));
                     outRgba8[i * 4 + 1] = linToSrgbByte(acesTonemapScalar(linearSrc[i * 4 + 1] * effExp));
                     outRgba8[i * 4 + 2] = linToSrgbByte(acesTonemapScalar(linearSrc[i * 4 + 2] * effExp));
                     outRgba8[i * 4 + 3] = 255u;
                 }
-            } else {
-                invalidate(outColorBuf_);
-                std::memcpy(outRgba8, outColorBuf_.mapped, nPix * 4u);
+            } else if (needHalfCopy) {
+                invalidate(stageHalfBuf_);
+                const auto* hp = static_cast<const uint16_t*>(stageHalfBuf_.mapped);
+                for (size_t i = 0; i < nPix; ++i) {
+                    outRgba8[i * 4 + 0] = linToSrgbByte(halfBitsToFloat(hp[i * 4 + 0]));
+                    outRgba8[i * 4 + 1] = linToSrgbByte(halfBitsToFloat(hp[i * 4 + 1]));
+                    outRgba8[i * 4 + 2] = linToSrgbByte(halfBitsToFloat(hp[i * 4 + 2]));
+                    outRgba8[i * 4 + 3] = 255u;
+                }
             }
         }
         if (outDepth) {
             invalidate(outDepthBuf_);
             std::memcpy(outDepth, outDepthBuf_.mapped, nPix * sizeof(float));
+        }
+        if (needNormalCopy) {
+            if (!useOidn) invalidate(stageNormalBuf_);
+            const auto* nd = static_cast<const float*>(stageNormalBuf_.mapped);
+            if (outNormal4) {
+                for (size_t i = 0; i < nPix; ++i) {
+                    const float nx = nd[i * 4 + 0];
+                    const float ny = nd[i * 4 + 1];
+                    const float nz = nd[i * 4 + 2];
+                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    const float inv = (len > 1e-5f) ? (1.0f / len) : 0.0f;
+                    outNormal4[i * 4 + 0] = nx * inv;
+                    outNormal4[i * 4 + 1] = ny * inv;
+                    outNormal4[i * 4 + 2] = nz * inv;
+                    outNormal4[i * 4 + 3] = (nd[i * 4 + 3] > 5e4f) ? 0.0f : 1.0f;
+                }
+            }
+            if (outLinearDepth) {
+                for (size_t i = 0; i < nPix; ++i) {
+                    const float d = nd[i * 4 + 3];
+                    outLinearDepth[i] = (d > 5e4f) ? 0.0f : d;
+                }
+            }
+        }
+        if (outAlbedo4 && needAlbedoCopy) {
+            if (!useOidn) invalidate(stageAlbedoBuf_);
+            std::memcpy(outAlbedo4, stageAlbedoBuf_.mapped, nPix * 4u * sizeof(float));
+        }
+        if (needIdsCopy) {
+            invalidate(stageIdsBuf_);
+            const auto* ids = static_cast<const int32_t*>(stageIdsBuf_.mapped);
+            if (outPrimId) {
+                for (size_t i = 0; i < nPix; ++i) outPrimId[i] = ids[i * 2 + 0];
+            }
+            if (outInstanceId) {
+                for (size_t i = 0; i < nPix; ++i) outInstanceId[i] = ids[i * 2 + 1];
+            }
         }
 
         const auto t1 = std::chrono::steady_clock::now();
@@ -946,8 +1119,11 @@ private:
     Buffer stageColorBuf_;
     Buffer stageAlbedoBuf_;
     Buffer stageNormalBuf_;
+    Buffer stageHalfBuf_;
+    Buffer stageIdsBuf_;
     Buffer outColorBuf_;
     Buffer outDepthBuf_;
+    Buffer outIdsBuf_;
 
     OidnDenoiser oidn_;
     std::string denoiserMode_ = "auto";
@@ -1029,13 +1205,17 @@ private:
         uint32_t materialId,
         size_t matCount,
         uint32_t flags,
-        const float transform[12]) {
+        const float transform[12],
+        int32_t primId = 0,
+        int32_t instanceId = 0) {
         GpuInstanceData info{};
         info.indexOffset = indexOffset;
         info.vertexOffset = vertexOffset;
         info.materialId = std::min<uint32_t>(materialId, static_cast<uint32_t>(matCount - 1));
         info.flags = flags;
         computeNormalMatrix3x3(transform, info.normalRow0, info.normalRow1, info.normalRow2);
+        info.normalRow0[3] = static_cast<float>(primId);
+        info.normalRow1[3] = static_cast<float>(instanceId);
         std::memcpy(info.modelRow0, transform + 0, sizeof(float) * 4);
         std::memcpy(info.modelRow1, transform + 4, sizeof(float) * 4);
         std::memcpy(info.modelRow2, transform + 8, sizeof(float) * 4);
@@ -1092,7 +1272,8 @@ private:
             const auto& m = meshes[i];
             const auto& lay = cachedInstLayout_[i];
             const uint32_t instFlags = instanceInfoFlags(m);
-            instInfos.push_back(makeInstanceInfo(lay.indexOffset, lay.vertexOffset, m.materialId, mats.size(), instFlags, m.transform));
+            instInfos.push_back(makeInstanceInfo(
+                lay.indexOffset, lay.vertexOffset, m.materialId, mats.size(), instFlags, m.transform, m.primId, m.instanceId));
 
             // Keep per-triangle material SSBO synchronized on subset/material updates
             const size_t triBase = lay.indexOffset / 3u;
@@ -1211,14 +1392,17 @@ private:
     }
 
     uint32_t memoryType(
-        uint32_t bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) const {
+        uint32_t bits,
+        VkMemoryPropertyFlags required,
+        VkMemoryPropertyFlags preferred,
+        VkMemoryPropertyFlags bonus = 0) const {
         int score = -1;
         uint32_t best = UINT32_MAX;
         for (uint32_t i = 0; i < memProps_.memoryTypeCount; ++i) {
             if (!(bits & (1u << i))) continue;
             auto f = memProps_.memoryTypes[i].propertyFlags;
             if ((f & required) != required) continue;
-            int s = __builtin_popcount(f & preferred);
+            int s = __builtin_popcount(f & preferred) + 4 * __builtin_popcount(f & bonus);
             if (s > score) { score = s; best = i; }
         }
         if (best == UINT32_MAX) throw std::runtime_error("no suitable Vulkan memory type");
@@ -1231,7 +1415,8 @@ private:
         VkMemoryPropertyFlags required,
         VkMemoryPropertyFlags preferred,
         bool map,
-        bool devAddr) {
+        bool devAddr,
+        VkMemoryPropertyFlags bonus = 0) {
         Buffer b{};
         b.size = std::max<VkDeviceSize>(size, 16);
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -1241,7 +1426,7 @@ private:
         check(vkCreateBuffer(device_, &bi, nullptr, &b.buffer), "vkCreateBuffer");
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device_, b.buffer, &req);
-        uint32_t mt = memoryType(req.memoryTypeBits, required, preferred);
+        uint32_t mt = memoryType(req.memoryTypeBits, required, preferred, bonus);
         b.properties = memProps_.memoryTypes[mt].propertyFlags;
         VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         flags.flags = devAddr ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
@@ -1258,13 +1443,16 @@ private:
     }
 
     Buffer makeUploadSsbo(const void* data, VkDeviceSize bytes) {
+        // Prefer ReBAR DEVICE_LOCAL|HOST_VISIBLE VRAM on RDNA2/3/4 so GPU ray/texture/material
+        // fetches hit 256+ GB/s VRAM instead of crossing PCIe to system RAM!
         Buffer b = makeBuffer(
             bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
             true,
-            false);
+            false,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (data && bytes > 0) {
             std::memcpy(b.mapped, data, bytes);
             flush(b);
@@ -1507,11 +1695,16 @@ private:
         freeBuffer(stageColorBuf_);
         freeBuffer(stageAlbedoBuf_);
         freeBuffer(stageNormalBuf_);
+        freeBuffer(stageHalfBuf_);
+        freeBuffer(stageIdsBuf_);
         freeBuffer(outColorBuf_);
         freeBuffer(outDepthBuf_);
+        freeBuffer(outIdsBuf_);
 
         const VkDeviceSize pixels = VkDeviceSize(w) * VkDeviceSize(h);
-        const VkDeviceSize vec4Bytes = pixels * 4 * sizeof(float);
+        const VkDeviceSize vec4Bytes = pixels * 4u * sizeof(float);
+        const VkDeviceSize halfBytes = pixels * 4u * sizeof(uint16_t);
+        const VkDeviceSize idsBytes = pixels * 2u * sizeof(int32_t);
         auto makeDevSsbo = [&](VkDeviceSize bytes) {
             return makeBuffer(
                 bytes,
@@ -1533,16 +1726,15 @@ private:
         denoisePongBuf_ = makeDevSsbo(vec4Bytes);
         gbufNormalDepthBuf_ = makeDevSsbo(vec4Bytes);
         gbufAlbedoBuf_ = makeDevSsbo(vec4Bytes);
+        outColorBuf_ = makeDevSsbo(halfBytes);
+        outIdsBuf_ = makeDevSsbo(idsBytes);
+
         stageColorBuf_ = makeReadbackBuf(vec4Bytes);
         stageAlbedoBuf_ = makeReadbackBuf(vec4Bytes);
         stageNormalBuf_ = makeReadbackBuf(vec4Bytes);
+        stageHalfBuf_ = makeReadbackBuf(halfBytes);
+        stageIdsBuf_ = makeReadbackBuf(idsBytes);
 
-        outColorBuf_ = makeBuffer(
-            pixels * sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-            true, false);
         outDepthBuf_ = makeBuffer(
             pixels * sizeof(float),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -1565,7 +1757,7 @@ private:
         aw.accelerationStructureCount = 1;
         aw.pAccelerationStructures = &tlas_.handle;
 
-        std::array<VkDescriptorBufferInfo, 17> bis{{
+        std::array<VkDescriptorBufferInfo, 18> bis{{
             {verticesBuf_.buffer, 0, verticesBuf_.size},          // 1
             {normalsBuf_.buffer, 0, normalsBuf_.size},            // 2
             {indicesBuf_.buffer, 0, indicesBuf_.size},            // 3
@@ -1573,7 +1765,7 @@ private:
             {materialsBuf_.buffer, 0, materialsBuf_.size},        // 5
             {lightsBuf_.buffer, 0, lightsBuf_.size},              // 6
             {accumBuf_.buffer, 0, accumBuf_.size},                // 7
-            {outColorBuf_.buffer, 0, outColorBuf_.size},          // 8
+            {outColorBuf_.buffer, 0, outColorBuf_.size},          // 8 (uvec2 Float16Vec4)
             {outDepthBuf_.buffer, 0, outDepthBuf_.size},          // 9
             {camUbo_.buffer, 0, camUbo_.size},                    // 10 (UBO)
             {texMetaBuf_.buffer, 0, texMetaBuf_.size},            // 11
@@ -1583,9 +1775,10 @@ private:
             {envCdfBuf_.buffer, 0, envCdfBuf_.size},              // 15 (HDRI 2D CDF)
             {triMaterialsBuf_.buffer, 0, triMaterialsBuf_.size},  // 16 (per-triangle material ID)
             {displayColorsBuf_.buffer, 0, displayColorsBuf_.size},// 17 (per-vertex displayColor)
+            {outIdsBuf_.buffer, 0, outIdsBuf_.size},              // 18 (ivec2 primId, instanceId)
         }};
 
-        std::array<VkWriteDescriptorSet, 18> w{};
+        std::array<VkWriteDescriptorSet, 19> w{};
         w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[0].pNext = &aw;
         w[0].dstSet = descriptorSet_;
@@ -1593,7 +1786,7 @@ private:
         w[0].descriptorCount = 1;
         w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 
-        for (uint32_t i = 0; i < 17; ++i) {
+        for (uint32_t i = 0; i < 18; ++i) {
             w[i + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i + 1].dstSet = descriptorSet_;
             w[i + 1].dstBinding = i + 1;
@@ -1772,10 +1965,10 @@ private:
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         check(vkCreateFence(device_, &fi, nullptr, &fence_), "vkCreateFence");
 
-        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11..17=SSBO (textures + G-buffers + HDRI CDF + triMats + displayColors)
-        std::array<VkDescriptorSetLayoutBinding, 18> bindings{};
+        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11..18=SSBO (textures + G-buffers + HDRI CDF + triMats + displayColors + outIds)
+        std::array<VkDescriptorSetLayoutBinding, 19> bindings{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 1; i <= 17; ++i) {
+        for (uint32_t i = 1; i <= 18; ++i) {
             bindings[i] = {
                 i,
                 (i == 10) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1792,7 +1985,7 @@ private:
 
         std::array<VkDescriptorPoolSize, 3> psizes{{
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 17},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
         }};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1926,8 +2119,11 @@ private:
         freeBuffer(texPixelsBuf_);
         freeBuffer(texMetaBuf_);
         freeBuffer(camUbo_);
+        freeBuffer(outIdsBuf_);
         freeBuffer(outDepthBuf_);
         freeBuffer(outColorBuf_);
+        freeBuffer(stageIdsBuf_);
+        freeBuffer(stageHalfBuf_);
         freeBuffer(stageNormalBuf_);
         freeBuffer(stageAlbedoBuf_);
         freeBuffer(stageColorBuf_);

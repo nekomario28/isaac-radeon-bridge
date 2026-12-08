@@ -28,7 +28,7 @@ layout(std430, binding = 3, set = 0) writeonly buffer OutRadianceBuf {
 };
 
 layout(std430, binding = 4, set = 0) writeonly buffer OutColorBuf {
-    uint outRgba8[];
+    uvec2 outHalfRgba4[];
 };
 
 layout(push_constant) uniform DenoisePush {
@@ -172,8 +172,7 @@ void main() {
 
     if (uPush.writeRgba != 0u) {
         vec3 exposed = outCol * max(uPush.exposure, 0.01);
-        vec3 mapped = linearToSrgb(acesToneMap(exposed));
-        uvec4 rgba = uvec4(clamp(mapped * 255.0 + 0.5, 0.0, 255.0), 255u);
-        outRgba8[idx] = rgba.r | (rgba.g << 8u) | (rgba.b << 16u) | (rgba.a << 24u);
+        vec3 tm = acesToneMap(exposed);
+        outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
     }
 }

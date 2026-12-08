@@ -413,6 +413,7 @@ struct MeshRecord {
     GfVec3f displayColor{0.72f, 0.72f, 0.72f};
     bool hasDisplayColor = false;
     bool visible = true;
+    int32_t primId = 0;
 };
 
 struct LightRecord {
@@ -607,6 +608,7 @@ public:
             const auto& xforms = rec.transforms.empty()
                 ? std::vector<GfMatrix4d>{GfMatrix4d(1.0)}
                 : rec.transforms;
+            int32_t instIdx = 0;
             for (const GfMatrix4d& xf : xforms) {
                 radeon_pt::MeshInput mi;
                 mi.geometryKey = rec.geometryKey;
@@ -618,6 +620,8 @@ public:
                 mi.triMaterialIds = triMats;
                 mi.displayColors = dispCols;
                 mi.materialBound = materialBound;
+                mi.primId = rec.primId;
+                mi.instanceId = instIdx++;
                 gfMatrix4dToRowMajor3x4(xf, mi.transform);
                 gpuMeshes.push_back(std::move(mi));
             }
@@ -957,6 +961,7 @@ public:
             _record.transforms.push_back(_localTransform);
         }
 
+        _record.primId = GetPrimId();
         {
             std::lock_guard<std::mutex> lock(param->mutex);
             param->meshes[id] = _record;
@@ -1820,6 +1825,42 @@ public:
 
     void SetConverged(bool c) { _converged.store(c); }
 
+    void WriteHalfRgba4(const uint16_t* halfRgba4, uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (w != _width || h != _height || _buffer.empty() || !halfRgba4) return;
+        const size_t n = size_t(w) * size_t(h);
+        if (_format == HdFormatFloat16Vec4) {
+            std::memcpy(_buffer.data(), halfRgba4, n * 4u * sizeof(uint16_t));
+        }
+    }
+
+    void WriteVec4(const float* vec4Data, uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (w != _width || h != _height || _buffer.empty() || !vec4Data) return;
+        const size_t n = size_t(w) * size_t(h);
+        if (_format == HdFormatFloat32Vec4) {
+            std::memcpy(_buffer.data(), vec4Data, n * 4u * sizeof(float));
+        } else if (_format == HdFormatFloat32Vec3) {
+            auto* dst = reinterpret_cast<float*>(_buffer.data());
+            for (size_t i = 0; i < n; ++i) {
+                dst[i * 3 + 0] = vec4Data[i * 4 + 0];
+                dst[i * 3 + 1] = vec4Data[i * 4 + 1];
+                dst[i * 3 + 2] = vec4Data[i * 4 + 2];
+            }
+        } else if (_format == HdFormatFloat16Vec4) {
+            auto* dst = reinterpret_cast<GfHalf*>(_buffer.data());
+            for (size_t i = 0; i < n * 4u; ++i) dst[i] = GfHalf(vec4Data[i]);
+        }
+    }
+
+    void WriteInt32(const int32_t* ids, uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (w != _width || h != _height || _buffer.empty() || !ids) return;
+        if (_format == HdFormatInt32) {
+            std::memcpy(_buffer.data(), ids, size_t(w) * size_t(h) * sizeof(int32_t));
+        }
+    }
+
     void WriteLinearRgba4(const float* linearRgba4, uint32_t w, uint32_t h) {
         std::lock_guard<std::mutex> lock(_mutex);
         if (w != _width || h != _height || _buffer.empty() || !linearRgba4) return;
@@ -1921,26 +1962,58 @@ protected:
         const HdRenderPassAovBindingVector& bindings = renderPassState->GetAovBindings();
         HdRadeonRenderBuffer* colorBuf = nullptr;
         HdRadeonRenderBuffer* depthBuf = nullptr;
+        HdRadeonRenderBuffer* cameraDepthBuf = nullptr;
+        HdRadeonRenderBuffer* normalBuf = nullptr;
+        HdRadeonRenderBuffer* albedoBuf = nullptr;
+        HdRadeonRenderBuffer* primIdBuf = nullptr;
+        HdRadeonRenderBuffer* instanceIdBuf = nullptr;
         for (const auto& b : bindings) {
             if (!b.renderBuffer) continue;
             auto* rb = dynamic_cast<HdRadeonRenderBuffer*>(b.renderBuffer);
             if (!rb) continue;
             if (b.aovName == HdAovTokens->color) {
                 colorBuf = rb;
-            } else if (b.aovName == HdAovTokens->depth || b.aovName == HdAovTokens->cameraDepth) {
+            } else if (b.aovName == HdAovTokens->depth) {
                 depthBuf = rb;
+            } else if (b.aovName == HdAovTokens->cameraDepth) {
+                cameraDepthBuf = rb;
+            } else if (b.aovName == HdAovTokens->normal || b.aovName == HdAovTokens->Neye) {
+                normalBuf = rb;
+            } else if (b.aovName == HdAovTokens->primId) {
+                primIdBuf = rb;
+            } else if (b.aovName == HdAovTokens->instanceId) {
+                instanceIdBuf = rb;
+            } else if (b.aovName == TfToken("albedo")) {
+                albedoBuf = rb;
             }
         }
-        if (!colorBuf) return;
+        HdRadeonRenderBuffer* primaryBuf = colorBuf
+            ? colorBuf
+            : (depthBuf ? depthBuf
+            : (cameraDepthBuf ? cameraDepthBuf
+            : (normalBuf ? normalBuf
+            : (albedoBuf ? albedoBuf
+            : (primIdBuf ? primIdBuf : instanceIdBuf)))));
+        if (!primaryBuf) return;
 
-        const uint32_t width = colorBuf->GetWidth();
-        const uint32_t height = colorBuf->GetHeight();
+        auto markAllConverged = [&](bool c) {
+            if (colorBuf) colorBuf->SetConverged(c);
+            if (depthBuf) depthBuf->SetConverged(c);
+            if (cameraDepthBuf) cameraDepthBuf->SetConverged(c);
+            if (normalBuf) normalBuf->SetConverged(c);
+            if (albedoBuf) albedoBuf->SetConverged(c);
+            if (primIdBuf) primIdBuf->SetConverged(c);
+            if (instanceIdBuf) instanceIdBuf->SetConverged(c);
+        };
+
+        const uint32_t width = primaryBuf->GetWidth();
+        const uint32_t height = primaryBuf->GetHeight();
         if (width == 0 || height == 0) return;
 
         std::lock_guard<std::mutex> lock(_param->mutex);
         auto* engine = _param->getOrCreateEngineLocked();
         if (!engine) {
-            colorBuf->SetConverged(true);
+            markAllConverged(true);
             _converged = true;
             return;
         }
@@ -1966,8 +2039,7 @@ protected:
         const int maxSamples = std::max(_param->maxSamples.load(), 1);
         if (static_cast<int>(engine->stats().accumulatedSamples) >= maxSamples) {
             _converged = true;
-            colorBuf->SetConverged(true);
-            if (depthBuf) depthBuf->SetConverged(true);
+            markAllConverged(true);
             return;
         }
 
@@ -1976,10 +2048,21 @@ protected:
         gfMatrix4dToGlslMat4(invProj, invProj16);
         gfMatrix4dToGlslMat4(viewProj, viewProj16);
 
-        _linearRgbaScratch.resize(size_t(width) * size_t(height) * 4u);
-        if (depthBuf) {
-            _depthScratch.resize(size_t(width) * size_t(height));
+        const size_t nPix = size_t(width) * size_t(height);
+        const bool directHalf = (colorBuf != nullptr) && (colorBuf->GetFormat() == HdFormatFloat16Vec4);
+        if (colorBuf) {
+            if (directHalf) {
+                _halfRgbaScratch.resize(nPix * 4u);
+            } else {
+                _linearRgbaScratch.resize(nPix * 4u);
+            }
         }
+        if (depthBuf) _depthScratch.resize(nPix);
+        if (cameraDepthBuf) _linearDepthScratch.resize(nPix);
+        if (normalBuf) _normalScratch.resize(nPix * 4u);
+        if (albedoBuf) _albedoScratch.resize(nPix * 4u);
+        if (primIdBuf) _primIdScratch.resize(nPix);
+        if (instanceIdBuf) _instanceIdScratch.resize(nPix);
 
         const uint32_t spp = static_cast<uint32_t>(std::max(_param->samplesPerFrame.load(), 1));
         const uint32_t bounces = static_cast<uint32_t>(std::clamp(_param->maxBounces.load(), 1, 10));
@@ -2002,9 +2085,8 @@ protected:
             }
         }
 
-        // Hydra HdRenderBuffer uses bottom-left (OpenGL) origin -> flipY = true
-        // Output full float32 LINEAR tone-mapped RGBA into Float16Vec4/Float32Vec4
-        // so OpenUSD HdxColorCorrectionTask performs exact single linear->sRGB!
+        // Hydra HdRenderBuffer uses bottom-left (OpenGL) origin -> flipY = true.
+        // GPU-side ACES + packHalf2x16 eliminates ~14 ms/frame of single-threaded CPU post-processing!
         engine->renderPass(
             width, height,
             invView16, invProj16, viewProj16,
@@ -2015,13 +2097,28 @@ protected:
             /*outRgba8=*/nullptr,
             depthBuf ? _depthScratch.data() : nullptr,
             enableDenoise,
-            _linearRgbaScratch.data(),
-            static_cast<uint32_t>(maxSamples));
+            (colorBuf && !directHalf) ? _linearRgbaScratch.data() : nullptr,
+            static_cast<uint32_t>(maxSamples),
+            (colorBuf && directHalf) ? _halfRgbaScratch.data() : nullptr,
+            normalBuf ? _normalScratch.data() : nullptr,
+            albedoBuf ? _albedoScratch.data() : nullptr,
+            primIdBuf ? _primIdScratch.data() : nullptr,
+            instanceIdBuf ? _instanceIdScratch.data() : nullptr,
+            cameraDepthBuf ? _linearDepthScratch.data() : nullptr);
 
-        colorBuf->WriteLinearRgba4(_linearRgbaScratch.data(), width, height);
-        if (depthBuf) {
-            depthBuf->WriteDepth(_depthScratch.data(), width, height);
+        if (colorBuf) {
+            if (directHalf) {
+                colorBuf->WriteHalfRgba4(_halfRgbaScratch.data(), width, height);
+            } else {
+                colorBuf->WriteLinearRgba4(_linearRgbaScratch.data(), width, height);
+            }
         }
+        if (depthBuf) depthBuf->WriteDepth(_depthScratch.data(), width, height);
+        if (cameraDepthBuf) cameraDepthBuf->WriteDepth(_linearDepthScratch.data(), width, height);
+        if (normalBuf) normalBuf->WriteVec4(_normalScratch.data(), width, height);
+        if (albedoBuf) albedoBuf->WriteVec4(_albedoScratch.data(), width, height);
+        if (primIdBuf) primIdBuf->WriteInt32(_primIdScratch.data(), width, height);
+        if (instanceIdBuf) instanceIdBuf->WriteInt32(_instanceIdScratch.data(), width, height);
 
         if (_param->logStats.load()) {
             const auto& st = engine->stats();
@@ -2039,8 +2136,7 @@ protected:
         }
 
         _converged = static_cast<int>(engine->stats().accumulatedSamples) >= maxSamples;
-        colorBuf->SetConverged(_converged);
-        if (depthBuf) depthBuf->SetConverged(_converged);
+        markAllConverged(_converged);
     }
 
 private:
@@ -2050,8 +2146,14 @@ private:
     uint32_t _lastWidth = 0;
     uint32_t _lastHeight = 0;
     bool _converged = false;
+    std::vector<uint16_t> _halfRgbaScratch;
     std::vector<float> _linearRgbaScratch;
     std::vector<float> _depthScratch;
+    std::vector<float> _linearDepthScratch;
+    std::vector<float> _normalScratch;
+    std::vector<float> _albedoScratch;
+    std::vector<int32_t> _primIdScratch;
+    std::vector<int32_t> _instanceIdScratch;
 };
 
 // ── HdRadeonRenderDelegate ───────────────────────────────────────────────────
@@ -2155,6 +2257,15 @@ public:
         }
         if (name == HdAovTokens->depth || name == HdAovTokens->cameraDepth) {
             return HdAovDescriptor(HdFormatFloat32, false, VtValue(1.0f));
+        }
+        if (name == HdAovTokens->normal || name == HdAovTokens->Neye) {
+            return HdAovDescriptor(HdFormatFloat32Vec4, false, VtValue(GfVec4f(0.0f, 0.0f, 0.0f, 0.0f)));
+        }
+        if (name == TfToken("albedo")) {
+            return HdAovDescriptor(HdFormatFloat32Vec4, false, VtValue(GfVec4f(0.0f, 0.0f, 0.0f, 1.0f)));
+        }
+        if (name == HdAovTokens->primId || name == HdAovTokens->instanceId) {
+            return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
         }
         return HdAovDescriptor();
     }
