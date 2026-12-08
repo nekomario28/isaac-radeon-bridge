@@ -1,0 +1,50 @@
+[package]
+title = "Isaac Sim Python (Newton Physics, Radeon Storm)"
+description = "Standalone Python experience with Newton GPU Physics on AMD Radeon Linux"
+version = "6.0.1"
+keywords = ["experience", "app", "usd", "isaacsim", "newton", "radeon"]
+
+[dependencies]
+"isaac.radeon.compat.base" = {}
+"isaacsim.physics.newton" = {}
+"isaacsim.physics.newton.tensors" = {}
+"omni.warp.core" = {}
+
+"omni.physics.stageupdate" = { enabled = false }
+"omni.physics.physx" = { enabled = false }
+"omni.physx.commands" = { enabled = false }
+"omni.physx.tensors" = { enabled = false }
+"isaacsim.sensors.experimental.physics" = { enabled = false }
+"isaacsim.sensors.physics.nodes" = { enabled = false }
+
+[settings]
+exts."isaacsim.physics.newton".auto_switch_on_startup = true
+exts."isaacsim.physics.newton".capture_graph_physics_step = false
+exts."isaacsim.core.simulation_manager".default_engine = "newton"
+
+[settings.exts."omni.physx"]
+enabled = false
+
+[settings.exts."omni.physics.physx"]
+enabled = false
+
+[settings.exts."omni.usdphysics"]
+enabled = false
+
+[settings.app]
+name = "Isaac-Sim Python (Newton)"
+version = "6.0.1"
+settings.persistent = false
+window.title = "Isaac Sim Python (Newton — Radeon Storm)"
+vulkan = true
+enableDeveloperWarnings = false
+
+[settings.app.exts.folders]
+'++' = [
+    "${app}",
+    "${app}/../../extensions",
+    "${exe-path}/../exts",
+    "${exe-path}/../extscache",
+    "${exe-path}/../extsUser",
+    "${exe-path}/../extsDeprecated",
+]

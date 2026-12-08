@@ -1,0 +1,26 @@
+[package]
+description = "Official-compatible Isaac Sim Python experience for AMD Radeon Linux"
+title = "Isaac Sim Python (Radeon Storm)"
+version = "6.0.1"
+keywords = ["experience", "app", "usd", "isaacsim", "radeon"]
+
+[dependencies]
+"isaac.radeon.compat.base" = {}
+
+[settings.app]
+name = "Isaac-Sim Python"
+version = "6.0.1"
+settings.persistent = false
+window.title = "Isaac Sim Python (Radeon Storm)"
+vulkan = true
+enableDeveloperWarnings = false
+
+[settings.app.exts.folders]
+'++' = [
+    "${app}",
+    "${app}/../../extensions",
+    "${exe-path}/../exts",
+    "${exe-path}/../extscache",
+    "${exe-path}/../extsUser",
+    "${exe-path}/../extsDeprecated",
+]

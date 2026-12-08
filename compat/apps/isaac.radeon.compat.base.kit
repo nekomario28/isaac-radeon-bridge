@@ -1,0 +1,183 @@
+[package]
+title = "Isaac Sim Base (Radeon Storm)"
+description = "Official-compatible Isaac Sim Base experience for AMD Radeon Linux (Hydra Storm + PhysX/Warp + full Isaac Sim Python APIs)"
+version = "6.0.1"
+keywords = ["experience", "app", "usd", "isaacsim", "radeon"]
+
+[dependencies]
+# Core Radeon-compatible Kit + Hydra Storm viewport stack
+"omni.kit.loop-isaac" = {}
+"omni.hydra.pxr" = {}
+"omni.kit.compatibility_mode" = {}
+"omni.kit.mainwindow" = {}
+"omni.kit.viewport.utility" = {}
+"omni.kit.viewport.pxr" = {}
+"omni.kit.viewport.window" = {}
+"omni.usd" = {}
+"omni.hydra.usdrt_delegate" = {}
+"omni.kit.raycast.query" = {}
+"omni.kit.material.library" = {}
+"omni.kit.primitive.mesh" = {}
+"omni.kit.stage_template.core" = {}
+"omni.kit.manipulator.camera" = {}
+"omni.kit.manipulator.prim" = {}
+"omni.kit.manipulator.selection" = {}
+"omni.kit.menu.common" = { order = 1000 }
+"omni.kit.menu.create" = {}
+"omni.kit.menu.stage" = {}
+"omni.kit.menu.utils" = {}
+"omni.kit.property.bundle" = {}
+"omni.kit.viewport.legacy_gizmos" = {}
+"omni.kit.viewport.menubar.camera" = {}
+"omni.kit.viewport.menubar.display" = {}
+"omni.kit.viewport.menubar.lighting" = {}
+"omni.kit.viewport.menubar.render" = {}
+"omni.kit.viewport.menubar.settings" = {}
+"omni.kit.viewport.scene_camera_model" = {}
+"omni.kit.window.console" = {}
+"omni.kit.window.content_browser" = {}
+"omni.kit.window.property" = {}
+"omni.kit.window.stage" = {}
+"omni.kit.window.status_bar" = {}
+"omni.kit.window.toolbar" = {}
+"omni.kit.window.title" = {}
+
+# Physics, Warp & OmniGraph
+"omni.physics.physx" = {}
+"omni.physics.stageupdate" = {}
+"omni.physx.commands" = {}
+"omni.physx.tensors" = {}
+"omni.warp.core" = {}
+"omni.graph.action" = {}
+"omni.graph.core" = {}
+"omni.graph.nodes" = {}
+"omni.graph.scriptnode" = {}
+"omni.graph.ui_nodes" = {}
+
+# Official Isaac Sim 6.0.1 Python & Experimental APIs
+"isaacsim.app.about" = {}
+"isaacsim.core.api" = {}
+"isaacsim.core.cloner" = {}
+"isaacsim.core.deprecation_manager" = { order = -100 }
+"isaacsim.core.experimental.actuators" = {}
+"isaacsim.core.experimental.materials" = {}
+"isaacsim.core.experimental.objects" = {}
+"isaacsim.core.experimental.prims" = {}
+"isaacsim.core.experimental.utils" = {}
+"isaacsim.core.simulation_manager" = {}
+"isaacsim.core.throttling" = {}
+"isaacsim.core.utils" = {}
+"isaacsim.core.version" = {}
+"isaacsim.cortex.behaviors" = {}
+"isaacsim.cortex.framework" = {}
+"isaacsim.gui.content_browser" = {}
+"isaacsim.gui.menu" = {}
+"isaacsim.gui.property" = {}
+"isaacsim.gui.sensors.icon" = {}
+"isaacsim.robot.manipulators" = {}
+"isaacsim.robot.policy.examples" = {}
+"isaacsim.robot.schema" = {}
+"isaacsim.robot.surface_gripper" = {}
+"isaacsim.robot.wheeled_robots" = {}
+"isaacsim.robot.wheeled_robots.nodes" = {}
+"isaacsim.robot.experimental.wheeled_robots" = {}
+"isaacsim.robot_motion.lula" = {}
+"isaacsim.robot_motion.motion_generation" = {}
+"isaacsim.robot_motion.experimental.motion_generation" = {}
+"isaacsim.robot_motion.schema" = {}
+"isaacsim.sensors.experimental.physics" = {}
+"isaacsim.sensors.physics.nodes" = {}
+"isaacsim.simulation_app" = {}
+"isaacsim.storage.native" = {}
+"isaacsim.util.debug_draw" = {}
+"isaacsim.asset.importer.utils" = {}
+"isaacsim.asset.importer.mjcf" = {}
+"isaacsim.asset.importer.urdf" = {}
+"isaacsim.asset.exporter.urdf" = {}
+"isaacsim.asset.transformer" = {}
+"isaacsim.asset.transformer.rules" = {}
+"omni.isaac.core_archive" = {}
+"omni.isaac.ml_archive" = { order = -100 }
+"omni.pip.cloud" = {}
+"omni.pip.compute" = {}
+"semantics.schema.editor" = {}
+"semantics.schema.property" = {}
+
+[settings]
+renderer.enabled = "pxr"
+renderer.multiGpu.enabled = false
+pxr.rendermode = "HdStormRendererPlugin"
+exts."omni.kit.compatibility_mode".enableRendererCompatibilityMode = true
+exts."omni.kit.compatibility_mode".disableRaytracing = true
+exts."omni.kit.compatibility_mode".stormOnly = true
+exts."omni.gpu_foundation".startup.skipErrorDialogs = true
+exts."omni.kit.renderer.core".present.enabled = false
+exts."omni.usd".locking.onClose = false
+exts."omni.ui".raster.default_rasterpolicy_enabled = true
+exts."omni.kit.widget.graph".raster_nodes = true
+exts."semantics_schema_editor".hideWindowOnStartup = true
+foundation.verifyOsVersion.enabled = false
+physics.autoPopupSimulationOutputWindow = false
+rtx.hydra.supportMultiTickRate = false
+renderer.gpuEnumeration.glInterop.enabled = false
+isaac.startup.ros_bridge_extension = ""
+exts."isaacsim.ros2.bridge".ros_distro = "humble"
+exts."isaacsim.core.simulation_manager".default_engine = "physx"
+
+[settings.app]
+name = "Isaac-Sim Base"
+version = "6.0.1"
+versionFile = "${exe-path}/../VERSION"
+vulkan = true
+fastShutdown = true
+content.emptyStageOnStart = true
+file.ignoreUnsavedStage = true
+enableDeveloperWarnings = false
+settings.fabricDefaultStageFrameHistoryCount = 3
+settings.persistent = true
+useFabricSceneDelegate = false
+runLoops.main.rateLimitEnabled = false
+runLoops.main.manualModeEnabled = true
+player.useFixedTimeStepping = false
+events.qualifiedNames = true
+hangDetector.enabled = true
+hangDetector.timeout = 120
+
+[settings.app.window]
+iconPath = "${isaacsim.simulation_app}/data/omni.isaac.sim.png"
+title = "Isaac Sim (Radeon Storm)"
+
+[settings.app.renderer]
+resolution.width = 1280
+resolution.height = 720
+skipWhileMinimized = false
+sleepMsOnFocus = 0
+sleepMsOutOfFocus = 0
+
+[settings.app.viewport]
+defaultCamPos.x = 5
+defaultCamPos.y = 5
+defaultCamPos.z = 5
+defaults.fillViewport = false
+grid.enabled = true
+outline.enabled = true
+boundingBoxes.enabled = false
+show.camera = false
+show.lights = false
+
+[settings.persistent]
+exts."omni.kit.compatibility_mode".forceCompatibilityMode = true
+app.stage.upAxis = "Z"
+simulation.defaultMetersPerUnit = 1.0
+physics.resetOnStop = true
+renderer.startupMessageDisplayed = true
+
+[settings.app.exts.folders]
+'++' = [
+    "${app}",
+    "${app}/../../extensions",
+    "${exe-path}/../exts",
+    "${exe-path}/../extscache",
+    "${exe-path}/../extsUser",
+    "${exe-path}/../extsDeprecated",
+]

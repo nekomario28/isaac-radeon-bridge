@@ -1,0 +1,63 @@
+[package]
+title = "Isaac Sim Full (Radeon Storm)"
+description = "Full Omniverse Isaac Sim Editor on AMD Radeon Linux (Hydra Storm + dynamic shadows + PhysX/Warp + URDF/MJCF UI)"
+version = "6.0.1"
+execFile = "isaac-sim"
+keywords = ["experience", "app", "usd", "isaacsim", "radeon"]
+
+[dependencies]
+"isaac.radeon.compat.base" = {}
+
+# Editor UX & Importer UIs
+"isaacsim.app.setup" = { order = 1000 }
+"isaacsim.asset.importer.mjcf.ui" = {}
+"isaacsim.asset.importer.urdf.ui" = {}
+"isaacsim.asset.exporter.urdf.ui" = {}
+"isaacsim.asset.transformer.ui" = {}
+"isaacsim.gui.components" = {}
+"isaacsim.examples.browser" = {}
+"isaacsim.robot.manipulators.ui" = {}
+"isaacsim.robot.schema.ui" = {}
+"isaacsim.robot.surface_gripper.ui" = {}
+"isaacsim.robot.wheeled_robots.ui" = {}
+"isaacsim.sensors.physics.ui" = {}
+"isaacsim.util.physics" = {}
+"omni.physx.bundle" = {}
+"omni.kit.window.extensions" = {}
+"omni.kit.window.file" = {}
+"omni.kit.window.filepicker" = {}
+"omni.kit.window.preferences" = {}
+"omni.kit.window.script_editor" = {}
+"omni.kit.widget.timeline" = {}
+"omni.kit.manipulator.transform" = {}
+"omni.kit.context_menu" = {}
+"omni.kit.quicklayout" = {}
+"omni.kit.stage.copypaste" = {}
+"omni.kit.stage_templates" = {}
+"omni.kit.selection" = {}
+"omni.kit.uiapp" = {}
+
+[settings]
+exts."isaacsim.core.throttling".enable_async = true
+exts."isaacsim.core.throttling".enable_manualmode = true
+
+[settings.app]
+name = "Isaac-Sim Full"
+version = "6.0.1"
+file.ignoreUnsavedStage = false
+window.title = "Isaac Sim Full (Radeon Storm)"
+vulkan = true
+enableDeveloperWarnings = false
+runLoops.main.rateLimitEnabled = true
+runLoops.main.manualModeEnabled = true
+player.useFixedTimeStepping = true
+
+[settings.app.exts.folders]
+'++' = [
+    "${app}",
+    "${app}/../../extensions",
+    "${exe-path}/../exts",
+    "${exe-path}/../extscache",
+    "${exe-path}/../extsUser",
+    "${exe-path}/../extsDeprecated",
+]

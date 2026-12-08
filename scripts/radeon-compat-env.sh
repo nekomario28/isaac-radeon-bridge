@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Shared Radeon compatibility environment loader for official-parity Isaac Sim entrypoints.
+# Sourced by ./isaac-sim.sh, ./isaac-sim.newton.sh, ./python.sh, ./setup_python_env.sh,
+# and ./setup_ros_env.sh.
+
+isaac_radeon_resolve_repo_root() {
+  local src="${BASH_SOURCE[0]}"
+  local dir
+  dir="$(cd "$(dirname "$src")/.." && pwd)"
+  printf '%s\n' "$dir"
+}
+
+isaac_radeon_detect_isaac_root() {
+  local cand
+  for cand in \
+    "${ISAAC_ROOT:-}" \
+    "${ISAAC:-}" \
+    "${ISAAC_PATH:-}" \
+    "$HOME/isaacsim" \
+    "/data/isaacsim" \
+    "/opt/isaacsim" \
+    "/isaac-sim"
+  do
+    if [[ -n "$cand" && -x "$cand/kit/kit" ]]; then
+      printf '%s\n' "$(cd "$cand" && pwd)"
+      return 0
+    fi
+  done
+  return 1
+}
+
+isaac_radeon_configure_runtime_env() {
+  local root="${1:-$(isaac_radeon_resolve_repo_root)}"
+  local isaac="${2:-}"
+  if [[ -z "$isaac" ]]; then
+    isaac="$(isaac_radeon_detect_isaac_root)" || {
+      echo "isaac-radeon-bridge: Isaac Sim installation not found." >&2
+      echo "Set ISAAC_ROOT to your Isaac Sim directory (containing kit/kit)." >&2
+      return 2
+    }
+  fi
+
+  # Preserve caller's PYTHONNOUSERSITE / ISAAC_RADEON_WARP_VERSION while reusing
+  # common-env.sh's Vulkan discrete Radeon GPU auto-selector.
+  local py_no_user_was_set=0 saved_py_no_user=""
+  local warp_ver_was_set=0 saved_warp_ver=""
+  if [[ -v PYTHONNOUSERSITE ]]; then
+    py_no_user_was_set=1
+    saved_py_no_user="$PYTHONNOUSERSITE"
+  fi
+  if [[ -v ISAAC_RADEON_WARP_VERSION ]]; then
+    warp_ver_was_set=1
+    saved_warp_ver="$ISAAC_RADEON_WARP_VERSION"
+  fi
+
+  # shellcheck source=scripts/common-env.sh
+  source "$root/scripts/common-env.sh"
+  isaac_radeon_select_vulkan_device
+
+  if (( py_no_user_was_set == 1 )); then
+    export PYTHONNOUSERSITE="$saved_py_no_user"
+  else
+    unset PYTHONNOUSERSITE
+  fi
+  if (( warp_ver_was_set == 1 )); then
+    export ISAAC_RADEON_WARP_VERSION="$saved_warp_ver"
+  else
+    unset ISAAC_RADEON_WARP_VERSION
+  fi
+
+  export ISAAC_RADEON_BRIDGE_ROOT="$root"
+  export ISAAC_ROOT="$isaac"
+  export ISAAC_PATH="$isaac"
+  export CARB_APP_PATH="$isaac/kit"
+  export EXP_PATH="$root/compat/apps"
+  export RESOURCE_NAME="${RESOURCE_NAME:-IsaacSim}"
+
+  # Configure bounded ZLUDA + PCI-scoped RADV UUID shim (opt-out via ISAAC_RADEON_DISABLE_ZLUDA=1).
+  if [[ "${ISAAC_RADEON_DISABLE_ZLUDA:-0}" != "1" ]]; then
+    local zluda_dir="${ISAAC_RADEON_ZLUDA_DIR:-}"
+    if [[ -z "$zluda_dir" && -x "$root/scripts/bootstrap-zluda.sh" ]]; then
+      zluda_dir="$("$root/scripts/bootstrap-zluda.sh" 2>/dev/null || true)"
+    fi
+    if [[ -n "$zluda_dir" && -f "$zluda_dir/libcuda.so.1" ]]; then
+      local pci_id="${ISAAC_RADEON_VK_DEVICE:-}"
+      if [[ -z "$pci_id" && -n "${MESA_VK_DEVICE_SELECT:-}" ]]; then
+        pci_id="${MESA_VK_DEVICE_SELECT%!}"
+      fi
+      local pci_bus="" vulkan_uuid=""
+      if [[ -n "$pci_id" ]] && command -v lspci >/dev/null 2>&1; then
+        pci_bus="$(lspci -Dnn 2>/dev/null | awk -v id="[$pci_id]" '
+          !found && index(tolower($0), tolower(id)) { print $1; found=1 }
+        ')"
+      fi
+      if command -v vulkaninfo >/dev/null 2>&1; then
+        vulkan_uuid="$(vulkaninfo --summary 2>/dev/null | awk '
+          !found && /^[[:space:]]*deviceUUID[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "", $0); print $0; found=1
+          }
+        ')"
+      fi
+      local uuid_shim=""
+      if [[ -x "$root/scripts/ensure-zluda-radv-uuid-shim.sh" ]]; then
+        uuid_shim="$("$root/scripts/ensure-zluda-radv-uuid-shim.sh" 2>/dev/null || true)"
+      fi
+      export ISAAC_RADEON_ZLUDA_DIR="$zluda_dir"
+      [[ -n "$pci_bus" ]] && export ISAAC_RADEON_ZLUDA_PCI_BUS_ID="$pci_bus"
+      [[ -n "$vulkan_uuid" ]] && export ISAAC_RADEON_VULKAN_DEVICE_UUID="$vulkan_uuid"
+      export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-${ISAAC_RADEON_HIP_DEVICE_INDEX:-0}}"
+      if [[ -n "$uuid_shim" && -f "$uuid_shim" ]]; then
+        case ":${LD_PRELOAD:-}:" in
+          *":$uuid_shim:"*) ;;
+          *) export LD_PRELOAD="$uuid_shim${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+        esac
+      fi
+      case ":${LD_LIBRARY_PATH:-}:" in
+        *":$zluda_dir:"*) ;;
+        *) export LD_LIBRARY_PATH="$zluda_dir:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+      esac
+    fi
+  fi
+
+  # Configure native Hydra Storm dynamic shadow-map shim (opt-out via ISAAC_RADEON_DISABLE_STORM_SHADOWS=1).
+  if [[ "${ISAAC_RADEON_DISABLE_STORM_SHADOWS:-0}" != "1" ]]; then
+    local shadow_shim=""
+    if [[ -x "$root/scripts/ensure-pxr-storm-shadow-shim.sh" ]]; then
+      shadow_shim="$("$root/scripts/ensure-pxr-storm-shadow-shim.sh" 2>/dev/null || true)"
+    fi
+    if [[ -n "$shadow_shim" && -f "$shadow_shim" ]]; then
+      export ISAAC_RADEON_STORM_SHADOWS="${ISAAC_RADEON_STORM_SHADOWS:-1}"
+      export ISAAC_RADEON_STORM_STAGE_LIGHTING="${ISAAC_RADEON_STORM_STAGE_LIGHTING:-1}"
+      case ":${LD_PRELOAD:-}:" in
+        *":$shadow_shim:"*) ;;
+        *) export LD_PRELOAD="$shadow_shim${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+      esac
+    fi
+  fi
+}

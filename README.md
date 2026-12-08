@@ -32,7 +32,8 @@ One unified USD stage running simultaneously on **AMD Radeon RX 7800 XT** (`./sc
 
 | Area | Status | Measured RX 7800 XT Result | Entry Point |
 |---|---|---|---|
-| **Interactive Editor & URDF** | Proven | Kit 110 Stage/Property/Content/Console UI + URDF import + startup dialog suppression | `./scripts/run-isaac-radeon.sh` |
+| **100% Official CLI & Script Parity** | Proven | **11/11 unmodified NVIDIA Isaac Sim 6.0.1 workflows PASS**: `./isaac-sim.sh`, `./isaac-sim.newton.sh`, `./python.sh` (`hello_world.py`, `add_cubes.py`, `simulation_callbacks.py`, `visual_materials.py`, `imu_sensor.py`, `contact_sensor.py`, official `isaacsim.ros2.bridge/clock.py` OmniGraph + `rclpy`, `--newton`), `source ./setup_python_env.sh` | `./isaac-sim.sh` / `./python.sh` |
+| **Interactive Editor & URDF** | Proven | Kit 110 Stage/Property/Content/Console UI + URDF/MJCF import + startup dialog suppression | `./isaac-sim.sh` |
 | **Hydra Storm Rendering** | Proven | PBR (`diffuseColor`, `roughness`, `metallic`), UV textures, DomeLight IBL, tangent normal maps (`315,125 px` relief delta), native 2048×2048 soft-PCF dynamic shadows with live scene BBox auto-fit (`center=[18.9,-12.4,1.1]` off-center PASS) & multi-light `DistantLight` + `SphereLight` (`89,550` + `76,415` darkened px, `0` brightened) | `./scripts/run-radeon-visual-fidelity.sh` |
 | **Stock GPU-PhysX (ZLUDA)** | Proven (rigid/TGS) | **61/61** modules load, **473/485** kernels resolve (`97.5%`), live Isaac Sim 6.0.1 GPU dynamics (`broadphaseType="GPU"`, `solverType="TGS"`) passes 45 steps (**4,767 / 4,767** GPU launches across 64 kernels, `0` failures, 0.5 m cube settles at `z = 0.2500 m`); 12 `.func` indirect-call kernels (`convexCore*`/`ps_*`) remain upstream-bounded | `scripts/probe-zluda-isaac-gpu-physx.py` |
 | **GPU Physics (Newton 1.2.1)** | Proven | 5/5 PASS on `cuda:0` (Warp 1.16.0 + ZLUDA): rigid stack contact (`XPBD`), articulation PD (`Featherstone`), 16×16 cloth drape (`VBD`), 768-particle MPM fluid dam-break (`ImplicitMPM`), 256-env stepping (**1,003,155 env-steps/sec**) | `scripts/probe-zluda-newton-full-physics.py` |
@@ -57,13 +58,35 @@ One unified USD stage running simultaneously on **AMD Radeon RX 7800 XT** (`./sc
 ```
 See [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) for the RDNA2/RDNA3/RDNA3.5/RDNA4 matrix, `HSA_OVERRIDE_GFX_VERSION` notes, Storm shadow quality presets (`ISAAC_RADEON_STORM_SHADOW_QUALITY=low|medium|high|ultra`), and troubleshooting.
 
-### 1. Launch the Radeon Isaac Sim Editor
+### 1. Official Isaac Sim Commands (100% Drop-In Parity)
+Use the **exact same commands and unmodified official Python scripts** as NVIDIA Isaac Sim:
 ```bash
-./scripts/run-isaac-radeon.sh
+# Full Isaac Sim Editor (Hydra Storm + 2048x2048 dynamic shadows + ZLUDA GPU-PhysX)
+./isaac-sim.sh
+
+# Full Isaac Sim Editor with Newton GPU Physics
+./isaac-sim.newton.sh
+
+# Run ANY unmodified official Isaac Sim standalone Python script (SimulationApp)
+./python.sh "$ISAAC_ROOT/standalone_examples/api/isaacsim.core.experimental.api/add_cubes.py"
+./python.sh "$ISAAC_ROOT/standalone_examples/api/isaacsim.ros2.bridge/clock.py"
+./python.sh --newton my_newton_script.py
+
+# Or source the official Python / ROS 2 environment directly in your shell
+source ./setup_python_env.sh
+source ./setup_ros_env.sh
+
+# Optional: install reversible drop-in wrappers inside $ISAAC_ROOT (backs up *.nvidia-orig) or ~/.local/bin
+./scripts/install-official-compat.sh --install-user-bin
+# ./scripts/install-official-compat.sh --install-in-isaac   # reversible via --uninstall
+
+# Verify all 11 unmodified official workflows live on your Radeon GPU
+./scripts/probe-official-compat-suite.sh
 ```
-By default this enables both opt-out compatibility bridges:
+By default all entrypoints enable both opt-out compatibility bridges (and auto-detect `$ISAAC_ROOT` from `~/isaacsim`, `/data/isaacsim`, `/opt/isaacsim`, etc.):
 - **Bounded ZLUDA CUDA-compatibility lane** (`ISAAC_RADEON_DISABLE_ZLUDA=1` to disable): bootstraps pinned ZLUDA v7-preview.3 and applies the PCI-scoped RADV UUID shim so Omniverse CudaInterop matches the real physical Radeon GPU without spoofing.
 - **Native Hydra Storm dynamic shadow-map bridge** (`ISAAC_RADEON_DISABLE_STORM_SHADOWS=1` to disable): activates OpenUSD 25.11 `HdxShadowTask` + `UsdLux.ShadowAPI` dynamic shadows and stage-only lighting.
+- Legacy bridge launcher `./scripts/run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]` remains fully supported.
 
 ### 2. Run the Interactive Multi-Physics + Dynamic Shadow Demo
 ```bash

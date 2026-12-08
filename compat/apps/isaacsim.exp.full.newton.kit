@@ -1,0 +1,87 @@
+[package]
+title = "Isaac Sim Full (Newton Physics, Radeon Storm)"
+description = "Full Omniverse Isaac Sim Editor with Newton GPU Physics on AMD Radeon Linux"
+version = "6.0.1"
+execFile = "isaac-sim.newton"
+keywords = ["experience", "app", "usd", "isaacsim", "newton", "radeon"]
+
+[dependencies]
+"isaac.radeon.compat.base" = {}
+
+# Editor UX & Importer UIs
+"isaacsim.app.setup" = { order = 1000 }
+"isaacsim.asset.importer.mjcf.ui" = {}
+"isaacsim.asset.importer.urdf.ui" = {}
+"isaacsim.asset.exporter.urdf.ui" = {}
+"isaacsim.asset.transformer.ui" = {}
+"isaacsim.gui.components" = {}
+"isaacsim.examples.browser" = {}
+"isaacsim.robot.manipulators.ui" = {}
+"isaacsim.robot.schema.ui" = {}
+"isaacsim.robot.wheeled_robots.ui" = {}
+"omni.kit.window.extensions" = {}
+"omni.kit.window.file" = {}
+"omni.kit.window.filepicker" = {}
+"omni.kit.window.preferences" = {}
+"omni.kit.window.script_editor" = {}
+"omni.kit.widget.timeline" = {}
+"omni.kit.manipulator.transform" = {}
+"omni.kit.context_menu" = {}
+"omni.kit.quicklayout" = {}
+"omni.kit.stage.copypaste" = {}
+"omni.kit.stage_templates" = {}
+"omni.kit.selection" = {}
+"omni.kit.uiapp" = {}
+
+# Newton Physics Engine + Warp
+"isaacsim.physics.newton" = {}
+"isaacsim.physics.newton.tensors" = {}
+"isaacsim.physics.newton.ui" = {}
+"omni.physics.ui" = {}
+"omni.warp.core" = {}
+
+# Disable PhysX extensions when running Newton (matches official isaacsim.exp.full.newton.kit)
+"omni.physics.stageupdate" = { enabled = false }
+"omni.physics.physx" = { enabled = false }
+"omni.physx.bundle" = { enabled = false }
+"omni.physx.commands" = { enabled = false }
+"omni.physx.tensors" = { enabled = false }
+"isaacsim.sensors.experimental.physics" = { enabled = false }
+"isaacsim.sensors.physics.nodes" = { enabled = false }
+"isaacsim.sensors.physics.ui" = { enabled = false }
+
+[settings]
+exts."isaacsim.physics.newton".auto_switch_on_startup = true
+exts."isaacsim.physics.newton".capture_graph_physics_step = false
+exts."isaacsim.core.simulation_manager".default_engine = "newton"
+
+[settings.exts."omni.physx"]
+enabled = false
+
+[settings.exts."omni.physics.physx"]
+enabled = false
+
+[settings.exts."omni.usdphysics"]
+enabled = false
+
+[settings.app]
+name = "Isaac-Sim Full (Newton)"
+version = "6.0.1"
+window.title = "Isaac Sim Full (Newton Physics — Radeon Storm)"
+vulkan = true
+fastShutdown = true
+file.ignoreUnsavedStage = false
+enableDeveloperWarnings = false
+runLoops.main.rateLimitEnabled = true
+runLoops.main.manualModeEnabled = true
+player.useFixedTimeStepping = true
+
+[settings.app.exts.folders]
+'++' = [
+    "${app}",
+    "${app}/../../extensions",
+    "${exe-path}/../exts",
+    "${exe-path}/../extscache",
+    "${exe-path}/../extsUser",
+    "${exe-path}/../extsDeprecated",
+]
