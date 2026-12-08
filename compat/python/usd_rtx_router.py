@@ -40,7 +40,6 @@ RTX_OG_NODE_PATTERNS: tuple[str, ...] = (
     "IsaacComputeRTXLidarFlatScan",
     "IsaacComputeRTXLidarPointCloud",
     "RtxSensorCpuIsaac",
-    "OgnIsaacRunOneSimulationFrame",
 )
 
 # Native C++ ROS 2 OmniGraph nodes that already work directly on AMD Radeon.
@@ -241,21 +240,26 @@ def inspect_stage(stage: Any, source_path: str = "<in-memory>") -> UsdCompatRepo
         if cat == "rtx_lidar":
             routed_to = "isaac.radeon.ros2.cpu (vulkan-ray-query-p17)"
             if helper_type in ("point_cloud", "pointcloud", "pointcloud2"):
-                report.recommended_topics["points"] = topic or "/points"
+                if topic or "points" not in report.recommended_topics:
+                    report.recommended_topics["points"] = topic or "/points"
             else:
-                report.recommended_topics["scan"] = topic or "/scan"
-            if frame_id:
+                if topic or "scan" not in report.recommended_topics:
+                    report.recommended_topics["scan"] = topic or "/scan"
+            if frame_id and "lidar_frame" not in report.recommended_frames:
                 report.recommended_frames["lidar_frame"] = frame_id
             if sensor_prim and not report.recommended_lidar_prim:
                 report.recommended_lidar_prim = sensor_prim
         elif cat == "rtx_camera":
             routed_to = "isaac.radeon.ros2.cpu (hydra-storm+vulkan-rayquery-p17)"
             if helper_type == "depth":
-                report.recommended_topics["depth"] = topic or "/camera/depth/image_raw"
+                if topic or "depth" not in report.recommended_topics:
+                    report.recommended_topics["depth"] = topic or "/camera/depth/image_raw"
             elif helper_type == "camera_info":
-                report.recommended_topics["camera_info"] = topic or "/camera/camera_info"
+                if topic or "camera_info" not in report.recommended_topics:
+                    report.recommended_topics["camera_info"] = topic or "/camera/camera_info"
             else:
-                report.recommended_topics["camera_rgb"] = topic or "/camera/image_raw"
+                if topic or "camera_rgb" not in report.recommended_topics:
+                    report.recommended_topics["camera_rgb"] = topic or "/camera/image_raw"
         elif cat == "rtx_render_product":
             routed_to = "superseded-by-hydra-storm-viewport"
 
@@ -320,37 +324,58 @@ def route_stage_in_place(
     *,
     disable_rtx_nodes: bool = True,
     enable_shadows: bool = True,
+    use_session_layer: bool = True,
+    max_auto_shadow_lights: int = 2,
     source_path: str = "<live-stage>",
 ) -> dict[str, Any]:
     """Non-destructively route an open USD stage for AMD Radeon execution.
 
     Deactivates only NVIDIA RTX-dependent OmniGraph nodes (leaving native ROS 2
-    and PhysX nodes intact) and optionally enables UsdLux.ShadowAPI on lights.
+    and PhysX nodes intact) and optionally enables UsdLux.ShadowAPI on up to
+    `max_auto_shadow_lights` DistantLights when the stage has no shadow-casting
+    light enabled yet. Writes overrides into the stage Session Layer by default
+    so read-only official S3/local USD assets are never mutated or dirtied.
     """
+    from contextlib import nullcontext
+
     report = inspect_stage(stage, source_path=source_path)
     disabled_paths: list[str] = []
     shadow_enabled_lights: list[str] = []
 
-    if disable_rtx_nodes:
-        for node in report.rtx_nodes:
-            prim = stage.GetPrimAtPath(node.prim_path)
-            if prim and prim.IsValid() and prim.IsActive():
-                prim.SetActive(False)
-                disabled_paths.append(node.prim_path)
-
-    if enable_shadows:
+    edit_ctx: Any = nullcontext()
+    if use_session_layer and hasattr(stage, "GetSessionLayer"):
         try:
-            from pxr import UsdLux  # type: ignore
+            from pxr import Usd  # type: ignore
 
-            for light in report.lights:
-                if light["type"] in SHADOW_LIGHT_TYPES and light["shadow_enable"] is not True:
-                    prim = stage.GetPrimAtPath(light["prim_path"])
-                    if prim and prim.IsValid():
-                        sapi = UsdLux.ShadowAPI.Apply(prim)
-                        sapi.CreateShadowEnableAttr(True)
-                        shadow_enabled_lights.append(light["prim_path"])
+            sess = stage.GetSessionLayer()
+            if sess is not None:
+                edit_ctx = Usd.EditContext(stage, sess)
         except Exception:
-            pass
+            edit_ctx = nullcontext()
+
+    with edit_ctx:
+        if disable_rtx_nodes:
+            for node in report.rtx_nodes:
+                prim = stage.GetPrimAtPath(node.prim_path)
+                if prim and prim.IsValid() and prim.IsActive():
+                    prim.SetActive(False)
+                    disabled_paths.append(node.prim_path)
+
+        if enable_shadows:
+            has_existing_shadow = any(light.get("shadow_enable") is True for light in report.lights)
+            if not has_existing_shadow:
+                try:
+                    from pxr import UsdLux  # type: ignore
+
+                    candidates = [l for l in report.lights if l["type"] == "DistantLight"]
+                    for light in candidates[:max_auto_shadow_lights]:
+                        prim = stage.GetPrimAtPath(light["prim_path"])
+                        if prim and prim.IsValid():
+                            sapi = UsdLux.ShadowAPI.Apply(prim)
+                            sapi.CreateShadowEnableAttr(True)
+                            shadow_enabled_lights.append(light["prim_path"])
+                except Exception:
+                    pass
 
     return {
         "report": report.to_dict(),

@@ -42,8 +42,6 @@ OFFICIAL_SCRIPTS = [
     "scripts/benchmark-ros2-rolling-zerocopy-e2e.sh",
     "scripts/run-isaaclab-radeon.sh",
     "scripts/verify-zluda-upstream-patch-series.sh",
-    "scripts/run-ros2-sidecar.sh",
-    "scripts/isaac-radeon-cli.sh",
 ]
 
 

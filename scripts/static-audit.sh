@@ -96,8 +96,12 @@ from pathlib import Path
 root = Path(sys.argv[1])
 bad = []
 for p in root.rglob("*"):
-    if p.is_file() and p.read_bytes().startswith(b"\\\n"):
-        bad.append(str(p.relative_to(root)))
+    if any(part in {"_deps", "build", "results", ".runtime", ".git"} for part in p.parts):
+        continue
+    if p.is_file():
+        with p.open("rb") as fh:
+            if fh.read(2) == b"\\\n":
+                bad.append(str(p.relative_to(root)))
 if bad:
     raise SystemExit("files start with literal backslash-newline: " + ", ".join(bad))
 PY_LEADING

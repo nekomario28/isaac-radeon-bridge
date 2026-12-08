@@ -75,6 +75,9 @@ isaac_radeon_configure_runtime_env() {
   export CARB_APP_PATH="$isaac/kit"
   export EXP_PATH="$root/compat/apps"
   export RESOURCE_NAME="${RESOURCE_NAME:-IsaacSim}"
+  # Enable transparent Vulkan Ray-Query Camera/LidarRtx compatibility hook by default
+  # for official Isaac Sim scripts & examples (opt out with ISAAC_RADEON_SENSOR_COMPAT=0).
+  export ISAAC_RADEON_SENSOR_COMPAT="${ISAAC_RADEON_SENSOR_COMPAT:-1}"
 
   # Configure bounded ZLUDA + PCI-scoped RADV UUID shim (opt-out via ISAAC_RADEON_DISABLE_ZLUDA=1).
   if [[ "${ISAAC_RADEON_DISABLE_ZLUDA:-0}" != "1" ]]; then

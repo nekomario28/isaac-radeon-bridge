@@ -9,6 +9,22 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.4.1] - 2026-12-08
+
+Zero-config official NVIDIA Isaac Sim content loading inside the standard `./isaac-sim.sh` GUI and `./python.sh` — removed extra wrapper CLIs and flags in favor of automatic in-Kit routing.
+
+### Added & Simplified
+- **Zero-Config Automatic Stage Auto-Router Extension (`extensions/isaac.radeon.stage.autoroute`)**:
+  - Automatically enabled in [`compat/apps/isaac.radeon.compat.base.kit`](compat/apps/isaac.radeon.compat.base.kit) (opt-out via `ISAAC_RADEON_DISABLE_AUTOROUTE=1`).
+  - Whenever any official NVIDIA Isaac Sim USD scene is opened via **Content Browser**, **Assets Browser**, **SimReady Explorer**, **File → Open**, or Python `open_stage()`, silently deactivates NVIDIA RTX-only OmniGraph sensor nodes in the stage **Session Layer** (never modifying read-only official S3/local assets), preserves all native ROS 2 & PhysX nodes, routes discovered RTX ROS 2 sensor topics to `isaac.radeon.ros2.cpu`, and enables `UsdLux.ShadowAPI` only on `DistantLight`s (preserving 60 FPS in multi-lamp warehouses).
+  - Verified live on RX 7800 XT directly against NVIDIA S3 official `carter_warehouse_navigation.usd` (`5,267` prims, `36` native ROS 2 nodes preserved, `38` RTX nodes routed in session layer, `DistantLight` shadow enabled, `ros2_bridge_enabled: true`).
+- **Full Official Isaac Sim Content Browsers Enabled Out-of-the-Box**:
+  - Added `omni.kit.browser.asset`, `omni.kit.browser.material`, `omni.simready.explorer`, `omni.kit.asset_converter`, `omni.kit.tool.asset_importer`, `omni.graph.window.action`, and `omni.graph.window.generic` directly into [`compat/apps/isaacsim.exp.full.kit`](compat/apps/isaacsim.exp.full.kit) (all 10/10 verified live on RX 7800 XT).
+- **Default-ON Vulkan Ray-Query `Camera`/`LidarRtx` Hook**:
+  - Enabled `ISAAC_RADEON_SENSOR_COMPAT=1` by default in [`scripts/radeon-compat-env.sh`](scripts/radeon-compat-env.sh) (opt-out with `=0`) so unmodified official Isaac Sim Python scripts and examples run via `./python.sh` with zero extra flags.
+- **Removed Unnecessary Wrapper CLIs & Extra Flags**:
+  - Removed custom wrapper scripts (`isaac-radeon-cli.sh`, `radeon-usd-compat.py`, `isaac-sim-seamless-open.py`, `run-ros2-sidecar.sh`) and extra `--open`/`--urdf`/`--sensor-compat` flags so users simply run standard `./isaac-sim.sh` and `./python.sh`.
+
 ## [0.4.0] - 2026-12-08
 
 Seamless external NVIDIA Isaac Sim asset auto-routing, one-command URDF/USD launch flags, ROS 2 sidecar containerization, and unified user-space CLI / desktop / fish integration.

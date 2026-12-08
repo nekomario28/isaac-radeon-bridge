@@ -1,0 +1,12 @@
+[package]
+version = "0.1.0"
+category = "Simulation"
+title = "Radeon Official Stage Auto-Router"
+description = "Automatically routes NVIDIA RTX-only OmniGraph sensor nodes in opened official Isaac Sim USD stages via non-destructive session-layer overrides."
+authors = ["isaac-radeon-bridge"]
+
+[dependencies]
+"omni.usd" = {}
+
+[[python.module]]
+name = "isaac_radeon_stage_autoroute"
