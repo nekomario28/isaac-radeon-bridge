@@ -104,8 +104,14 @@ classify_amd_pci_id() {
       echo "RDNA3|gfx1102|RX 7600 / W7600 (Navi 33, ROCm native)"
       ;;
     # RDNA3.5 / RDNA3 APUs
-    15bf|15c8|150e|1586)
-      echo "RDNA3.5|gfx1150/gfx1103|Radeon 780M/880M/890M APU (may need HSA_OVERRIDE_GFX_VERSION=11.0.0)"
+    1586)
+      echo "RDNA3.5|gfx1151|Radeon 8060S / Strix Halo APU (unified memory, ROCm 6.4+ / 7.x)"
+      ;;
+    150e)
+      echo "RDNA3.5|gfx1150|Radeon 890M / Strix Point APU (unified memory, ROCm 6.4+ / 7.x)"
+      ;;
+    15bf|15c8)
+      echo "RDNA3|gfx1103|Radeon 780M/760M APU (auto HSA_OVERRIDE_GFX_VERSION=11.0.0)"
       ;;
     # RDNA2 (Navi 21/22/23/24 / RX 6000)
     73af|73bf|73a5|73a3)

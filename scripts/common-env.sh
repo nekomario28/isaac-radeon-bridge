@@ -99,6 +99,91 @@ isaac_radeon_has_pci_id() {
   grep -Fqi "[$pci_id]" <<< "$devices"
 }
 
+isaac_radeon_classify_pci_device() {
+  local dev_hex="${1,,}"
+  dev_hex="${dev_hex#1002:}"
+  dev_hex="${dev_hex#0x}"
+  # Format: TIER|ARCH|GFX|HSA_OVERRIDE|LABEL
+  # TIER: 1=discrete RDNA4/3/2, 2=RDNA3.5/3 APU (use if no dGPU), 3=basic iGPU
+  case "$dev_hex" in
+    7550|7551|7590)
+      echo "1|RDNA4|gfx1201||RX 9070 / Navi 48" ;;
+    744c|7448|745e)
+      echo "1|RDNA3|gfx1100||RX 7900 / W7900" ;;
+    747e|7470|7479)
+      echo "1|RDNA3|gfx1101||RX 7800/7700 XT" ;;
+    7480|7483|7489)
+      echo "1|RDNA3|gfx1102||RX 7600 / W7600" ;;
+    73af|73bf|73a5|73a3)
+      echo "1|RDNA2|gfx1030||RX 6800/6900/6950 XT" ;;
+    73df|73da|73db|73dc|73dd|73de)
+      echo "1|RDNA2|gfx1031|10.3.0|RX 6700/6750 XT" ;;
+    73ef|73ff|73e3)
+      echo "1|RDNA2|gfx1032|10.3.0|RX 6600/6650 XT" ;;
+    1586)
+      echo "2|RDNA3.5|gfx1151||Radeon 8060S / Strix Halo" ;;
+    150e)
+      echo "2|RDNA3.5|gfx1150||Radeon 890M / Strix Point" ;;
+    15bf|15c8)
+      echo "2|RDNA3_APU|gfx1103|11.0.0|Radeon 780M/760M APU" ;;
+    13c0|164e|1681|1638)
+      echo "3|RDNA2_IGPU|gfx1036||Ryzen integrated GPU" ;;
+    *)
+      echo "9|AMD_UNKNOWN|unknown||AMD GPU 1002:${dev_hex}" ;;
+  esac
+}
+
+isaac_radeon_detect_best_amd_gpu() {
+  command -v lspci >/dev/null 2>&1 || return 1
+  local devices
+  devices="$(lspci -nn 2>/dev/null)" || return 1
+  local best_tier=99 best_id="" best_info=""
+  local line dev_id info tier
+  while IFS= read -r line; do
+    # Match display/VGA/3D controllers with AMD vendor ID 1002:xxxx
+    [[ "${line,,}" == *"[1002:"* ]] || continue
+    case "${line,,}" in
+      *vga*|*display*|*3d\ controller*|*\[0300\]*|*\[0380\]*|*\[0302\]*) ;;
+      *) continue ;;
+    esac
+    if [[ "$line" =~ \[1002:([0-9a-fA-F]{4})\] ]]; then
+      dev_id="${BASH_REMATCH[1],,}"
+      info="$(isaac_radeon_classify_pci_device "$dev_id")"
+      tier="${info%%|*}"
+      if (( tier < best_tier )); then
+        best_tier="$tier"
+        best_id="$dev_id"
+        best_info="$info"
+      fi
+    fi
+  done <<< "$devices"
+  if [[ -n "$best_id" && "$best_tier" -le 2 ]]; then
+    printf '1002:%s|%s\n' "$best_id" "$best_info"
+    return 0
+  fi
+  return 1
+}
+
+isaac_radeon_apply_rocm_arch_overrides() {
+  [[ "${ISAAC_RADEON_NO_AUTO_HSA_OVERRIDE:-0}" == "1" ]] && return 0
+  [[ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]] && return 0
+  local pci_id="${ISAAC_RADEON_VK_DEVICE:-${MESA_VK_DEVICE_SELECT:-}}"
+  pci_id="${pci_id%!}"
+  if [[ -z "$pci_id" ]]; then
+    local detected
+    detected="$(isaac_radeon_detect_best_amd_gpu 2>/dev/null || true)"
+    pci_id="${detected%%|*}"
+  fi
+  [[ "$pci_id" =~ ^1002:([0-9a-fA-F]{4})$ ]] || return 0
+  local info override
+  info="$(isaac_radeon_classify_pci_device "${BASH_REMATCH[1]}")"
+  IFS='|' read -r _ _ _ override _ <<< "$info"
+  if [[ -n "$override" ]]; then
+    export HSA_OVERRIDE_GFX_VERSION="$override"
+    echo "HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION} (auto-configured for ${pci_id})"
+  fi
+}
+
 isaac_radeon_select_vulkan_device() {
   if [[ -n "${ISAAC_RADEON_VK_DEVICE:-}" ]]; then
     local value="${ISAAC_RADEON_VK_DEVICE}"
@@ -120,11 +205,14 @@ isaac_radeon_select_vulkan_device() {
     return 0
   fi
 
-  if isaac_radeon_has_pci_id "1002:747e"; then
-    export MESA_VK_DEVICE_SELECT="1002:747e!"
-    echo "MESA_VK_DEVICE_SELECT=${MESA_VK_DEVICE_SELECT} (auto-detected RX 7800 XT)"
+  local detected pci_id tier arch gfx override label
+  detected="$(isaac_radeon_detect_best_amd_gpu 2>/dev/null || true)"
+  if [[ -n "$detected" ]]; then
+    IFS='|' read -r pci_id tier arch gfx override label <<< "$detected"
+    export MESA_VK_DEVICE_SELECT="${pci_id}!"
+    echo "MESA_VK_DEVICE_SELECT=${MESA_VK_DEVICE_SELECT} (auto-detected ${label} [${arch}/${gfx}])"
   else
-    echo "MESA_VK_DEVICE_SELECT=<unset> (RX 7800 XT not detected)"
+    echo "MESA_VK_DEVICE_SELECT=<unset> (no discrete/APU AMD Radeon GPU detected)"
   fi
 }
 

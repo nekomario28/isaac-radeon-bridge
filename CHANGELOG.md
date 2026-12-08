@@ -9,6 +9,22 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.3.0] - 2026-12-08
+
+Major engineering milestone hardening multi-generation AMD Radeon support (**RDNA2 / RDNA3 / RDNA3.5 / RDNA4**), refining **Hydra Storm `SpotLight` / `RectLight` / `DiskLight` shadow projection**, and decomposing our ZLUDA fixes into **5 clean, upstream-PR-ready patches**.
+
+### Added & Improved
+- **Cross-Generation AMD Radeon Auto-Selection & ROCm Architecture Matrix**:
+  - Upgraded [`scripts/common-env.sh`](scripts/common-env.sh), [`scripts/radeon-compat-env.sh`](scripts/radeon-compat-env.sh), and [`scripts/setup-radeon-env.sh`](scripts/setup-radeon-env.sh) with tiered PCI detection (`isaac_radeon_classify_pci_device` / `isaac_radeon_detect_best_amd_gpu` / `isaac_radeon_apply_rocm_arch_overrides`) covering **RDNA4 (`gfx1201`)**, **RDNA3 (`gfx1100`/`1101`/`1102`)**, **RDNA2 (`gfx1030`/`1031`/`1032`)**, and **RDNA3.5 / RDNA3 APUs (`gfx1151` Strix Halo, `gfx1150` Strix Point, `gfx1103`)**.
+  - Automatically prioritizes discrete Radeon dGPUs over Ryzen iGPUs regardless of PCI bus enumeration order and applies required `HSA_OVERRIDE_GFX_VERSION` defaults (`10.3.0` for `gfx1031`/`gfx1032`, `11.0.0` for `gfx1103`) without ever overriding explicit user environment variables.
+  - Added [`tests/test_rdna_arch_matrix.py`](tests/test_rdna_arch_matrix.py) (12 parameterized unit tests covering all 4 RDNA generations, multi-GPU ordering, and user override preservation).
+- **Hydra Storm `SpotLight` / `RectLight` / `DiskLight` Shadow-Frustum & Bias Refinement**:
+  - Upgraded [`compat/pxr-storm-shadow-shim.cpp`](compat/pxr-storm-shadow-shim.cpp) so directional area emitters (`RectLight`/`DiskLight`, `spotCutoff == 90°`) honor emitter orientation while fitting scene bounds, focused `SpotLight` (`UsdLux.ShapingAPI`) computes near/far planes along projected cone depth, and positional shadow bias scales with shadow-map resolution and cone tightness.
+  - Verified live on RX 7800 XT (`./scripts/run-radeon-visual-fidelity.sh`: `all_pass: true`, `0` brightened px, `177.9 px` dynamic sun sweep) and added `RectLight`/`DiskLight` matrix unit coverage in [`tests/test_pxr_storm_shadow_shim.py`](tests/test_pxr_storm_shadow_shim.py).
+- **Upstream-PR-Ready ZLUDA Patch Series (`compat/zluda-upstream-patches/`)**:
+  - Decomposed [`compat/zluda-v7-preview.3-physx-sm-selection.patch`](compat/zluda-v7-preview.3-physx-sm-selection.patch) into **5 atomic `git format-patch` commits** (`0001`–`0005`) targeting upstream ZLUDA `af8a3b185660460a6ea1f4c7925bdafd30dcefcd`, with [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/README.md) and [`scripts/verify-zluda-upstream-patch-series.sh`](scripts/verify-zluda-upstream-patch-series.sh).
+  - Verified patches `0001`–`0004` apply independently via `git apply --check` and `0001`–`0005` applied sequentially match the monolithic patch byte-for-byte.
+
 ## [0.2.0] - 2026-12-08
 
 Major verified capability milestone covering **unmodified NVIDIA Isaac Lab v3.0.0 RL training**, **GPU Vulkan Ray-Query drop-in Camera/LiDAR adapters**, **live PhysX convex-hull + PBD fluid particle numerical verification**, **2-process ROS 2 Rolling `rclcpp` zero-copy `PointCloud2` E2E benchmarking**, and **modernized CI + OSS community infrastructure**.

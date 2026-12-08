@@ -55,7 +55,7 @@ One unified USD stage running simultaneously on **AMD Radeon RX 7800 XT** (`./sc
 ./scripts/setup-radeon-env.sh --install-deps
 ./scripts/setup-radeon-env.sh --bootstrap
 ```
-See [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) for the RDNA2/RDNA3/RDNA3.5/RDNA4 setup guide, [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) for verified GPUs, [`docker/compose.yml`](docker/compose.yml) for containerized workflows, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution and hardware-report instructions.
+See [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) for the RDNA2/RDNA3/RDNA3.5/RDNA4 setup guide, [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) for verified GPUs, [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) for official Isaac Lab v3.0.0 training, [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/README.md) for the 5 upstream-ready ZLUDA patches, [`docker/compose.yml`](docker/compose.yml) for containerized workflows, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution and hardware-report instructions.
 
 ### 1. Official Isaac Sim Commands (100% Drop-In Parity)
 Use the **exact same commands and unmodified official Python scripts** as NVIDIA Isaac Sim:

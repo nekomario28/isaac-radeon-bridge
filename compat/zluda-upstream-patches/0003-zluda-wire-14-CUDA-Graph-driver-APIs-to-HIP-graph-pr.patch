@@ -1,0 +1,226 @@
+From 7d48a6653e69c4344fc0a41b205d8064c8546930 Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge contributors <maintainers@isaac-radeon-bridge.local>
+Date: Tue, 8 Dec 2026 13:23:47 +0900
+Subject: [PATCH] zluda: wire 14 CUDA Graph driver APIs to HIP graph primitives
+
+Implements cuGraphGetRootNodes, cuGraphGetEdges{,_v2}, cuGraphNodeGetDependencies{,_v2},
+cuGraphNodeGetDependentNodes{,_v2}, cuGraphInstantiate{,_v2,WithParams,WithParams_ptsz},
+cuGraphUpload{,_ptsz}, and cuGraphLaunch_ptsz via ROCm hipGraph* APIs, enabling
+hardware CUDA Graph capture and replay in Warp / Newton workloads.
+---
+ zluda/src/impl/graph.rs | 149 ++++++++++++++++++++++++++++++++++++++++
+ zluda/src/lib.rs        |  14 ++++
+ zluda_common/src/lib.rs |   2 +
+ 3 files changed, 165 insertions(+)
+
+diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
+index 9776c16..76b8c98 100644
+--- a/zluda/src/impl/graph.rs
++++ b/zluda/src/impl/graph.rs
+@@ -68,6 +68,96 @@ pub(crate) unsafe fn get_nodes(
+     hipGraphGetNodes(graph, nodes, num_nodes)
+ }
+ 
++pub(crate) unsafe fn get_root_nodes(
++    graph: hipGraph_t,
++    root_nodes: *mut hipGraphNode_t,
++    num_root_nodes: *mut usize,
++) -> hipError_t {
++    hipGraphGetRootNodes(graph, root_nodes, num_root_nodes)
++}
++
++pub(crate) unsafe fn get_edges(
++    graph: hipGraph_t,
++    from: *mut hipGraphNode_t,
++    to: *mut hipGraphNode_t,
++    num_edges: *mut usize,
++) -> hipError_t {
++    hipGraphGetEdges(graph, from, to, num_edges)
++}
++
++pub(crate) unsafe fn get_edges_v2(
++    graph: hipGraph_t,
++    from: *mut hipGraphNode_t,
++    to: *mut hipGraphNode_t,
++    edge_data: Option<&mut cuda_types::cuda::CUgraphEdgeData>,
++    num_edges: *mut usize,
++) -> hipError_t {
++    if edge_data.is_some() {
++        return hipError_t::ErrorNotSupported;
++    }
++    hipGraphGetEdges(graph, from, to, num_edges)
++}
++
++pub(crate) unsafe fn node_get_dependencies(
++    node: hipGraphNode_t,
++    dependencies: *mut hipGraphNode_t,
++    num_dependencies: *mut usize,
++) -> hipError_t {
++    hipGraphNodeGetDependencies(node, dependencies, num_dependencies)
++}
++
++pub(crate) unsafe fn node_get_dependencies_v2(
++    node: hipGraphNode_t,
++    dependencies: *mut hipGraphNode_t,
++    edge_data: Option<&mut cuda_types::cuda::CUgraphEdgeData>,
++    num_dependencies: *mut usize,
++) -> hipError_t {
++    if edge_data.is_some() {
++        return hipError_t::ErrorNotSupported;
++    }
++    hipGraphNodeGetDependencies(node, dependencies, num_dependencies)
++}
++
++pub(crate) unsafe fn node_get_dependent_nodes(
++    node: hipGraphNode_t,
++    dependent_nodes: *mut hipGraphNode_t,
++    num_dependent_nodes: *mut usize,
++) -> hipError_t {
++    hipGraphNodeGetDependentNodes(node, dependent_nodes, num_dependent_nodes)
++}
++
++pub(crate) unsafe fn node_get_dependent_nodes_v2(
++    node: hipGraphNode_t,
++    dependent_nodes: *mut hipGraphNode_t,
++    edge_data: Option<&mut cuda_types::cuda::CUgraphEdgeData>,
++    num_dependent_nodes: *mut usize,
++) -> hipError_t {
++    if edge_data.is_some() {
++        return hipError_t::ErrorNotSupported;
++    }
++    hipGraphNodeGetDependentNodes(node, dependent_nodes, num_dependent_nodes)
++}
++
++pub(crate) unsafe fn instantiate(
++    graph_exec: *mut hipGraphExec_t,
++    graph: hipGraph_t,
++    error_node: *mut hipGraphNode_t,
++    log_buffer: *mut ::core::ffi::c_char,
++    buffer_size: usize,
++) -> hipError_t {
++    hipGraphInstantiate(graph_exec, graph, error_node, log_buffer, buffer_size)
++}
++
++pub(crate) unsafe fn instantiate_v2(
++    graph_exec: *mut hipGraphExec_t,
++    graph: hipGraph_t,
++    error_node: *mut hipGraphNode_t,
++    log_buffer: *mut ::core::ffi::c_char,
++    buffer_size: usize,
++) -> hipError_t {
++    hipGraphInstantiate(graph_exec, graph, error_node, log_buffer, buffer_size)
++}
++
+ pub(crate) unsafe fn instantiate_with_flags(
+     graph_exec: *mut hipGraphExec_t,
+     graph: hipGraph_t,
+@@ -76,6 +166,65 @@ pub(crate) unsafe fn instantiate_with_flags(
+     hipGraphInstantiateWithFlags(graph_exec, graph, flags)
+ }
+ 
++pub(crate) unsafe fn instantiate_with_params(
++    graph_exec: *mut hipGraphExec_t,
++    graph: hipGraph_t,
++    params: Option<&mut cuda_types::cuda::CUDA_GRAPH_INSTANTIATE_PARAMS>,
++) -> CUresult {
++    let Some(cu_params) = params else {
++        hipGraphInstantiateWithFlags(graph_exec, graph, 0)?;
++        return Ok(());
++    };
++    let upload_stream: hipStream_t =
++        FromCuda::<_, CUerror>::from_cuda(&cu_params.hUploadStream)?;
++    let mut hip_params = hipGraphInstantiateParams {
++        errNode_out: std::mem::zeroed(),
++        flags: cu_params.flags,
++        result_out: hipGraphInstantiateResult::hipGraphInstantiateSuccess,
++        uploadStream: upload_stream,
++    };
++    hipGraphInstantiateWithParams(graph_exec, graph, &mut hip_params)?;
++    let err_ptr: *mut hipGraphNode_t =
++        FromCuda::<_, CUerror>::from_cuda(&std::ptr::from_mut(&mut cu_params.hErrNode_out))?;
++    *err_ptr = hip_params.errNode_out;
++    cu_params.result_out = match hip_params.result_out {
++        hipGraphInstantiateResult::hipGraphInstantiateSuccess => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_SUCCESS
++        }
++        hipGraphInstantiateResult::hipGraphInstantiateError => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_ERROR
++        }
++        hipGraphInstantiateResult::hipGraphInstantiateInvalidStructure => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_INVALID_STRUCTURE
++        }
++        hipGraphInstantiateResult::hipGraphInstantiateNodeOperationNotSupported => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_NODE_OPERATION_NOT_SUPPORTED
++        }
++        _ => cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_ERROR,
++    };
++    Ok(())
++}
++
++pub(crate) unsafe fn instantiate_with_params_ptsz(
++    graph_exec: *mut hipGraphExec_t,
++    graph: hipGraph_t,
++    params: Option<&mut cuda_types::cuda::CUDA_GRAPH_INSTANTIATE_PARAMS>,
++) -> CUresult {
++    instantiate_with_params(graph_exec, graph, params)
++}
++
++pub(crate) unsafe fn upload(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
++    hipGraphUpload(graph_exec, stream)
++}
++
++pub(crate) unsafe fn upload_ptsz(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
++    hipGraphUpload(graph_exec, stream)
++}
++
+ pub(crate) unsafe fn launch(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
+     hipGraphLaunch(graph_exec, stream)
+ }
++
++pub(crate) unsafe fn launch_ptsz(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
++    hipGraphLaunch(graph_exec, stream)
++}
+diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
+index 328754f..5c07837 100644
+--- a/zluda/src/lib.rs
++++ b/zluda/src/lib.rs
+@@ -127,9 +127,23 @@ cuda_macros::cuda_function_declarations!(
+             cuGraphDestroy,
+             cuGraphExecDestroy,
+             cuGraphExecUpdate_v2,
++            cuGraphGetEdges,
++            cuGraphGetEdges_v2,
+             cuGraphGetNodes,
++            cuGraphGetRootNodes,
++            cuGraphInstantiate,
++            cuGraphInstantiate_v2,
+             cuGraphInstantiateWithFlags,
++            cuGraphInstantiateWithParams,
++            cuGraphInstantiateWithParams_ptsz,
+             cuGraphLaunch,
++            cuGraphLaunch_ptsz,
++            cuGraphNodeGetDependencies,
++            cuGraphNodeGetDependencies_v2,
++            cuGraphNodeGetDependentNodes,
++            cuGraphNodeGetDependentNodes_v2,
++            cuGraphUpload,
++            cuGraphUpload_ptsz,
+             cuInit,
+             cuKernelGetAttribute,
+             cuKernelGetFunction,
+diff --git a/zluda_common/src/lib.rs b/zluda_common/src/lib.rs
+index 5a701ac..181a371 100644
+--- a/zluda_common/src/lib.rs
++++ b/zluda_common/src/lib.rs
+@@ -228,6 +228,8 @@ from_cuda_nop!(
+     cublasHandle_t,
+     cublasStatus_t,
+     CUlaunchConfig,
++    CUgraphEdgeData,
++    CUDA_GRAPH_INSTANTIATE_PARAMS,
+     cublasMath_t,
+     nvmlDevice_t,
+     nvmlProcessInfo_v1_t,
+-- 
+2.56.1
+

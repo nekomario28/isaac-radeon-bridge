@@ -41,6 +41,7 @@ OFFICIAL_SCRIPTS = [
     "scripts/verify-ros2-rolling-colcon-docker.sh",
     "scripts/benchmark-ros2-rolling-zerocopy-e2e.sh",
     "scripts/run-isaaclab-radeon.sh",
+    "scripts/verify-zluda-upstream-patch-series.sh",
 ]
 
 
@@ -243,4 +244,14 @@ def test_sitecustomize_opt_in_sensor_compat_hook() -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     assert "HOOK_OK" in res.stdout
+
+
+def test_zluda_upstream_patch_series_verifier() -> None:
+    res = subprocess.run(
+        ["bash", str(REPO / "scripts/verify-zluda-upstream-patch-series.sh")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "ZLUDA_PATCH_SERIES_" in res.stdout and "=PASS" in res.stdout
 

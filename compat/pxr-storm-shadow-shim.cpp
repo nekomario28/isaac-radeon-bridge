@@ -471,15 +471,49 @@ static RawGfMatrix4d compute_positional_matrix(RawGfVec4f light_pos,
     }
 
     double fov_deg = 90.0;
+    double proj_dist = dist;
     const double sdx = static_cast<double>(spot_dir.v[0]);
     const double sdy = static_cast<double>(spot_dir.v[1]);
     const double sdz = static_cast<double>(spot_dir.v[2]);
     const double sd_len = std::sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
     if (spot_cutoff_deg > 1.0f && spot_cutoff_deg < 89.0f && sd_len > 1e-4) {
-        fx = sdx / sd_len;
-        fy = sdy / sd_len;
-        fz = sdz / sd_len;
-        fov_deg = std::clamp(static_cast<double>(spot_cutoff_deg) * 2.0, 15.0, 130.0);
+        // Focused SpotLight (UsdLux.ShapingAPI): strictly honor authored cone direction & angle.
+        const double ux = sdx / sd_len;
+        const double uy = sdy / sd_len;
+        const double uz = sdz / sd_len;
+        const double dot_c = (cx - px) * ux + (cy - py) * uy + (cz - pz) * uz;
+        fx = ux;
+        fy = uy;
+        fz = uz;
+        if (dot_c > 0.25) {
+            proj_dist = dot_c;
+        }
+        fov_deg = std::clamp(static_cast<double>(spot_cutoff_deg) * 2.0, 15.0, 125.0);
+    } else if (spot_cutoff_deg >= 89.0f && spot_cutoff_deg <= 91.0f && sd_len > 1e-4) {
+        // Directional area emitters (UsdLux.RectLight / UsdLux.DiskLight emit into local -Z hemisphere).
+        const double ux = sdx / sd_len;
+        const double uy = sdy / sd_len;
+        const double uz = sdz / sd_len;
+        const double dot_c = (cx - px) * ux + (cy - py) * uy + (cz - pz) * uz;
+        if (dot_c > 0.15) {
+            // Aim slightly toward scene center while staying aligned with the emitter normal.
+            const double bx = 0.65 * ux + 0.35 * fx;
+            const double by = 0.65 * uy + 0.35 * fy;
+            const double bz = 0.65 * uz + 0.35 * fz;
+            const double blen = std::sqrt(bx * bx + by * by + bz * bz);
+            if (blen > 1e-4) {
+                fx = bx / blen;
+                fy = by / blen;
+                fz = bz / blen;
+            }
+            proj_dist = dot_c;
+        } else {
+            fx = ux;
+            fy = uy;
+            fz = uz;
+        }
+        const double half_rad = std::atan2(radius, std::max(proj_dist, 0.35));
+        fov_deg = std::clamp((half_rad * 2.0) * (180.0 / kPi) + 14.0, 35.0, 122.0);
     } else {
         const double half_rad = std::atan2(radius, std::max(dist, 0.35));
         fov_deg = std::clamp((half_rad * 2.0) * (180.0 / kPi) + 12.0, 28.0, 120.0);
@@ -488,10 +522,10 @@ static RawGfMatrix4d compute_positional_matrix(RawGfVec4f light_pos,
     // Camera looks down -Z, so +Z axis is L = -forward.
     const RawGfMatrix4d V = make_look_at(px, py, pz, -fx, -fy, -fz);
 
-    const double z_near = std::clamp(dist - radius * 1.5, 0.08, 1.5);
+    const double z_near = std::clamp(proj_dist - radius * 1.4, 0.12, 2.0);
     const double z_far = (depth_override > 0.0)
                              ? std::max(z_near + 2.0, depth_override)
-                             : std::max(z_near + 4.0, dist + radius * 2.5);
+                             : std::max(z_near + 4.0, proj_dist + radius * 2.5);
     const double f = 1.0 / std::tan(0.5 * fov_deg * (kPi / 180.0));
 
     // OpenUSD row-major right-handed OpenGL perspective matrix (z_ndc in [-1, 1]).
@@ -1061,9 +1095,11 @@ RawVtValue *_ZNK35pxrInternal_v0_25_11__pxrReserved__9HdStLight3GetERKNS_7TfToke
             }
 
             const bool is_positional = (light_pos.v[3] >= 0.5f);
+            const bool is_focused_spot = (is_positional && spot_cutoff > 1.0f && spot_cutoff < 89.0f);
+            const double res_scale = 2048.0 / static_cast<double>(std::max(512, resolution));
             double default_bias =
                 is_positional
-                    ? (-0.0008 * preset.bias_scale)
+                    ? (-(is_focused_spot ? 0.00055 : 0.00085) * res_scale * preset.bias_scale)
                     : -std::clamp(((2.0 * effective_extent / static_cast<double>(resolution)) / effective_depth) *
                                       3.2 * preset.bias_scale,
                                   0.00035, 0.0020);

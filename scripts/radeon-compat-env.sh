@@ -56,6 +56,7 @@ isaac_radeon_configure_runtime_env() {
   # shellcheck source=scripts/common-env.sh
   source "$root/scripts/common-env.sh"
   isaac_radeon_select_vulkan_device
+  isaac_radeon_apply_rocm_arch_overrides
 
   if (( py_no_user_was_set == 1 )); then
     export PYTHONNOUSERSITE="$saved_py_no_user"

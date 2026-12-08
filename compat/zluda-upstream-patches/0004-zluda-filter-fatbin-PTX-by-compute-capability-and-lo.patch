@@ -1,0 +1,104 @@
+From 2dfb68009bb4e65e4229425510959b1f15aa848c Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge contributors <maintainers@isaac-radeon-bridge.local>
+Date: Tue, 8 Dec 2026 13:23:47 +0900
+Subject: [PATCH] zluda: filter fatbin PTX by compute capability and lower
+ red.global.add.f32
+
+Skips fatbin PTX entries targeting SM versions above global_state.compute_capability
+and rewrites fire-and-forget red.global.add.f32 reductions to atom.global.add.f32
+with a discarded sink register.
+---
+ zluda/src/impl/module.rs | 48 +++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
+index f49c724..f8a14e6 100644
+--- a/zluda/src/impl/module.rs
++++ b/zluda/src/impl/module.rs
+@@ -162,6 +162,45 @@ impl Module {
+     }
+ }
+ 
++fn rewrite_red_global_add_f32<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
++    const NEEDLE: &str = "red.global.add.f32";
++    if !text.contains(NEEDLE) {
++        return text;
++    }
++    let src = text.as_ref();
++    let mut out = String::with_capacity(src.len() + 256);
++    let mut cursor = 0usize;
++    while let Some(rel) = src[cursor..].find(NEEDLE) {
++        let start = cursor + rel;
++        let prev_ok = start == 0
++            || matches!(
++                src.as_bytes()[start - 1],
++                b' ' | b'\t' | b'\n' | b'\r' | b'{' | b';'
++            );
++        let after_needle = start + NEEDLE.len();
++        let next_ok = after_needle < src.len()
++            && matches!(src.as_bytes()[after_needle], b' ' | b'\t');
++        if prev_ok && next_ok {
++            if let Some(semi_rel) = src[after_needle..].find(';') {
++                let semi = after_needle + semi_rel;
++                let operands = src[after_needle..semi].trim();
++                if operands.starts_with('[') && operands.contains("],") {
++                    out.push_str(&src[cursor..start]);
++                    out.push_str("{ .reg .f32 %f_zluda_red_sink; atom.global.add.f32 %f_zluda_red_sink, ");
++                    out.push_str(operands);
++                    out.push_str("; }");
++                    cursor = semi + 1;
++                    continue;
++                }
++            }
++        }
++        out.push_str(&src[cursor..after_needle]);
++        cursor = after_needle;
++    }
++    out.push_str(&src[cursor..]);
++    Cow::Owned(out)
++}
++
+ fn get_best_ptx_and_compile(
+     global_state: &GlobalState,
+     image: CodeLibraryRef<'_>,
+@@ -170,7 +209,7 @@ fn get_best_ptx_and_compile(
+     unsafe {
+         CodeLibraryRef::iterate_modules(image, |_, module| match module {
+             Ok(CodeModuleRef::Text(ptx)) => {
+-                ptx_modules.push(Cow::Borrowed(ptx));
++                ptx_modules.push(rewrite_red_global_add_f32(Cow::Borrowed(ptx)));
+             }
+             Ok(CodeModuleRef::File(file)) => {
+                 if file.header.kind != FatbinFileHeader::HEADER_KIND_PTX {
+@@ -178,16 +217,18 @@ fn get_best_ptx_and_compile(
+                 }
+                 if let Ok(text) = file.get_or_decompress_content(true) {
+                     if let Some(text) = cow_bytes_to_str(text) {
+-                        ptx_modules.push(text);
++                        ptx_modules.push(rewrite_red_global_add_f32(text));
+                     }
+                 }
+             }
+             _ => {}
+         })
+     };
++    let (cc_major, cc_minor) = global_state.compute_capability;
++    let max_sm = (cc_major * 10 + cc_minor) as u32;
+     let maybe_module = ptx_modules
+         .iter()
+-        .rev() // TODO: actually sort by SM
++        .rev()
+         .try_fold(
+             None,
+             |acc: Option<(&Cow<'_, str>, ptx_parser::Module<'_>)>, src| {
+@@ -198,6 +239,7 @@ fn get_best_ptx_and_compile(
+                 };
+                 match maybe_ast {
+                     Err(_) => ControlFlow::Continue(acc),
++                    Ok(ast) if ast.sm_version > max_sm => ControlFlow::Continue(acc),
+                     Ok(ast) => {
+                         if ast.invalid_directives == 0 {
+                             return ControlFlow::Break((src, ast));
+-- 
+2.56.1
+

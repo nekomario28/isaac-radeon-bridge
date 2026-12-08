@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Copyright 2026 isaac-radeon-bridge contributors
+# SPDX-License-Identifier: Apache-2.0
+# Verifies the 5-patch upstream-ready ZLUDA patch series:
+#   1. Always validates patch numbering, format-patch headers, and diff syntax.
+#   2. When a local upstream ZLUDA git checkout is present under _deps/zluda-src-*,
+#      verifies standalone `git apply --check` for patches 0001..0004 AND proves
+#      sequential application of 0001..0005 is byte-for-byte identical to the
+#      combined compat/zluda-v7-preview.3-physx-sm-selection.patch.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PATCH_DIR="$ROOT/compat/zluda-upstream-patches"
+MONO_PATCH="$ROOT/compat/zluda-v7-preview.3-physx-sm-selection.patch"
+ZLUDA_SRC="${ZLUDA_SRC_DIR:-$ROOT/_deps/zluda-src-af8a3b185660460a6ea1f4c7925bdafd30dcefcd}"
+
+shopt -s nullglob
+PATCHES=("$PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
+shopt -u nullglob
+
+if [[ "${#PATCHES[@]}" -ne 5 ]]; then
+  echo "Expected 5 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
+  exit 1
+fi
+
+for p in "${PATCHES[@]}"; do
+  grep -q "^Subject: \[PATCH" "$p" || { echo "Missing Subject header: $p" >&2; exit 1; }
+  grep -q "^diff --git " "$p" || { echo "Missing diff body: $p" >&2; exit 1; }
+done
+
+if [[ ! -d "$ZLUDA_SRC/.git" ]]; then
+  echo "ZLUDA_PATCH_SERIES_STRUCTURAL=PASS count=${#PATCHES[@]} (full git apply check skipped: upstream checkout absent)"
+  exit 0
+fi
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# 1. Verify patches 0001..0004 apply independently against clean upstream HEAD.
+for i in 0 1 2 3; do
+  p="${PATCHES[$i]}"
+  solo="$TMP/solo-$i"
+  git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$solo"
+  git -C "$solo" apply --check "$p"
+done
+
+# 2. Verify 0001..0005 applied sequentially match the monolithic patch byte-for-byte.
+seq_dir="$TMP/seq"
+ref_dir="$TMP/ref"
+git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$seq_dir"
+git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$ref_dir"
+for p in "${PATCHES[@]}"; do
+  git -C "$seq_dir" apply "$p"
+done
+git -C "$ref_dir" apply "$MONO_PATCH"
+
+for rel in \
+  ptx/src/pass/replace_instructions_with_functions.rs \
+  zluda/src/impl/graph.rs \
+  zluda/src/impl/memory.rs \
+  zluda/src/impl/module.rs \
+  zluda/src/lib.rs \
+  zluda_common/src/lib.rs
+do
+  cmp -s "$seq_dir/$rel" "$ref_dir/$rel" || {
+    echo "Byte mismatch between patch series and monolithic patch for $rel" >&2
+    exit 1
+  }
+done
+
+echo "ZLUDA_PATCH_SERIES_VERIFY=PASS count=${#PATCHES[@]} standalone_checked=4 byte_exact_with_monolith=true"

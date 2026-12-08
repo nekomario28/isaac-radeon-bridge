@@ -52,15 +52,19 @@ def test_amd_pci_id_classification_covers_rdna2_rdna3_rdna4() -> None:
     eval "$(sed -n '/^classify_amd_pci_id()/,/^}}/p' "{SCRIPT}")"
     classify_amd_pci_id 73df
     classify_amd_pci_id 747e
+    classify_amd_pci_id 150e
+    classify_amd_pci_id 1586
     classify_amd_pci_id 15bf
     classify_amd_pci_id 7550
     classify_amd_pci_id 13c0
     """
     res = subprocess.run(["bash", "-c", code], capture_output=True, text=True, check=True)
     lines = res.stdout.strip().splitlines()
-    assert len(lines) == 5
+    assert len(lines) == 7
     assert lines[0].startswith("RDNA2|gfx1031|")
     assert lines[1].startswith("RDNA3|gfx1101|")
-    assert lines[2].startswith("RDNA3.5|")
-    assert lines[3].startswith("RDNA4|gfx1201|")
-    assert lines[4].startswith("RDNA2_IGPU|gfx1036|")
+    assert lines[2].startswith("RDNA3.5|gfx1150|")
+    assert lines[3].startswith("RDNA3.5|gfx1151|")
+    assert lines[4].startswith("RDNA3|gfx1103|")
+    assert lines[5].startswith("RDNA4|gfx1201|")
+    assert lines[6].startswith("RDNA2_IGPU|gfx1036|")

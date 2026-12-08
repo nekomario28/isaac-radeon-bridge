@@ -124,6 +124,15 @@ def test_storm_shadow_shim_bbox_autofit_and_multilight_matrices(tmp_path: Path) 
     assert abs(nx) < 1e-4 and abs(ny) < 1e-4
     assert -1.0 < nz < 1.0
 
+    # 5. Directional area emitter (RectLight/DiskLight, w=1, cutoff=90 deg) honors emitter normal
+    #    while keeping the scene center (4, 2, 1) cleanly inside the perspective NDC frustum.
+    lp_rect = (ctypes.c_float * 4)(4.0, 2.0, 6.5, 1.0)
+    lib.isaac_radeon_compute_shadow_matrix(lp_rect, sd_down, 90.0, center, radius.value, 1, 2048, mat)
+    nx, ny, nz, nw = project(mat, (4.0, 2.0, 1.0))
+    assert nw > 1.0
+    assert abs(nx) < 1e-3 and abs(ny) < 1e-3
+    assert -1.0 < nz < 1.0
+
 
 def test_visual_fidelity_png_and_diff_helpers(tmp_path: Path) -> None:
     import importlib.util

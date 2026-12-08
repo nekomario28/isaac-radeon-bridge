@@ -1,0 +1,365 @@
+From 3a14cb55d8429753b0c6694683a297ac34837631 Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge contributors <maintainers@isaac-radeon-bridge.local>
+Date: Tue, 8 Dec 2026 13:23:47 +0900
+Subject: [PATCH] zluda: devirtualize PTX .callprototype indirect function
+ calls
+
+Rewrites mov.u64 function-address loads to unique 64-bit tags and lowers indirect
+`call ..., prototype_N;` sites into signature-matched direct `call` dispatch chains,
+unblocking PhysX GPU convexCore* and PxPBDParticleSystem (ps_*) kernels (485/485).
+---
+ zluda/src/impl/module.rs | 324 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 322 insertions(+), 2 deletions(-)
+
+diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
+index f8a14e6..df50bb1 100644
+--- a/zluda/src/impl/module.rs
++++ b/zluda/src/impl/module.rs
+@@ -201,6 +201,326 @@ fn rewrite_red_global_add_f32<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
+     Cow::Owned(out)
+ }
+ 
++fn count_paren_params(inside: &str) -> usize {
++    let trimmed = inside.trim();
++    if trimmed.is_empty() {
++        return 0;
++    }
++    trimmed.split(',').count()
++}
++
++fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
++    let bytes = s.as_bytes();
++    let mut depth = 0usize;
++    for i in open_idx..bytes.len() {
++        match bytes[i] {
++            b'(' => depth += 1,
++            b')' => {
++                depth = depth.saturating_sub(1);
++                if depth == 0 {
++                    return Some(i);
++                }
++            }
++            _ => {}
++        }
++    }
++    None
++}
++
++fn is_ptx_ident_char(b: u8) -> bool {
++    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
++}
++
++fn devirtualize_callprototypes<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
++    if !text.contains(".callprototype") {
++        return text;
++    }
++    let src = text.as_ref();
++
++    // 1. Collect all `.func` definitions and their (ret_count, arg_count).
++    let mut func_sigs: FxHashMap<String, (usize, usize)> = FxHashMap::default();
++    let mut pos = 0usize;
++    while let Some(rel) = src[pos..].find(".func") {
++        let start = pos + rel;
++        let prev_ok = start == 0
++            || matches!(src.as_bytes()[start - 1], b' ' | b'\t' | b'\n' | b'\r');
++        let after = start + ".func".len();
++        let next_ok = after < src.len()
++            && matches!(src.as_bytes()[after], b' ' | b'\t' | b'\n' | b'\r' | b'(');
++        pos = after;
++        if !(prev_ok && next_ok) {
++            continue;
++        }
++        let mut p = after;
++        while p < src.len() && src.as_bytes()[p].is_ascii_whitespace() {
++            p += 1;
++        }
++        let ret_count = if p < src.len() && src.as_bytes()[p] == b'(' {
++            let Some(close) = find_matching_paren(src, p) else {
++                continue;
++            };
++            let rc = count_paren_params(&src[p + 1..close]);
++            p = close + 1;
++            while p < src.len() && src.as_bytes()[p].is_ascii_whitespace() {
++                p += 1;
++            }
++            rc
++        } else {
++            0
++        };
++        let name_start = p;
++        while p < src.len() && is_ptx_ident_char(src.as_bytes()[p]) {
++            p += 1;
++        }
++        if p == name_start {
++            continue;
++        }
++        let name = &src[name_start..p];
++        while p < src.len() && src.as_bytes()[p].is_ascii_whitespace() {
++            p += 1;
++        }
++        if p >= src.len() || src.as_bytes()[p] != b'(' {
++            continue;
++        }
++        let Some(arg_close) = find_matching_paren(src, p) else {
++            continue;
++        };
++        let arg_count = count_paren_params(&src[p + 1..arg_close]);
++        func_sigs.entry(name.to_string()).or_insert((ret_count, arg_count));
++        pos = arg_close + 1;
++    }
++
++    if func_sigs.is_empty() {
++        return text;
++    }
++
++    // 2. Replace `mov.u64 %reg, <func_name>;` with unique 64-bit integer tags.
++    let mut func_tags: FxHashMap<String, u64> = FxHashMap::default();
++    let mut tagged_funcs: Vec<(String, u64, usize, usize)> = Vec::new();
++    let mut pass1 = String::with_capacity(src.len() + 1024);
++    for line in src.split_inclusive('\n') {
++        let trimmed = line.trim();
++        let mut rewritten = false;
++        if let Some(mov_pos) = trimmed.find("mov.u64") {
++            let prefix = trimmed[..mov_pos].trim();
++            let prefix_ok = prefix.is_empty() || prefix.starts_with('@');
++            if prefix_ok && trimmed.ends_with(';') {
++                let rest = trimmed[mov_pos + "mov.u64".len()..trimmed.len() - 1].trim();
++                if let Some((dst, rhs)) = rest.split_once(',') {
++                    let sym = rhs.trim();
++                    if let Some(&(rc, ac)) = func_sigs.get(sym) {
++                        let tag = *func_tags.entry(sym.to_string()).or_insert_with(|| {
++                            let id = (tagged_funcs.len() as u64) + 1;
++                            let t = 0x4650_0000_0000_0000u64 | id;
++                            tagged_funcs.push((sym.to_string(), t, rc, ac));
++                            t
++                        });
++                        if !prefix.is_empty() {
++                            pass1.push_str(prefix);
++                            pass1.push(' ');
++                        }
++                        pass1.push_str("mov.u64 ");
++                        pass1.push_str(dst.trim());
++                        pass1.push_str(", ");
++                        pass1.push_str(&tag.to_string());
++                        pass1.push_str(";\n");
++                        rewritten = true;
++                    }
++                }
++            }
++        }
++        if !rewritten {
++            pass1.push_str(line);
++        }
++    }
++
++    if tagged_funcs.is_empty() {
++        return text;
++    }
++
++    // 3. Parse and strip `prototype_N : .callprototype ...;` declarations.
++    let mut proto_sigs: FxHashMap<String, (usize, usize)> = FxHashMap::default();
++    let mut pass2 = String::with_capacity(pass1.len());
++    for line in pass1.split_inclusive('\n') {
++        if let Some(cp_pos) = line.find(".callprototype") {
++            let before = line[..cp_pos].trim();
++            if let Some(proto_name) = before.strip_suffix(':') {
++                let pname = proto_name.trim();
++                let after = &line[cp_pos + ".callprototype".len()..];
++                if let Some(p1) = after.find('(') {
++                    if let Some(c1) = find_matching_paren(after, p1) {
++                        let rc = count_paren_params(&after[p1 + 1..c1]);
++                        if let Some(p2_rel) = after[c1 + 1..].find('(') {
++                            let p2 = c1 + 1 + p2_rel;
++                            if let Some(c2) = find_matching_paren(after, p2) {
++                                let ac = count_paren_params(&after[p2 + 1..c2]);
++                                proto_sigs.insert(pname.to_string(), (rc, ac));
++                                pass2.push('\n');
++                                continue;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        pass2.push_str(line);
++    }
++
++    if proto_sigs.is_empty() {
++        return Cow::Owned(pass2);
++    }
++
++    // 4. Rewrite indirect `call ... , prototype_N;` statements into direct dispatch blocks.
++    let mut out = String::with_capacity(pass2.len() + 8192);
++    let mut cursor = 0usize;
++    let mut site_id = 0usize;
++    let bytes = pass2.as_bytes();
++    while cursor < bytes.len() {
++        // Find next `call` keyword
++        let Some(rel) = pass2[cursor..].find("call") else {
++            out.push_str(&pass2[cursor..]);
++            break;
++        };
++        let call_start = cursor + rel;
++        let prev_ok = call_start == 0
++            || matches!(bytes[call_start - 1], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'{');
++        let after_call = call_start + 4;
++        let next_ok = after_call < bytes.len()
++            && matches!(bytes[after_call], b' ' | b'\t' | b'\n' | b'\r' | b'.');
++        if !(prev_ok && next_ok) {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        }
++
++        // Check for optional predicate `@%p...` on the same line immediately preceding `call`.
++        let line_start = pass2[..call_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
++        let leading = pass2[line_start..call_start].trim();
++        let (stmt_start, predicate) = if leading.starts_with('@') {
++            (line_start, Some(leading))
++        } else if leading.is_empty() {
++            (call_start, None)
++        } else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++
++        let Some(semi_rel) = pass2[after_call..].find(';') else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++        let semi = after_call + semi_rel;
++        let body = pass2[after_call..semi].trim();
++        // Check if it ends with `, prototype_name`
++        let Some(last_comma) = body.rfind(',') else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++        let proto_name = body[last_comma + 1..].trim();
++        let Some(&(rc, ac)) = proto_sigs.get(proto_name) else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++
++        // Parse optional `.uni`, optional `(ret),`, `%reg,`, `(args)` from `body[..last_comma]`
++        let mut rest = body[..last_comma].trim();
++        if let Some(stripped) = rest.strip_prefix(".uni") {
++            rest = stripped.trim();
++        }
++        let (ret_part, after_ret) = if rest.starts_with('(') {
++            let Some(c) = find_matching_paren(rest, 0) else {
++                out.push_str(&pass2[cursor..after_call]);
++                cursor = after_call;
++                continue;
++            };
++            let ret_str = rest[..=c].trim();
++            let rem = rest[c + 1..].trim();
++            let Some(rem) = rem.strip_prefix(',') else {
++                out.push_str(&pass2[cursor..after_call]);
++                cursor = after_call;
++                continue;
++            };
++            (Some(ret_str), rem.trim())
++        } else {
++            (None, rest)
++        };
++
++        let Some((target_reg_raw, args_raw)) = after_ret.split_once(',') else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++        let target_reg = target_reg_raw.trim();
++        let args_str = args_raw.trim();
++        if !target_reg.starts_with('%') || !args_str.starts_with('(') || !args_str.ends_with(')') {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        }
++
++        // Emit direct dispatch chain for all tagged functions matching (rc, ac).
++        let candidates: Vec<&(String, u64, usize, usize)> = tagged_funcs
++            .iter()
++            .filter(|(_, _, frc, fac)| *frc == rc && *fac == ac)
++            .collect();
++        if candidates.is_empty() {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        }
++
++        site_id += 1;
++        out.push_str(&pass2[cursor..stmt_start]);
++        out.push_str("{\n");
++        let preg = format!("%p_ic_s{site_id}");
++        let done_lbl = format!("$L_ic_s{site_id}_done");
++        out.push_str(&format!("\t.reg .pred {preg};\n"));
++        if let Some(pred) = predicate {
++            let inv = if let Some(inner) = pred.strip_prefix("@!") {
++                format!("@{inner}")
++            } else if let Some(inner) = pred.strip_prefix('@') {
++                format!("@!{inner}")
++            } else {
++                String::new()
++            };
++            if !inv.is_empty() {
++                out.push_str(&format!("\t{inv} bra {done_lbl};\n"));
++            }
++        }
++        for (i, (fname, tag, _, _)) in candidates.iter().enumerate() {
++            let next_lbl = if i + 1 < candidates.len() {
++                format!("$L_ic_s{site_id}_{}", i + 1)
++            } else {
++                done_lbl.clone()
++            };
++            out.push_str(&format!("\tsetp.eq.u64 {preg}, {target_reg}, {tag};\n"));
++            out.push_str(&format!("\t@!{preg} bra {next_lbl};\n"));
++            if let Some(rp) = ret_part {
++                out.push_str(&format!("\tcall {rp}, {fname}, {args_str};\n"));
++            } else {
++                out.push_str(&format!("\tcall {fname}, {args_str};\n"));
++            }
++            if i + 1 < candidates.len() {
++                out.push_str(&format!("\tbra {done_lbl};\n"));
++                out.push_str(&format!("{next_lbl}:\n"));
++            }
++        }
++        out.push_str(&format!("{done_lbl}:\n}}\n"));
++        cursor = semi + 1;
++    }
++
++    Cow::Owned(out)
++}
++
++fn rewrite_ptx_for_zluda<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
++    let text = rewrite_red_global_add_f32(text);
++    devirtualize_callprototypes(text)
++}
++
+ fn get_best_ptx_and_compile(
+     global_state: &GlobalState,
+     image: CodeLibraryRef<'_>,
+@@ -209,7 +529,7 @@ fn get_best_ptx_and_compile(
+     unsafe {
+         CodeLibraryRef::iterate_modules(image, |_, module| match module {
+             Ok(CodeModuleRef::Text(ptx)) => {
+-                ptx_modules.push(rewrite_red_global_add_f32(Cow::Borrowed(ptx)));
++                ptx_modules.push(rewrite_ptx_for_zluda(Cow::Borrowed(ptx)));
+             }
+             Ok(CodeModuleRef::File(file)) => {
+                 if file.header.kind != FatbinFileHeader::HEADER_KIND_PTX {
+@@ -217,7 +537,7 @@ fn get_best_ptx_and_compile(
+                 }
+                 if let Ok(text) = file.get_or_decompress_content(true) {
+                     if let Some(text) = cow_bytes_to_str(text) {
+-                        ptx_modules.push(rewrite_red_global_add_f32(text));
++                        ptx_modules.push(rewrite_ptx_for_zluda(text));
+                     }
+                 }
+             }
+-- 
+2.56.1
+
