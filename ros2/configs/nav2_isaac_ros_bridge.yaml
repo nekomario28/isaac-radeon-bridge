@@ -1,0 +1,57 @@
+# Phase 1 ROS 2 bridge configuration for Isaac ROS / Nav2 / MoveIt 2 / RViz2 / Foxglove.
+# Usage:
+#   ISAAC_RADEON_ROS2_CONFIG="$PWD/ros2/configs/nav2_isaac_ros_bridge.yaml" \
+#     ./scripts/run-isaac-radeon.sh --with-cpu-provider --with-ros2
+
+namespace: ""
+
+frames:
+  world_frame: odom
+  base_frame: base_link
+  lidar_frame: lidar_link
+  imu_frame: imu_link
+
+prims:
+  # Leave empty to auto-discover the primary dynamic RigidBody or Articulation root.
+  base_prim: ""
+  lidar_prim: ""
+  imu_prim: ""
+  lidar_offset_xyz: [0.0, 0.0, 0.35]
+  imu_offset_xyz: [0.0, 0.0, 0.15]
+
+topics:
+  clock: /clock
+  tf: /tf
+  tf_static: /tf_static
+  odom: /odom
+  cmd_vel: /cmd_vel
+  scan: /scan
+  points: /points
+  imu: /imu/data
+  joint_states: /joint_states
+  joint_command: joint_command
+  joint_trajectory: /joint_trajectory
+  camera_rgb: /camera/image_raw
+  camera_compressed: /camera/image/compressed
+  camera_info: /camera/camera_info
+  depth: /camera/depth/image_raw
+  depth_info: /camera/depth/camera_info
+
+lidar:
+  hz: 10.0
+  scan_rays: 360
+  angle_min_rad: -3.141592653589793
+  angle_max_rad: 3.141592653589793
+  points_rings: 16
+  points_azimuths: 180
+  elev_min_deg: -15.0
+  elev_max_deg: 15.0
+  range_min_m: 0.2
+  range_max_m: 30.0
+
+tf:
+  hz: 20.0
+  publish_static: true
+
+cmd_vel:
+  timeout_s: 0.5

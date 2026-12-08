@@ -78,11 +78,80 @@ class Extension(omni.ext.IExt):
         if repo_root not in sys.path:
             sys.path.insert(0, repo_root)
 
+        from isaac_radeon_ros2_cpu.phase1_bridge import (
+            JointTrajectoryRunner,
+            KinematicsTracker,
+            TrajectoryPoint,
+            build_laserscan_local_dirs,
+            build_pointcloud_local_dirs,
+            load_bridge_config,
+            pack_laserscan_ranges,
+            pack_pointcloud2_xyzi,
+            quat_rotate,
+            twist_body_to_world_vel,
+        )
+
+        self._bridge_cfg = load_bridge_config()
+        self._p1_helpers = {
+            "TrajectoryPoint": TrajectoryPoint,
+            "build_laserscan_local_dirs": build_laserscan_local_dirs,
+            "build_pointcloud_local_dirs": build_pointcloud_local_dirs,
+            "pack_laserscan_ranges": pack_laserscan_ranges,
+            "pack_pointcloud2_xyzi": pack_pointcloud2_xyzi,
+            "quat_rotate": quat_rotate,
+            "twist_body_to_world_vel": twist_body_to_world_vel,
+        }
+        self._tf_publisher = None
+        self._tf_static_publisher = None
+        self._odom_publisher = None
+        self._imu_publisher = None
+        self._scan_publisher = None
+        self._points_publisher = None
+        self._cmd_vel_subscription = None
+        self._joint_trajectory_subscription = None
+        self._trajectory_runner = JointTrajectoryRunner()
+        self._kinematics = KinematicsTracker()
+        self._base_prim_path = None
+        self._base_scan_step = -60
+        self._cmd_vel_state = None
+        self._static_tf_published = False
+        self._static_tf_sub_count = 0
+        self._tf_interval_s = 1.0 / max(1.0, self._bridge_cfg.tf_hz)
+        self._tf_last_publish_sim_s = -1.0
+        self._lidar_interval_s = 1.0 / max(0.5, self._bridge_cfg.lidar_hz)
+        self._lidar_last_capture = 0.0
+        self._scan_local_dirs, self._scan_angle_inc = build_laserscan_local_dirs(
+            self._bridge_cfg.scan_rays,
+            self._bridge_cfg.angle_min_rad,
+            self._bridge_cfg.angle_max_rad,
+        )
+        self._points_local_dirs = build_pointcloud_local_dirs(
+            self._bridge_cfg.points_rings,
+            self._bridge_cfg.points_azimuths,
+            self._bridge_cfg.elev_min_deg,
+            self._bridge_cfg.elev_max_deg,
+        )
+        self._phase1_ready_logged = set()
+
         import rclpy
         from rclpy.context import Context
         from rclpy.executors import SingleThreadedExecutor
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from geometry_msgs.msg import TransformStamped, Twist
+        from nav_msgs.msg import Odometry
         from rosgraph_msgs.msg import Clock
-        from sensor_msgs.msg import CameraInfo, CompressedImage, Image, JointState
+        from sensor_msgs.msg import (
+            CameraInfo,
+            CompressedImage,
+            Image,
+            Imu,
+            JointState,
+            LaserScan,
+            PointCloud2,
+            PointField,
+        )
+        from tf2_msgs.msg import TFMessage
+        from trajectory_msgs.msg import JointTrajectory
 
         self._rclpy = rclpy
         self._clock_type = Clock
@@ -90,31 +159,66 @@ class Extension(omni.ext.IExt):
         self._compressed_image_type = CompressedImage
         self._image_type = Image
         self._camera_info_type = CameraInfo
+        self._tf_message_type = TFMessage
+        self._transform_stamped_type = TransformStamped
+        self._odom_type = Odometry
+        self._imu_type = Imu
+        self._scan_type = LaserScan
+        self._points_type = PointCloud2
+        self._point_field_type = PointField
         self._context = Context()
         rclpy.init(args=None, context=self._context)
         self._node = rclpy.create_node("isaac_radeon_clock", context=self._context)
         self._executor = SingleThreadedExecutor(context=self._context)
         self._executor.add_node(self._node)
-        self._publisher = self._node.create_publisher(Clock, "/clock", 10)
+        cfg = self._bridge_cfg
+        self._publisher = self._node.create_publisher(Clock, cfg.topic("clock"), 10)
         self._compressed_image_publisher = self._node.create_publisher(
             CompressedImage,
-            "/camera/image/compressed",
+            cfg.topic("camera_compressed"),
             2,
         )
-        self._image_publisher = self._node.create_publisher(Image, "/camera/image_raw", 2)
-        self._camera_info_publisher = self._node.create_publisher(CameraInfo, "/camera/camera_info", 2)
-        self._depth_image_publisher = self._node.create_publisher(Image, "/camera/depth/image_raw", 2)
+        self._image_publisher = self._node.create_publisher(Image, cfg.topic("camera_rgb"), 2)
+        self._camera_info_publisher = self._node.create_publisher(CameraInfo, cfg.topic("camera_info"), 2)
+        self._depth_image_publisher = self._node.create_publisher(Image, cfg.topic("depth"), 2)
         self._depth_camera_info_publisher = self._node.create_publisher(
             CameraInfo,
-            "/camera/depth/camera_info",
+            cfg.topic("depth_info"),
             2,
         )
+        self._tf_publisher = self._node.create_publisher(TFMessage, cfg.topic("tf"), 10)
+        tf_static_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self._tf_static_publisher = self._node.create_publisher(
+            TFMessage,
+            cfg.topic("tf_static"),
+            tf_static_qos,
+        )
+        self._odom_publisher = self._node.create_publisher(Odometry, cfg.topic("odom"), 10)
+        self._imu_publisher = self._node.create_publisher(Imu, cfg.topic("imu"), 10)
+        self._scan_publisher = self._node.create_publisher(LaserScan, cfg.topic("scan"), 5)
+        self._points_publisher = self._node.create_publisher(PointCloud2, cfg.topic("points"), 5)
+        self._cmd_vel_subscription = self._node.create_subscription(
+            Twist,
+            cfg.topic("cmd_vel"),
+            self._on_cmd_vel,
+            10,
+        )
         if os.environ.get("ISAAC_RADEON_CPU_PROVIDER") == "1":
-            self._joint_publisher = self._node.create_publisher(JointState, "/joint_states", 10)
+            self._joint_publisher = self._node.create_publisher(JointState, cfg.topic("joint_states"), 10)
             self._joint_command_subscription = self._node.create_subscription(
                 JointState,
-                "joint_command",
+                cfg.topic("joint_command"),
                 self._on_joint_command,
+                10,
+            )
+            self._joint_trajectory_subscription = self._node.create_subscription(
+                JointTrajectory,
+                cfg.topic("joint_trajectory"),
+                self._on_joint_trajectory,
                 10,
             )
             provider_plugin = (
@@ -146,6 +250,20 @@ class Extension(omni.ext.IExt):
         carb.log_info("ISAAC_RADEON_ROS2_CPU=READY topic=/clock")
 
     def _on_app_update(self, event) -> None:
+        if self._executor is not None:
+            try:
+                self._executor.spin_once(timeout_sec=0.0)
+            except Exception:
+                pass
+        now = time.monotonic()
+        if (
+            (self._scan_publisher is not None and self._scan_publisher.get_subscription_count() > 0)
+            or (self._points_publisher is not None and self._points_publisher.get_subscription_count() > 0)
+        ):
+            if now - self._lidar_last_capture >= self._lidar_interval_s:
+                self._lidar_last_capture = now
+                self._publish_lidar()
+
         if self._compressed_image_publisher is None:
             return
         publishers = (
@@ -159,7 +277,6 @@ class Extension(omni.ext.IExt):
             return
         if self._camera_capture_task is not None and not self._camera_capture_task.done():
             return
-        now = time.monotonic()
         if now - self._camera_last_capture < self._camera_interval_s:
             return
         self._camera_last_capture = now
@@ -364,30 +481,47 @@ class Extension(omni.ext.IExt):
             event=SimulationEvent.PHYSICS_POST_STEP,
         )
 
+    def _reset_phase1_state(self) -> None:
+        self._kinematics.reset()
+        self._trajectory_runner.cancel()
+        self._base_prim_path = None
+        self._base_scan_step = -60
+        self._cmd_vel_state = None
+        self._static_tf_published = False
+        self._static_tf_sub_count = 0
+        self._tf_last_publish_sim_s = -1.0
+
     def _on_stage_opened(self, event) -> None:
         # SimulationManager clears all registered callbacks at order 0 when a
         # stage opens. Re-register afterwards so /clock survives normal editor use.
         self._callback_id = None
         self._reset_joint_sensor()
         self._reset_depth_backend()
+        self._reset_phase1_state()
         self._register_physics_callback()
 
     def _on_stage_closed(self, event) -> None:
         self._callback_id = None
         self._reset_joint_sensor()
         self._reset_depth_backend()
+        self._reset_phase1_state()
 
     def _on_physics_post_step(self, step_dt: float, context) -> None:
-        if self._joint_command_subscription is not None:
+        if self._executor is not None:
             self._executor.spin_once(timeout_sec=0.0)
+        sim_time_s = max(0.0, float(SimulationManager.get_simulation_time()))
+        simulation_ns = int(round(sim_time_s * 1_000_000_000))
+        if self._joint_command_subscription is not None:
             self._apply_joint_command()
+            self._apply_joint_trajectory(sim_time_s)
             self._apply_active_joint_effort()
-        simulation_ns = max(0, int(round(SimulationManager.get_simulation_time() * 1_000_000_000)))
+        self._apply_cmd_vel(sim_time_s)
         msg = self._clock_type()
         msg.clock.sec = simulation_ns // 1_000_000_000
         msg.clock.nanosec = simulation_ns % 1_000_000_000
         self._publisher.publish(msg)
         self._publish_joint_state(simulation_ns)
+        self._publish_phase1_state(sim_time_s, simulation_ns)
 
     def _reset_joint_sensor(self) -> None:
         if self._joint_sensor is not None:
@@ -596,6 +730,388 @@ class Extension(omni.ext.IExt):
             carb.log_info(f"ISAAC_RADEON_ROS2_JOINT_STATE=READY root={self._joint_root} dofs={count}")
             self._joint_ready_logged = True
 
+    # --- Phase 1 ROS 2 ecosystem: /tf, /tf_static, /odom, /imu/data, /scan, /points, /cmd_vel, /joint_trajectory ---
+
+    def _resolve_base_prim(self):
+        from pxr import UsdPhysics
+
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return None
+        if self._bridge_cfg.base_prim:
+            prim = stage.GetPrimAtPath(self._bridge_cfg.base_prim)
+            if prim and prim.IsValid():
+                self._base_prim_path = self._bridge_cfg.base_prim
+                return prim
+            return None
+        if self._base_prim_path:
+            prim = stage.GetPrimAtPath(self._base_prim_path)
+            if prim and prim.IsValid():
+                return prim
+            self._base_prim_path = None
+        step = int(SimulationManager.get_num_physics_steps())
+        if step - self._base_scan_step < 30:
+            return None
+        self._base_scan_step = step
+        art_roots = []
+        rigid_bodies = []
+        for prim in stage.Traverse():
+            if prim.HasAPI(UsdPhysics.ArticulationRootAPI) and not prim.IsA(UsdPhysics.Joint):
+                art_roots.append(prim)
+            elif prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                rb = UsdPhysics.RigidBodyAPI(prim)
+                enabled_attr = rb.GetRigidBodyEnabledAttr()
+                if enabled_attr and enabled_attr.Get() is False:
+                    continue
+                rigid_bodies.append(prim)
+        chosen = art_roots[0] if art_roots else (rigid_bodies[0] if rigid_bodies else None)
+        if chosen is not None:
+            self._base_prim_path = str(chosen.GetPath())
+        return chosen
+
+    def _read_prim_world_pose(self, prim):
+        from pxr import Usd, UsdGeom
+
+        xf = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        t = xf.ExtractTranslation()
+        q = xf.ExtractRotationQuat()
+        im = q.GetImaginary()
+        pos = (float(t[0]), float(t[1]), float(t[2]))
+        quat = (float(im[0]), float(im[1]), float(im[2]), float(q.GetReal()))
+        return pos, quat, xf
+
+    def _on_cmd_vel(self, msg) -> None:
+        lx = float(msg.linear.x)
+        ly = float(msg.linear.y)
+        az = float(msg.angular.z)
+        if not (math.isfinite(lx) and math.isfinite(ly) and math.isfinite(az)):
+            return
+        sim_time_s = max(0.0, float(SimulationManager.get_simulation_time()))
+        self._cmd_vel_state = (lx, ly, az, sim_time_s, time.monotonic())
+        if "cmd_vel" not in self._phase1_ready_logged:
+            carb.log_info(
+                f"ISAAC_RADEON_ROS2_CMD_VEL=READY topic={self._bridge_cfg.topic('cmd_vel')} "
+                f"vx={lx:.3f} vy={ly:.3f} wz={az:.3f}"
+            )
+            self._phase1_ready_logged.add("cmd_vel")
+
+    def _apply_cmd_vel(self, sim_time_s: float) -> None:
+        if self._cmd_vel_state is None:
+            return
+        lx, ly, az, recv_sim_s, recv_wall_s = self._cmd_vel_state
+        if (sim_time_s - recv_sim_s) > self._bridge_cfg.cmd_vel_timeout_s and (
+            time.monotonic() - recv_wall_s
+        ) > self._bridge_cfg.cmd_vel_timeout_s:
+            self._cmd_vel_state = None
+            return
+        prim = self._resolve_base_prim()
+        if prim is None:
+            return
+        try:
+            from pxr import Gf, UsdPhysics
+
+            if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                return
+            _, quat, _ = self._read_prim_world_pose(prim)
+            rb = UsdPhysics.RigidBodyAPI(prim)
+            cur_v = rb.GetVelocityAttr().Get()
+            vz = float(cur_v[2]) if cur_v is not None else 0.0
+            v_w, w_w = self._p1_helpers["twist_body_to_world_vel"](lx, ly, az, quat, preserve_vz=vz)
+            rb.GetVelocityAttr().Set(Gf.Vec3f(v_w[0], v_w[1], v_w[2]))
+            rb.GetAngularVelocityAttr().Set(
+                Gf.Vec3f(math.degrees(w_w[0]), math.degrees(w_w[1]), math.degrees(w_w[2]))
+            )
+        except Exception as exc:
+            carb.log_warn(f"Failed to apply Radeon ROS 2 /cmd_vel: {exc}")
+
+    def _on_joint_trajectory(self, msg) -> None:
+        tp_cls = self._p1_helpers["TrajectoryPoint"]
+        names = list(msg.joint_names)
+        points = []
+        for pt in msg.points:
+            t_s = float(pt.time_from_start.sec) + float(pt.time_from_start.nanosec) * 1.0e-9
+            points.append(
+                tp_cls(
+                    time_from_start_s=max(0.0, t_s),
+                    positions=[float(v) for v in pt.positions],
+                    velocities=[float(v) for v in pt.velocities],
+                )
+            )
+        sim_time_s = max(0.0, float(SimulationManager.get_simulation_time()))
+        if self._trajectory_runner.load(names, points, sim_time_s):
+            if "joint_trajectory" not in self._phase1_ready_logged:
+                carb.log_info(
+                    f"ISAAC_RADEON_ROS2_JOINT_TRAJECTORY=READY topic={self._bridge_cfg.topic('joint_trajectory')} "
+                    f"joints={len(names)} points={len(points)}"
+                )
+                self._phase1_ready_logged.add("joint_trajectory")
+
+    def _apply_joint_trajectory(self, sim_time_s: float) -> None:
+        if not self._trajectory_runner.active:
+            return
+        sampled = self._trajectory_runner.sample(sim_time_s)
+        if sampled is None:
+            return
+        names, positions = sampled
+        self._ensure_joint_sensor()
+        if self._joint_root is None:
+            return
+        try:
+            if self._joint_controller is None:
+                from isaacsim.core.experimental.prims import Articulation
+
+                self._joint_controller = Articulation(self._joint_root)
+            dof_indices = self._joint_controller.get_dof_indices(names)
+            self._joint_controller.set_dof_position_targets(positions, dof_indices=dof_indices)
+        except (AssertionError, RuntimeError, ValueError) as exc:
+            carb.log_warn(f"Failed to apply Radeon ROS 2 joint_trajectory: {exc}")
+            self._trajectory_runner.cancel()
+
+    def _make_transform_msg(self, sec: int, nsec: int, parent: str, child: str, pos, quat):
+        tf = self._transform_stamped_type()
+        tf.header.stamp.sec = sec
+        tf.header.stamp.nanosec = nsec
+        tf.header.frame_id = parent
+        tf.child_frame_id = child
+        tf.transform.translation.x = float(pos[0])
+        tf.transform.translation.y = float(pos[1])
+        tf.transform.translation.z = float(pos[2])
+        tf.transform.rotation.x = float(quat[0])
+        tf.transform.rotation.y = float(quat[1])
+        tf.transform.rotation.z = float(quat[2])
+        tf.transform.rotation.w = float(quat[3])
+        return tf
+
+    def _publish_static_tf_if_needed(self, sec: int, nsec: int) -> None:
+        if not self._bridge_cfg.publish_static_tf or self._tf_static_publisher is None:
+            return
+        sub_cnt = self._tf_static_publisher.get_subscription_count()
+        if sub_cnt <= 0:
+            return
+        if self._static_tf_published and sub_cnt <= self._static_tf_sub_count:
+            return
+        cfg = self._bridge_cfg
+        id_q = (0.0, 0.0, 0.0, 1.0)
+        msg = self._tf_message_type()
+        msg.transforms = [
+            self._make_transform_msg(sec, nsec, cfg.base_frame, cfg.lidar_frame, cfg.lidar_offset_xyz, id_q),
+            self._make_transform_msg(sec, nsec, cfg.base_frame, cfg.imu_frame, cfg.imu_offset_xyz, id_q),
+        ]
+        self._tf_static_publisher.publish(msg)
+        self._static_tf_published = True
+        self._static_tf_sub_count = sub_cnt
+        if "tf_static" not in self._phase1_ready_logged:
+            carb.log_info(
+                f"ISAAC_RADEON_ROS2_TF_STATIC=READY topic={cfg.topic('tf_static')} "
+                f"frames={cfg.base_frame}->{cfg.lidar_frame},{cfg.imu_frame}"
+            )
+            self._phase1_ready_logged.add("tf_static")
+
+    def _publish_phase1_state(self, sim_time_s: float, simulation_ns: int) -> None:
+        sec = simulation_ns // 1_000_000_000
+        nsec = simulation_ns % 1_000_000_000
+        self._publish_static_tf_if_needed(sec, nsec)
+
+        want_tf = self._tf_publisher is not None and self._tf_publisher.get_subscription_count() > 0
+        want_odom = self._odom_publisher is not None and self._odom_publisher.get_subscription_count() > 0
+        want_imu = self._imu_publisher is not None and self._imu_publisher.get_subscription_count() > 0
+        if not (want_tf or want_odom or want_imu):
+            return
+
+        prim = self._resolve_base_prim()
+        if prim is None:
+            return
+        try:
+            pos, quat, _ = self._read_prim_world_pose(prim)
+            kin = self._kinematics.update(sim_time_s, pos, quat)
+        except Exception as exc:
+            carb.log_warn(f"Failed to read Radeon ROS 2 base kinematics: {exc}")
+            return
+
+        cfg = self._bridge_cfg
+        if want_tf and (sim_time_s - self._tf_last_publish_sim_s >= self._tf_interval_s or self._tf_last_publish_sim_s < 0.0):
+            self._tf_last_publish_sim_s = sim_time_s
+            tf_msg = self._tf_message_type()
+            tf_msg.transforms = [
+                self._make_transform_msg(sec, nsec, cfg.world_frame, cfg.base_frame, kin["pos_world"], kin["quat_world"])
+            ]
+            self._tf_publisher.publish(tf_msg)
+            if "tf" not in self._phase1_ready_logged:
+                carb.log_info(
+                    f"ISAAC_RADEON_ROS2_TF=READY topic={cfg.topic('tf')} "
+                    f"frame={cfg.world_frame}->{cfg.base_frame} prim={self._base_prim_path}"
+                )
+                self._phase1_ready_logged.add("tf")
+
+        if want_odom:
+            odom = self._odom_type()
+            odom.header.stamp.sec = sec
+            odom.header.stamp.nanosec = nsec
+            odom.header.frame_id = cfg.world_frame
+            odom.child_frame_id = cfg.base_frame
+            p = kin["pos_world"]
+            q = kin["quat_world"]
+            vb = kin["vel_body"]
+            wb = kin["omega_body"]
+            odom.pose.pose.position.x = p[0]
+            odom.pose.pose.position.y = p[1]
+            odom.pose.pose.position.z = p[2]
+            odom.pose.pose.orientation.x = q[0]
+            odom.pose.pose.orientation.y = q[1]
+            odom.pose.pose.orientation.z = q[2]
+            odom.pose.pose.orientation.w = q[3]
+            odom.twist.twist.linear.x = vb[0]
+            odom.twist.twist.linear.y = vb[1]
+            odom.twist.twist.linear.z = vb[2]
+            odom.twist.twist.angular.x = wb[0]
+            odom.twist.twist.angular.y = wb[1]
+            odom.twist.twist.angular.z = wb[2]
+            self._odom_publisher.publish(odom)
+            if "odom" not in self._phase1_ready_logged:
+                carb.log_info(
+                    f"ISAAC_RADEON_ROS2_ODOM=READY topic={cfg.topic('odom')} "
+                    f"frame={cfg.world_frame}->{cfg.base_frame}"
+                )
+                self._phase1_ready_logged.add("odom")
+
+        if want_imu:
+            imu = self._imu_type()
+            imu.header.stamp.sec = sec
+            imu.header.stamp.nanosec = nsec
+            imu.header.frame_id = cfg.imu_frame
+            q = kin["quat_world"]
+            wb = kin["omega_body"]
+            ab = kin["imu_linear_accel_body"]
+            imu.orientation.x = q[0]
+            imu.orientation.y = q[1]
+            imu.orientation.z = q[2]
+            imu.orientation.w = q[3]
+            imu.angular_velocity.x = wb[0]
+            imu.angular_velocity.y = wb[1]
+            imu.angular_velocity.z = wb[2]
+            imu.linear_acceleration.x = ab[0]
+            imu.linear_acceleration.y = ab[1]
+            imu.linear_acceleration.z = ab[2]
+            self._imu_publisher.publish(imu)
+            if "imu" not in self._phase1_ready_logged:
+                carb.log_info(
+                    f"ISAAC_RADEON_ROS2_IMU=READY topic={cfg.topic('imu')} frame={cfg.imu_frame}"
+                )
+                self._phase1_ready_logged.add("imu")
+
+    def _publish_lidar(self) -> None:
+        try:
+            from pxr import UsdGeom
+
+            backend = self._ensure_depth_backend()
+            stage = self._depth_stage
+            meters_per_unit = float(UsdGeom.GetStageMetersPerUnit(stage))
+            if not math.isfinite(meters_per_unit) or meters_per_unit <= 0.0:
+                meters_per_unit = 1.0
+            cfg = self._bridge_cfg
+            quat_rotate = self._p1_helpers["quat_rotate"]
+
+            lidar_prim = stage.GetPrimAtPath(cfg.lidar_prim) if cfg.lidar_prim else None
+            if lidar_prim and lidar_prim.IsValid():
+                origin_w, quat_w, _ = self._read_prim_world_pose(lidar_prim)
+            else:
+                base_prim = self._resolve_base_prim()
+                if base_prim is not None:
+                    bpos, bquat, _ = self._read_prim_world_pose(base_prim)
+                    off_w = quat_rotate(bquat, cfg.lidar_offset_xyz)
+                    origin_w = (bpos[0] + off_w[0], bpos[1] + off_w[1], bpos[2] + off_w[2])
+                    quat_w = bquat
+                else:
+                    origin_w = cfg.lidar_offset_xyz
+                    quat_w = (0.0, 0.0, 0.0, 1.0)
+
+            simulation_ns = max(0, int(round(SimulationManager.get_simulation_time() * 1_000_000_000)))
+            sec = simulation_ns // 1_000_000_000
+            nsec = simulation_ns % 1_000_000_000
+            rmin_u = cfg.range_min_m / meters_per_unit
+            rmax_span_u = max(0.05, (cfg.range_max_m - cfg.range_min_m) / meters_per_unit)
+
+            if self._scan_publisher is not None and self._scan_publisher.get_subscription_count() > 0:
+                origins = []
+                directions = []
+                for ldir in self._scan_local_dirs:
+                    wdir = quat_rotate(quat_w, ldir)
+                    origins.append(
+                        (
+                            origin_w[0] + rmin_u * wdir[0],
+                            origin_w[1] + rmin_u * wdir[1],
+                            origin_w[2] + rmin_u * wdir[2],
+                        )
+                    )
+                    directions.append(wdir)
+                hits = backend.cast_batch(origins, directions, max_distance=rmax_span_u, sync_scene=True)
+                ranges = self._p1_helpers["pack_laserscan_ranges"](
+                    hits, meters_per_unit, cfg.range_min_m, cfg.range_max_m
+                )
+                scan = self._scan_type()
+                scan.header.stamp.sec = sec
+                scan.header.stamp.nanosec = nsec
+                scan.header.frame_id = cfg.lidar_frame
+                scan.angle_min = float(cfg.angle_min_rad)
+                scan.angle_max = float(cfg.angle_min_rad + self._scan_angle_inc * (len(ranges) - 1))
+                scan.angle_increment = float(self._scan_angle_inc)
+                scan.range_min = float(cfg.range_min_m)
+                scan.range_max = float(cfg.range_max_m)
+                scan.ranges = ranges
+                self._scan_publisher.publish(scan)
+                if "scan" not in self._phase1_ready_logged:
+                    finite_hits = sum(1 for r in ranges if math.isfinite(r))
+                    carb.log_info(
+                        f"ISAAC_RADEON_ROS2_SCAN=READY topic={cfg.topic('scan')} frame={cfg.lidar_frame} "
+                        f"rays={len(ranges)} hits={finite_hits} backend=vulkan-ray-query-p17"
+                    )
+                    self._phase1_ready_logged.add("scan")
+
+            if self._points_publisher is not None and self._points_publisher.get_subscription_count() > 0:
+                origins = []
+                directions = []
+                for ldir in self._points_local_dirs:
+                    wdir = quat_rotate(quat_w, ldir)
+                    origins.append(
+                        (
+                            origin_w[0] + rmin_u * wdir[0],
+                            origin_w[1] + rmin_u * wdir[1],
+                            origin_w[2] + rmin_u * wdir[2],
+                        )
+                    )
+                    directions.append(wdir)
+                hits = backend.cast_batch(origins, directions, max_distance=rmax_span_u, sync_scene=True)
+                payload, pt_count = self._p1_helpers["pack_pointcloud2_xyzi"](
+                    hits, self._points_local_dirs, meters_per_unit, cfg.range_min_m, cfg.range_max_m
+                )
+                pc2 = self._points_type()
+                pc2.header.stamp.sec = sec
+                pc2.header.stamp.nanosec = nsec
+                pc2.header.frame_id = cfg.lidar_frame
+                pc2.height = 1
+                pc2.width = pt_count
+                pf = self._point_field_type
+                pc2.fields = [
+                    pf(name="x", offset=0, datatype=pf.FLOAT32, count=1),
+                    pf(name="y", offset=4, datatype=pf.FLOAT32, count=1),
+                    pf(name="z", offset=8, datatype=pf.FLOAT32, count=1),
+                    pf(name="intensity", offset=12, datatype=pf.FLOAT32, count=1),
+                ]
+                pc2.is_bigendian = sys.byteorder == "big"
+                pc2.point_step = 16
+                pc2.row_step = 16 * pt_count
+                pc2.is_dense = True
+                pc2.data = payload
+                self._points_publisher.publish(pc2)
+                if "points" not in self._phase1_ready_logged:
+                    carb.log_info(
+                        f"ISAAC_RADEON_ROS2_POINTS=READY topic={cfg.topic('points')} frame={cfg.lidar_frame} "
+                        f"rays={len(self._points_local_dirs)} points={pt_count} backend=vulkan-ray-query-p17"
+                    )
+                    self._phase1_ready_logged.add("points")
+        except Exception as exc:
+            carb.log_warn(f"Radeon ROS 2 Vulkan LiDAR publish failed: {exc}")
+
     def on_shutdown(self) -> None:
         self._stage_open_observer = None
         self._stage_close_observer = None
@@ -632,6 +1148,14 @@ class Extension(omni.ext.IExt):
         self._camera_info_type = None
         self._depth_image_publisher = None
         self._depth_camera_info_publisher = None
+        self._tf_publisher = None
+        self._tf_static_publisher = None
+        self._odom_publisher = None
+        self._imu_publisher = None
+        self._scan_publisher = None
+        self._points_publisher = None
+        self._cmd_vel_subscription = None
+        self._joint_trajectory_subscription = None
 
         if self._context is not None:
             try:

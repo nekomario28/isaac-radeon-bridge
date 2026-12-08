@@ -38,7 +38,7 @@ One unified USD stage running simultaneously on **AMD Radeon RX 7800 XT** (`./sc
 | **GPU Physics (Newton 1.2.1)** | Proven | 5/5 PASS on `cuda:0` (Warp 1.16.0 + ZLUDA): rigid stack contact (`XPBD`), articulation PD (`Featherstone`), 16×16 cloth drape (`VBD`), 768-particle MPM fluid dam-break (`ImplicitMPM`), 256-env stepping (**1,003,155 env-steps/sec**) | `scripts/probe-zluda-newton-full-physics.py` |
 | **GPU Parallel Robot RL** | Proven | 256-env CartPole (`1.536M` env-steps in `2.56 s`, **599,035 env-steps/sec**): held-out return `30.17 → 119.43 / 120.0`, upright **`0% → 100%`** (`0.77°` mean abs angle) | `scripts/probe-zluda-newton-rl-train.py` |
 | **Real-Time Showcase Demo** | Proven | Robot + cloth + MPM fluid + dynamic Storm shadows in one live Isaac Sim scene (`9.14 s` for 75 steps + 4× 1280×720 captures) | `./scripts/run-radeon-showcase-demo.sh` |
-| **ROS 2 (Bundled Humble)** | Proven | `/clock`, `/joint_states`, `joint_command` (pos/vel/effort), Storm `/camera/image_raw` + `/camera/image/compressed`, Vulkan ray-query `/camera/depth/image_raw` (`1.9999..4.0000 m` metric oracle) | `./scripts/run-isaac-radeon.sh --with-cpu-provider --with-ros2` |
+| **ROS 2 (Bundled Humble — Phase 1)** | Proven | `/clock`, `/tf` & `/tf_static`, `/odom` + `/cmd_vel` closed-loop (`+1.47 m`, `1.42 m/s`), `/imu/data` (`9.811 m/s²`), Vulkan Ray-Query `/scan` (360/360 hits) & `/points` (2,880 `xyzi` pts), `/joint_states` + `joint_command` + `/joint_trajectory`, Storm RGB & Vulkan depth, YAML config (`ros2/configs/nav2_isaac_ros_bridge.yaml`) | `./scripts/run-isaac-radeon.sh --with-cpu-provider --with-ros2` |
 | **Vulkan Ray / GPU LiDAR (P13–P22)** | Proven | Persistent USD BLAS/TLAS cache, async loaned LiDAR frames, single-CB chained P18+P19 compaction (`0.547 → 0.110 ms`, **4.96×**, bit-exact), DMA-BUF + timeline external-memory primitives | `scripts/run-p17..p22-*.sh` |
 | **NVIDIA RTX Path Tracing** | Out of scope | Not claimed or spoofed; Hydra Storm + Vulkan ray queries are used instead | — |
 
@@ -130,6 +130,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider tests/test_pxr_s
 
 ## Documentation
 
+- [`docs/ECOSYSTEM_INTEGRATION_ROADMAP.md`](docs/ECOSYSTEM_INTEGRATION_ROADMAP.md) — Isaac ROS, Nav2, MoveIt 2, zero-copy `rosidl::BufferBackend`, and RL/VLA integration roadmap
 - [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Cross-distro setup (Ubuntu/Fedora/Arch/CachyOS), RDNA2/3/4 GPU matrix, Storm shadow tuning & troubleshooting
 - [`docs/README.md`](docs/README.md) — Documentation index
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Exact RX 7800 XT hardware receipts and active boundaries

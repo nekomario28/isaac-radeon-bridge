@@ -8,6 +8,7 @@ Curated documentation for `isaac-radeon-bridge`. All hardware status claims are 
 - [`CURRENT_P22_FRONTIER.md`](CURRENT_P22_FRONTIER.md) — Linux Vulkan external-memory / DMA-BUF / ROS zero-copy transport frontier.
 
 ## Setup & Component Guides
+- [`ECOSYSTEM_INTEGRATION_ROADMAP.md`](ECOSYSTEM_INTEGRATION_ROADMAP.md) — Isaac ROS, Nav2, MoveIt 2, RViz2/Foxglove, zero-copy `rosidl::BufferBackend`, and RL/VLA integration roadmap (Phase 1 implemented).
 - [`INSTALL_AND_TROUBLESHOOTING.md`](INSTALL_AND_TROUBLESHOOTING.md) — Cross-distro (Ubuntu / Fedora / Arch / CachyOS) & RDNA2/3/3.5/4 setup, Storm shadow tuning, and troubleshooting.
 - [`BOOTSTRAP.md`](BOOTSTRAP.md) — Minimal host prerequisite notes.
 - [`CACHYOS_COMPAT.md`](CACHYOS_COMPAT.md) — Arch / CachyOS Mesa RADV and ROCm compatibility notes.
