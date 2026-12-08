@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  FastDDS multi-host UDP profile for Sim-on-Radeon <-> Isaac ROS Jetson Orin HITL.
+  Replace JETSON_ORIN_IP with your peer's LAN or Tailscale IPv4 address, then export:
+    export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    export FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/ros2/dds/fastdds_hitl_unicast.xml"
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>udp_hitl_transport</transport_id>
+      <type>UDPv4</type>
+      <sendBufferSize>8388608</sendBufferSize>
+      <receiveBufferSize>8388608</receiveBufferSize>
+    </transport_descriptor>
+  </transport_descriptors>
+
+  <participant profile_name="isaac_radeon_hitl_participant" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>udp_hitl_transport</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+      <builtin>
+        <initialPeersList>
+          <locator>
+            <udpv4>
+              <address>127.0.0.1</address>
+            </udpv4>
+          </locator>
+          <locator>
+            <udpv4>
+              <!-- Set to your Jetson Orin / remote Isaac ROS host IP -->
+              <address>192.168.1.50</address>
+            </udpv4>
+          </locator>
+        </initialPeersList>
+      </builtin>
+    </rtps>
+  </participant>
+</profiles>

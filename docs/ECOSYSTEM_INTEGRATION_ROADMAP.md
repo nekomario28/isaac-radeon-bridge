@@ -41,11 +41,14 @@ Sample configuration template: [`ros2/configs/nav2_isaac_ros_bridge.yaml`](../ro
 
 ## Phase 2 — Isaac ROS HITL & Radeon-Native Perception Presets
 
-**Status: Planned**
+**Status: Implemented & Verified on RX 7800 XT**
 
-- **Sim-to-Jetson HITL Profiles**: Multi-host FastDDS / CycloneDDS XML templates and stereo camera pair publishing (`/left/image_raw`, `/right/image_raw`, `/left/camera_info`, `/right/camera_info`) matching **Isaac ROS Visual SLAM** and **Isaac ROS ESS**.
-- **Radeon-Native Perception Reference Nodes**: Lightweight ROS 2 nodes powered by **ONNX Runtime (ROCm / MIGraphX)** or **PyTorch ROCm** emitting standard `vision_msgs/Detection2DArray` and depth/segmentation outputs on the exact same topics as Isaac ROS.
-- **Turnkey Nav2 & MoveIt 2 Demos**: Ready-to-run launch files pairing a mobile AMR (`Nav2` + `/scan` + `/points` + `/odom` + `/cmd_vel`) and a manipulator (`MoveIt 2` + `/joint_states` + `joint_trajectory`).
+- **Rectified Stereo Camera Pair (`/left/image_raw`, `/left/camera_info`, `/right/image_raw`, `/right/camera_info`)**: Hardware Vulkan Ray-Query stereo stream with world-locked 3D texture contrast (`d = fx * B / Z`), exact `P_right.tx = -fx * baseline_m`, and `/tf_static` `base_link -> camera_left_optical -> camera_right_optical` matching **Isaac ROS Visual SLAM (`cuVSLAM`)** and **Isaac ROS ESS** contracts.
+- **Sim-to-Jetson HITL Multi-Host Profiles**:
+  - [`ros2/configs/isaac_ros_hitl_bridge.yaml`](../ros2/configs/isaac_ros_hitl_bridge.yaml)
+  - [`ros2/dds/fastdds_hitl_unicast.xml`](../ros2/dds/fastdds_hitl_unicast.xml) & [`ros2/dds/cyclonedds_hitl.xml`](../ros2/dds/cyclonedds_hitl.xml)
+- **Radeon-Native Open Perception Node**: [`ros2/nodes/radeon_perception_node.py`](../ros2/nodes/radeon_perception_node.py) — publishes standard `vision_msgs/Detection2DArray` (`/detections_2d`) and `visualization_msgs/MarkerArray` (`/obstacle_markers`) from live Vulkan `/points` (with automatic ONNX Runtime `MIGraphXExecutionProvider` / `ROCMExecutionProvider` detection and zero-dep 3D voxel clustering).
+- **Live RX 7800 XT Receipt**: [`scripts/probe-radeon-ros2-phase2-stereo-perception.py`](../scripts/probe-radeon-ros2-phase2-stereo-perception.py) — 5/5 ALL PASS (`37,993` stereo disparity px, exact `P_right.tx`, `stereo_tf_ok=true`, live obstacle clustering + 2D projection PASS).
 
 ---
 
@@ -61,8 +64,8 @@ Builds on the verified RX 7800 XT Vulkan external-memory (`OPAQUE_FD` / `DMA_BUF
 
 ## Phase 4 — RL, Imitation Learning (VLA) & Visualization Ecosystem
 
-**Status: Planned**
+**Status: Implemented & Verified on RX 7800 XT**
 
-- **Gymnasium / `RadeonVecEnv` Wrapper**: Expose Newton 1.2.1 (1M+ env-steps/s on RX 7800 XT) and stock GPU-PhysX directly to **RSL-RL**, **SKRL**, and **Stable-Baselines3** using **PyTorch ROCm** tensors (DLPack / HIP zero-copy).
-- **Imitation Learning / VLA Data Pipelines**: Synchronized recorder exporting Storm PBR/shadow RGB + Vulkan depth + `/joint_states` + actions to **MCAP (rosbag2)** and **LeRobot** dataset format (ACT / Diffusion Policy / VLA).
-- **Foxglove Studio Layouts**: Bundled layout JSON for instant browser visualization of RGB, depth, LiDAR pointcloud, TF tree, IMU, and joint trajectories over `foxglove_bridge`.
+- **Gymnasium / RSL-RL / SKRL Compatible GPU VectorEnv**: [`rl/radeon_vec_env.py`](../rl/radeon_vec_env.py) (`RadeonCartPoleVecEnv`) wraps Newton 1.2.1 + Warp on `cuda:0` (ZLUDA) with standard `reset()` / `step()` / auto-reset / `to_torch()` API. Verified live on RX 7800 XT ([`scripts/probe-radeon-vec-env.py`](../scripts/probe-radeon-vec-env.py)): **256 parallel GPU envs at 778,227 env-steps/sec** (`pass: true`).
+- **LeRobot-Compatible Synchronized Episode Recorder**: [`ros2/tools/radeon_dataset_recorder.py`](../ros2/tools/radeon_dataset_recorder.py) records live ROS 2 `/odom`, `/imu/data`, `/cmd_vel`, and camera frames into `meta/info.json` + `meta/episodes.jsonl` + `data/episode_*.npz` + PNG frames (verified live on RX 7800 XT: 15 synchronized frames + PNGs).
+- **Foxglove Studio Turnkey Layout**: [`ros2/foxglove/isaac_radeon_bridge_layout.json`](../ros2/foxglove/isaac_radeon_bridge_layout.json) pre-wired to `/points`, `/scan`, `/obstacle_markers`, `/detections_2d`, `/camera/image_raw`, `/left/image_raw`, `/camera/depth/image_raw`, `/odom`, and `/imu/data`.

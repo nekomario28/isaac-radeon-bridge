@@ -1,0 +1,97 @@
+{
+  "configById": {
+    "3D!isaac_radeon_scene": {
+      "cameraState": {
+        "distance": 8.5,
+        "perspective": true,
+        "phi": 62,
+        "target": [0, 0, 0.5],
+        "thetaOffset": 45
+      },
+      "followMode": "follow-pose",
+      "followTf": "base_link",
+      "scene": {
+        "backgroundColor": "#14181f",
+        "enableStats": true
+      },
+      "transforms": {
+        "frame:odom": { "visible": true },
+        "frame:base_link": { "visible": true },
+        "frame:lidar_link": { "visible": true },
+        "frame:imu_link": { "visible": true },
+        "frame:camera_left_optical": { "visible": true },
+        "frame:camera_right_optical": { "visible": true }
+      },
+      "topics": {
+        "/points": {
+          "visible": true,
+          "pointSize": 4,
+          "colorMode": "colormap",
+          "colorField": "z",
+          "colorMap": "turbo"
+        },
+        "/scan": {
+          "visible": true,
+          "pointSize": 6,
+          "colorMode": "flat",
+          "flatColor": "#ff5252ff"
+        },
+        "/obstacle_markers": {
+          "visible": true
+        }
+      }
+    },
+    "Image!storm_rgb": {
+      "imageMode": {
+        "imageTopic": "/camera/image_raw",
+        "calibrationTopic": "/camera/camera_info",
+        "annotations": {
+          "/detections_2d": { "visible": true }
+        }
+      }
+    },
+    "Image!stereo_left": {
+      "imageMode": {
+        "imageTopic": "/left/image_raw",
+        "calibrationTopic": "/left/camera_info"
+      }
+    },
+    "Image!vulkan_depth": {
+      "imageMode": {
+        "imageTopic": "/camera/depth/image_raw",
+        "calibrationTopic": "/camera/depth/camera_info"
+      }
+    },
+    "Plot!odom_imu": {
+      "title": "Odometry Velocity & IMU Z Accel",
+      "paths": [
+        { "value": "/odom.twist.twist.linear.x", "enabled": true, "color": "#4fc3f7" },
+        { "value": "/odom.twist.twist.angular.z", "enabled": true, "color": "#ffb74d" },
+        { "value": "/imu/data.linear_acceleration.z", "enabled": true, "color": "#81c784" }
+      ],
+      "xAxisVal": "timestamp",
+      "showLegend": true
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": { "speed": 1.0 },
+  "layout": {
+    "first": "3D!isaac_radeon_scene",
+    "second": {
+      "first": {
+        "first": "Image!storm_rgb",
+        "second": "Image!stereo_left",
+        "direction": "row"
+      },
+      "second": {
+        "first": "Image!vulkan_depth",
+        "second": "Plot!odom_imu",
+        "direction": "row"
+      },
+      "direction": "column"
+    },
+    "direction": "row",
+    "splitPercentage": 52
+  }
+}

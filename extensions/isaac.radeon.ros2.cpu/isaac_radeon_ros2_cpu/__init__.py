@@ -84,10 +84,13 @@ class Extension(omni.ext.IExt):
             TrajectoryPoint,
             build_laserscan_local_dirs,
             build_pointcloud_local_dirs,
+            build_stereo_pinhole_dirs,
             load_bridge_config,
             pack_laserscan_ranges,
             pack_pointcloud2_xyzi,
+            pack_stereo_shaded_mono8,
             quat_rotate,
+            stereo_camera_info_pair,
             twist_body_to_world_vel,
         )
 
@@ -96,9 +99,12 @@ class Extension(omni.ext.IExt):
             "TrajectoryPoint": TrajectoryPoint,
             "build_laserscan_local_dirs": build_laserscan_local_dirs,
             "build_pointcloud_local_dirs": build_pointcloud_local_dirs,
+            "build_stereo_pinhole_dirs": build_stereo_pinhole_dirs,
             "pack_laserscan_ranges": pack_laserscan_ranges,
             "pack_pointcloud2_xyzi": pack_pointcloud2_xyzi,
+            "pack_stereo_shaded_mono8": pack_stereo_shaded_mono8,
             "quat_rotate": quat_rotate,
+            "stereo_camera_info_pair": stereo_camera_info_pair,
             "twist_body_to_world_vel": twist_body_to_world_vel,
         }
         self._tf_publisher = None
@@ -107,6 +113,10 @@ class Extension(omni.ext.IExt):
         self._imu_publisher = None
         self._scan_publisher = None
         self._points_publisher = None
+        self._stereo_left_image_publisher = None
+        self._stereo_left_info_publisher = None
+        self._stereo_right_image_publisher = None
+        self._stereo_right_info_publisher = None
         self._cmd_vel_subscription = None
         self._joint_trajectory_subscription = None
         self._trajectory_runner = JointTrajectoryRunner()
@@ -120,6 +130,19 @@ class Extension(omni.ext.IExt):
         self._tf_last_publish_sim_s = -1.0
         self._lidar_interval_s = 1.0 / max(0.5, self._bridge_cfg.lidar_hz)
         self._lidar_last_capture = 0.0
+        self._stereo_interval_s = 1.0 / max(0.5, self._bridge_cfg.stereo_hz)
+        self._stereo_last_capture = 0.0
+        self._stereo_local_dirs = build_stereo_pinhole_dirs(
+            self._bridge_cfg.stereo_width,
+            self._bridge_cfg.stereo_height,
+            self._bridge_cfg.stereo_hfov_deg,
+        )
+        self._stereo_left_info, self._stereo_right_info = stereo_camera_info_pair(
+            self._bridge_cfg.stereo_width,
+            self._bridge_cfg.stereo_height,
+            self._bridge_cfg.stereo_hfov_deg,
+            self._bridge_cfg.stereo_baseline_m,
+        )
         self._scan_local_dirs, self._scan_angle_inc = build_laserscan_local_dirs(
             self._bridge_cfg.scan_rays,
             self._bridge_cfg.angle_min_rad,
@@ -201,6 +224,18 @@ class Extension(omni.ext.IExt):
         self._imu_publisher = self._node.create_publisher(Imu, cfg.topic("imu"), 10)
         self._scan_publisher = self._node.create_publisher(LaserScan, cfg.topic("scan"), 5)
         self._points_publisher = self._node.create_publisher(PointCloud2, cfg.topic("points"), 5)
+        self._stereo_left_image_publisher = self._node.create_publisher(
+            Image, cfg.topic("stereo_left_image"), 2
+        )
+        self._stereo_left_info_publisher = self._node.create_publisher(
+            CameraInfo, cfg.topic("stereo_left_info"), 2
+        )
+        self._stereo_right_image_publisher = self._node.create_publisher(
+            Image, cfg.topic("stereo_right_image"), 2
+        )
+        self._stereo_right_info_publisher = self._node.create_publisher(
+            CameraInfo, cfg.topic("stereo_right_info"), 2
+        )
         self._cmd_vel_subscription = self._node.create_subscription(
             Twist,
             cfg.topic("cmd_vel"),
@@ -263,6 +298,17 @@ class Extension(omni.ext.IExt):
             if now - self._lidar_last_capture >= self._lidar_interval_s:
                 self._lidar_last_capture = now
                 self._publish_lidar()
+
+        stereo_pubs = (
+            self._stereo_left_image_publisher,
+            self._stereo_left_info_publisher,
+            self._stereo_right_image_publisher,
+            self._stereo_right_info_publisher,
+        )
+        if any(pub is not None and pub.get_subscription_count() > 0 for pub in stereo_pubs):
+            if now - self._stereo_last_capture >= self._stereo_interval_s:
+                self._stereo_last_capture = now
+                self._publish_stereo()
 
         if self._compressed_image_publisher is None:
             return
@@ -892,10 +938,20 @@ class Extension(omni.ext.IExt):
             return
         cfg = self._bridge_cfg
         id_q = (0.0, 0.0, 0.0, 1.0)
+        # REP-103 base_link (+X forward, +Y left, +Z up) -> optical frame (+Z forward, -X left, -Y up)
+        q_opt = (-0.5, 0.5, -0.5, 0.5)
+        sx, sy, sz = cfg.stereo_offset_xyz
+        half_b = 0.5 * cfg.stereo_baseline_m
         msg = self._tf_message_type()
         msg.transforms = [
             self._make_transform_msg(sec, nsec, cfg.base_frame, cfg.lidar_frame, cfg.lidar_offset_xyz, id_q),
             self._make_transform_msg(sec, nsec, cfg.base_frame, cfg.imu_frame, cfg.imu_offset_xyz, id_q),
+            self._make_transform_msg(
+                sec, nsec, cfg.base_frame, cfg.stereo_left_frame, (sx, sy + half_b, sz), q_opt
+            ),
+            self._make_transform_msg(
+                sec, nsec, cfg.stereo_left_frame, cfg.stereo_right_frame, (cfg.stereo_baseline_m, 0.0, 0.0), id_q
+            ),
         ]
         self._tf_static_publisher.publish(msg)
         self._static_tf_published = True
@@ -1112,6 +1168,97 @@ class Extension(omni.ext.IExt):
         except Exception as exc:
             carb.log_warn(f"Radeon ROS 2 Vulkan LiDAR publish failed: {exc}")
 
+    def _publish_stereo(self) -> None:
+        try:
+            from pxr import UsdGeom
+
+            backend = self._ensure_depth_backend()
+            stage = self._depth_stage
+            meters_per_unit = float(UsdGeom.GetStageMetersPerUnit(stage))
+            if not math.isfinite(meters_per_unit) or meters_per_unit <= 0.0:
+                meters_per_unit = 1.0
+            cfg = self._bridge_cfg
+            quat_rotate = self._p1_helpers["quat_rotate"]
+            pack_mono8 = self._p1_helpers["pack_stereo_shaded_mono8"]
+
+            base_prim = self._resolve_base_prim()
+            if base_prim is not None:
+                bpos, bquat, _ = self._read_prim_world_pose(base_prim)
+            else:
+                bpos, bquat = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)
+
+            sx, sy, sz = cfg.stereo_offset_xyz
+            half_b = 0.5 * cfg.stereo_baseline_m
+            off_l = quat_rotate(bquat, (sx, sy + half_b, sz))
+            off_r = quat_rotate(bquat, (sx, sy - half_b, sz))
+            orig_l = (bpos[0] + off_l[0], bpos[1] + off_l[1], bpos[2] + off_l[2])
+            orig_r = (bpos[0] + off_r[0], bpos[1] + off_r[1], bpos[2] + off_r[2])
+            dirs_w = [quat_rotate(bquat, d) for d in self._stereo_local_dirs]
+            max_u = cfg.stereo_max_range_m / meters_per_unit
+
+            simulation_ns = max(0, int(round(SimulationManager.get_simulation_time() * 1_000_000_000)))
+            sec = simulation_ns // 1_000_000_000
+            nsec = simulation_ns % 1_000_000_000
+
+            def _emit_eye(orig, frame_id, info_dict, img_pub, info_pub, sync_scene):
+                if (img_pub is None or img_pub.get_subscription_count() <= 0) and (
+                    info_pub is None or info_pub.get_subscription_count() <= 0
+                ):
+                    return
+                if img_pub is not None and img_pub.get_subscription_count() > 0:
+                    origins = [orig] * len(dirs_w)
+                    hits = backend.cast_batch(origins, dirs_w, max_distance=max_u, sync_scene=sync_scene)
+                    data = pack_mono8(hits, dirs_w, orig, meters_per_unit, cfg.stereo_max_range_m)
+                    msg = self._image_type()
+                    msg.header.stamp.sec = sec
+                    msg.header.stamp.nanosec = nsec
+                    msg.header.frame_id = frame_id
+                    msg.height = cfg.stereo_height
+                    msg.width = cfg.stereo_width
+                    msg.encoding = "mono8"
+                    msg.is_bigendian = 0
+                    msg.step = cfg.stereo_width
+                    msg.data = data
+                    img_pub.publish(msg)
+                if info_pub is not None and info_pub.get_subscription_count() > 0:
+                    info = self._camera_info_type()
+                    info.header.stamp.sec = sec
+                    info.header.stamp.nanosec = nsec
+                    info.header.frame_id = frame_id
+                    info.height = cfg.stereo_height
+                    info.width = cfg.stereo_width
+                    info.distortion_model = info_dict["distortion_model"]
+                    info.d = info_dict["d"]
+                    info.k[:] = info_dict["k"]
+                    info.r[:] = info_dict["r"]
+                    info.p[:] = info_dict["p"]
+                    info_pub.publish(info)
+
+            _emit_eye(
+                orig_l,
+                cfg.stereo_left_frame,
+                self._stereo_left_info,
+                self._stereo_left_image_publisher,
+                self._stereo_left_info_publisher,
+                sync_scene=True,
+            )
+            _emit_eye(
+                orig_r,
+                cfg.stereo_right_frame,
+                self._stereo_right_info,
+                self._stereo_right_image_publisher,
+                self._stereo_right_info_publisher,
+                sync_scene=False,
+            )
+            if "stereo" not in self._phase1_ready_logged:
+                carb.log_info(
+                    f"ISAAC_RADEON_ROS2_STEREO=READY topics={cfg.topic('stereo_left_image')},{cfg.topic('stereo_right_image')} "
+                    f"size={cfg.stereo_width}x{cfg.stereo_height} baseline_m={cfg.stereo_baseline_m:.3f}"
+                )
+                self._phase1_ready_logged.add("stereo")
+        except Exception as exc:
+            carb.log_warn(f"Radeon ROS 2 Vulkan stereo publish failed: {exc}")
+
     def on_shutdown(self) -> None:
         self._stage_open_observer = None
         self._stage_close_observer = None
@@ -1154,6 +1301,10 @@ class Extension(omni.ext.IExt):
         self._imu_publisher = None
         self._scan_publisher = None
         self._points_publisher = None
+        self._stereo_left_image_publisher = None
+        self._stereo_left_info_publisher = None
+        self._stereo_right_image_publisher = None
+        self._stereo_right_info_publisher = None
         self._cmd_vel_subscription = None
         self._joint_trajectory_subscription = None
 

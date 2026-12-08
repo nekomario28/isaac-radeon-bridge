@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  CycloneDDS peer profile for Sim-on-Radeon <-> Isaac ROS Jetson Orin HITL
+  over LAN or Tailscale/WireGuard (works even when UDP multicast is disabled).
+  Usage:
+    export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+    export CYCLONEDDS_URI="file://$PWD/ros2/dds/cyclonedds_hitl.xml"
+-->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain id="any">
+    <General>
+      <AllowMulticast>false</AllowMulticast>
+      <MaxMessageSize>65500B</MaxMessageSize>
+    </General>
+    <Discovery>
+      <Peers>
+        <Peer address="127.0.0.1"/>
+        <!-- Replace with your Jetson Orin / remote ROS 2 peer IP -->
+        <Peer address="192.168.1.50"/>
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>

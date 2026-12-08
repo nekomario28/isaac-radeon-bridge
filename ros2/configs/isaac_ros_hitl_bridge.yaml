@@ -1,0 +1,71 @@
+# Phase 2 Isaac ROS HITL (Sim on AMD Radeon <-> Jetson Orin / Radeon-native nodes)
+# Matches exact Isaac ROS Visual SLAM (cuVSLAM), ESS Stereo, and Nvblox topic contracts.
+# Usage:
+#   export FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/ros2/dds/fastdds_hitl_unicast.xml"
+#   ISAAC_RADEON_ROS2_CONFIG="$PWD/ros2/configs/isaac_ros_hitl_bridge.yaml" \
+#     ./scripts/run-isaac-radeon.sh --with-cpu-provider --with-ros2
+
+namespace: ""
+
+frames:
+  world_frame: odom
+  base_frame: base_link
+  lidar_frame: lidar_link
+  imu_frame: imu_link
+  stereo_left_frame: camera_left_optical
+  stereo_right_frame: camera_right_optical
+
+prims:
+  base_prim: ""
+  lidar_prim: ""
+  imu_prim: ""
+  lidar_offset_xyz: [0.0, 0.0, 0.40]
+  imu_offset_xyz: [0.0, 0.0, 0.15]
+  stereo_offset_xyz: [0.25, 0.0, 0.30]
+
+topics:
+  clock: /clock
+  tf: /tf
+  tf_static: /tf_static
+  odom: /odom
+  cmd_vel: /cmd_vel
+  scan: /scan
+  points: /points
+  imu: /imu/data
+  joint_states: /joint_states
+  joint_command: joint_command
+  joint_trajectory: /joint_trajectory
+  camera_rgb: /camera/image_raw
+  camera_compressed: /camera/image/compressed
+  camera_info: /camera/camera_info
+  depth: /camera/depth/image_raw
+  depth_info: /camera/depth/camera_info
+  stereo_left_image: /left/image_raw
+  stereo_left_info: /left/camera_info
+  stereo_right_image: /right/image_raw
+  stereo_right_info: /right/camera_info
+
+lidar:
+  hz: 10.0
+  scan_rays: 360
+  points_rings: 16
+  points_azimuths: 180
+  elev_min_deg: -15.0
+  elev_max_deg: 15.0
+  range_min_m: 0.2
+  range_max_m: 30.0
+
+stereo:
+  hz: 15.0
+  width: 320
+  height: 180
+  hfov_deg: 90.0
+  baseline_m: 0.12
+  max_range_m: 30.0
+
+tf:
+  hz: 30.0
+  publish_static: true
+
+cmd_vel:
+  timeout_s: 0.5

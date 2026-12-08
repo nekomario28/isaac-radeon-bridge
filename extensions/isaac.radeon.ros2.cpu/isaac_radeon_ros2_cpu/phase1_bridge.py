@@ -28,11 +28,14 @@ class BridgeConfig:
     base_frame: str = "base_link"
     lidar_frame: str = "lidar_link"
     imu_frame: str = "imu_link"
+    stereo_left_frame: str = "camera_left_optical"
+    stereo_right_frame: str = "camera_right_optical"
     base_prim: str = ""
     lidar_prim: str = ""
     imu_prim: str = ""
     lidar_offset_xyz: Vec3 = (0.0, 0.0, 0.35)
     imu_offset_xyz: Vec3 = (0.0, 0.0, 0.15)
+    stereo_offset_xyz: Vec3 = (0.25, 0.0, 0.30)
     topics: dict[str, str] = field(
         default_factory=lambda: {
             "clock": "/clock",
@@ -51,6 +54,10 @@ class BridgeConfig:
             "camera_info": "/camera/camera_info",
             "depth": "/camera/depth/image_raw",
             "depth_info": "/camera/depth/camera_info",
+            "stereo_left_image": "/left/image_raw",
+            "stereo_left_info": "/left/camera_info",
+            "stereo_right_image": "/right/image_raw",
+            "stereo_right_info": "/right/camera_info",
         }
     )
     lidar_hz: float = 10.0
@@ -63,6 +70,12 @@ class BridgeConfig:
     elev_max_deg: float = 15.0
     range_min_m: float = 0.2
     range_max_m: float = 30.0
+    stereo_hz: float = 10.0
+    stereo_width: int = 160
+    stereo_height: int = 120
+    stereo_hfov_deg: float = 90.0
+    stereo_baseline_m: float = 0.12
+    stereo_max_range_m: float = 30.0
     tf_hz: float = 20.0
     publish_static_tf: bool = True
     cmd_vel_timeout_s: float = 0.5
@@ -175,7 +188,14 @@ def load_bridge_config(
 
     frames = data.get("frames")
     if isinstance(frames, dict):
-        for attr in ("world_frame", "base_frame", "lidar_frame", "imu_frame"):
+        for attr in (
+            "world_frame",
+            "base_frame",
+            "lidar_frame",
+            "imu_frame",
+            "stereo_left_frame",
+            "stereo_right_frame",
+        ):
             if isinstance(frames.get(attr), str) and frames[attr]:
                 setattr(cfg, attr, frames[attr])
 
@@ -186,6 +206,7 @@ def load_bridge_config(
                 setattr(cfg, attr, prims[attr])
         cfg.lidar_offset_xyz = _vec3(prims.get("lidar_offset_xyz"), cfg.lidar_offset_xyz)
         cfg.imu_offset_xyz = _vec3(prims.get("imu_offset_xyz"), cfg.imu_offset_xyz)
+        cfg.stereo_offset_xyz = _vec3(prims.get("stereo_offset_xyz"), cfg.stereo_offset_xyz)
 
     topics = data.get("topics")
     if isinstance(topics, dict):
@@ -215,6 +236,21 @@ def load_bridge_config(
             cfg.range_min_m = max(0.01, float(lidar["range_min_m"]))
         if "range_max_m" in lidar:
             cfg.range_max_m = max(cfg.range_min_m + 0.1, float(lidar["range_max_m"]))
+
+    stereo_cfg = data.get("stereo")
+    if isinstance(stereo_cfg, dict):
+        if "hz" in stereo_cfg:
+            cfg.stereo_hz = max(0.5, float(stereo_cfg["hz"]))
+        if "width" in stereo_cfg:
+            cfg.stereo_width = max(16, int(stereo_cfg["width"]))
+        if "height" in stereo_cfg:
+            cfg.stereo_height = max(16, int(stereo_cfg["height"]))
+        if "hfov_deg" in stereo_cfg:
+            cfg.stereo_hfov_deg = max(20.0, min(150.0, float(stereo_cfg["hfov_deg"])))
+        if "baseline_m" in stereo_cfg:
+            cfg.stereo_baseline_m = max(0.01, float(stereo_cfg["baseline_m"]))
+        if "max_range_m" in stereo_cfg:
+            cfg.stereo_max_range_m = max(1.0, float(stereo_cfg["max_range_m"]))
 
     tf_cfg = data.get("tf")
     if isinstance(tf_cfg, dict):
@@ -548,3 +584,78 @@ class JointTrajectoryRunner:
                 ]
                 return self._joint_names, pos
         return self._joint_names, list(pts[-1].positions)
+
+
+# --- Phase 2: Rectified Stereo Pair for Isaac ROS Visual SLAM / ESS ---
+
+def stereo_camera_info_pair(
+    width: int,
+    height: int,
+    hfov_deg: float,
+    baseline_m: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute rectified left/right ROS CameraInfo intrinsics (P_right.tx = -fx * baseline)."""
+    fx = (width * 0.5) / math.tan(0.5 * math.radians(hfov_deg))
+    fy = fx
+    cx = width * 0.5
+    cy = height * 0.5
+    k = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
+    r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    p_left = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
+    p_right = [fx, 0.0, cx, -fx * baseline_m, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
+    left = {"distortion_model": "plumb_bob", "d": [0.0] * 5, "k": k, "r": r, "p": p_left}
+    right = {"distortion_model": "plumb_bob", "d": [0.0] * 5, "k": k, "r": r, "p": p_right}
+    return left, right
+
+
+def build_stereo_pinhole_dirs(width: int, height: int, hfov_deg: float) -> list[Vec3]:
+    """Build unit pinhole ray directions in robot base frame (+X forward, +Y left, +Z up)."""
+    fx = (width * 0.5) / math.tan(0.5 * math.radians(hfov_deg))
+    fy = fx
+    cx = width * 0.5
+    cy = height * 0.5
+    dirs: list[Vec3] = []
+    for row in range(height):
+        # Image row 0 is top (+Z in base frame).
+        dz = (cy - (row + 0.5)) / fy
+        for col in range(width):
+            # Image col 0 is left (+Y in base frame).
+            dy = (cx - (col + 0.5)) / fx
+            dx = 1.0
+            inv = 1.0 / math.sqrt(dx * dx + dy * dy + dz * dz)
+            dirs.append((dx * inv, dy * inv, dz * inv))
+    return dirs
+
+
+def pack_stereo_shaded_mono8(
+    hits: list[dict[str, Any]],
+    ray_dirs_world: list[Vec3],
+    origin_world: Vec3,
+    meters_per_unit: float,
+    max_range_m: float,
+) -> bytes:
+    """Shade Vulkan ray hits with world-locked 3D checkerboard texture for stereo feature matching.
+
+    Because texture contrast is locked to world-space 3D hit coordinates, left and right
+    rectified images exhibit exact geometric stereo disparity d = fx * B / Z for cuVSLAM/ESS.
+    """
+    out = bytearray(len(hits))
+    for i, (hit, wdir) in enumerate(zip(hits, ray_dirs_world)):
+        if not hit.get("hit"):
+            out[i] = 16
+            continue
+        dist_u = float(hit.get("distance", float("nan")))
+        dist_m = dist_u * meters_per_unit
+        if not math.isfinite(dist_m) or dist_m <= 0.0 or dist_m > max_range_m:
+            out[i] = 16
+            continue
+        hx = (origin_world[0] + wdir[0] * dist_u) * meters_per_unit
+        hy = (origin_world[1] + wdir[1] * dist_u) * meters_per_unit
+        hz = (origin_world[2] + wdir[2] * dist_u) * meters_per_unit
+        # World-locked multi-frequency pattern gives rich stereo correspondence features.
+        cell = (int(math.floor(hx * 2.0)) ^ int(math.floor(hy * 2.0)) ^ int(math.floor(hz * 2.0))) & 1
+        fine = (int(math.floor(hx * 8.0)) ^ int(math.floor(hy * 8.0)) ^ int(math.floor(hz * 8.0))) & 1
+        atten = max(0.25, 1.0 - dist_m / (max_range_m * 1.2))
+        base = (210 if cell else 115) + (28 if fine else -20)
+        out[i] = max(24, min(250, int(base * atten)))
+    return bytes(out)
