@@ -42,6 +42,8 @@ OFFICIAL_SCRIPTS = [
     "scripts/benchmark-ros2-rolling-zerocopy-e2e.sh",
     "scripts/run-isaaclab-radeon.sh",
     "scripts/verify-zluda-upstream-patch-series.sh",
+    "scripts/package-prebuilt-bundle.sh",
+    "scripts/install-prebuilt-bundle.sh",
 ]
 
 

@@ -9,6 +9,32 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.4.2] - 2026-12-08
+
+Live GPU Vulkan Ray-Query ROS 2 Camera & LiDAR OmniGraph routing inside `isaac.radeon.stage.autoroute` (verified 100% unmodified against `an-robotics/turtlebot3-lime-isaac-sim` Tutorials `00`–`09`) and universal Docker-only AMD Radeon Isaac Sim overlay.
+
+### Added
+- **Live Zero-Config OmniGraph ROS 2 Camera & LiDAR Auto-Routing (`extensions/isaac.radeon.stage.autoroute/isaac_radeon_stage_autoroute/ros2_og_router.py`)**:
+  - Hooks `TimelineEventType.PLAY` to automatically discover standard NVIDIA OmniGraph camera & LiDAR pipelines (`IsaacCreateRenderProduct` → `ROS2CameraHelper` [`rgb`, `depth`, `depth_pcl`], `ROS2CameraInfoHelper`, `ROS2RtxLidarHelper` [`laser_scan`]) authored either in opened USD stages or dynamically via `og.Controller.edit()`.
+  - Deactivates only NVIDIA RTX-only nodes in the Session Layer and publishes exact ROS 2 messages (`sensor_msgs/Image` `rgb8` + `32FC1` depth, `CameraInfo`, `LaserScan`, `PointCloud2`) over an isolated `rclpy.Context` using the hardware **Vulkan Ray-Query P17** GPU backend (`VulkanSceneBackendP17`).
+  - Added `isaacsim.sensors.experimental.rtx.Lidar` (`Lidar.create(...)`) drop-in adapter in [`compat/python/isaac_radeon_sensors.py`](compat/python/isaac_radeon_sensors.py).
+  - **Live RX 7800 XT verification against unmodified `an-robotics/turtlebot3-lime-isaac-sim`**:
+    - `00_check_setup.py --headless --test`: `/clock` PASS
+    - `01_hello_world.py --headless --test`: physics + 10-DoF robot PASS
+    - `04_hello_robot.py --headless --test`: Articulation drive/arm/gripper (`0.002 rad` error) PASS
+    - `07_odom_tf.py --headless --test`: `/odom` (`|dxy| = 0.003 m`, `dyaw = -0.48°`), `/tf`, `/joint_states` PASS
+    - `08_camera.py --headless --test`: RealSense D435 `640×480 rgb8 @ 20.0 Hz`, `32FC1` depth (`3.94 m`), exact `fx = 462.3` PASS
+    - `09_lidar_imu.py --headless --test`: LDS-01 `/scan` (`360` beams @ `5.0 Hz`, exact wall distances `2.50 m` / `2.50 m` / `2.03 m`, `0.00 m` error) + `/imu` (`9.81 m/s²`, `0.49 rad/s`) PASS
+- **Universal Docker-Only AMD Radeon Isaac Sim Overlay (`docker/Dockerfile.isaac-radeon-overlay`, `docker/compose.yml`, `.github/workflows/docker-overlay.yml`)**:
+  - Multi-stage overlay `Dockerfile` supporting both `BASE_IMAGE=nvcr.io/nvidia/isaac-sim:<tag>` and self-contained `ubuntu:24.04` containers with Mesa RADV Vulkan + Mesa EGL (headless-safe), container-native AMD ROCm HIP runtime, container-native patched ZLUDA v7-preview.3, pre-built Vulkan Ray-Query P17 backend (`libisaac_radeon_vulkan_ray.so` + SPIR-V), Storm shadow shim, ZLUDA UUID shim, and `--device=/dev/dri --device=/dev/kfd` passthrough.
+  - Added `.dockerignore` and GHCR publishing workflow (`.github/workflows/docker-overlay.yml`).
+- **First-Time User Onboarding & Prebuilt Binary Distribution**:
+  - **Automatic `pip install isaacsim` Detection (`scripts/radeon-compat-env.sh`, `python.sh`)**: Auto-detects `isaacsim` installed inside active virtualenvs (`.venv`, `$VIRTUAL_ENV`, `conda`, system Python) in addition to standalone `$HOME/isaacsim` / `/data/isaacsim` / `/opt/isaacsim`.
+  - **Actionable 3-Second Preflight Diagnostics (`scripts/radeon-compat-env.sh`)**: Surfaces clear, single-line fix commands for `/dev/kfd` permissions (`usermod -aG render,video`), missing ROCm runtime, or missing Isaac Sim instead of silent failures.
+  - **Complete `--bootstrap` Including P17 Vulkan Ray-Query (`scripts/setup-radeon-env.sh`, `scripts/ensure-p17-ray-backend.sh`)**: One command now builds all native shims AND `build/p17/libisaac_radeon_vulkan_ray.so` + SPIR-V shaders.
+  - **10-Second Prebuilt Release Bundle Support (`scripts/package-prebuilt-bundle.sh`, `scripts/install-prebuilt-bundle.sh`, `scripts/bootstrap-zluda.sh`)**: Automatically downloads & SHA-256 verifies matching release tarballs (`arch-rocm7`, `ubuntu24.04-rocm6.4`) from GitHub Releases before falling back to source build.
+  - **Beginner-First `README.md`**: Reorganized with a 3-step Quick Start (standalone, `pip`, and 1-command Docker), explicit "What Works / What Doesn't" summary, and supported GPU/OS table.
+
 ## [0.4.1] - 2026-12-08
 
 Zero-config official NVIDIA Isaac Sim content loading inside the standard `./isaac-sim.sh` GUI and `./python.sh` — removed extra wrapper CLIs and flags in favor of automatic in-Kit routing.

@@ -10,6 +10,32 @@ isaac_radeon_resolve_repo_root() {
   printf '%s\n' "$dir"
 }
 
+isaac_radeon_detect_pip_isaac_root() {
+  local py_cand="" pkg_dir=""
+  for py_cand in \
+    "${PYTHONEXE:-}" \
+    "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" \
+    "$PWD/.venv/bin/python" \
+    "$(command -v python3 2>/dev/null || true)"
+  do
+    [[ -n "$py_cand" && -x "$py_cand" ]] || continue
+    pkg_dir="$("$py_cand" -c '
+import importlib.util, pathlib, sys
+spec = importlib.util.find_spec("isaacsim")
+if spec and spec.submodule_search_locations:
+    p = pathlib.Path(next(iter(spec.submodule_search_locations))).resolve()
+    if (p / "kit" / "kit").is_file() or (p / "extscache").is_dir() or (p / "exts").is_dir():
+        print(p)
+' 2>/dev/null || true)"
+    if [[ -n "$pkg_dir" && -d "$pkg_dir" ]]; then
+      export ISAAC_RADEON_PIP_PYTHON="$py_cand"
+      printf '%s\n' "$pkg_dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
 isaac_radeon_detect_isaac_root() {
   local cand
   for cand in \
@@ -21,12 +47,23 @@ isaac_radeon_detect_isaac_root() {
     "/opt/isaacsim" \
     "/isaac-sim"
   do
-    if [[ -n "$cand" && -x "$cand/kit/kit" ]]; then
+    if [[ -n "$cand" && ( -x "$cand/kit/kit" || ( -d "$cand/exts" && -d "$cand/extscache" ) ) ]]; then
       printf '%s\n' "$(cd "$cand" && pwd)"
       return 0
     fi
   done
+  # Fall back to detecting `pip install isaacsim` inside an active or local virtualenv.
+  if isaac_radeon_detect_pip_isaac_root; then
+    return 0
+  fi
   return 1
+}
+
+isaac_radeon_preflight_hint() {
+  [[ "${ISAAC_RADEON_QUIET_PREFLIGHT:-0}" == "1" ]] && return 0
+  if [[ -e /dev/kfd && ( ! -r /dev/kfd || ! -w /dev/kfd ) ]]; then
+    echo "isaac-radeon-bridge: /dev/kfd is not accessible. Run: sudo usermod -aG video,render \"\$USER\" && newgrp render" >&2
+  fi
 }
 
 isaac_radeon_configure_runtime_env() {
@@ -72,6 +109,15 @@ isaac_radeon_configure_runtime_env() {
   export ISAAC_RADEON_BRIDGE_ROOT="$root"
   export ISAAC_ROOT="$isaac"
   export ISAAC_PATH="$isaac"
+  if [[ ! -x "$isaac/kit/python/bin/python3" && -z "${ISAAC_RADEON_PIP_PYTHON:-}" ]]; then
+    local _py_cand=""
+    for _py_cand in "${PYTHONEXE:-}" "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" "$PWD/.venv/bin/python" "$(command -v python3 2>/dev/null || true)"; do
+      if [[ -n "$_py_cand" && -x "$_py_cand" ]] && "$_py_cand" -c "import isaacsim" >/dev/null 2>&1; then
+        export ISAAC_RADEON_PIP_PYTHON="$_py_cand"
+        break
+      fi
+    done
+  fi
   export CARB_APP_PATH="$isaac/kit"
   export EXP_PATH="$root/compat/apps"
   export RESOURCE_NAME="${RESOURCE_NAME:-IsaacSim}"
@@ -81,9 +127,18 @@ isaac_radeon_configure_runtime_env() {
 
   # Configure bounded ZLUDA + PCI-scoped RADV UUID shim (opt-out via ISAAC_RADEON_DISABLE_ZLUDA=1).
   if [[ "${ISAAC_RADEON_DISABLE_ZLUDA:-0}" != "1" ]]; then
+    isaac_radeon_preflight_hint
     local zluda_dir="${ISAAC_RADEON_ZLUDA_DIR:-}"
     if [[ -z "$zluda_dir" && -x "$root/scripts/bootstrap-zluda.sh" ]]; then
-      zluda_dir="$("$root/scripts/bootstrap-zluda.sh" 2>/dev/null || true)"
+      local zluda_err=""
+      if ! zluda_dir="$("$root/scripts/bootstrap-zluda.sh" 2>"${TMPDIR:-/tmp}/.isaac-radeon-zluda-err.$$")"; then
+        zluda_err="$(tail -n 3 "${TMPDIR:-/tmp}/.isaac-radeon-zluda-err.$$" 2>/dev/null || true)"
+        zluda_dir=""
+      fi
+      rm -f "${TMPDIR:-/tmp}/.isaac-radeon-zluda-err.$$"
+      if [[ -z "$zluda_dir" && "${ISAAC_RADEON_QUIET_PREFLIGHT:-0}" != "1" ]]; then
+        echo "isaac-radeon-bridge: ZLUDA runtime not ready (${zluda_err:-run ./scripts/setup-radeon-env.sh --bootstrap})." >&2
+      fi
     fi
     if [[ -n "$zluda_dir" && -f "$zluda_dir/libcuda.so.1" ]]; then
       local pci_id="${ISAAC_RADEON_VK_DEVICE:-}"

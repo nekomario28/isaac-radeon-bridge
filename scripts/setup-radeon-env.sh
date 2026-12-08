@@ -164,14 +164,20 @@ detect_amd_gpus() {
 find_isaac_root() {
   local candidates=()
   [[ -n "$ISAAC_OVERRIDE" ]] && candidates+=("$ISAAC_OVERRIDE")
-  candidates+=("$HOME/isaacsim" "/data/isaacsim" "/opt/isaacsim")
+  candidates+=("$HOME/isaacsim" "/data/isaacsim" "/opt/isaacsim" "/isaac-sim")
   local dir
   for dir in "${candidates[@]}"; do
-    if [[ -x "$dir/kit/kit" ]]; then
+    if [[ -x "$dir/kit/kit" || ( -d "$dir/exts" && -d "$dir/extscache" ) ]]; then
       printf '%s\n' "$dir"
       return 0
     fi
   done
+  # Also detect `pip install isaacsim` inside active or local virtualenv.
+  if [[ -r "$ROOT/scripts/radeon-compat-env.sh" ]]; then
+    # shellcheck source=scripts/radeon-compat-env.sh
+    source "$ROOT/scripts/radeon-compat-env.sh"
+    isaac_radeon_detect_pip_isaac_root && return 0
+  fi
   return 1
 }
 
@@ -182,7 +188,7 @@ distro_install_cmd() {
       cat <<'EOF'
 sudo apt-get update && sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config git git-lfs curl \
-  python3 python3-venv python3-pip \
+  python3 python3-venv python3-pip glslang-tools \
   mesa-vulkan-drivers vulkan-tools libvulkan-dev liblz4-dev
 EOF
       ;;
@@ -190,7 +196,7 @@ EOF
       cat <<'EOF'
 sudo dnf install -y \
   gcc gcc-c++ cmake ninja-build pkgconf-pkg-config git git-lfs curl \
-  python3 python3-pip \
+  python3 python3-pip glslang \
   mesa-vulkan-drivers vulkan-tools vulkan-loader-devel lz4-devel
 EOF
       ;;
@@ -198,19 +204,19 @@ EOF
       cat <<'EOF'
 sudo pacman -S --needed \
   base-devel cmake ninja pkgconf git git-lfs curl \
-  python vulkan-radeon vulkan-tools vulkan-headers lz4
+  python glslang vulkan-radeon vulkan-tools vulkan-headers lz4
 EOF
       ;;
     suse)
       cat <<'EOF'
 sudo zypper install -y \
   gcc gcc-c++ cmake ninja pkg-config git git-lfs curl \
-  python3 Mesa-vulkan-device-select libvulkan1 vulkan-tools vulkan-devel liblz4-devel
+  python3 glslang-devel Mesa-vulkan-device-select libvulkan1 vulkan-tools vulkan-devel liblz4-devel
 EOF
       ;;
     *)
       cat <<'EOF'
-# Install: C/C++ toolchain, cmake, ninja, git, git-lfs, python3,
+# Install: C/C++ toolchain, cmake, ninja, git, git-lfs, glslangValidator, python3,
 # Mesa RADV Vulkan ICD, vulkaninfo, liblz4, and ROCm HIP runtime (for ZLUDA/Newton GPU).
 EOF
       ;;
@@ -237,6 +243,13 @@ if [[ "$MODE" == "install-deps" ]]; then
 fi
 
 if [[ "$MODE" == "bootstrap" ]]; then
+  if [[ "${ISAAC_RADEON_NO_PREBUILT:-0}" != "1" && -x "$ROOT/scripts/install-prebuilt-bundle.sh" ]]; then
+    if [[ ! -f "$ROOT/_deps/zluda-v7-preview.3/zluda/libcuda.so.1" || ! -f "$ROOT/build/p17/libisaac_radeon_vulkan_ray.so" ]]; then
+      echo "=== Checking prebuilt release bundle (fast-path) ==="
+      "$ROOT/scripts/install-prebuilt-bundle.sh" || echo "No matching prebuilt bundle available; building locally."
+    fi
+  fi
+
   echo "=== Building native Hydra Storm shadow-map bridge ==="
   shadow_so="$("$ROOT/scripts/ensure-pxr-storm-shadow-shim.sh")"
   echo "STORM_SHADOW_SHIM=$shadow_so"
@@ -245,10 +258,24 @@ if [[ "$MODE" == "bootstrap" ]]; then
   uuid_so="$("$ROOT/scripts/ensure-zluda-radv-uuid-shim.sh")"
   echo "ZLUDA_UUID_SHIM=$uuid_so"
 
+  echo "=== Building Vulkan Ray-Query P17 GPU sensor backend ==="
+  if "$ROOT/scripts/ensure-p17-ray-backend.sh"; then
+    echo "P17_RAY_BACKEND=OK"
+  else
+    echo "P17_RAY_BACKEND=skipped (install glslang/vulkan-headers to enable GPU Camera/LiDAR routing)" >&2
+  fi
+
   if [[ -f "$ROOT/_deps/zluda-v7-preview.3/zluda/libcuda.so.1" ]]; then
     echo "ZLUDA_PRESENT=$ROOT/_deps/zluda-v7-preview.3/zluda"
+  elif [[ -f /opt/rocm/lib/libamdhip64.so || -f /usr/lib/libamdhip64.so || -f /usr/lib64/libamdhip64.so ]]; then
+    echo "=== Bootstrapping patched ZLUDA runtime ==="
+    if zluda_dir="$("$ROOT/scripts/bootstrap-zluda.sh")"; then
+      echo "ZLUDA_PRESENT=$zluda_dir"
+    else
+      echo "ZLUDA_PRESENT=failed (install rustc/cargo + git-lfs or set ISAAC_RADEON_DISABLE_ZLUDA=1)" >&2
+    fi
   else
-    echo "ZLUDA_PRESENT=missing (optional for Newton GPU physics; run ./scripts/bootstrap-zluda.sh)"
+    echo "ZLUDA_PRESENT=missing (install ROCm HIP runtime for GPU-PhysX / Warp / Isaac Lab)"
   fi
 
   echo "BOOTSTRAP_READY=1"
@@ -279,14 +306,16 @@ has_zluda=0
 [[ -f "${ISAAC_RADEON_ZLUDA_DIR:-$ROOT/_deps/zluda-v7-preview.3/zluda}/libcuda.so.1" ]] && has_zluda=1
 has_shadow_shim=0
 [[ -f "$ROOT/build/pxr-storm-shadow-shim/libisaac-pxr-storm-shadow-shim.so" ]] && has_shadow_shim=1
+has_p17_ray=0
+[[ -f "$ROOT/build/p17/libisaac_radeon_vulkan_ray.so" && -f "$ROOT/build/p17/shaders/ray-query.comp.spv" ]] && has_p17_ray=1
 has_cxx=0
 command -v g++ >/dev/null 2>&1 && has_cxx=1
 
 if (( JSON_OUT == 1 )); then
-  python3 - "$family" "$distro_id" "$pretty" "$isaac_root" "$has_kfd" "$kfd_rw" "$has_rocm" "$has_vulkaninfo" "$radv_detected" "$ray_query_detected" "$has_zluda" "$has_shadow_shim" "$has_cxx" "$gpu_lines" <<'PY'
+  python3 - "$family" "$distro_id" "$pretty" "$isaac_root" "$has_kfd" "$kfd_rw" "$has_rocm" "$has_vulkaninfo" "$radv_detected" "$ray_query_detected" "$has_zluda" "$has_shadow_shim" "$has_p17_ray" "$has_cxx" "$gpu_lines" <<'PY'
 import json, sys
 (family, distro_id, pretty, isaac_root, has_kfd, kfd_rw, has_rocm,
- has_vk, radv, ray_q, zluda, shadow, cxx, gpu_lines) = sys.argv[1:]
+ has_vk, radv, ray_q, zluda, shadow, p17_ray, cxx, gpu_lines) = sys.argv[1:]
 gpus = []
 for line in gpu_lines.splitlines():
     parts = line.split("|")
@@ -311,6 +340,7 @@ print(json.dumps({
     "vk_khr_ray_query": ray_q == "1",
     "zluda_present": zluda == "1",
     "storm_shadow_shim_built": shadow == "1",
+    "p17_ray_backend_built": p17_ray == "1",
     "cxx_compiler_found": cxx == "1",
 }, indent=2, sort_keys=True))
 PY
@@ -328,9 +358,10 @@ echo "VK_KHR_ray_query: $([[ $ray_query_detected -eq 1 ]] && echo OK || echo 'NO
 echo "ROCm HIP runtime: $([[ $has_rocm -eq 1 ]] && echo OK || echo 'NOT FOUND (required for ZLUDA / Newton GPU physics)')"
 echo "/dev/kfd access : $([[ $kfd_rw -eq 1 ]] && echo OK || ([[ $has_kfd -eq 1 ]] && echo 'PERMISSION DENIED (add user to video,render groups)' || echo 'MISSING (amdgpu kernel driver / ROCm KFD required)'))"
 echo "C++ compiler    : $([[ $has_cxx -eq 1 ]] && echo OK || echo 'MISSING (install g++)')"
-echo "Isaac Sim root  : ${isaac_root:-NOT FOUND (set ISAAC_ROOT=/path/to/isaacsim)}"
-echo "ZLUDA runtime   : $([[ $has_zluda -eq 1 ]] && echo OK || echo 'NOT INSTALLED (run ./scripts/bootstrap-zluda.sh)')"
+echo "Isaac Sim root  : ${isaac_root:-NOT FOUND (set ISAAC_ROOT=/path/to/isaacsim or activate your pip venv)}"
+echo "ZLUDA runtime   : $([[ $has_zluda -eq 1 ]] && echo OK || echo 'NOT INSTALLED (run ./scripts/setup-radeon-env.sh --bootstrap)')"
 echo "Storm shadow so : $([[ $has_shadow_shim -eq 1 ]] && echo OK || echo 'NOT BUILT YET (auto-built on first run or --bootstrap)')"
+echo "P17 ray backend : $([[ $has_p17_ray -eq 1 ]] && echo OK || echo 'NOT BUILT YET (run ./scripts/setup-radeon-env.sh --bootstrap)')"
 echo ""
 echo "Recommended next steps:"
 if (( has_cxx == 0 || radv_detected == 0 )); then
@@ -339,12 +370,12 @@ fi
 if (( has_kfd == 1 && kfd_rw == 0 )); then
   echo "  - Fix KFD permission : sudo usermod -aG video,render \"$USER\" && newgrp render"
 fi
-if (( has_shadow_shim == 0 )); then
-  echo "  - Build native shims : ./scripts/setup-radeon-env.sh --bootstrap"
+if (( has_shadow_shim == 0 || has_p17_ray == 0 || has_zluda == 0 )); then
+  echo "  - Setup binaries     : ./scripts/setup-radeon-env.sh --bootstrap"
 fi
 if [[ -n "$isaac_root" ]]; then
-  echo "  - Launch Isaac Sim   : ISAAC_ROOT=$isaac_root ./scripts/run-isaac-radeon.sh"
-  echo "  - Run showcase demo  : ./scripts/run-radeon-showcase-demo.sh $isaac_root"
+  echo "  - Launch Isaac Sim   : ./isaac-sim.sh"
+  echo "  - Run Python scripts : ./python.sh your_script.py"
 else
-  echo "  - Point to Isaac Sim : export ISAAC_ROOT=/path/to/isaacsim"
+  echo "  - Point to Isaac Sim : export ISAAC_ROOT=/path/to/isaacsim  (or activate a virtualenv with pip install isaacsim)"
 fi

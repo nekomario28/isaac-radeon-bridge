@@ -1,11 +1,52 @@
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Usage:
-#   ISAAC_ROOT=/data/isaacsim docker compose -f docker/compose.yml run --rm isaac-radeon ./isaac-sim.compatibility_check.sh
-#   docker compose -f docker/compose.yml run --rm ros2-rolling-colcon
+# Docker-only AMD Radeon Isaac Sim & ROS 2 compose definitions.
+#
+# 1) All-in-one Docker-only Isaac Sim overlay (Mesa RADV + container-native ROCm HIP + isaac-radeon-bridge):
+#      docker compose -f docker/compose.yml build isaac-radeon-overlay
+#      ISAAC_ROOT=/home/yuu/isaacsim docker compose -f docker/compose.yml run --rm isaac-radeon-overlay \
+#        /opt/isaac-radeon-bridge/python.sh -c "from isaacsim import SimulationApp; app = SimulationApp({'headless': True}); app.close()"
+#
+#    Or overlay an official NVIDIA container image directly:
+#      BASE_IMAGE=nvcr.io/nvidia/isaac-sim:5.0.0 docker compose -f docker/compose.yml build isaac-radeon-overlay
+#
+# 2) ROS 2 Rolling zero-copy colcon build check:
+#      docker compose -f docker/compose.yml run --rm ros2-rolling-colcon
 
 services:
+  isaac-radeon-overlay:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.isaac-radeon-overlay
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-ubuntu:24.04}
+        ROCM_APT_VERSION: ${ROCM_APT_VERSION:-6.4.1}
+    image: isaac-radeon-overlay:latest
+    working_dir: /workspace
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/kfd:/dev/kfd
+    group_add:
+      - video
+      - render
+    ipc: host
+    network_mode: host
+    environment:
+      - ISAAC_ROOT=/isaac-sim
+      - DISPLAY=${DISPLAY:-}
+      - QT_X11_NO_MITSHM=1
+      - ISAAC_RADEON_VK_DEVICE=${ISAAC_RADEON_VK_DEVICE:-}
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-}
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+    volumes:
+      - ..:/workspace
+      - ${ISAAC_ROOT:-~/isaacsim}:/isaac-sim:ro
+      - isaac-kit-data:/isaac-sim/kit/data
+      - isaac-kit-cache:/isaac-sim/kit/cache
+      - isaac-zluda-cache:/root/.cache
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+
   isaac-radeon:
     build:
       context: ..
@@ -44,3 +85,8 @@ services:
         apt-get install -y -qq python3-colcon-common-extensions ros-rolling-pluginlib ros-rolling-rosidl-buffer ros-rolling-rosidl-buffer-backend ros-rolling-rosidl-buffer-backend-registry >/dev/null
         source /opt/ros/rolling/setup.bash
         colcon build --event-handlers console_direct+
+
+volumes:
+  isaac-kit-data:
+  isaac-kit-cache:
+  isaac-zluda-cache:

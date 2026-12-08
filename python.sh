@@ -57,7 +57,16 @@ if [[ "$use_newton" == true ]]; then
   export EXP_PATH="$_newton_exp_dir"
 fi
 
-python_exe="${PYTHONEXE:-$ISAAC_ROOT/kit/python/bin/python3}"
+python_exe="${PYTHONEXE:-}"
+if [[ -z "$python_exe" ]]; then
+  if [[ -x "$ISAAC_ROOT/kit/python/bin/python3" ]]; then
+    python_exe="$ISAAC_ROOT/kit/python/bin/python3"
+  elif [[ -n "${ISAAC_RADEON_PIP_PYTHON:-}" && -x "$ISAAC_RADEON_PIP_PYTHON" ]]; then
+    python_exe="$ISAAC_RADEON_PIP_PYTHON"
+  else
+    python_exe="$ISAAC_ROOT/kit/python/bin/python3"
+  fi
+fi
 if [[ ! -x "$python_exe" ]]; then
   echo "isaac-radeon-bridge: Python executable not found: $python_exe" >&2
   exit 2

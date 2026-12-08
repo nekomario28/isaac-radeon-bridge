@@ -210,3 +210,89 @@ def test_sensor_compat_enabled_by_default_with_opt_out(tmp_path: Path) -> None:
         check=True,
     )
     assert "SENSOR_COMPAT=0" in res_off.stdout
+
+
+def test_experimental_rtx_lidar_alias_and_docker_overlay() -> None:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO / "compat/python")
+    env["ISAAC_RADEON_SENSOR_COMPAT"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    code = (
+        "import types, sys; "
+        "pkg = types.ModuleType('isaacsim'); pkg.__path__ = []; sys.modules['isaacsim'] = pkg; "
+        "spkg = types.ModuleType('isaacsim.sensors'); spkg.__path__ = []; sys.modules['isaacsim.sensors'] = spkg; "
+        "epkg = types.ModuleType('isaacsim.sensors.experimental'); epkg.__path__ = []; sys.modules['isaacsim.sensors.experimental'] = epkg; "
+        "from isaacsim.sensors.experimental.rtx import Lidar; "
+        "lid = Lidar.create('/World/Robot/lds', config='RPLIDAR_S2E', tick_rate=5.0); "
+        "assert lid.paths == ['/World/Robot/lds']; "
+        "print('EXP_LIDAR_OK')"
+    )
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert "EXP_LIDAR_OK" in res.stdout
+
+    overlay = (REPO / "docker/Dockerfile.isaac-radeon-overlay").read_text(encoding="utf-8")
+    assert "ARG BASE_IMAGE=ubuntu:24.04" in overlay
+    assert "mesa-vulkan-drivers" in overlay
+    assert "hip-runtime-amd" in overlay
+    assert "install-official-compat.sh --install-in-isaac --isaac-root /isaac-sim" in overlay
+
+    compose = (REPO / "docker/compose.yml").read_text(encoding="utf-8")
+    assert "isaac-radeon-overlay:" in compose
+    assert "/dev/kfd:/dev/kfd" in compose
+    assert "/dev/dri:/dev/dri" in compose
+
+
+def test_pip_isaacsim_auto_detection_and_prebuilt_dry_run(tmp_path: Path) -> None:
+    # Simulate a `pip install isaacsim` virtualenv layout with no standalone ~/isaacsim.
+    fake_venv = tmp_path / "venv"
+    site_pkg = fake_venv / "lib" / "python3.12" / "site-packages" / "isaacsim"
+    (site_pkg / "exts").mkdir(parents=True)
+    (site_pkg / "extscache").mkdir(parents=True)
+    (site_pkg / "__init__.py").write_text("", encoding="utf-8")
+
+    fake_py = fake_venv / "bin" / "python"
+    fake_py.parent.mkdir(parents=True)
+    fake_py.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"PYTHONPATH='{fake_venv / 'lib/python3.12/site-packages'}' exec '{sys.executable}' \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    env = os.environ.copy()
+    env.pop("ISAAC_ROOT", None)
+    env.pop("ISAAC", None)
+    env.pop("ISAAC_PATH", None)
+    env.pop("PYTHONEXE", None)
+    env["VIRTUAL_ENV"] = str(fake_venv)
+    env["HOME"] = str(tmp_path / "empty_home")
+    (tmp_path / "empty_home").mkdir()
+
+    res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{REPO}/scripts/radeon-compat-env.sh" && '
+            f'r="$(isaac_radeon_detect_pip_isaac_root)" && '
+            f'printf "ROOT=%s\\n" "$r"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"ROOT={site_pkg.resolve()}" in res.stdout
+
+    # Verify prebuilt downloader dry-run succeeds cleanly with a custom URL.
+    res_pre = subprocess.run(
+        [
+            str(REPO / "scripts/install-prebuilt-bundle.sh"),
+            "--dry-run",
+            "--url",
+            "https://example.invalid/isaac-radeon-prebuilt.tar.gz",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "PREBUILT_URL=https://example.invalid/isaac-radeon-prebuilt.tar.gz" in res_pre.stdout

@@ -70,7 +70,8 @@ if command -v git-lfs >/dev/null 2>&1; then
   git -C "$SOURCE_DIR" lfs pull >/dev/null 2>&1 || true
 fi
 
-git -C "$SOURCE_DIR" submodule update --init --recursive ext/HiGHS ext/llvm-project
+git -C "$SOURCE_DIR" submodule update --init --depth 1 --recursive ext/HiGHS ext/llvm-project \
+  || git -C "$SOURCE_DIR" submodule update --init --recursive ext/HiGHS ext/llvm-project
 
 if git -C "$SOURCE_DIR" apply --check "$PATCH" >/dev/null 2>&1; then
   git -C "$SOURCE_DIR" apply "$PATCH"

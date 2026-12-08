@@ -1,14 +1,17 @@
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Zero-config Kit extension that makes official Isaac Sim USD scenes work on AMD Radeon.
+"""Zero-config Kit extension that makes official Isaac Sim USD scenes & scripts work on AMD Radeon.
 
-Whenever any stage is opened (via Content Browser, Assets Browser, SimReady Explorer,
-File -> Open, drag-and-drop, or Python `open_stage()`), this extension silently:
-  1. Deactivates NVIDIA RTX-only sensor/render-product OmniGraph nodes in the
-     stage's Session Layer (never modifying or dirtying the source USD).
-  2. Preserves all native PhysX, articulation, and ROS 2 OmniGraph nodes intact.
-  3. Routes discovered RTX ROS 2 sensor topics to `isaac.radeon.ros2.cpu` if present.
-  4. Enables `UsdLux.ShadowAPI` on DistantLights when no shadow light is active yet.
+Automatically handles BOTH:
+  1. Opened USD stages (Content Browser, Assets Browser, SimReady Explorer, File -> Open,
+     Python `open_stage()`): deactivates NVIDIA RTX-only OmniGraph sensor nodes in the
+     stage's Session Layer (never modifying read-only official S3/local USDs) and enables
+     `UsdLux.ShadowAPI` on DistantLights when no shadow light is active yet.
+  2. Live simulation playback (`TimelineEventType.PLAY`): discovers any `ROS2CameraHelper`,
+     `ROS2CameraInfoHelper`, and `ROS2RtxLidarHelper` OmniGraph nodes (whether loaded from
+     USD or created dynamically via `og.Controller.edit()`) and publishes their exact ROS 2
+     topics (`Image` rgb8/32FC1, `CameraInfo`, `LaserScan`, `PointCloud2`) using the
+     hardware Vulkan Ray-Query P17 backend.
 
 Opt out at any time with `ISAAC_RADEON_DISABLE_AUTOROUTE=1`.
 """
@@ -20,12 +23,14 @@ import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 
 import carb
 import omni.ext
 import omni.kit.app
+import omni.timeline
 import omni.usd
+
+from .ros2_og_router import RadeonOgSensorRouter
 
 
 def _ensure_compat_python_path() -> None:
@@ -41,25 +46,47 @@ def _ensure_compat_python_path() -> None:
 
 class RadeonStageAutoRouteExtension(omni.ext.IExt):
     def on_startup(self, _ext_id: str) -> None:
-        self._sub = None
+        self._stage_sub = None
+        self._timeline_sub = None
+        self._update_sub = None
         self._last_key: tuple[str, int] | None = None
+        self._router = RadeonOgSensorRouter()
+        self._playing = False
+
         if os.environ.get("ISAAC_RADEON_DISABLE_AUTOROUTE", "0") == "1":
             return
         _ensure_compat_python_path()
+
         ctx = omni.usd.get_context()
-        if ctx is None:
-            return
-        self._sub = ctx.get_stage_event_stream().create_subscription_to_pop(
-            self._on_stage_event,
-            name="isaac.radeon.stage.autoroute",
-        )
-        # Handle a stage that may already be open when the extension starts.
-        if ctx.get_stage() is not None:
-            asyncio.ensure_future(self._route_current_stage_async())
+        if ctx is not None:
+            self._stage_sub = ctx.get_stage_event_stream().create_subscription_to_pop(
+                self._on_stage_event,
+                name="isaac.radeon.stage.autoroute.stage",
+            )
+            if ctx.get_stage() is not None:
+                asyncio.ensure_future(self._route_current_stage_async())
+
+        tl = omni.timeline.get_timeline_interface()
+        if tl is not None:
+            self._timeline_sub = tl.get_timeline_event_stream().create_subscription_to_pop(
+                self._on_timeline_event,
+                name="isaac.radeon.stage.autoroute.timeline",
+            )
+
+        app = omni.kit.app.get_app()
+        if app is not None:
+            self._update_sub = app.get_update_event_stream().create_subscription_to_pop(
+                self._on_update,
+                name="isaac.radeon.stage.autoroute.update",
+            )
 
     def on_shutdown(self) -> None:
-        self._sub = None
+        self._router.stop()
+        self._stage_sub = None
+        self._timeline_sub = None
+        self._update_sub = None
         self._last_key = None
+        self._playing = False
 
     def _on_stage_event(self, event) -> None:
         opened = int(omni.usd.StageEventType.OPENED)
@@ -67,9 +94,40 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         closing = int(omni.usd.StageEventType.CLOSING)
         if event.type == closing:
             self._last_key = None
+            self._playing = False
+            self._router.stop()
             return
         if event.type in (opened, loaded):
             asyncio.ensure_future(self._route_current_stage_async())
+
+    def _on_timeline_event(self, event) -> None:
+        play_ev = int(omni.timeline.TimelineEventType.PLAY)
+        stop_ev = int(omni.timeline.TimelineEventType.STOP)
+        pause_ev = int(omni.timeline.TimelineEventType.PAUSE)
+        if event.type == play_ev:
+            self._playing = True
+            if os.environ.get("ISAAC_RADEON_AUTOROUTE_ROS2", "1") != "0":
+                ctx = omni.usd.get_context()
+                stage = ctx.get_stage() if ctx is not None else None
+                if stage is not None:
+                    self._router.start_for_stage(stage)
+        elif event.type in (stop_ev, pause_ev):
+            self._playing = False
+            if event.type == stop_ev:
+                self._router.stop()
+
+    def _on_update(self, _event) -> None:
+        if not self._playing or not self._router._active:
+            return
+        try:
+            ctx = omni.usd.get_context()
+            stage = ctx.get_stage() if ctx is not None else None
+            tl = omni.timeline.get_timeline_interface()
+            if stage is None or tl is None or not tl.is_playing():
+                return
+            self._router.step(stage, float(tl.get_current_time()))
+        except Exception as exc:
+            carb.log_warn(f"[isaac.radeon.stage.autoroute] sensor publish tick warning: {exc}")
 
     async def _route_current_stage_async(self) -> None:
         try:
@@ -100,24 +158,6 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
                 source_path=stage_url,
             )
             disabled = routed["disabled_rtx_nodes"]
-            rtx_sensor_nodes = [
-                n for n in routed["report"]["rtx_nodes"]
-                if n.get("category") in ("rtx_lidar", "rtx_camera")
-            ]
-
-            ros2_enabled = False
-            cfg_path = ""
-            if rtx_sensor_nodes and os.environ.get("ISAAC_RADEON_AUTOROUTE_ROS2", "1") != "0":
-                cfg_file = Path(tempfile.gettempdir()) / f"isaac-radeon-bridge-{os.getpid()}.yaml"
-                cfg_file.write_text(routed["bridge_config_yaml"], encoding="utf-8")
-                cfg_path = str(cfg_file)
-                os.environ["ISAAC_RADEON_ROS2_CONFIG"] = cfg_path
-                ext_mgr = app.get_extension_manager() if app is not None else None
-                if ext_mgr is not None:
-                    if not ext_mgr.is_extension_enabled("isaac.radeon.ros2.cpu"):
-                        ext_mgr.set_extension_enabled_immediate("isaac.radeon.ros2.cpu", True)
-                    ros2_enabled = bool(ext_mgr.is_extension_enabled("isaac.radeon.ros2.cpu"))
-
             if disabled or routed["shadow_enabled_lights"]:
                 summary = {
                     "stage": stage_url,
@@ -125,8 +165,6 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
                     "disabled_rtx_nodes": len(disabled),
                     "shadow_enabled_lights": routed["shadow_enabled_lights"],
                     "recommended_topics": routed["report"]["recommended_topics"],
-                    "ros2_bridge_enabled": ros2_enabled,
-                    "bridge_config_path": cfg_path,
                 }
                 carb.log_info(f"[isaac.radeon.stage.autoroute] {json.dumps(summary, sort_keys=True)}")
                 if os.environ.get("ISAAC_RADEON_AUTOROUTE_VERBOSE", "0") == "1":

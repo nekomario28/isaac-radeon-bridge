@@ -690,6 +690,59 @@ class RadeonLidar:
         }
 
 
+class RadeonExperimentalLidar:
+    """Drop-in adapter for `isaacsim.sensors.experimental.rtx.Lidar`."""
+
+    def __init__(self, paths: list[str]) -> None:
+        self.paths = list(paths)
+
+    @classmethod
+    def create(
+        cls,
+        paths: str | list[str],
+        *,
+        config: str = "",
+        tick_rate: float | None = None,
+        translations: Any = None,
+        orientations: Any = None,
+        attributes: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> "RadeonExperimentalLidar":
+        del config, kwargs
+        path_list = [paths] if isinstance(paths, str) else list(paths)
+        try:
+            import omni.usd
+            from pxr import Gf, Sdf, UsdGeom
+
+            stage = omni.usd.get_context().get_stage()
+            if stage is not None:
+                for idx, p in enumerate(path_list):
+                    xf = UsdGeom.Xform.Define(stage, p)
+                    prim = xf.GetPrim()
+                    if translations is not None and idx < len(translations):
+                        t = translations[idx]
+                        xf.AddTranslateOp().Set(Gf.Vec3d(float(t[0]), float(t[1]), float(t[2])))
+                    if orientations is not None and idx < len(orientations):
+                        q = orientations[idx]
+                        xf.AddOrientOp().Set(Gf.Quatf(float(q[0]), float(q[1]), float(q[2]), float(q[3])))
+                    if tick_rate is not None:
+                        prim.CreateAttribute("omni:sensor:Core:scanRateBaseHz", Sdf.ValueTypeNames.Float).Set(
+                            float(tick_rate)
+                        )
+                    for k, v in (attributes or {}).items():
+                        if isinstance(v, bool):
+                            prim.CreateAttribute(k, Sdf.ValueTypeNames.Bool).Set(v)
+                        elif isinstance(v, int):
+                            prim.CreateAttribute(k, Sdf.ValueTypeNames.Int).Set(v)
+                        elif isinstance(v, float):
+                            prim.CreateAttribute(k, Sdf.ValueTypeNames.Float).Set(v)
+                        else:
+                            prim.CreateAttribute(k, Sdf.ValueTypeNames.String).Set(str(v))
+        except Exception:
+            pass
+        return cls(path_list)
+
+
 class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Non-invasive import hook intercepting only NVIDIA-RTX-dependent sensor modules."""
 
@@ -710,6 +763,7 @@ class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader
         elif module.__name__ == "isaacsim.sensors.rtx":
             setattr(module, "LidarRtx", RadeonLidar)
         elif module.__name__ == "isaacsim.sensors.experimental.rtx":
+            setattr(module, "Lidar", RadeonExperimentalLidar)
             setattr(module, "LidarRtx", RadeonLidar)
             setattr(module, "Camera", RadeonCamera)
 
@@ -756,5 +810,6 @@ def install_official_sensor_aliases() -> None:
     rtx_mod = _ensure_pkg("isaacsim.sensors.rtx")
     setattr(rtx_mod, "LidarRtx", RadeonLidar)
     exp_rtx_mod = _ensure_pkg("isaacsim.sensors.experimental.rtx")
+    setattr(exp_rtx_mod, "Lidar", RadeonExperimentalLidar)
     setattr(exp_rtx_mod, "LidarRtx", RadeonLidar)
     setattr(exp_rtx_mod, "Camera", RadeonCamera)

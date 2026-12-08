@@ -1,172 +1,157 @@
 # isaac-radeon-bridge
 
-Clean-room compatibility bridge for running **NVIDIA Isaac Sim 6.0.1 / Kit 110** workflows on **AMD Radeon Linux** (Mesa RADV Vulkan + ROCm/HIP + bounded ZLUDA), without fabricating NVIDIA RTX hardware or CUDA capabilities.
+Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, URDF/USD scenes, GPU PhysX, Newton, ROS 2, and Isaac Lab) on **AMD Radeon Linux** using Mesa RADV Vulkan + ROCm/HIP + patched ZLUDA — without an NVIDIA GPU and without spoofing fake RTX capabilities.
 
-> **Design policy:** Vulkan-first, HIP/ZLUDA where measured workload evidence requires it, and strict backend honesty (`UNKNOWN != FALSE`; never spoof fake RTX/CUDA success).
+> **Honest design policy:** Vulkan-first (Hydra Storm + hardware Vulkan Ray-Query), ROCm/ZLUDA where GPU compute is required, and zero fake RTX claims.
 
 ---
 
 ## Live RX 7800 XT Showcase
 
-### Real-Time Multi-Physics + Native Dynamic Cast Shadows (Isaac Sim 6.0.1)
+One unified Isaac Sim 6.0.1 USD stage running live on an **AMD Radeon RX 7800 XT** (robot arm + cloth + MPM fluid + 2048×2048 dynamic shadows):
 
-One unified USD stage running simultaneously on **AMD Radeon RX 7800 XT** (`./scripts/run-radeon-showcase-demo.sh`):
-- **Left:** 2-link articulated robot arm (`Newton 1.2.1 SolverFeatherstone` on `cuda:0` via Warp 1.16.0 + ZLUDA)
-- **Center:** 16×16 crimson cloth mesh (`SolverVBD`) colliding and draping over a satin gold sphere
-- **Right:** 768-particle cyan fluid dam-break (`SolverImplicitMPM` eager non-graph loop)
-- **Renderer:** OpenUSD 25.11 Hydra Storm (`HdStormRendererPlugin`) + **2048×2048 native dynamic shadow maps** (`compat/pxr-storm-shadow-shim.cpp`) + tangent-space normal-mapped backdrop + studio DomeLight IBL
-
-| Initial state (`step 0`) | Mid-collision & collapse (`step 20`) | Articulated motion, draped cloth & spread fluid (`step 75`) |
+| Initial state (`step 0`) | Mid-collision & collapse (`step 20`) | Draped cloth, spread fluid & dynamic shadows (`step 75`) |
 |---|---|---|
 | ![Step 0: robot arm, suspended cloth shadow on gold sphere, and fluid column](docs/assets/showcase-multiphysics-step0.png) | ![Step 20: cloth rippling over sphere and fluid dam-break collapsing](docs/assets/showcase-multiphysics-step20.png) | ![Step 75: robot arm swung, cloth draped, fluid spread, dynamic cast shadows](docs/assets/showcase-multiphysics-step75.png) |
 
-### Native Hydra Storm Shadows, Normal Maps & PBR (`./scripts/run-radeon-visual-fidelity.sh`)
-
-| `UsdLux.ShadowAPI` OFF (flat wall) | `UsdLux.ShadowAPI` ON + Tangent Normal Map | Sun Azimuth Rotated (`+38° → -38°`, 174.5 px shadow sweep) |
+| `UsdLux.ShadowAPI` OFF | `UsdLux.ShadowAPI` ON + Tangent Normal Map | Sun Rotated (`+38° → -38°`, 174.5 px shadow sweep) |
 |---|---|---|
 | ![Storm render with shadows disabled and flat wall normal](docs/assets/storm-shadows-off.png) | ![Storm render with 2048x2048 dynamic cast shadows and relief normal map](docs/assets/storm-shadows-on-normal-map.png) | ![Storm render with rotated sun moving cast shadows and flipping normal relief](docs/assets/storm-shadows-sun-rotated.png) |
 
 ---
 
-## Verified Capabilities on AMD Radeon (RX 7800 XT, Mesa RADV)
+## Can My PC Run This?
 
-| Area | Status | Measured RX 7800 XT Result | Entry Point |
-|---|---|---|---|
-| **Zero-Config Official NVIDIA Content & Auto-Routing** | Proven | Just launch `./isaac-sim.sh` and open official NVIDIA S3/local USDs directly via **Content Browser**, **Assets Browser**, **SimReady Explorer**, or **File → Open**: `isaac.radeon.stage.autoroute` silently routes RTX sensor nodes in the Session Layer (verified live on NVIDIA S3 `carter_warehouse_navigation.usd`: `36` native ROS 2 nodes kept, `38` RTX nodes routed to `isaac.radeon.ros2.cpu`), and `ISAAC_RADEON_SENSOR_COMPAT=1` is on by default for `./python.sh` | `./isaac-sim.sh` / `./python.sh` |
-| **100% Official CLI & Script Parity** | Proven | All official launchers (`./isaac-sim.sh`, `./isaac-sim.newton.sh`, `./isaac-sim.fabric.sh`, `./isaac-sim.streaming.sh`, `./jupyter_notebook.sh`, `./warmup.sh`, `./clear_caches.sh`, `./python.sh`, `setup_{python,ros}_env.sh`) + **11/11 unmodified NVIDIA Isaac Sim 6.0.1 workflows PASS** + vectorized GPU Vulkan Ray-Query `Camera`/`LidarRtx` drop-in adapters (`ISAAC_RADEON_SENSOR_COMPAT=1`: `0.428 ms` camera depth = **63× faster**, `0.337 ms` 16-ch LiDAR = **27× faster**) | `./isaac-sim.sh` / `./python.sh` |
-| **Interactive Editor & URDF** | Proven | Kit 110 Stage/Property/Content/Console UI + URDF/MJCF import + startup dialog suppression | `./isaac-sim.sh` |
-| **Hydra Storm Rendering** | Proven | PBR (`diffuseColor`, `roughness`, `metallic`), UV textures, DomeLight IBL, tangent normal maps (`315,125 px` relief delta), native 2048×2048 soft-PCF dynamic shadows with live scene BBox auto-fit (`center=[18.9,-12.4,1.1]` off-center PASS) & multi-light `DistantLight` + `SphereLight` (`89,550` + `76,415` darkened px, `0` brightened) | `./scripts/run-radeon-visual-fidelity.sh` |
-| **Stock GPU-PhysX (ZLUDA)** | Proven (**100%**) | **61/61** modules load, **485/485 (100.0%)** kernels resolve (`0` missing kernel errors), **`0`** `CUDA error 801` in `Buffer.h:614`, live **GPU `convexHull` collisions** (octahedron settles at `0.2021 m` vs analytical `0.20207 m`) & **216-particle `PxPBDParticleSystem` fluid** (`mean_z = 0.0300 m`, 0 NaN) PASS | `scripts/probe-zluda-physx-convex-and-particles.py` |
-| **Official NVIDIA Isaac Lab v3.0.0 & CUDA Graph RL** | Proven | **Unmodified Isaac Lab `v3.0.0`** PPO training via native **PyTorch `2.11.0+rocm7.1` ↔ Warp `1.17.0` [ZLUDA] zero-copy VRAM + HIP stream-ordered mempools**: `Isaac-Cartpole-Direct` (**228,370 steps/s** @ 4,096 envs in `9.34 s`; `20,628 steps/s` @ 256 envs) & `Isaac-Ant-Direct` (**17,579 steps/s** @ 256 envs); standalone Newton 256-env hardware CUDA Graph RL reaches **1,781,406.8 env-steps/s** (`1.46×` over eager) | `./scripts/run-isaaclab-radeon.sh` ([guide](docs/ISAACLAB_ON_RADEON.md)) |
-| **Real-Time Showcase Demo** | Proven | Robot + cloth + MPM fluid + dynamic Storm shadows in one live Isaac Sim scene (`9.14 s` for 75 steps + 4× 1280×720 captures) | `./scripts/run-radeon-showcase-demo.sh` |
-| **ROS 2 Rolling Zero-Copy & Ecosystem** | Proven | Official `isaacsim.ros2.bridge` + Radeon bridge (`/tf`, `/odom`, `/cmd_vel`, `/imu/data`, `/scan`, `/points`, rectified `/left` & `/right` stereo), Nav2/MoveIt 2 presets, 3-package `vulkan-radeon` `rosidl::BufferBackend` verified in **live 2-PID ROS 2 Rolling `rclcpp` + `pluginlib` + RX 7800 XT `dma-buf` E2E benchmark** (`65,536` pts / `1.00 MiB`: **`0.053 ms` vs `0.113 ms` CPU DDS = `2.12×` faster**, **`147 B` vs `1 MiB` DDS wire = `7,133×` reduction**, `0 B` payload copied, bit-exact FNV-1a checksum) | `./scripts/benchmark-ros2-rolling-zerocopy-e2e.sh` |
-| **Vulkan Ray / GPU LiDAR (P13–P22)** | Proven | Persistent USD BLAS/TLAS cache, async loaned LiDAR frames, single-CB chained P18+P19 compaction (`0.547 → 0.110 ms`, **4.96×**, bit-exact), DMA-BUF + timeline external-memory primitives | `scripts/run-p17..p22-*.sh` |
-| **NVIDIA RTX Path Tracing** | Out of scope | Not claimed or spoofed; Hydra Storm + Vulkan ray queries are used instead | — |
+| Requirement | Supported | Notes |
+|---|---|---|
+| **OS** | **Linux x86_64** (Ubuntu 22.04/24.04, Arch/CachyOS, Fedora 40+) | Windows / macOS are not supported |
+| **GPU** | **AMD Radeon RX 6000 (RDNA2), RX 7000 (RDNA3), RX 9000 / AI PRO R9700 (RDNA4), Ryzen 7000/8000/AI APUs** | Hardware-verified on RX 7800 XT (`gfx1101`); see [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) |
+| **Drivers** | **Mesa RADV** (built into Linux) + **ROCm HIP** (optional, required for GPU-PhysX / Warp / Isaac Lab) | No NVIDIA drivers or Container Toolkit needed |
+
+### What Works vs. What Doesn't
+
+| Feature | Status | Details |
+|---|---|---|
+| **Isaac Sim GUI Editor & Official Assets** | **Works** | Open official NVIDIA S3 Content Browser, Assets Browser, SimReady Explorer, URDF/MJCF import, and local USDs directly via `./isaac-sim.sh` |
+| **Dynamic Cast Shadows & PBR Rendering** | **Works** | OpenUSD Hydra Storm + 2048×2048 soft-PCF shadows (`DistantLight`, `SphereLight`, `SpotLight`, `RectLight`, `DiskLight`) + normal maps |
+| **GPU-PhysX & Newton Physics** | **Works** | 485/485 PhysX GPU kernels (rigid bodies, articulations, convex hulls, PBD fluid) + Newton GPU cloth/MPM/Featherstone |
+| **ROS 2 (Nav2, MoveIt 2, RViz2, Camera & LiDAR)** | **Works** | Official C++ `isaacsim.ros2.bridge` (`/clock`, `/cmd_vel`, `/odom`, `/tf`, `/joint_states`, `/imu`) + automatic hardware Vulkan Ray-Query routing for OmniGraph `ROS2CameraHelper` (RGB/Depth/CameraInfo/PointCloud2) & `ROS2RtxLidarHelper` (`/scan`) — verified 100% unmodified on `an-robotics/turtlebot3-lime-isaac-sim` Tutorials `00`–`09` |
+| **NVIDIA Isaac Lab v3.0.0 RL Training** | **Works** | Unmodified `rsl_rl` PPO training via native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`Isaac-Cartpole-Direct` at **228,370 steps/s** @ 4,096 envs) |
+| **Docker-Only Workflows** | **Works** | [`docker/Dockerfile.isaac-radeon-overlay`](docker/Dockerfile.isaac-radeon-overlay) runs Isaac Sim headless/GUI inside Ubuntu 24.04 or `nvcr.io/nvidia/isaac-sim` containers using `--device=/dev/dri --device=/dev/kfd` |
+| **NVIDIA RTX Path Tracing & WebRTC NVENC Streaming** | **Not supported** | Uses Hydra Storm + hardware Vulkan Ray-Query instead; never spoofed |
 
 ---
 
-## Quick Start
+## Quick Start (3 Steps)
 
-### Prerequisites & One-Command Setup (Ubuntu / Fedora / Arch / CachyOS; RDNA2 / RDNA3 / RDNA4)
+### Step 0: Get NVIDIA Isaac Sim
+`isaac-radeon-bridge` does not redistribute NVIDIA Isaac Sim binaries. Install Isaac Sim 6.0.1 using **either**:
+- **Standalone folder** (official NVIDIA archive or source build) placed at `~/isaacsim` (or set `export ISAAC_ROOT=/path/to/isaacsim`), **or**
+- **`pip install isaacsim`** inside a Python virtualenv (`source .venv/bin/activate` — auto-detected by `./python.sh` and `./isaac-sim.sh`), **or**
+- **Docker** (see [Docker-Only Setup](#docker-only-setup) below).
+
+### Step 1: One-Command Setup
 ```bash
-# Inspect GPU architecture, Mesa RADV, ROCm/HIP, /dev/kfd permissions, and Isaac Sim path
+git clone https://github.com/nekomario28/isaac-radeon-bridge.git
+cd isaac-radeon-bridge
+
+# 1. Check your AMD GPU, Mesa RADV, ROCm, /dev/kfd permissions, and Isaac Sim path
 ./scripts/setup-radeon-env.sh --doctor
 
-# Preview or install distro-specific packages, then build native shims
-./scripts/setup-radeon-env.sh --install-deps
+# 2. Install distro packages if needed (Ubuntu / Arch / Fedora)
+./scripts/setup-radeon-env.sh --install-deps --yes
+
+# 3. Download prebuilt binaries (when available for your distro) or build shims + P17 + ZLUDA
 ./scripts/setup-radeon-env.sh --bootstrap
 ```
-See [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) for the RDNA2/RDNA3/RDNA3.5/RDNA4 setup guide, [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) for verified GPUs, [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) for official Isaac Lab v3.0.0 training, [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/README.md) for the 5 upstream-ready ZLUDA patches, [`docker/compose.yml`](docker/compose.yml) for containerized workflows, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution and hardware-report instructions.
 
-### 1. Official Isaac Sim Commands (100% Drop-In Parity)
-Use the **exact same commands and unmodified official Python scripts** as NVIDIA Isaac Sim:
+### Step 2: Launch Isaac Sim (Exact Official Commands)
 ```bash
-# Full Isaac Sim Editor (Hydra Storm + 2048x2048 dynamic shadows + ZLUDA GPU-PhysX)
+# Full Isaac Sim Editor (official Content/Assets/SimReady Browsers + auto RTX sensor routing)
 ./isaac-sim.sh
 
 # Full Isaac Sim Editor with Newton GPU Physics
 ./isaac-sim.newton.sh
 
-# Run ANY unmodified official Isaac Sim standalone Python script (SimulationApp)
+# Run ANY unmodified official Isaac Sim standalone Python script (Camera & LiDAR compat ON by default)
 ./python.sh "$ISAAC_ROOT/standalone_examples/api/isaacsim.core.experimental.api/add_cubes.py"
 ./python.sh "$ISAAC_ROOT/standalone_examples/api/isaacsim.ros2.bridge/clock.py"
 ./python.sh --newton my_newton_script.py
 
-# Or source the official Python / ROS 2 environment directly in your shell
-source ./setup_python_env.sh
-source ./setup_ros_env.sh
-
-# Optional: expose `isaac-sim` / `isaac-python` in ~/.local/bin and/or desktop icon (reversible via --uninstall)
+# Optional: expose `isaac-sim` and `isaac-python` in ~/.local/bin + desktop icon (reversible via --uninstall)
 ./scripts/install-official-compat.sh --install-user-bin
-# ./scripts/install-official-compat.sh --install-desktop
-# ./scripts/install-official-compat.sh --install-in-isaac
-
-# Verify all 11 unmodified official workflows live on your Radeon GPU
-./scripts/probe-official-compat-suite.sh
-```
-By default all entrypoints enable both opt-out compatibility bridges (and auto-detect `$ISAAC_ROOT` from `~/isaacsim`, `/data/isaacsim`, `/opt/isaacsim`, etc.):
-- **Bounded ZLUDA CUDA-compatibility lane** (`ISAAC_RADEON_DISABLE_ZLUDA=1` to disable): bootstraps pinned ZLUDA v7-preview.3 and applies the PCI-scoped RADV UUID shim so Omniverse CudaInterop matches the real physical Radeon GPU without spoofing.
-- **Native Hydra Storm dynamic shadow-map bridge** (`ISAAC_RADEON_DISABLE_STORM_SHADOWS=1` to disable): activates OpenUSD 25.11 `HdxShadowTask` + `UsdLux.ShadowAPI` dynamic shadows and stage-only lighting.
-- Legacy bridge launcher `./scripts/run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]` remains fully supported.
-
-### 2. Run the Interactive Multi-Physics + Dynamic Shadow Demo
-```bash
-./scripts/run-radeon-showcase-demo.sh
-```
-Headless 4-frame 1280×720 verification mode:
-```bash
-ISAAC_RADEON_DEMO_CAPTURE_DIR=/tmp/radeon-showcase ./scripts/run-radeon-showcase-demo.sh --no-window
+./scripts/install-official-compat.sh --install-desktop
 ```
 
-### 3. Run the GPU Physics, RL, and Visual Fidelity Verification Gates
+> **Tip:** Once installed in `~/.local/bin`, you can simply run `isaac-sim` or `isaac-python script.py` from any folder — including unmodified external repos like `an-robotics/turtlebot3-lime-isaac-sim` (`isaac-python isaac/09_lidar_imu.py`).
+
+---
+
+## Docker-Only Setup
+
+For systems built **entirely inside Docker** (no host ROCm, no host Vulkan libraries, no NVIDIA Container Toolkit):
+
 ```bash
-# Hydra Storm visual fidelity gate (PBR, normal maps, ShadowAPI ON/OFF, sun-rotation shadow motion)
-./scripts/run-radeon-visual-fidelity.sh
+# Option A: Pull prebuilt Ubuntu 24.04 Radeon overlay image (published on releases)
+docker pull ghcr.io/nekomario28/isaac-radeon-bridge:latest
 
-# 5-domain Newton 1.2.1 GPU physics suite (rigid, joint, cloth, MPM fluid, 256-env parallel)
-LD_LIBRARY_PATH="$PWD/_deps/zluda-v7-preview.3/zluda:/opt/rocm/lib" \
-LD_PRELOAD="$PWD/build/zluda-radv-uuid-shim/libisaac-radv-uuid-shim.so" \
-python3 scripts/probe-zluda-newton-full-physics.py
+# Option B: Build locally (or overlay an official NVIDIA container via --build-arg BASE_IMAGE=nvcr.io/nvidia/isaac-sim:5.0.0)
+docker build -f docker/Dockerfile.isaac-radeon-overlay -t isaac-radeon-overlay:latest .
 
-# 256-env GPU parallel CartPole RL training convergence proof
-LD_LIBRARY_PATH="$PWD/_deps/zluda-v7-preview.3/zluda:/opt/rocm/lib" \
-LD_PRELOAD="$PWD/build/zluda-radv-uuid-shim/libisaac-radv-uuid-shim.so" \
-python3 scripts/probe-zluda-newton-rl-train.py
+# Run Isaac Sim inside Docker with standard AMD kernel device passthrough
+docker run --rm --network host --ipc host \
+  --device=/dev/dri --device=/dev/kfd \
+  --group-add=video --group-add=render \
+  -v "${ISAAC_ROOT:-$HOME/isaacsim}:/isaac-sim:ro" \
+  --tmpfs /isaac-sim/kit/data:rw,exec \
+  --tmpfs /isaac-sim/kit/cache:rw,exec \
+  isaac-radeon-overlay:latest \
+  isaac-python /isaac-sim/standalone_examples/api/isaacsim.ros2.bridge/clock.py --headless
 ```
 
-### 4. Editor + CPU Provider + ROS 2 Bridge
-```bash
-export ISAAC_ROOT="${ISAAC_ROOT:-$HOME/isaacsim}"
-./scripts/bootstrap-usd-dev.sh "$ISAAC_ROOT"
-./scripts/build-cpu-provider.sh "$ISAAC_ROOT" "$PWD/_deps/usd-release"
-./scripts/run-isaac-radeon.sh --with-cpu-provider --with-ros2
-```
+See [`docker/compose.yml`](docker/compose.yml) for a ready-to-use `docker compose` setup with persistent Kit and ZLUDA shader caches.
 
-### 5. Static Audit & Unit Tests (No GPU Required)
+---
+
+## Top 5 First-Time Issues & 1-Line Fixes
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `/dev/kfd` permission denied / GPU physics fails | User not in `video`/`render` groups | `sudo usermod -aG video,render "$USER"` then log out & back in |
+| `Isaac Sim installation not found` | Non-default path or unactivated pip venv | `export ISAAC_ROOT=/path/to/isaacsim` or `source .venv/bin/activate` |
+| Slow FPS / Ryzen iGPU used instead of dGPU | Multiple AMD GPUs enumerated | Auto-handled by `MESA_VK_DEVICE_SELECT`; override manually with `ISAAC_RADEON_VK_DEVICE=1002:XXXX` |
+| RDNA2 (RX 6600/6700 XT) skipped by ROCm | ROCm ISA target mismatch | Auto-set by `common-env.sh`; manually: `export HSA_OVERRIDE_GFX_VERSION=10.3.0` |
+| Want CPU-only mode without ROCm/ZLUDA | ROCm not installed | `ISAAC_RADEON_DISABLE_ZLUDA=1 ./isaac-sim.sh` |
+
+---
+
+## Verified Benchmarks & Technical Deep-Dives
+
+| Area | Measured RX 7800 XT Result | Details |
+|---|---|---|
+| **Official Workflows & TurtleBot3 Lime** | **11/11** official workflows PASS + unmodified `turtlebot3-lime-isaac-sim` Tutorials `00`/`01`/`04`/`07`/`08`/`09` PASS (`640×480 @ 20 Hz` camera, exact `fx=462.3`, LiDAR wall distances `2.50 m / 2.50 m / 2.03 m` = `0.00 m` error) | [`scripts/probe-official-compat-suite.sh`](scripts/probe-official-compat-suite.sh) |
+| **Stock GPU-PhysX (ZLUDA)** | **61/61** modules, **485/485 (100%)** kernels resolved, live GPU `convexHull` (`0.03 mm` error) & 216-particle `PxPBDParticleSystem` PASS | [`docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) |
+| **Official Isaac Lab v3.0.0 & CUDA Graph RL** | `Isaac-Cartpole-Direct` **228,370 steps/s** @ 4,096 envs (native PyTorch ROCm ↔ Warp ZLUDA zero-copy + HIP mempools); Newton 256-env CUDA Graph **1,781,406 env-steps/s** | [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) |
+| **GPU Camera & LiDAR (Vulkan Ray-Query P17)** | Camera depth `0.428 ms` (63× faster), 16-ch 3D LiDAR `0.337 ms` (27× faster), single-CB compaction `0.110 ms` (4.96×) | [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) |
+| **ROS 2 Rolling `dma-buf` Zero-Copy** | 2-PID `PointCloud2` (`1.00 MiB`): **`0.053 ms`** vs `0.113 ms` CPU DDS (**2.12× faster**, `147 B` wire = **7,133×** cut) | [`scripts/benchmark-ros2-rolling-zerocopy-e2e.sh`](scripts/benchmark-ros2-rolling-zerocopy-e2e.sh) |
+
+### Documentation Index
+- [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Full Ubuntu / Fedora / Arch / CachyOS install guide & troubleshooting
+- [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 GPU compatibility matrix
+- [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 PPO training on Radeon
+- [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/README.md) — 6 atomic upstream-ready ZLUDA patches
+- [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Hardware receipts & active capability boundaries
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Contribution & hardware-report guide
+
+### Static Audit & Unit Tests (No GPU Required)
 ```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider tests/
 PYTHONDONTWRITEBYTECODE=1 bash scripts/static-audit.sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider tests/test_pxr_storm_shadow_shim.py tests/test_zluda_*.py tests/test_inspect_cuda_fatbins.py tests/test_vulkan_timeline_submit_bench.py
 ```
-
----
-
-## Architecture
-
-```text
-                       Isaac Sim 6.0.1 / Kit 110
-                                   |
-                          isaac-radeon-bridge
-                          capability routing
-                                   |
-        +--------------------------+--------------------------+
-        |                          |                          |
-        v                          v                          v
-  Vulkan / RADV             ROCm / HIP / ZLUDA            CPU PhysX
-  - Hydra Storm +           - PCI-scoped RADV UUID       - Legacy PhysX USD
-    2048x2048 HdxShadowTask   shim (zero spoofing)         stages & ROS 2
-  - P13-P22 Ray Query,      - Warp 1.16.0 + Newton 1.2.1   control loops
-    Async GPU LiDAR,          GPU rigid, articulation,
-    PointCloud Compaction,    cloth (VBD), fluid (MPM),
-    DMA-BUF & Timeline        and 256-env parallel RL
-```
-
----
-
-## Documentation
-
-- [`docs/ECOSYSTEM_INTEGRATION_ROADMAP.md`](docs/ECOSYSTEM_INTEGRATION_ROADMAP.md) — Isaac ROS, Nav2, MoveIt 2, zero-copy `rosidl::BufferBackend`, and RL/VLA integration roadmap
-- [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Cross-distro setup (Ubuntu/Fedora/Arch/CachyOS), RDNA2/3/4 GPU matrix, Storm shadow tuning & troubleshooting
-- [`docs/README.md`](docs/README.md) — Documentation index
-- [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Exact RX 7800 XT hardware receipts and active boundaries
-- [`scripts/README.md`](scripts/README.md) — Entry-point script map
-- [`RUNBOOK_FISH.md`](RUNBOOK_FISH.md) — Local validation runbook
-- [`AGENTS.md`](AGENTS.md) — Repository engineering and evidence discipline
-- [`docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) — PhysX GPU 61-module / 485-kernel audit (473/485 resolved) & live 4,767-launch GPU-PhysX breakthrough
 
 ---
 
 ## License and Third-Party Notices
 
-This repository's original source code and documentation are licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
-
-Pinned external build/runtime dependencies are recorded in [`third_party/manifest.lock`](third_party/manifest.lock) and [`docs/THIRD_PARTY_SOURCE_NOTES.md`](docs/THIRD_PARTY_SOURCE_NOTES.md) (Khronos Vulkan-Headers, glslang, and on-demand ZLUDA v7-preview.3). NVIDIA Isaac Sim, OpenUSD, Newton, and Warp remain subject to their respective upstream licenses and are not redistributed here.
+Original source code and documentation are licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
+External pinned dependencies are documented in [`third_party/manifest.lock`](third_party/manifest.lock) and [`docs/THIRD_PARTY_SOURCE_NOTES.md`](docs/THIRD_PARTY_SOURCE_NOTES.md). NVIDIA Isaac Sim, OpenUSD, Newton, and Warp remain subject to their respective upstream licenses and are not redistributed here.

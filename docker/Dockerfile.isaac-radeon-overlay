@@ -1,0 +1,167 @@
+# Copyright 2026 isaac-radeon-bridge contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Universal AMD Radeon Docker overlay for running Isaac Sim entirely inside Docker
+# (works on BOTH official `nvcr.io/nvidia/isaac-sim:*` images AND Ubuntu 22.04/24.04
+# or `osrf/ros:jazzy-desktop` images with mounted or pip-installed Isaac Sim).
+#
+# Includes:
+#   - Mesa RADV Vulkan + Mesa EGL (works headless with NO DISPLAY / X11 required)
+#   - Container-native AMD ROCm HIP runtime (matches container glibc)
+#   - Container-native patched ZLUDA v7-preview.3 (485/485 PhysX GPU kernels + CUDA Graphs)
+#   - Pre-built Vulkan Ray-Query P17 GPU sensor backend + Storm shadow shim + RADV UUID shim
+#
+# 1) Overlay an official NVIDIA Isaac Sim container image:
+#    docker build \
+#      --build-arg BASE_IMAGE=nvcr.io/nvidia/isaac-sim:5.0.0 \
+#      -f docker/Dockerfile.isaac-radeon-overlay \
+#      -t isaac-sim-radeon:5.0.0 .
+#
+# 2) Self-contained Ubuntu 24.04 container with host Isaac Sim mounted at /isaac-sim:
+#    docker build -f docker/Dockerfile.isaac-radeon-overlay -t isaac-radeon-overlay:latest .
+#    docker run --rm --network host --ipc host \
+#      --device=/dev/dri --device=/dev/kfd --group-add=video --group-add=render \
+#      -v "$HOME/isaacsim:/isaac-sim:ro" \
+#      --tmpfs /isaac-sim/kit/data:rw,exec --tmpfs /isaac-sim/kit/cache:rw,exec \
+#      isaac-radeon-overlay:latest isaac-python ...
+
+ARG BASE_IMAGE=ubuntu:24.04
+
+# ── Stage 1: Build container-native patched ZLUDA (Ubuntu glibc + ROCm HIP) ──────
+FROM ${BASE_IMAGE} AS zluda-builder
+
+ARG ROCM_APT_VERSION=6.4.1
+
+USER root
+SHELL ["/bin/bash", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH="/root/.cargo/bin:/opt/rocm/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      binutils \
+      build-essential \
+      ca-certificates \
+      clang \
+      cmake \
+      curl \
+      git \
+      git-lfs \
+      gnupg \
+      ninja-build \
+      pkg-config \
+      python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN if [ ! -f /opt/rocm/lib/libamdhip64.so ]; then \
+      . /etc/os-release && \
+      mkdir -p /etc/apt/keyrings && \
+      curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor -o /etc/apt/keyrings/rocm.gpg && \
+      printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/%s %s main\n' \
+        "${ROCM_APT_VERSION}" "${VERSION_CODENAME}" > /etc/apt/sources.list.d/rocm.list && \
+      printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' > /etc/apt/preferences.d/rocm-pin-600 && \
+      apt-get update && apt-get install -y --no-install-recommends \
+        hip-runtime-amd \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.88.0
+
+COPY compat/zluda-v7-preview.3-physx-sm-selection.patch /src/compat/zluda-v7-preview.3-physx-sm-selection.patch
+COPY scripts/bootstrap-zluda.sh scripts/ensure-zluda-physx-sm-selection.sh /src/scripts/
+# libcuda.so.1 only links libamdhip64.so at runtime (--as-needed drops unused
+# workspace *-sys crates); provide empty link stubs for unused ROCm math libs
+# so zluda-builder avoids pulling ~3 GB of MIOpen/rocBLAS kernel packages.
+RUN for lib in rocm_smi64 rocsparse MIOpen hipblaslt rocblas; do \
+      if [ ! -e "/opt/rocm/lib/lib${lib}.so" ]; then \
+        gcc -shared -x c /dev/null -o "/opt/rocm/lib/lib${lib}.so"; \
+      fi; \
+    done && \
+    chmod +x /src/scripts/bootstrap-zluda.sh /src/scripts/ensure-zluda-physx-sm-selection.sh && \
+    RUSTFLAGS="-C link-arg=-Wl,--as-needed" ISAAC_RADEON_NO_PREBUILT=1 /src/scripts/bootstrap-zluda.sh
+
+# ── Stage 2: Lean runtime overlay image ──────────────────────────────────────────
+FROM ${BASE_IMAGE}
+
+ARG ROCM_APT_VERSION=6.4.1
+ARG INSTALL_ROCM_RUNTIME=1
+
+USER root
+SHELL ["/bin/bash", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1
+
+# 1. Install Mesa RADV Vulkan + Mesa EGL (headless-safe) + X11/OpenUSD runtime + Vulkan Ray-Query build tools.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      curl \
+      g++ \
+      git \
+      glslang-tools \
+      gnupg \
+      libegl-mesa0 \
+      libegl1 \
+      libgl1 \
+      libgles2 \
+      libglib2.0-0 \
+      libglu1-mesa \
+      libglx-mesa0 \
+      libgomp1 \
+      libice6 \
+      libsm6 \
+      libvulkan-dev \
+      libvulkan1 \
+      libx11-6 \
+      libxcursor1 \
+      libxext6 \
+      libxi6 \
+      libxinerama1 \
+      libxrandr2 \
+      libxrender1 \
+      libxt6 \
+      mesa-vulkan-drivers \
+      pciutils \
+      python3 \
+      python3-numpy \
+      vulkan-tools \
+    && groupadd -f render \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Install container-native AMD ROCm HIP runtime (matches container glibc; never bind-mount host /opt/rocm across distros).
+RUN if [ "${INSTALL_ROCM_RUNTIME}" = "1" ] && [ ! -f /opt/rocm/lib/libamdhip64.so ]; then \
+      . /etc/os-release && \
+      mkdir -p /etc/apt/keyrings && \
+      curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor -o /etc/apt/keyrings/rocm.gpg && \
+      printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/%s %s main\n' \
+        "${ROCM_APT_VERSION}" "${VERSION_CODENAME}" > /etc/apt/sources.list.d/rocm.list && \
+      printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' > /etc/apt/preferences.d/rocm-pin-600 && \
+      apt-get update && apt-get install -y --no-install-recommends \
+        hip-runtime-amd \
+        rocm-smi-lib \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# 3. Install isaac-radeon-bridge + container-native patched ZLUDA + native shims + Vulkan Ray-Query P17 backend.
+COPY . /opt/isaac-radeon-bridge
+COPY --from=zluda-builder /src/_deps/zluda-v7-preview.3 /opt/isaac-radeon-bridge/_deps/zluda-v7-preview.3
+RUN cd /opt/isaac-radeon-bridge && \
+    ./scripts/ensure-zluda-radv-uuid-shim.sh && \
+    ./scripts/ensure-pxr-storm-shadow-shim.sh && \
+    mkdir -p build/p17/shaders && \
+    glslangValidator -V --target-env vulkan1.2 shaders/p17-ray-query.comp -o build/p17/shaders/ray-query.comp.spv && \
+    g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared -Wall -Wextra -Wpedantic \
+      tools/p17-vulkan-ray-backend-entry.cpp -Wl,-l:libvulkan.so.1 -o build/p17/libisaac_radeon_vulkan_ray.so && \
+    ./scripts/install-official-compat.sh --install-user-bin && \
+    if [ -x /isaac-sim/kit/kit ]; then \
+      ./scripts/install-official-compat.sh --install-in-isaac --isaac-root /isaac-sim; \
+    fi
+
+ENV ISAAC_ROOT=/isaac-sim \
+    ISAAC_RADEON_BRIDGE_ROOT=/opt/isaac-radeon-bridge \
+    ISAAC_RADEON_ZLUDA_DIR=/opt/isaac-radeon-bridge/_deps/zluda-v7-preview.3/zluda \
+    ISAAC_RADEON_SENSOR_COMPAT=1 \
+    PATH="/root/.local/bin:/opt/isaac-radeon-bridge:/opt/rocm/bin:${PATH}"
+
+WORKDIR /workspace
+CMD ["/opt/isaac-radeon-bridge/isaac-sim.compatibility_check.sh"]

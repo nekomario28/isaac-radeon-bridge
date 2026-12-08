@@ -30,25 +30,46 @@ else
 fi
 
 if (( needs_rebuild == 1 )); then
-  for tool in g++ git cmake python3; do
-    command -v "$tool" >/dev/null 2>&1 || {
-      echo "P17 ray backend requires '$tool' to build." >&2
-      exit 90
-    }
-  done
-
-  "$ROOT/scripts/bootstrap-vulkan-headers.sh" "$VULKAN_HEADERS" >/dev/null
-  "$ROOT/scripts/bootstrap-glslang.sh" "$GLSLANG_SRC" "$GLSLANG_BUILD" >/dev/null
-  [[ -x "$GLSLANG" ]] || {
-    echo "glslang build did not produce $GLSLANG" >&2
-    exit 91
+  command -v g++ >/dev/null 2>&1 || {
+    echo "P17 ray backend requires 'g++' to build." >&2
+    exit 90
   }
 
-  "$GLSLANG" -V --target-env vulkan1.2 \
-    "$ROOT/shaders/p17-ray-query.comp" -o "$SPV" >/dev/null
-  g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared -Wall -Wextra -Wpedantic \
-    -I"$VULKAN_HEADERS/include" "$ROOT/tools/p17-vulkan-ray-backend-entry.cpp" \
-    -Wl,-l:libvulkan.so.1 -o "$BACKEND_LIB"
+  # Fast-path: use system glslangValidator/glslang + system Vulkan headers when available (~1.5 s).
+  sys_glslang=""
+  if command -v glslangValidator >/dev/null 2>&1; then
+    sys_glslang="$(command -v glslangValidator)"
+  elif command -v glslang >/dev/null 2>&1; then
+    sys_glslang="$(command -v glslang)"
+  fi
+
+  if [[ -n "$sys_glslang" && -f /usr/include/vulkan/vulkan.h ]]; then
+    "$sys_glslang" -V --target-env vulkan1.2 \
+      "$ROOT/shaders/p17-ray-query.comp" -o "$SPV" >/dev/null
+    g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared -Wall -Wextra -Wpedantic \
+      "$ROOT/tools/p17-vulkan-ray-backend-entry.cpp" \
+      -Wl,-l:libvulkan.so.1 -o "$BACKEND_LIB"
+  else
+    for tool in git cmake python3; do
+      command -v "$tool" >/dev/null 2>&1 || {
+        echo "P17 ray backend requires '$tool' (or system glslangValidator + vulkan-headers) to build." >&2
+        exit 90
+      }
+    done
+
+    "$ROOT/scripts/bootstrap-vulkan-headers.sh" "$VULKAN_HEADERS" >/dev/null
+    "$ROOT/scripts/bootstrap-glslang.sh" "$GLSLANG_SRC" "$GLSLANG_BUILD" >/dev/null
+    [[ -x "$GLSLANG" ]] || {
+      echo "glslang build did not produce $GLSLANG" >&2
+      exit 91
+    }
+
+    "$GLSLANG" -V --target-env vulkan1.2 \
+      "$ROOT/shaders/p17-ray-query.comp" -o "$SPV" >/dev/null
+    g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared -Wall -Wextra -Wpedantic \
+      -I"$VULKAN_HEADERS/include" "$ROOT/tools/p17-vulkan-ray-backend-entry.cpp" \
+      -Wl,-l:libvulkan.so.1 -o "$BACKEND_LIB"
+  fi
 fi
 
 [[ -s "$SPV" && -s "$BACKEND_LIB" ]] || {
