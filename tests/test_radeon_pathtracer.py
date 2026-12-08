@@ -57,6 +57,9 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "envToWorldMat" in text
     assert "domeEnvX" in text
     assert "tentFilter" in text
+    assert "albBright" in text
+    assert "bumpFactor" in text
+    assert "isThinWalled" in text
 
     denoise_shader = ROOT / "shaders" / "radeon-pathtracer-denoise.comp"
     denoise_text = denoise_shader.read_text(encoding="utf-8")
@@ -111,6 +114,11 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "domeOffset" in cpp
     assert "stageUpAxis" in cpp
     assert "HdRenderTagTokens->guide" in cpp
+    assert "enable_emission" in cpp
+    assert "ORM_texture" in cpp
+    assert "diffuse_tint" in cpp
+    assert "bump_factor" in cpp
+    assert "thin_walled" in cpp
 
     oidn_hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
     assert "libOpenImageDenoise.so.2" in oidn_hdr
@@ -164,14 +172,18 @@ def test_svg_charts_and_showcase_assets_valid() -> None:
         assert len(raw) > 100_000
 
 
-def test_zluda_upstream_six_patch_series_complete() -> None:
+def test_zluda_upstream_seven_patch_series_complete() -> None:
     patch_dir = ROOT / "compat" / "zluda-upstream-patches"
     patches = sorted(p.name for p in patch_dir.glob("000*.patch"))
-    assert len(patches) == 6
+    assert len(patches) == 7
     assert (patch_dir / "README.md").exists()
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for name in patches:
         assert name in readme
+    assert (ROOT / "tools" / "zluda-vulkan-external-interop-probe.c").exists()
+    probe_sh = ROOT / "scripts" / "probe-zluda-vulkan-external-interop.sh"
+    assert probe_sh.exists()
+    assert probe_sh.stat().st_mode & 0o111
 
     master_dir = ROOT / "compat" / "zluda-upstream-master-prs"
     master_patches = sorted(p.name for p in master_dir.glob("000*.patch"))

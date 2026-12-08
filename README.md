@@ -149,9 +149,9 @@ See [`docker/compose.yml`](docker/compose.yml) for a ready-to-use `docker compos
 
 ---
 
-## Upstream-Ready ZLUDA Patch Series (6 Atomic PRs)
+## Upstream-Ready ZLUDA Patch Series (7 Atomic PRs)
 
-Rather than hiding proprietary binary forks, every single ZLUDA fix that unlocked **485/485 PhysX 5 GPU kernels**, **Newton CUDA Graphs**, and **Isaac Lab v3.0.0** is split into **6 clean, reviewable `git format-patch` commits** under [`compat/zluda-upstream-patches/`](compat/zluda-upstream-patches/) ready to submit directly to `vosen/ZLUDA`:
+Rather than hiding proprietary binary forks, every single ZLUDA fix that unlocked **485/485 PhysX 5 GPU kernels**, **Newton CUDA Graphs**, **Isaac Lab v3.0.0**, and **Vulkan ↔ CUDA/HIP zero-copy external interop** is split into **7 clean, reviewable `git format-patch` commits** under [`compat/zluda-upstream-patches/`](compat/zluda-upstream-patches/) ready to submit directly to `vosen/ZLUDA`:
 
 | # | Patch | Unlocks |
 |---|---|---|
@@ -161,6 +161,7 @@ Rather than hiding proprietary binary forks, every single ZLUDA fix that unlocke
 | **04** | [`0004-zluda-wire-CUDA-stream-ordered-memory-pool-APIs-to-H.patch`](compat/zluda-upstream-patches/0004-zluda-wire-CUDA-stream-ordered-memory-pool-APIs-to-H.patch) | Stream-ordered CUDA memory pools (`cuMemAllocAsync`/`cuMemFreeAsync` → HIP mempools, Isaac Lab) |
 | **05** | [`0005-zluda-filter-fatbin-PTX-by-compute-capability-and-lo.patch`](compat/zluda-upstream-patches/0005-zluda-filter-fatbin-PTX-by-compute-capability-and-lo.patch) | SM compute-capability fatbin filtering + `red.global.add.f32` → `atom.global.add.f32` lowering |
 | **06** | [`0006-zluda-devirtualize-PTX-.callprototype-indirect-funct.patch`](compat/zluda-upstream-patches/0006-zluda-devirtualize-PTX-.callprototype-indirect-funct.patch) | PTX `.callprototype` indirect function call devirtualization (PhysX `convexCore*` & `PxPBDParticleSystem` — completes **485/485**) |
+| **07** | [`0007-zluda-wire-Vulkan-external-memory-semaphore-mipmapped.patch`](compat/zluda-upstream-patches/0007-zluda-wire-Vulkan-external-memory-semaphore-mipmapped.patch) | Vulkan ↔ CUDA/HIP zero-copy `cuImportExternalMemory` / `MappedBuffer` / `MappedMipmappedArray`, `cuMipmappedArray*`, `cu{Import,Signal,Wait,Destroy}ExternalSemaphore*` (HIP + Linux DRM syncobj binary/timeline fallback), `cuLaunchHostFunc*`, and `cuMemcpy{2D,3D}Async_v2*` |
 
 Apply cleanly on a fresh `vosen/ZLUDA` checkout (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`):
 ```bash
@@ -188,10 +189,10 @@ See [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/RE
 
 | Area | Measured RX 7800 XT Result | Details |
 |---|---|---|
-| **Radeon Hardware Path Tracer v3 (`HdRadeonRendererPlugin`)** | Live Isaac Sim 6.0.1 `1280×720` 6-bounce Float16 HDR + Intel OIDN AI denoiser: **`1.12 s`** Robotics Lab & **`1.33 s`** Studio Optics (128 SPP), **`1.93 s`** real TurtleBot3 Lime CAD USD (`HdGeomSubset` + uniform normals + guide-collider filter), **`2.45 s`** textured + normal + 2D-CDF `.hdr` DomeLight, **`0` BLAS rebuilds** (`30/30` fast TLAS updates), `UsdTransform2d`, alpha cutout & `SpotLight`, **`0` Mesa GL 1282 errors**, **`1.56 GRays/s`** peak | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
+| **Radeon Hardware Path Tracer v3 (`HdRadeonRendererPlugin`)** | Live Isaac Sim 6.0.1 `1280×720` 6-bounce Float16 HDR + Intel OIDN AI denoiser (AA G-buffers + 1.5 px Tent filter): **`1.12 s`** Robotics Lab & **`1.33 s`** Studio Optics (128 SPP), **`1.91 s`** real TurtleBot3 Lime CAD USD (`HdGeomSubset` + uniform normals + guide-collider filter), **`2.45 s`** textured + normal + 2D-CDF `.hdr` DomeLight, OmniPBR `ORM_texture` + `enable_emission` + `diffuse_tint`/`bump_factor` + `OmniGlass`/`OmniSurface` parity, **`0` BLAS rebuilds** (`30/30` fast TLAS updates), `UsdTransform2d`, alpha cutout & `SpotLight`, **`0` Mesa GL 1282 errors**, **`1.56 GRays/s`** peak | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
 | **Official Workflows & TurtleBot3 Lime (Host + Docker)** | **11/11** official workflows PASS + unmodified `turtlebot3-lime-isaac-sim` Tutorials `00`/`01`/`04`/`07`/`08`/`09` PASS on both host and Ubuntu 24.04 Docker (`640×480 @ 20 Hz` camera, exact `fx=462.3`, LiDAR wall distances `2.50 m / 2.50 m / 2.03 m`, IMU `9.81 m/s²` & `0.49 rad/s`) | [`scripts/probe-official-compat-suite.sh`](scripts/probe-official-compat-suite.sh) |
-| **Stock GPU-PhysX (ZLUDA)** | **61/61** modules, **485/485 (100%)** kernels resolved, live GPU `convexHull` (`0.03 mm` error) & 216-particle `PxPBDParticleSystem` PASS | [`docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) |
-| **Official Isaac Lab v3.0.0 & CUDA Graph RL** | `Isaac-Cartpole-Direct` **228,370 steps/s** @ 4,096 envs; `Isaac-Ant-Direct` **17,579 steps/s**; Newton CUDA Graph **1,781,406 env-steps/s** | [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) |
+| **Stock GPU-PhysX & Vulkan ↔ ZLUDA External Interop** | **61/61** modules, **485/485 (100%)** kernels resolved, live GPU `convexHull` (`0.03 mm` error) & 216-particle `PxPBDParticleSystem` PASS; live zero-copy `VkBuffer`/`VkImage` ↔ ZLUDA external memory + binary & timeline DRM syncobj semaphore sync PASS | [`scripts/probe-zluda-vulkan-external-interop.sh`](scripts/probe-zluda-vulkan-external-interop.sh) |
+| **Official Isaac Lab v3.0.0 (State + Vision RL)** | `Isaac-Cartpole-Direct` **228,370 steps/s** @ 4,096 envs; `Isaac-Ant-Direct` **17,579 steps/s**; **Vision RL `Isaac-Cartpole-Camera-Direct` (`NewtonWarpRenderer` 32× `96×96` tiled cameras)** RGB **859 steps/s** (`success_rate=1.0`), Depth **879 steps/s**, Albedo **794 steps/s**; Newton CUDA Graph **1,781,406 env-steps/s** | [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) |
 | **GPU Camera & LiDAR (Vulkan Ray-Query P17)** | Camera depth `0.428 ms` (**63×** faster), 16-ch 3D LiDAR `0.337 ms` (**27×** faster), single-CB compaction `0.110 ms` (**4.96×**) | [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) |
 | **ROS 2 Rolling `dma-buf` Zero-Copy** | 2-PID `PointCloud2` (`1.00 MiB`): **`0.053 ms`** vs `0.113 ms` CPU DDS (**2.12×** faster, `147 B` wire = **7,133×** cut) | [`scripts/benchmark-ros2-rolling-zerocopy-e2e.sh`](scripts/benchmark-ros2-rolling-zerocopy-e2e.sh) |
 
@@ -199,7 +200,7 @@ See [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/RE
 - [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Full Ubuntu / Fedora / Arch / CachyOS install guide & troubleshooting
 - [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 GPU compatibility matrix
 - [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 PPO training on Radeon
-- [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/README.md) — 6 atomic upstream-ready ZLUDA patches
+- [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/README.md) — 7 atomic upstream-ready ZLUDA patches
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Hardware receipts & active capability boundaries
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Contribution & hardware-report guide
 

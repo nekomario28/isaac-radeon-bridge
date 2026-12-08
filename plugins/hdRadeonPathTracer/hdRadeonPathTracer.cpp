@@ -1246,6 +1246,27 @@ public:
             float omniOpacityConst = 1.0f;
             float omniOpacityThreshold = 0.0f;
             uint32_t omniMonoMode = 1u; // OmniPBR default: mono_average
+            bool hasEnableEmission = false;
+            bool enableEmission = false;
+            bool hasEmissionWeight = false;
+            float emissionWeight = 1.0f;
+            bool diffuseFromOmniConstant = false;
+            bool hasOrmEnable = false;
+            bool ormEnable = false;
+            std::string ormTexPath;
+            float diffuseTint[3] = {1.0f, 1.0f, 1.0f};
+            bool hasDiffuseTint = false;
+            float albedoBrightness = 1.0f;
+            float albedoAdd = 0.0f;
+            float albedoDesaturation = 0.0f;
+            float roughTexInfluence = 1.0f;
+            float metalTexInfluence = 1.0f;
+            float bumpFactor = 1.0f;
+            bool flipTangentU = false;
+            bool flipTangentV = false;
+            bool thinWalled = false;
+            int roughChannel = 1; // .g (ORM & grayscale compatible)
+            int metalChannel = 2; // .b (ORM & grayscale compatible)
 
             VtValue val = sceneDelegate->GetMaterialResource(id);
             if (val.IsHolding<HdMaterialNetworkMap>()) {
@@ -1345,10 +1366,18 @@ public:
                     };
 
                     // Follow UsdUVTexture -> UsdPreviewSurface relationships
+                    auto channelFromOutputName = [](const std::string& inName, int fallback) -> int {
+                        if (inName == "r" || inName == "x") return 0;
+                        if (inName == "g" || inName == "y") return 1;
+                        if (inName == "b" || inName == "z") return 2;
+                        if (inName == "a" || inName == "w") return 3;
+                        return fallback;
+                    };
                     for (const HdMaterialRelationship& rel : net.relationships) {
                         auto fit = nodeFilePaths.find(rel.inputId);
                         if (fit == nodeFilePaths.end()) continue;
                         const std::string outName = rel.outputName.GetString();
+                        const std::string inName = rel.inputName.GetString();
                         int slot = -1;
                         if (outName == "diffuseColor" || outName == "base_color" || outName == "albedo") {
                             albedoTexPath = fit->second;
@@ -1358,9 +1387,11 @@ public:
                             slot = 1;
                         } else if (outName == "roughness" || outName == "reflection_roughness") {
                             roughnessTexPath = fit->second;
+                            roughChannel = channelFromOutputName(inName, 1);
                             slot = 2;
-                        } else if (outName == "metallic") {
+                        } else if (outName == "metallic" || outName == "metalness") {
                             metallicTexPath = fit->second;
+                            metalChannel = channelFromOutputName(inName, 2);
                             slot = 3;
                         } else if (outName == "opacity") {
                             opacityTexPath = fit->second;
@@ -1372,7 +1403,20 @@ public:
                         }
                     }
 
-                    // Parse scalar/vector params and direct OmniPBR SdfAssetPath textures
+                    // Parse scalar/vector params and direct OmniPBR/OmniGlass/OmniSurface SdfAssetPath textures
+                    auto parseMonoMode = [&](const VtValue& pVal) {
+                        if (pVal.IsHolding<int>()) {
+                            omniMonoMode = static_cast<uint32_t>(std::clamp(pVal.UncheckedGet<int>(), 0, 3));
+                        } else {
+                            std::string ms;
+                            if (pVal.IsHolding<TfToken>()) ms = pVal.UncheckedGet<TfToken>().GetString();
+                            else if (pVal.IsHolding<std::string>()) ms = pVal.UncheckedGet<std::string>();
+                            if (ms.find("alpha") != std::string::npos) omniMonoMode = 0u;
+                            else if (ms.find("average") != std::string::npos) omniMonoMode = 1u;
+                            else if (ms.find("luminance") != std::string::npos) omniMonoMode = 2u;
+                            else if (ms.find("maximum") != std::string::npos) omniMonoMode = 3u;
+                        }
+                    };
                     for (const HdMaterialNode& node : net.nodes) {
                         const std::string ident = node.identifier.GetString();
                         if (ident.find("UsdUVTexture") != std::string::npos ||
@@ -1388,19 +1432,29 @@ public:
                         }
                         for (const auto& [pName, pVal] : node.parameters) {
                             const std::string k = pName.GetString();
-                            if (k == "diffuse_texture" || k == "albedo_texture" || k == "base_color_texture") {
+                            if (k == "diffuse_texture" || k == "albedo_texture" || k == "base_color_texture" ||
+                                k == "diffuse_reflection_color_image") {
                                 const std::string p = extractAssetPathString(pVal);
                                 if (!p.empty()) { albedoTexPath = p; slotUseOmni[0] = true; }
-                            } else if (k == "normalmap_texture" || k == "normal_texture" || k == "bump_texture") {
+                            } else if (k == "normalmap_texture" || k == "normal_map_texture" ||
+                                       k == "normal_texture" || k == "bump_texture" ||
+                                       k == "geometry_normal_image") {
                                 const std::string p = extractAssetPathString(pVal);
                                 if (!p.empty()) { normalTexPath = p; slotUseOmni[1] = true; }
-                            } else if (k == "reflectionroughness_texture" || k == "roughness_texture") {
+                            } else if (k == "reflectionroughness_texture" || k == "roughness_texture" ||
+                                       k == "specular_reflection_roughness_image") {
                                 const std::string p = extractAssetPathString(pVal);
-                                if (!p.empty()) { roughnessTexPath = p; slotUseOmni[2] = true; }
-                            } else if (k == "metallic_texture") {
+                                if (!p.empty()) { roughnessTexPath = p; slotUseOmni[2] = true; roughChannel = 1; }
+                            } else if (k == "metallic_texture" || k == "metalness_image") {
                                 const std::string p = extractAssetPathString(pVal);
-                                if (!p.empty()) { metallicTexPath = p; slotUseOmni[3] = true; }
-                            } else if (k == "opacity_texture") {
+                                if (!p.empty()) { metallicTexPath = p; slotUseOmni[3] = true; metalChannel = 2; }
+                            } else if (k == "ORM_texture" || k == "orm_texture") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) { ormTexPath = p; }
+                            } else if (k == "enable_ORM_texture" || k == "enable_orm_texture") {
+                                if (extractBool(pVal, ormEnable)) hasOrmEnable = true;
+                            } else if (k == "opacity_texture" || k == "cutout_opacity_texture" ||
+                                       k == "geometry_opacity_image") {
                                 const std::string p = extractAssetPathString(pVal);
                                 if (!p.empty()) { opacityTexPath = p; slotUseOmni[4] = true; }
                             } else if (k == "texture_scale") {
@@ -1413,37 +1467,51 @@ public:
                                 extractBool(pVal, omniEnableOpacity);
                             } else if (k == "enable_opacity_texture") {
                                 extractBool(pVal, omniEnableOpacityTex);
-                            } else if (k == "opacity_constant") {
+                            } else if (k == "opacity_constant" || k == "cutout_opacity" || k == "geometry_opacity") {
                                 extractFloat(pVal, omniOpacityConst);
-                            } else if (k == "opacity_threshold") {
+                            } else if (k == "opacity_threshold" || k == "geometry_opacity_threshold") {
                                 extractFloat(pVal, omniOpacityThreshold);
-                            } else if (k == "opacity_mode") {
-                                if (pVal.IsHolding<int>()) {
-                                    omniMonoMode = static_cast<uint32_t>(std::clamp(pVal.UncheckedGet<int>(), 0, 3));
-                                } else {
-                                    std::string ms;
-                                    if (pVal.IsHolding<TfToken>()) ms = pVal.UncheckedGet<TfToken>().GetString();
-                                    else if (pVal.IsHolding<std::string>()) ms = pVal.UncheckedGet<std::string>();
-                                    if (ms.find("alpha") != std::string::npos) omniMonoMode = 0u;
-                                    else if (ms.find("average") != std::string::npos) omniMonoMode = 1u;
-                                    else if (ms.find("luminance") != std::string::npos) omniMonoMode = 2u;
-                                    else if (ms.find("maximum") != std::string::npos) omniMonoMode = 3u;
-                                }
+                            } else if (k == "opacity_mode" || k == "cutout_opacity_mono_source") {
+                                parseMonoMode(pVal);
                             } else if (k == "diffuseColor" || k == "diffuse_color_constant" ||
-                                       k == "base_color" || k == "albedo" || k == "color") {
+                                       k == "base_color" || k == "albedo" || k == "color" ||
+                                       k == "diffuse_reflection_color") {
                                 if (extractVec3(pVal, mat.albedoMetallic)) {
                                     authoredDiffuse = true;
+                                    if (k == "diffuse_color_constant" || k == "diffuse_reflection_color") {
+                                        diffuseFromOmniConstant = true;
+                                    }
                                 }
+                            } else if (k == "diffuse_tint") {
+                                if (extractVec3(pVal, diffuseTint)) hasDiffuseTint = true;
+                            } else if (k == "albedo_brightness") {
+                                extractFloat(pVal, albedoBrightness);
+                            } else if (k == "albedo_add") {
+                                extractFloat(pVal, albedoAdd);
+                            } else if (k == "albedo_desaturation") {
+                                extractFloat(pVal, albedoDesaturation);
+                            } else if (k == "reflection_roughness_texture_influence" || k == "roughness_texture_influence") {
+                                extractFloat(pVal, roughTexInfluence);
+                            } else if (k == "metallic_texture_influence") {
+                                extractFloat(pVal, metalTexInfluence);
+                            } else if (k == "bump_factor" || k == "normal_map_strength" || k == "geometry_normal_strength") {
+                                extractFloat(pVal, bumpFactor);
+                            } else if (k == "flip_tangent_u") {
+                                extractBool(pVal, flipTangentU);
+                            } else if (k == "flip_tangent_v") {
+                                extractBool(pVal, flipTangentV);
+                            } else if (k == "thin_walled") {
+                                extractBool(pVal, thinWalled);
                             } else if (k == "glass_color" || k == "absorption_color") {
                                 extractVec3(pVal, mat.glassTintPad);
                                 mat.roughnessIorTrans[2] = 1.0f;
                                 hasExplicitTransmission = true;
-                            } else if (k == "metallic" || k == "metallic_constant") {
+                            } else if (k == "metallic" || k == "metallic_constant" || k == "metalness") {
                                 extractFloat(pVal, mat.albedoMetallic[3]);
                             } else if (k == "roughness" || k == "reflection_roughness_constant" ||
-                                       k == "frosting_roughness") {
+                                       k == "frosting_roughness" || k == "specular_reflection_roughness") {
                                 extractFloat(pVal, mat.roughnessIorTrans[0]);
-                            } else if (k == "ior" || k == "glass_ior") {
+                            } else if (k == "ior" || k == "glass_ior" || k == "specular_reflection_ior") {
                                 extractFloat(pVal, mat.roughnessIorTrans[1]);
                             } else if (k == "transmission" || k == "specular_transmission") {
                                 if (extractFloat(pVal, mat.roughnessIorTrans[2])) {
@@ -1458,14 +1526,18 @@ public:
                                 extractFloat(pVal, previewOpacityThreshold);
                             } else if (k == "clearcoat" || k == "coat_weight") {
                                 extractFloat(pVal, mat.roughnessIorTrans[3]);
-                            } else if (k == "emissiveColor" || k == "emissive_color") {
+                            } else if (k == "enable_emission") {
+                                if (extractBool(pVal, enableEmission)) hasEnableEmission = true;
+                            } else if (k == "emission_weight") {
+                                if (extractFloat(pVal, emissionWeight)) hasEmissionWeight = true;
+                            } else if (k == "emissiveColor" || k == "emissive_color" || k == "emission_color") {
                                 if (extractVec3(pVal, mat.emissiveStrength)) {
                                     if (mat.emissiveStrength[3] <= 0.0f &&
                                         (mat.emissiveStrength[0] + mat.emissiveStrength[1] + mat.emissiveStrength[2]) > 1e-4f) {
                                         mat.emissiveStrength[3] = 1.0f;
                                     }
                                 }
-                            } else if (k == "emissive_intensity") {
+                            } else if (k == "emissive_intensity" || k == "emission_intensity") {
                                 extractFloat(pVal, mat.emissiveStrength[3]);
                             }
                         }
@@ -1473,7 +1545,43 @@ public:
                 }
             }
 
-            // Resolve UV transforms for OmniPBR slots & pack all 5 slots into GpuMaterialData::uvXform
+            // Route OmniPBR ORM_texture (R=AO, G=Roughness, B=Metallic) when enabled
+            if (!ormTexPath.empty() && (!hasOrmEnable || ormEnable)) {
+                if (roughnessTexPath.empty()) {
+                    roughnessTexPath = ormTexPath;
+                    slotUseOmni[2] = true;
+                    roughChannel = 1;
+                }
+                if (metallicTexPath.empty()) {
+                    metallicTexPath = ormTexPath;
+                    slotUseOmni[3] = true;
+                    metalChannel = 2;
+                }
+            }
+
+            // Gate OmniPBR / OmniSurface emission by enable_emission & emission_weight
+            if (hasEnableEmission && !enableEmission) {
+                mat.emissiveStrength[0] = 0.0f;
+                mat.emissiveStrength[1] = 0.0f;
+                mat.emissiveStrength[2] = 0.0f;
+                mat.emissiveStrength[3] = 0.0f;
+            } else if (hasEmissionWeight) {
+                const float w = std::max(0.0f, emissionWeight);
+                mat.emissiveStrength[3] *= w;
+                if (w <= 0.0f) {
+                    mat.emissiveStrength[0] = 0.0f;
+                    mat.emissiveStrength[1] = 0.0f;
+                    mat.emissiveStrength[2] = 0.0f;
+                }
+            }
+
+            // Pack normal bump factor & flags into GpuMaterialData
+            mat.glassTintPad[3] = std::max(0.0f, bumpFactor);
+            if (flipTangentU) mat.opacityFlags |= 16u;
+            if (flipTangentV) mat.opacityFlags |= 32u;
+            if (thinWalled) mat.opacityFlags |= 64u;
+
+            // Resolve UV transforms for OmniPBR slots & pack all 5 slots + aux scalars into GpuMaterialData::uvXform
             if (omniXformSet) {
                 const Affine2 omniA = makeSrtAffine2(omniScale[0], omniScale[1], omniRotateDeg, omniTranslate[0], omniTranslate[1]);
                 for (int s = 0; s < 5; ++s) {
@@ -1493,6 +1601,13 @@ public:
                 dst[6] = slotXforms[s].ty;
                 dst[7] = 0.0f;
             }
+            mat.uvXform[0 * 8 + 3] = albedoBrightness;
+            mat.uvXform[0 * 8 + 7] = albedoAdd;
+            mat.uvXform[1 * 8 + 3] = std::clamp(albedoDesaturation, 0.0f, 1.0f);
+            mat.uvXform[2 * 8 + 3] = std::clamp(roughTexInfluence, 0.0f, 1.0f);
+            mat.uvXform[2 * 8 + 7] = static_cast<float>(std::clamp(roughChannel, 0, 3));
+            mat.uvXform[3 * 8 + 3] = std::clamp(metalTexInfluence, 0.0f, 1.0f);
+            mat.uvXform[3 * 8 + 7] = static_cast<float>(std::clamp(metalChannel, 0, 3));
 
             // Resolve alpha cutout vs dielectric glass semantics:
             //  - Cutout when OmniPBR enable_opacity, UsdPreviewSurface opacityThreshold > 0, or opacity texture bound
@@ -1527,11 +1642,17 @@ public:
                 if (!albedoTexPath.empty()) {
                     mat.texIds[0] = param->registerTextureLocked(
                         albedoTexPath, /*isSrgb=*/!isLinearHdrExtension(albedoTexPath), /*flipVertical=*/true);
-                    if (mat.texIds[0] >= 0 && !authoredDiffuse) {
+                    // In OmniPBR, diffuse_texture replaces diffuse_color_constant (constant is fallback only).
+                    if (mat.texIds[0] >= 0 && (!authoredDiffuse || diffuseFromOmniConstant)) {
                         mat.albedoMetallic[0] = 1.0f;
                         mat.albedoMetallic[1] = 1.0f;
                         mat.albedoMetallic[2] = 1.0f;
                     }
+                }
+                if (hasDiffuseTint) {
+                    mat.albedoMetallic[0] *= diffuseTint[0];
+                    mat.albedoMetallic[1] *= diffuseTint[1];
+                    mat.albedoMetallic[2] *= diffuseTint[2];
                 }
                 if (!normalTexPath.empty()) {
                     mat.texIds[1] = param->registerTextureLocked(

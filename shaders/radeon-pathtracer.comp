@@ -934,13 +934,30 @@ void main() {
 
             // Sample bound 2D UV textures with per-slot UsdTransform2d / OmniPBR UV transforms
             if (mTexIds.x >= 0) {
-                albedo *= sampleTex2D(mTexIds.x, applyUvXform(matId, 0, uv), false).rgb;
+                vec3 texRgb = sampleTex2D(mTexIds.x, applyUvXform(matId, 0, uv), false).rgb;
+                float albBright = materials[matId].uvXform[0].w;
+                float albAdd = materials[matId].uvXform[1].w;
+                float albDesat = materials[matId].uvXform[2].w;
+                texRgb = max(texRgb * albBright + vec3(albAdd), vec3(0.0));
+                if (albDesat > 1e-4) {
+                    float lum = dot(texRgb, vec3(0.2126, 0.7152, 0.0722));
+                    texRgb = mix(texRgb, vec3(lum), clamp(albDesat, 0.0, 1.0));
+                }
+                albedo *= texRgb;
             }
             if (mTexIds.z >= 0) {
-                roughness = clamp(sampleTex2D(mTexIds.z, applyUvXform(matId, 2, uv), false).g, 0.02, 1.0);
+                vec4 rt = sampleTex2D(mTexIds.z, applyUvXform(matId, 2, uv), false);
+                int rCh = int(materials[matId].uvXform[5].w + 0.5);
+                float rSample = (rCh == 0) ? rt.r : ((rCh == 1) ? rt.g : ((rCh == 2) ? rt.b : rt.a));
+                float rInfl = clamp(materials[matId].uvXform[4].w, 0.0, 1.0);
+                roughness = clamp(mix(roughness, rSample, rInfl), 0.02, 1.0);
             }
             if (mTexIds.w >= 0) {
-                metallic = clamp(sampleTex2D(mTexIds.w, applyUvXform(matId, 3, uv), false).b, 0.0, 1.0);
+                vec4 mt = sampleTex2D(mTexIds.w, applyUvXform(matId, 3, uv), false);
+                int mCh = int(materials[matId].uvXform[7].w + 0.5);
+                float mSample = (mCh == 0) ? mt.r : ((mCh == 1) ? mt.g : ((mCh == 2) ? mt.b : mt.a));
+                float mInfl = clamp(materials[matId].uvXform[6].w, 0.0, 1.0);
+                metallic = clamp(mix(metallic, mSample, mInfl), 0.0, 1.0);
             }
             if ((inst.flags & 1u) != 0u && (mOpFlags & 8u) == 0u) {
                 vec3 dc = displayColors[i0].rgb * w0 + displayColors[i1].rgb * bary.x + displayColors[i2].rgb * bary.y;
@@ -950,7 +967,8 @@ void main() {
                     albedo *= dc;
                 }
             }
-            if (mTexIds.y >= 0) {
+            float bumpFactor = materials[matId].glassTintPad.w;
+            if (mTexIds.y >= 0 && bumpFactor > 1e-4) {
                 // Build triangle tangent-bitangent frame from transformed UV derivatives
                 vec2 tuv0 = applyUvXform(matId, 1, uv0);
                 vec2 tuv1 = applyUvXform(matId, 1, uv1);
@@ -979,7 +997,10 @@ void main() {
                 } else {
                     buildBasis(Nface, T, B);
                 }
+                if ((mOpFlags & 16u) != 0u) T = -T;
+                if ((mOpFlags & 32u) != 0u) B = -B;
                 vec3 mapN = sampleTex2D(mTexIds.y, applyUvXform(matId, 1, uv), false).xyz * 2.0 - 1.0;
+                mapN.xy *= bumpFactor;
                 vec3 perturbed = normalize(T * mapN.x + B * mapN.y + Nface * max(mapN.z, 0.15));
                 if (dot(perturbed, NgFace) > 0.05) {
                     Nface = perturbed;
@@ -1010,12 +1031,13 @@ void main() {
 
             // ── Dielectric Glass / Refractive Surface ────────────────────────
             if (transmission > 0.05) {
-                if (!entering) {
+                bool isThinWalled = (mOpFlags & 64u) != 0u;
+                if (!entering && !isThinWalled) {
                     vec3 sigmaA = -log(max(materials[matId].glassTintPad.rgb, vec3(0.05))) * 1.2;
                     throughput *= exp(-sigmaA * tHit);
                 }
-                float etaI = entering ? 1.0 : ior;
-                float etaT = entering ? ior : 1.0;
+                float etaI = (entering || isThinWalled) ? 1.0 : ior;
+                float etaT = (entering || isThinWalled) ? ior : 1.0;
                 float alpha = max(roughness * roughness, 0.0004);
                 vec3 H = (roughness > 0.04) ? sampleGGX_VNDF(Nface, V, alpha, rng) : Nface;
                 float cosI = clamp(dot(V, H), 0.0, 1.0);
@@ -1026,6 +1048,9 @@ void main() {
                     if (dot(R, NgFace) <= 0.0) R = reflect(rayDir, NgFace);
                     rayOrig = hitPos + NgFace * EPS * 2.0;
                     rayDir = normalize(R);
+                } else if (isThinWalled) {
+                    throughput *= materials[matId].glassTintPad.rgb;
+                    rayOrig = hitPos - NgFace * EPS * 2.0;
                 } else {
                     vec3 T = refract(rayDir, H, etaI / etaT);
                     if (dot(T, T) < 1e-6) {

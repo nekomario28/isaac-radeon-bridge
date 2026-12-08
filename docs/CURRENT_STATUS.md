@@ -81,6 +81,17 @@ Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
      Docker overlay (docker/Dockerfile.isaac-radeon-overlay).
    - Upstream vosen/ZLUDA master PR #1 submitted (https://github.com/vosen/ZLUDA/pull/707) + 5-patch
      master-rebased RX 7800 XT GPU-tested queue staged in compat/zluda-upstream-master-prs/.
+   - ZLUDA Patch 0007 Vulkan <-> CUDA/HIP zero-copy external interop (scripts/probe-zluda-vulkan-external-interop.sh):
+     ZLUDA_ATTRS posix_fd=1 timeline_semaphore=1, VkBuffer <-> CUdeviceptr zero-copy + cuPointerGetAttribute,
+     VkImage -> CUmipmappedArray -> Level 0 (dynamic dlsym for PyTorch ROCm 7.1 ABI compatibility),
+     binary & timeline VkSemaphore <-> Linux DRM syncobj via hipLaunchHostFunc: ZLUDA_VULKAN_EXTERNAL_INTEROP=PASS.
+   - Official unmodified Isaac Lab v3.0.0 Vision RL (NewtonWarpRenderer / SensorTiledCamera on cuda:0):
+     Isaac-Cartpole-Camera-Direct (32 envs, 96x96 tiled cameras, CNN PPO):
+       RGB: 859 steps/s (17.86 s, 5 iters, success_rate=1.0000) | Depth: 879 steps/s | Albedo: 794 steps/s: PASS.
+   - HdRadeonMaterial P0 OmniPBR/OmniGlass/OmniSurface parity (enable_emission/emission_weight gating,
+     diffuse_texture replacing diffuse_color_constant, enable_ORM_texture/ORM_texture + UsdUVTexture channel
+     routing, albedo_brightness/add/desaturation/diffuse_tint, bump_factor, flip_tangent_u/v, thin_walled):
+     OMNIPBR_P0_LIVE left_rgb=[9.0, 134.8, 16.9] right_rgb=[253.0, 37.0, 49.7] + V3_ALL_FEATURES=PASS.
 ```
 
 ## Radeon daily-use lane — real RX 7800 XT + Isaac Sim 6.0.1

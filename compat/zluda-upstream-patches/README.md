@@ -1,10 +1,10 @@
 # Upstream-Ready ZLUDA Patch Series
 
-This directory decomposes [`../zluda-v7-preview.3-physx-sm-selection.patch`](../zluda-v7-preview.3-physx-sm-selection.patch) into **6 atomic `git format-patch` commits** targeting ZLUDA `v7-preview.3` (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`).
+This directory decomposes [`../zluda-v7-preview.3-physx-sm-selection.patch`](../zluda-v7-preview.3-physx-sm-selection.patch) into **7 atomic `git format-patch` commits** targeting ZLUDA `v7-preview.3` (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`).
 
 > **For upstream PR submission against latest `vosen/ZLUDA` `master` (`eb89ae3` / `v7-preview.21`)**: see [`../zluda-upstream-master-prs/`](../zluda-upstream-master-prs/), which includes submitted PR [vosen/ZLUDA#707](https://github.com/vosen/ZLUDA/pull/707), drops the already-upstreamed `shfl.sync` fix, adds `#[test_cuda]` / `test_ptx!` tests, and replaces the `red.global.add.f32` string rewrite with a proper `ptx_parser` + LLVM `atomicrmw` implementation.
 
-Applying patches `0001`–`0006` in order produces a **byte-for-byte identical** source tree to `compat/zluda-v7-preview.3-physx-sm-selection.patch`.
+Applying patches `0001`–`0007` in order produces a **byte-for-byte identical** source tree to `compat/zluda-v7-preview.3-physx-sm-selection.patch`.
 
 | Patch | Files Touched | Upstream PR Scope | Verified Live Impact (RX 7800 XT) |
 |---|---|---|---|
@@ -14,6 +14,7 @@ Applying patches `0001`–`0006` in order produces a **byte-for-byte identical**
 | [`0004-zluda-wire-CUDA-stream-ordered-memory-pool-APIs-to-H.patch`](0004-zluda-wire-CUDA-stream-ordered-memory-pool-APIs-to-H.patch) | `zluda/src/impl/device.rs`, `zluda/src/impl/memory.rs`, `zluda/src/lib.rs`, `zluda_common/src/lib.rs` | Wire `CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED`, `cuDevice{GetDefault,Get,Set}MemPool`, `cuMemAlloc{,FromPool}Async{,_ptsz}`, `cuMemFreeAsync{,_ptsz}`, and `cuMemPool{GetAttribute,SetAttribute,TrimTo}` to HIP mempools. | Enables Warp `mempool enabled`, in-graph transient allocations, and Isaac Lab 4,096-env PPO at **228,370 steps/s**. |
 | [`0005-zluda-filter-fatbin-PTX-by-compute-capability-and-lo.patch`](0005-zluda-filter-fatbin-PTX-by-compute-capability-and-lo.patch) | `zluda/src/impl/module.rs` | Filter fatbin PTX entries with `sm_version > compute_capability` and rewrite `red.global.add.f32` to `atom.global.add.f32`. | Selects compatible PhysX fatbin PTX and compiles `red.global.add.f32` reductions. |
 | [`0006-zluda-devirtualize-PTX-.callprototype-indirect-funct.patch`](0006-zluda-devirtualize-PTX-.callprototype-indirect-funct.patch) | `zluda/src/impl/module.rs` | Lower PTX `.callprototype` indirect function-pointer calls into signature-matched direct `call` dispatch chains. | Solves final 12/485 PhysX GPU kernels (`convexCore*` & `ps_*` PBD fluid; 485/485 = 100%). |
+| [`0007-zluda-wire-Vulkan-external-memory-semaphore-mipmapped.patch`](0007-zluda-wire-Vulkan-external-memory-semaphore-mipmapped.patch) | `zluda/src/impl/{device,driver,memory}.rs`, `zluda/src/lib.rs`, `zluda_common/src/lib.rs` | Wire `cuImportExternalMemory`, `cuExternalMemoryGetMapped{Buffer,MipmappedArray}`, `cuDestroyExternalMemory`, `cuMipmappedArray{Create,GetLevel,Destroy}`, `cu{Import,Signal,Wait,Destroy}ExternalSemaphore*` (HIP + Linux DRM syncobj binary/timeline fallback), `cuLaunchHostFunc*`, `cuMemcpy{2D,3D}Async_v2*`, and `HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` / `TIMELINE_SEMAPHORE_INTEROP` attributes. | Verified live zero-copy Vulkan ↔ ZLUDA buffer/image sharing and binary/timeline semaphore sync on RX 7800 XT. |
 
 ## Applying & Verifying
 

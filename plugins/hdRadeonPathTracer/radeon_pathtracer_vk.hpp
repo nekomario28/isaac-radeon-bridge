@@ -51,20 +51,25 @@ struct alignas(16) GpuMaterialData {
     float albedoMetallic[4] = {0.72f, 0.72f, 0.72f, 0.0f};      // 0
     float roughnessIorTrans[4] = {0.45f, 1.5f, 0.0f, 0.0f};     // 16
     float emissiveStrength[4] = {0.0f, 0.0f, 0.0f, 0.0f};       // 32
-    float glassTintPad[4] = {0.95f, 0.99f, 0.98f, 1.0f};        // 48
+    float glassTintPad[4] = {0.95f, 0.99f, 0.98f, 1.0f};        // 48: rgb=glassTint, w=bumpFactor
     int32_t texIds[4] = {-1, -1, -1, -1};                       // 64: albedo, normal, roughness, metallic
     int32_t opacityTexId = -1;                                  // 80
     float opacityConst = 1.0f;                                  // 84
     float opacityThreshold = 0.5f;                              // 88
-    uint32_t opacityFlags = 0u;                                 // 92: bit0=cutout, bits1..2=monoMode, bit3=hasAuthoredDiffuse
+    uint32_t opacityFlags = 0u;                                 // 92: bit0=cutout, bits1..2=monoMode, bit3=hasAuthoredDiffuse, bit4=flipU, bit5=flipV, bit6=thinWalled
     // 5 texture slots (0=albedo, 1=normal, 2=roughness, 3=metallic, 4=opacity) x 2 vec4 rows:
-    // row0 = (a, b, tx, 0) -> u' = a*u + b*v + tx
-    // row1 = (c, d, ty, 0) -> v' = c*u + d*v + ty
+    // row0 = (a, b, tx, aux0) -> u' = a*u + b*v + tx
+    // row1 = (c, d, ty, aux1) -> v' = c*u + d*v + ty
+    // aux scalars packed in .w padding:
+    //   slot0: aux0=albedoBrightness (1.0), aux1=albedoAdd (0.0)
+    //   slot1: aux0=albedoDesaturation (0.0)
+    //   slot2: aux0=roughnessTexInfluence (1.0), aux1=roughnessChannel (1.0=.g)
+    //   slot3: aux0=metallicTexInfluence (1.0),  aux1=metallicChannel (2.0=.b)
     float uvXform[40] = {
+        1.0f, 0.0f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 0.0f,
         1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
-        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
-        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
-        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f,
+        1.0f, 0.0f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 2.0f,
         1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
     };
 };

@@ -1,0 +1,1085 @@
+From ec8a0d650a36ff983736ced7b4eac06edba00e53 Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge <isaac-radeon-bridge@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:51:41 +0900
+Subject: [PATCH] zluda: wire Vulkan external memory, semaphore, mipmapped
+ array, and async 2D/3D interop APIs
+
+Implement CUDA external resource interop APIs required by carb.cudainterop and Vulkan/CUDA
+zero-copy pipelines:
+- cuImportExternalMemory, cuExternalMemoryGetMappedBuffer (registered in allocations table),
+  cuExternalMemoryGetMappedMipmappedArray (dynamic dlsym for ROCm 7.1 PyTorch ABI compat),
+  cuDestroyExternalMemory via HIP external memory
+- cuMipmappedArrayCreate, cuMipmappedArrayGetLevel, cuMipmappedArrayDestroy
+- cuImportExternalSemaphore, cuSignalExternalSemaphoresAsync(_ptsz),
+  cuWaitExternalSemaphoresAsync(_ptsz), cuDestroyExternalSemaphore via HIP with Linux DRM
+  syncobj (binary + timeline) fallback ordered on hipStream_t via hipLaunchHostFunc
+- cuLaunchHostFunc(_ptsz), cuMemcpy2DAsync_v2(_ptsz), cuMemcpy3DAsync_v2(_ptsz)
+- CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED and
+  CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED (backed by DRM_CAP_SYNCOBJ_TIMELINE)
+---
+ zluda/src/impl/device.rs |  22 +-
+ zluda/src/impl/driver.rs | 858 +++++++++++++++++++++++++++++++++++++++
+ zluda/src/impl/memory.rs |  23 +-
+ zluda/src/lib.rs         |  19 +
+ zluda_common/src/lib.rs  |  14 +-
+ 5 files changed, 933 insertions(+), 3 deletions(-)
+
+diff --git a/zluda/src/impl/device.rs b/zluda/src/impl/device.rs
+index 3f03dd2..eb962d0 100644
+--- a/zluda/src/impl/device.rs
++++ b/zluda/src/impl/device.rs
+@@ -249,7 +249,27 @@ pub(crate) fn get_attribute(
+             return get_device_prop(pi, dev_idx, |props| props.hostRegisterReadOnlySupported)
+         }
+         CUdevice_attribute::CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED => {
+-            return get_device_prop(pi, dev_idx, |props| props.timelineSemaphoreInteropSupported)
++            let mut supported = 0;
++            get_device_prop(&mut supported, dev_idx, |props| {
++                props.timelineSemaphoreInteropSupported
++            })?;
++            #[cfg(target_os = "linux")]
++            if supported == 0 && driver::drm_syncobj_timeline_supported(dev_idx) {
++                supported = 1;
++            }
++            *pi = supported;
++            return Ok(());
++        }
++        CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED => {
++            #[cfg(target_os = "linux")]
++            {
++                *pi = 1;
++            }
++            #[cfg(not(target_os = "linux"))]
++            {
++                *pi = 0;
++            }
++            return Ok(());
+         }
+         CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED => {
+             return get_device_prop(pi, dev_idx, |props| props.gpuDirectRDMASupported)
+diff --git a/zluda/src/impl/driver.rs b/zluda/src/impl/driver.rs
+index 8c04186..b2a0d83 100644
+--- a/zluda/src/impl/driver.rs
++++ b/zluda/src/impl/driver.rs
+@@ -769,6 +769,864 @@ pub(crate) unsafe fn get_error_string(
+     Ok(())
+ }
+ 
++fn channel_format_desc_from_array3d(
++    desc: &CUDA_ARRAY3D_DESCRIPTOR,
++) -> Result<hipChannelFormatDesc, CUerror> {
++    let (bits, kind, forced_channels): (i32, hipChannelFormatKind, Option<u32>) = match desc.Format
++    {
++        CUarray_format::CU_AD_FORMAT_UNSIGNED_INT8 => {
++            (8, hipChannelFormatKind::hipChannelFormatKindUnsigned, None)
++        }
++        CUarray_format::CU_AD_FORMAT_UNSIGNED_INT16 => {
++            (16, hipChannelFormatKind::hipChannelFormatKindUnsigned, None)
++        }
++        CUarray_format::CU_AD_FORMAT_UNSIGNED_INT32 => {
++            (32, hipChannelFormatKind::hipChannelFormatKindUnsigned, None)
++        }
++        CUarray_format::CU_AD_FORMAT_SIGNED_INT8 => {
++            (8, hipChannelFormatKind::hipChannelFormatKindSigned, None)
++        }
++        CUarray_format::CU_AD_FORMAT_SIGNED_INT16 => {
++            (16, hipChannelFormatKind::hipChannelFormatKindSigned, None)
++        }
++        CUarray_format::CU_AD_FORMAT_SIGNED_INT32 => {
++            (32, hipChannelFormatKind::hipChannelFormatKindSigned, None)
++        }
++        CUarray_format::CU_AD_FORMAT_HALF => {
++            (16, hipChannelFormatKind::hipChannelFormatKindFloat, None)
++        }
++        CUarray_format::CU_AD_FORMAT_FLOAT => {
++            (32, hipChannelFormatKind::hipChannelFormatKindFloat, None)
++        }
++        CUarray_format::CU_AD_FORMAT_UNORM_INT8X1 => (
++            8,
++            hipChannelFormatKind::hipChannelFormatKindUnsigned,
++            Some(1),
++        ),
++        CUarray_format::CU_AD_FORMAT_UNORM_INT8X2 => (
++            8,
++            hipChannelFormatKind::hipChannelFormatKindUnsigned,
++            Some(2),
++        ),
++        CUarray_format::CU_AD_FORMAT_UNORM_INT8X4 => (
++            8,
++            hipChannelFormatKind::hipChannelFormatKindUnsigned,
++            Some(4),
++        ),
++        CUarray_format::CU_AD_FORMAT_UNORM_INT16X1 => (
++            16,
++            hipChannelFormatKind::hipChannelFormatKindUnsigned,
++            Some(1),
++        ),
++        CUarray_format::CU_AD_FORMAT_UNORM_INT16X2 => (
++            16,
++            hipChannelFormatKind::hipChannelFormatKindUnsigned,
++            Some(2),
++        ),
++        CUarray_format::CU_AD_FORMAT_UNORM_INT16X4 => (
++            16,
++            hipChannelFormatKind::hipChannelFormatKindUnsigned,
++            Some(4),
++        ),
++        CUarray_format::CU_AD_FORMAT_SNORM_INT8X1 => (
++            8,
++            hipChannelFormatKind::hipChannelFormatKindSigned,
++            Some(1),
++        ),
++        CUarray_format::CU_AD_FORMAT_SNORM_INT8X2 => (
++            8,
++            hipChannelFormatKind::hipChannelFormatKindSigned,
++            Some(2),
++        ),
++        CUarray_format::CU_AD_FORMAT_SNORM_INT8X4 => (
++            8,
++            hipChannelFormatKind::hipChannelFormatKindSigned,
++            Some(4),
++        ),
++        CUarray_format::CU_AD_FORMAT_SNORM_INT16X1 => (
++            16,
++            hipChannelFormatKind::hipChannelFormatKindSigned,
++            Some(1),
++        ),
++        CUarray_format::CU_AD_FORMAT_SNORM_INT16X2 => (
++            16,
++            hipChannelFormatKind::hipChannelFormatKindSigned,
++            Some(2),
++        ),
++        CUarray_format::CU_AD_FORMAT_SNORM_INT16X4 => (
++            16,
++            hipChannelFormatKind::hipChannelFormatKindSigned,
++            Some(4),
++        ),
++        _ => return Err(CUerror::NOT_SUPPORTED),
++    };
++    let channels = forced_channels.unwrap_or(desc.NumChannels);
++    let (x, y, z, w) = match channels {
++        1 => (bits, 0, 0, 0),
++        2 => (bits, bits, 0, 0),
++        3 => (bits, bits, bits, 0),
++        4 => (bits, bits, bits, bits),
++        _ => return Err(CUerror::INVALID_VALUE),
++    };
++    Ok(hipChannelFormatDesc { x, y, z, w, f: kind })
++}
++
++pub(crate) unsafe fn import_external_memory(
++    ext_mem_out: *mut hipExternalMemory_t,
++    mem_handle_desc: &CUDA_EXTERNAL_MEMORY_HANDLE_DESC,
++) -> CUresult {
++    if ext_mem_out.is_null() {
++        return CUresult::ERROR_INVALID_VALUE;
++    }
++    let hip_type = match mem_handle_desc.type_ {
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD => {
++            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeOpaqueFd
++        }
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32 => {
++            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeOpaqueWin32
++        }
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT => {
++            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeOpaqueWin32Kmt
++        }
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP => {
++            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeD3D12Heap
++        }
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE => {
++            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeD3D12Resource
++        }
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE => {
++            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeD3D11Resource
++        }
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE_KMT => {
++            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeD3D11ResourceKmt
++        }
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_NVSCIBUF => {
++            hipExternalMemoryHandleType::hipExternalMemoryHandleTypeNvSciBuf
++        }
++        _ => return CUresult::ERROR_NOT_SUPPORTED,
++    };
++    let mut hip_desc: hipExternalMemoryHandleDesc = mem::zeroed();
++    hip_desc.type_ = hip_type;
++    match mem_handle_desc.type_ {
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD => {
++            hip_desc.handle.fd = mem_handle_desc.handle.fd;
++        }
++        CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_NVSCIBUF => {
++            hip_desc.handle.nvSciBufObject = mem_handle_desc.handle.nvSciBufObject;
++        }
++        _ => {
++            hip_desc.handle.win32.handle = mem_handle_desc.handle.win32.handle;
++            hip_desc.handle.win32.name = mem_handle_desc.handle.win32.name;
++        }
++    }
++    hip_desc.size = mem_handle_desc.size;
++    hip_desc.flags = mem_handle_desc.flags;
++    hipImportExternalMemory(ext_mem_out, &hip_desc)?;
++    Ok(())
++}
++
++pub(crate) unsafe fn external_memory_get_mapped_buffer(
++    dev_ptr: &mut hipDeviceptr_t,
++    ext_mem: hipExternalMemory_t,
++    buffer_desc: &CUDA_EXTERNAL_MEMORY_BUFFER_DESC,
++) -> CUresult {
++    if ext_mem.is_null() {
++        return CUresult::ERROR_INVALID_HANDLE;
++    }
++    let hip_desc = hipExternalMemoryBufferDesc {
++        offset: buffer_desc.offset,
++        size: buffer_desc.size,
++        flags: buffer_desc.flags,
++        reserved: [0; 16],
++    };
++    hipExternalMemoryGetMappedBuffer(ptr::from_mut(dev_ptr).cast(), ext_mem, &hip_desc)?;
++    if let Ok(cu_context) = context::get_current_context() {
++        let _ = crate::r#impl::memory::add_allocation(
++            dev_ptr.0,
++            buffer_desc.size as usize,
++            cu_context,
++        );
++    }
++    Ok(())
++}
++
++pub(crate) unsafe fn external_memory_get_mapped_mipmapped_array(
++    mipmap: *mut hipMipmappedArray_t,
++    ext_mem: hipExternalMemory_t,
++    mipmap_desc: &CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC,
++) -> CUresult {
++    if mipmap.is_null() {
++        return CUresult::ERROR_INVALID_VALUE;
++    }
++    if ext_mem.is_null() {
++        return CUresult::ERROR_INVALID_HANDLE;
++    }
++    let format_desc = channel_format_desc_from_array3d(&mipmap_desc.arrayDesc)?;
++    let hip_desc = hipExternalMemoryMipmappedArrayDesc {
++        offset: mipmap_desc.offset,
++        formatDesc: format_desc,
++        extent: hipExtent {
++            width: mipmap_desc.arrayDesc.Width,
++            height: mipmap_desc.arrayDesc.Height,
++            depth: mipmap_desc.arrayDesc.Depth,
++        },
++        flags: mipmap_desc.arrayDesc.Flags,
++        numLevels: mipmap_desc.numLevels,
++    };
++    #[cfg(not(windows))]
++    {
++        type FnType = unsafe extern "C" fn(
++            *mut hipMipmappedArray_t,
++            hipExternalMemory_t,
++            *const hipExternalMemoryMipmappedArrayDesc,
++        ) -> hipError_t;
++        static SYM: OnceLock<Option<FnType>> = OnceLock::new();
++        let func = *SYM.get_or_init(|| {
++            let ptr = libc::dlsym(
++                libc::RTLD_DEFAULT,
++                c"hipExternalMemoryGetMappedMipmappedArray".as_ptr(),
++            );
++            if ptr.is_null() {
++                None
++            } else {
++                Some(mem::transmute::<*mut c_void, FnType>(ptr))
++            }
++        });
++        match func {
++            Some(f) => f(mipmap, ext_mem, &hip_desc)?,
++            None => return CUresult::ERROR_NOT_SUPPORTED,
++        }
++    }
++    #[cfg(windows)]
++    {
++        hipExternalMemoryGetMappedMipmappedArray(mipmap, ext_mem, &hip_desc)?;
++    }
++    Ok(())
++}
++
++pub(crate) unsafe fn destroy_external_memory(ext_mem: hipExternalMemory_t) -> hipError_t {
++    hipDestroyExternalMemory(ext_mem)
++}
++
++pub(crate) unsafe fn mipmapped_array_create(
++    handle: *mut hipMipmappedArray_t,
++    desc: *const HIP_ARRAY3D_DESCRIPTOR,
++    num_mipmap_levels: ::core::ffi::c_uint,
++) -> hipError_t {
++    hipMipmappedArrayCreate(handle, desc.cast_mut(), num_mipmap_levels)
++}
++
++pub(crate) unsafe fn mipmapped_array_get_level(
++    level_array: *mut hipArray_t,
++    mipmapped_array: hipMipmappedArray_t,
++    level: ::core::ffi::c_uint,
++) -> hipError_t {
++    hipMipmappedArrayGetLevel(level_array, mipmapped_array, level)
++}
++
++pub(crate) unsafe fn mipmapped_array_destroy(
++    mipmapped_array: hipMipmappedArray_t,
++) -> hipError_t {
++    hipMipmappedArrayDestroy(mipmapped_array)
++}
++
++struct HostFnTrampoline {
++    cb: unsafe extern "system" fn(*mut c_void),
++    user_data: *mut c_void,
++}
++
++unsafe extern "C" fn host_fn_trampoline(arg: *mut c_void) {
++    let boxed = Box::from_raw(arg.cast::<HostFnTrampoline>());
++    (boxed.cb)(boxed.user_data);
++}
++
++pub(crate) unsafe fn launch_host_function(
++    stream: hipStream_t,
++    fn_: CUhostFn,
++    user_data: *mut c_void,
++) -> CUresult {
++    let Some(cb) = fn_ else {
++        return CUresult::ERROR_INVALID_VALUE;
++    };
++    let arg = Box::into_raw(Box::new(HostFnTrampoline { cb, user_data }));
++    if let Err(err) = hipLaunchHostFunc(stream, Some(host_fn_trampoline), arg.cast()) {
++        drop(Box::from_raw(arg));
++        return Err(err.into());
++    }
++    Ok(())
++}
++
++pub(crate) unsafe fn launch_host_func_ptsz(
++    stream: hipStream_t,
++    fn_: CUhostFn,
++    user_data: *mut c_void,
++) -> CUresult {
++    launch_host_function(stream, fn_, user_data)
++}
++
++enum ExternalSemaphore {
++    Hip(hipExternalSemaphore_t),
++    #[cfg(target_os = "linux")]
++    DrmSyncobj {
++        drm_fd: i32,
++        handle: u32,
++        is_timeline: bool,
++    },
++}
++
++#[cfg(target_os = "linux")]
++mod drm_syncobj {
++    use super::*;
++    use std::collections::HashMap;
++    use std::fs;
++    use std::os::unix::ffi::OsStrExt;
++    use std::path::Path;
++
++    const DRM_IOCTL_GET_CAP: libc::c_ulong = 0xc010_640c;
++    const DRM_CAP_SYNCOBJ: u64 = 0x13;
++    const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
++    const DRM_IOCTL_SYNCOBJ_DESTROY: libc::c_ulong = 0xc008_64c0;
++    const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: libc::c_ulong = 0xc018_64c2;
++    const DRM_IOCTL_SYNCOBJ_WAIT: libc::c_ulong = 0xc028_64c3;
++    const DRM_IOCTL_SYNCOBJ_RESET: libc::c_ulong = 0xc010_64c4;
++    const DRM_IOCTL_SYNCOBJ_SIGNAL: libc::c_ulong = 0xc010_64c5;
++    const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: libc::c_ulong = 0xc030_64ca;
++    const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: libc::c_ulong = 0xc018_64cd;
++    const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL: u32 = 0x1;
++    const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT: u32 = 0x2;
++
++    #[repr(C)]
++    struct DrmGetCap {
++        capability: u64,
++        value: u64,
++    }
++
++    #[repr(C)]
++    struct DrmSyncobjDestroy {
++        handle: u32,
++        pad: u32,
++    }
++
++    #[repr(C)]
++    struct DrmSyncobjHandle {
++        handle: u32,
++        flags: u32,
++        fd: i32,
++        pad: u32,
++        point: u64,
++    }
++
++    #[repr(C)]
++    struct DrmSyncobjWait {
++        handles: u64,
++        timeout_nsec: i64,
++        count_handles: u32,
++        flags: u32,
++        first_signaled: u32,
++        pad: u32,
++        deadline_nsec: u64,
++    }
++
++    #[repr(C)]
++    struct DrmSyncobjArray {
++        handles: u64,
++        count_handles: u32,
++        pad: u32,
++    }
++
++    #[repr(C)]
++    struct DrmSyncobjTimelineWait {
++        handles: u64,
++        points: u64,
++        timeout_nsec: i64,
++        count_handles: u32,
++        flags: u32,
++        first_signaled: u32,
++        pad: u32,
++        deadline_nsec: u64,
++    }
++
++    #[repr(C)]
++    struct DrmSyncobjTimelineArray {
++        handles: u64,
++        points: u64,
++        count_handles: u32,
++        flags: u32,
++    }
++
++    const _: () = {
++        assert!(mem::size_of::<DrmGetCap>() == 16);
++        assert!(mem::size_of::<DrmSyncobjDestroy>() == 8);
++        assert!(mem::size_of::<DrmSyncobjHandle>() == 24);
++        assert!(mem::size_of::<DrmSyncobjWait>() == 40);
++        assert!(mem::size_of::<DrmSyncobjArray>() == 16);
++        assert!(mem::size_of::<DrmSyncobjTimelineWait>() == 48);
++        assert!(mem::size_of::<DrmSyncobjTimelineArray>() == 24);
++    };
++
++    unsafe fn ioctl_retry<T>(fd: i32, request: libc::c_ulong, arg: *mut T) -> i32 {
++        loop {
++            let ret = libc::ioctl(fd, request as _, arg);
++            if ret == 0 {
++                return 0;
++            }
++            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
++                continue;
++            }
++            return ret;
++        }
++    }
++
++    fn has_cap(fd: i32, capability: u64) -> bool {
++        let mut cap = DrmGetCap {
++            capability,
++            value: 0,
++        };
++        unsafe { ioctl_retry(fd, DRM_IOCTL_GET_CAP, &mut cap) == 0 && cap.value != 0 }
++    }
++
++    fn open_path(path: &Path) -> Option<i32> {
++        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
++        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
++        if fd >= 0 {
++            Some(fd)
++        } else {
++            None
++        }
++    }
++
++    fn open_render_node_for_device(dev_idx: hipDevice_t) -> Option<i32> {
++        let mut bus_id = [0i8; 64];
++        if unsafe { hipDeviceGetPCIBusId(bus_id.as_mut_ptr(), bus_id.len() as i32, dev_idx) }.is_ok()
++        {
++            if let Ok(bdf) = unsafe { CStr::from_ptr(bus_id.as_ptr()) }.to_str() {
++                let drm_dir = format!("/sys/bus/pci/devices/{}/drm", bdf.to_ascii_lowercase());
++                if let Ok(entries) = fs::read_dir(&drm_dir) {
++                    for entry in entries.flatten() {
++                        let name = entry.file_name();
++                        if let Some(name_str) = name.to_str() {
++                            if name_str.starts_with("renderD") {
++                                let dev_path = format!("/dev/dri/{name_str}");
++                                if let Some(fd) = open_path(Path::new(&dev_path)) {
++                                    if has_cap(fd, DRM_CAP_SYNCOBJ) {
++                                        return Some(fd);
++                                    }
++                                    unsafe { libc::close(fd) };
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        for idx in 128..144 {
++            let dev_path = format!("/dev/dri/renderD{idx}");
++            if let Some(fd) = open_path(Path::new(&dev_path)) {
++                if has_cap(fd, DRM_CAP_SYNCOBJ) {
++                    return Some(fd);
++                }
++                unsafe { libc::close(fd) };
++            }
++        }
++        None
++    }
++
++    pub(super) fn get_render_fd(dev_idx: hipDevice_t) -> Option<i32> {
++        static RENDER_FDS: OnceLock<Mutex<HashMap<i32, Option<i32>>>> = OnceLock::new();
++        let map = RENDER_FDS.get_or_init(|| Mutex::new(HashMap::new()));
++        let mut guard = map.lock().ok()?;
++        if let Some(&fd) = guard.get(&dev_idx) {
++            return fd;
++        }
++        let fd = open_render_node_for_device(dev_idx);
++        guard.insert(dev_idx, fd);
++        fd
++    }
++
++    pub(super) fn timeline_supported(dev_idx: hipDevice_t) -> bool {
++        get_render_fd(dev_idx)
++            .map(|fd| has_cap(fd, DRM_CAP_SYNCOBJ_TIMELINE))
++            .unwrap_or(false)
++    }
++
++    pub(super) unsafe fn import_fd(
++        dev_idx: hipDevice_t,
++        syncobj_fd: i32,
++        is_timeline: bool,
++    ) -> Result<(i32, u32), CUerror> {
++        let drm_fd = get_render_fd(dev_idx).ok_or(CUerror::NOT_SUPPORTED)?;
++        if is_timeline && !has_cap(drm_fd, DRM_CAP_SYNCOBJ_TIMELINE) {
++            return Err(CUerror::NOT_SUPPORTED);
++        }
++        let mut req = DrmSyncobjHandle {
++            handle: 0,
++            flags: 0,
++            fd: syncobj_fd,
++            pad: 0,
++            point: 0,
++        };
++        if ioctl_retry(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &mut req) != 0 {
++            return Err(CUerror::OPERATING_SYSTEM);
++        }
++        // Per CUDA spec, ownership of the imported FD transfers to the driver.
++        libc::close(syncobj_fd);
++        Ok((drm_fd, req.handle))
++    }
++
++    pub(super) unsafe fn destroy(drm_fd: i32, handle: u32) {
++        let mut req = DrmSyncobjDestroy { handle, pad: 0 };
++        let _ = ioctl_retry(drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut req);
++    }
++
++    struct SyncOp {
++        drm_fd: i32,
++        handle: u32,
++        is_timeline: bool,
++        value: u64,
++    }
++
++    unsafe extern "C" fn signal_cb(user_data: *mut c_void) {
++        let op = Box::from_raw(user_data.cast::<SyncOp>());
++        let mut handle = op.handle;
++        if op.is_timeline {
++            let mut point = op.value;
++            let mut req = DrmSyncobjTimelineArray {
++                handles: (&mut handle as *mut u32) as u64,
++                points: (&mut point as *mut u64) as u64,
++                count_handles: 1,
++                flags: 0,
++            };
++            let _ = ioctl_retry(op.drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &mut req);
++        } else {
++            let mut req = DrmSyncobjArray {
++                handles: (&mut handle as *mut u32) as u64,
++                count_handles: 1,
++                pad: 0,
++            };
++            let _ = ioctl_retry(op.drm_fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &mut req);
++        }
++    }
++
++    unsafe extern "C" fn wait_cb(user_data: *mut c_void) {
++        let op = Box::from_raw(user_data.cast::<SyncOp>());
++        let mut handle = op.handle;
++        if op.is_timeline {
++            let mut point = op.value;
++            let mut req = DrmSyncobjTimelineWait {
++                handles: (&mut handle as *mut u32) as u64,
++                points: (&mut point as *mut u64) as u64,
++                timeout_nsec: i64::MAX,
++                count_handles: 1,
++                flags: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
++                first_signaled: 0,
++                pad: 0,
++                deadline_nsec: 0,
++            };
++            let _ = ioctl_retry(op.drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &mut req);
++        } else {
++            let mut req = DrmSyncobjWait {
++                handles: (&mut handle as *mut u32) as u64,
++                timeout_nsec: i64::MAX,
++                count_handles: 1,
++                flags: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
++                first_signaled: 0,
++                pad: 0,
++                deadline_nsec: 0,
++            };
++            if ioctl_retry(op.drm_fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut req) == 0 {
++                let mut reset = DrmSyncobjArray {
++                    handles: (&mut handle as *mut u32) as u64,
++                    count_handles: 1,
++                    pad: 0,
++                };
++                let _ = ioctl_retry(op.drm_fd, DRM_IOCTL_SYNCOBJ_RESET, &mut reset);
++            }
++        }
++    }
++
++    pub(super) unsafe fn enqueue_signal(
++        drm_fd: i32,
++        handle: u32,
++        is_timeline: bool,
++        value: u64,
++        stream: hipStream_t,
++    ) -> CUresult {
++        let op = Box::into_raw(Box::new(SyncOp {
++            drm_fd,
++            handle,
++            is_timeline,
++            value,
++        }));
++        if let Err(err) = hipLaunchHostFunc(stream, Some(signal_cb), op.cast()) {
++            drop(Box::from_raw(op));
++            return Err(err.into());
++        }
++        Ok(())
++    }
++
++    pub(super) unsafe fn enqueue_wait(
++        drm_fd: i32,
++        handle: u32,
++        is_timeline: bool,
++        value: u64,
++        stream: hipStream_t,
++    ) -> CUresult {
++        let op = Box::into_raw(Box::new(SyncOp {
++            drm_fd,
++            handle,
++            is_timeline,
++            value,
++        }));
++        if let Err(err) = hipLaunchHostFunc(stream, Some(wait_cb), op.cast()) {
++            drop(Box::from_raw(op));
++            return Err(err.into());
++        }
++        Ok(())
++    }
++}
++
++#[cfg(target_os = "linux")]
++pub(crate) fn drm_syncobj_timeline_supported(dev_idx: hipDevice_t) -> bool {
++    drm_syncobj::timeline_supported(dev_idx)
++}
++
++pub(crate) unsafe fn import_external_semaphore(
++    ext_sem_out: *mut CUexternalSemaphore,
++    sem_handle_desc: &CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC,
++) -> CUresult {
++    if ext_sem_out.is_null() {
++        return CUresult::ERROR_INVALID_VALUE;
++    }
++    let hip_type = match sem_handle_desc.type_ {
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeOpaqueFd
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32 => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeOpaqueWin32
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeOpaqueWin32Kmt
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeD3D12Fence
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeD3D11Fence
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_NVSCISYNC => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeNvSciSync
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_KEYED_MUTEX => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeKeyedMutex
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_KEYED_MUTEX_KMT => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeKeyedMutexKmt
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeTimelineSemaphoreFd
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32 => {
++            hipExternalSemaphoreHandleType::hipExternalSemaphoreHandleTypeTimelineSemaphoreWin32
++        }
++        _ => return CUresult::ERROR_NOT_SUPPORTED,
++    };
++    let mut hip_desc: hipExternalSemaphoreHandleDesc = mem::zeroed();
++    hip_desc.type_ = hip_type;
++    match sem_handle_desc.type_ {
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD
++        | CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD => {
++            hip_desc.handle.fd = sem_handle_desc.handle.fd;
++        }
++        CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_NVSCISYNC => {
++            hip_desc.handle.NvSciSyncObj = sem_handle_desc.handle.nvSciSyncObj;
++        }
++        _ => {
++            hip_desc.handle.win32.handle = sem_handle_desc.handle.win32.handle;
++            hip_desc.handle.win32.name = sem_handle_desc.handle.win32.name;
++        }
++    }
++    hip_desc.flags = sem_handle_desc.flags;
++    let mut hip_sem: hipExternalSemaphore_t = ptr::null_mut();
++    match hipImportExternalSemaphore(&mut hip_sem, &hip_desc) {
++        Ok(()) => {
++            let boxed = Box::into_raw(Box::new(ExternalSemaphore::Hip(hip_sem)));
++            *ext_sem_out = boxed.cast();
++            Ok(())
++        }
++        Err(hip_err) => {
++            #[cfg(target_os = "linux")]
++            if matches!(
++                sem_handle_desc.type_,
++                CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD
++                    | CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD
++            ) {
++                let is_timeline = sem_handle_desc.type_
++                    == CUexternalSemaphoreHandleType::CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD;
++                let mut dev_idx = 0;
++                let _ = hipGetDevice(&mut dev_idx);
++                let (drm_fd, handle) =
++                    drm_syncobj::import_fd(dev_idx, sem_handle_desc.handle.fd, is_timeline)?;
++                let boxed = Box::into_raw(Box::new(ExternalSemaphore::DrmSyncobj {
++                    drm_fd,
++                    handle,
++                    is_timeline,
++                }));
++                *ext_sem_out = boxed.cast();
++                return Ok(());
++            }
++            Err(hip_err.into())
++        }
++    }
++}
++
++unsafe fn to_hip_signal_params(
++    params: &CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
++) -> hipExternalSemaphoreSignalParams {
++    let mut hip_params: hipExternalSemaphoreSignalParams = mem::zeroed();
++    hip_params.params.fence.value = params.params.fence.value;
++    hip_params.params.nvSciSync.fence = params.params.nvSciSync.fence;
++    hip_params.params.keyedMutex.key = params.params.keyedMutex.key;
++    hip_params.flags = params.flags;
++    hip_params
++}
++
++unsafe fn to_hip_wait_params(
++    params: &CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
++) -> hipExternalSemaphoreWaitParams {
++    let mut hip_params: hipExternalSemaphoreWaitParams = mem::zeroed();
++    hip_params.params.fence.value = params.params.fence.value;
++    hip_params.params.nvSciSync.fence = params.params.nvSciSync.fence;
++    hip_params.params.keyedMutex.key = params.params.keyedMutex.key;
++    hip_params.params.keyedMutex.timeoutMs = params.params.keyedMutex.timeoutMs;
++    hip_params.flags = params.flags;
++    hip_params
++}
++
++pub(crate) unsafe fn signal_external_semaphores_async(
++    ext_sem_array: *const CUexternalSemaphore,
++    params_array: *const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
++    num_ext_sems: ::core::ffi::c_uint,
++    stream: hipStream_t,
++) -> CUresult {
++    if num_ext_sems == 0 {
++        return Ok(());
++    }
++    if ext_sem_array.is_null() {
++        return CUresult::ERROR_INVALID_VALUE;
++    }
++    let sems = slice::from_raw_parts(ext_sem_array, num_ext_sems as usize);
++    for (i, &sem_ptr) in sems.iter().enumerate() {
++        if sem_ptr.is_null() {
++            return CUresult::ERROR_INVALID_HANDLE;
++        }
++        let sem = &*sem_ptr.cast::<ExternalSemaphore>();
++        let params_ref = if params_array.is_null() {
++            None
++        } else {
++            Some(&*params_array.add(i))
++        };
++        match *sem {
++            ExternalSemaphore::Hip(hip_sem) => {
++                let hip_params = match params_ref {
++                    Some(p) => to_hip_signal_params(p),
++                    None => mem::zeroed(),
++                };
++                hipSignalExternalSemaphoresAsync(&hip_sem, &hip_params, 1, stream)?;
++            }
++            #[cfg(target_os = "linux")]
++            ExternalSemaphore::DrmSyncobj {
++                drm_fd,
++                handle,
++                is_timeline,
++            } => {
++                let value = params_ref.map(|p| p.params.fence.value).unwrap_or(0);
++                drm_syncobj::enqueue_signal(drm_fd, handle, is_timeline, value, stream)?;
++            }
++        }
++    }
++    Ok(())
++}
++
++pub(crate) unsafe fn signal_external_semaphores_async_ptsz(
++    ext_sem_array: *const CUexternalSemaphore,
++    params_array: *const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
++    num_ext_sems: ::core::ffi::c_uint,
++    stream: hipStream_t,
++) -> CUresult {
++    signal_external_semaphores_async(ext_sem_array, params_array, num_ext_sems, stream)
++}
++
++pub(crate) unsafe fn wait_external_semaphores_async(
++    ext_sem_array: *const CUexternalSemaphore,
++    params_array: *const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
++    num_ext_sems: ::core::ffi::c_uint,
++    stream: hipStream_t,
++) -> CUresult {
++    if num_ext_sems == 0 {
++        return Ok(());
++    }
++    if ext_sem_array.is_null() {
++        return CUresult::ERROR_INVALID_VALUE;
++    }
++    let sems = slice::from_raw_parts(ext_sem_array, num_ext_sems as usize);
++    for (i, &sem_ptr) in sems.iter().enumerate() {
++        if sem_ptr.is_null() {
++            return CUresult::ERROR_INVALID_HANDLE;
++        }
++        let sem = &*sem_ptr.cast::<ExternalSemaphore>();
++        let params_ref = if params_array.is_null() {
++            None
++        } else {
++            Some(&*params_array.add(i))
++        };
++        match *sem {
++            ExternalSemaphore::Hip(hip_sem) => {
++                let hip_params = match params_ref {
++                    Some(p) => to_hip_wait_params(p),
++                    None => mem::zeroed(),
++                };
++                hipWaitExternalSemaphoresAsync(&hip_sem, &hip_params, 1, stream)?;
++            }
++            #[cfg(target_os = "linux")]
++            ExternalSemaphore::DrmSyncobj {
++                drm_fd,
++                handle,
++                is_timeline,
++            } => {
++                let value = params_ref.map(|p| p.params.fence.value).unwrap_or(0);
++                drm_syncobj::enqueue_wait(drm_fd, handle, is_timeline, value, stream)?;
++            }
++        }
++    }
++    Ok(())
++}
++
++pub(crate) unsafe fn wait_external_semaphores_async_ptsz(
++    ext_sem_array: *const CUexternalSemaphore,
++    params_array: *const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
++    num_ext_sems: ::core::ffi::c_uint,
++    stream: hipStream_t,
++) -> CUresult {
++    wait_external_semaphores_async(ext_sem_array, params_array, num_ext_sems, stream)
++}
++
++pub(crate) unsafe fn destroy_external_semaphore(ext_sem: CUexternalSemaphore) -> CUresult {
++    if ext_sem.is_null() {
++        return CUresult::ERROR_INVALID_HANDLE;
++    }
++    let boxed = Box::from_raw(ext_sem.cast::<ExternalSemaphore>());
++    match *boxed {
++        ExternalSemaphore::Hip(hip_sem) => {
++            hipDestroyExternalSemaphore(hip_sem)?;
++        }
++        #[cfg(target_os = "linux")]
++        ExternalSemaphore::DrmSyncobj { drm_fd, handle, .. } => {
++            drm_syncobj::destroy(drm_fd, handle);
++        }
++    }
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use crate::r#impl::driver::AllocationInfo;
+diff --git a/zluda/src/impl/memory.rs b/zluda/src/impl/memory.rs
+index a6cc003..193d193 100644
+--- a/zluda/src/impl/memory.rs
++++ b/zluda/src/impl/memory.rs
+@@ -181,7 +181,7 @@ pub(crate) unsafe fn host_get_device_pointer_v2(
+     Ok(())
+ }
+ 
+-fn add_allocation(
++pub(crate) fn add_allocation(
+     dptr: *mut ::core::ffi::c_void,
+     bytesize: usize,
+     context: cuda_types::cuda::CUcontext,
+@@ -297,6 +297,16 @@ pub(crate) unsafe fn copy_2d_v2(memcpy: hip_Memcpy2D) -> CUresult {
+     Ok(())
+ }
+ 
++pub(crate) unsafe fn copy_2d_async_v2(memcpy: hip_Memcpy2D, stream: hipStream_t) -> CUresult {
++    hipMemcpyParam2DAsync(&memcpy, stream)?;
++    Ok(())
++}
++
++pub(crate) unsafe fn copy_2d_async_v2_ptsz(memcpy: hip_Memcpy2D, stream: hipStream_t) -> CUresult {
++    hipMemcpyParam2DAsync(&memcpy, stream)?;
++    Ok(())
++}
++
+ pub(crate) unsafe fn copy_2d_unaligned_v2(memcpy: hip_Memcpy2D) -> CUresult {
+     hipDrvMemcpy2DUnaligned(&memcpy)?;
+     Ok(())
+@@ -344,6 +354,17 @@ pub(crate) unsafe fn copy_3d_v2(memcpy: HIP_MEMCPY3D) -> hipError_t {
+     hipDrvMemcpy3D(&memcpy)
+ }
+ 
++pub(crate) unsafe fn copy_3d_async_v2(memcpy: HIP_MEMCPY3D, stream: hipStream_t) -> hipError_t {
++    hipDrvMemcpy3DAsync(&memcpy, stream)
++}
++
++pub(crate) unsafe fn copy_3d_async_v2_ptsz(
++    memcpy: HIP_MEMCPY3D,
++    stream: hipStream_t,
++) -> hipError_t {
++    hipDrvMemcpy3DAsync(&memcpy, stream)
++}
++
+ pub(crate) unsafe fn host_register(
+     p: *mut ::core::ffi::c_void,
+     bytesize: usize,
+diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
+index ddfe786..5ad1f69 100644
+--- a/zluda/src/lib.rs
++++ b/zluda/src/lib.rs
+@@ -89,6 +89,8 @@ cuda_macros::cuda_function_declarations!(
+             cuCtxSetLimit,
+             cuCtxSynchronize_v2,
+             cuCtxSynchronize,
++            cuDestroyExternalMemory,
++            cuDestroyExternalSemaphore,
+             cuDeviceCanAccessPeer,
+             cuDeviceComputeCapability,
+             cuDeviceGet,
+@@ -120,6 +122,8 @@ cuda_macros::cuda_function_declarations!(
+             cuEventRecord,
+             cuEventRecordWithFlags,
+             cuEventSynchronize,
++            cuExternalMemoryGetMappedBuffer,
++            cuExternalMemoryGetMappedMipmappedArray,
+             cuFuncGetAttribute,
+             cuFuncSetAttribute,
+             cuFuncSetCacheConfig,
+@@ -148,10 +152,14 @@ cuda_macros::cuda_function_declarations!(
+             cuGraphNodeGetType,
+             cuGraphUpload,
+             cuGraphUpload_ptsz,
++            cuImportExternalMemory,
++            cuImportExternalSemaphore,
+             cuInit,
+             cuKernelGetAttribute,
+             cuKernelGetFunction,
+             cuKernelSetAttribute,
++            cuLaunchHostFunc,
++            cuLaunchHostFunc_ptsz,
+             cuLaunchKernel,
+             cuLaunchKernelEx,
+             cuLibraryGetGlobal,
+@@ -167,8 +175,12 @@ cuda_macros::cuda_function_declarations!(
+             cuMemAllocPitch_v2,
+             cuMemcpy,
+             cuMemcpy2D_v2,
++            cuMemcpy2DAsync_v2,
++            cuMemcpy2DAsync_v2_ptsz,
+             cuMemcpy2DUnaligned_v2,
+             cuMemcpy3D_v2,
++            cuMemcpy3DAsync_v2,
++            cuMemcpy3DAsync_v2_ptsz,
+             cuMemcpyAsync,
+             cuMemcpyDtoD_v2,
+             cuMemcpyDtoDAsync_v2,
+@@ -203,6 +215,9 @@ cuda_macros::cuda_function_declarations!(
+             cuMemsetD32Async,
+             cuMemsetD8_v2,
+             cuMemsetD8Async,
++            cuMipmappedArrayCreate,
++            cuMipmappedArrayDestroy,
++            cuMipmappedArrayGetLevel,
+             cuModuleGetFunction,
+             cuModuleGetGlobal_v2,
+             cuModuleGetLoadingMode,
+@@ -218,6 +233,8 @@ cuda_macros::cuda_function_declarations!(
+             cuPointerGetAttributes,
+             cuProfilerStart,
+             cuProfilerStop,
++            cuSignalExternalSemaphoresAsync,
++            cuSignalExternalSemaphoresAsync_ptsz,
+             cuStreamBeginCapture_v2,
+             cuStreamCreate,
+             cuStreamCreateWithPriority,
+@@ -237,6 +254,8 @@ cuda_macros::cuda_function_declarations!(
+             cuTexRefSetFlags,
+             cuTexRefSetFormat,
+             cuThreadExchangeStreamCaptureMode,
++            cuWaitExternalSemaphoresAsync,
++            cuWaitExternalSemaphoresAsync_ptsz,
+         ],
+     implemented_in_function <= [cuLaunchKernel,]
+ );
+diff --git a/zluda_common/src/lib.rs b/zluda_common/src/lib.rs
+index d76d0e4..6e3fcf8 100644
+--- a/zluda_common/src/lib.rs
++++ b/zluda_common/src/lib.rs
+@@ -259,10 +259,22 @@ from_cuda_nop!(
+     cudnn9::cudnnConvolutionBwdFilterAlgoPerf_t,
+     cublasLtMatmulPreferenceAttributes_t,
+     CUfunc_cache,
+-    CUctxCreateParams
++    CUctxCreateParams,
++    CUDA_EXTERNAL_MEMORY_HANDLE_DESC,
++    CUDA_EXTERNAL_MEMORY_BUFFER_DESC,
++    CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC,
++    CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC,
++    CUexternalSemaphore,
++    *mut CUexternalSemaphore,
++    *const CUexternalSemaphore,
++    *const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
++    *const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
++    CUhostFn
+ );
+ from_cuda_transmute!(
+     CUuuid => hipUUID,
++    CUexternalMemory => hipExternalMemory_t,
++    CUmipmappedArray => hipMipmappedArray_t,
+     CUstream => hipStream_t,
+     CUpointer_attribute => hipPointer_attribute,
+     CUdeviceptr_v2 => hipDeviceptr_t,
+-- 
+2.56.1
+
