@@ -20,8 +20,10 @@
 #include "pxr/base/gf/matrix4f.h"
 #include "pxr/base/gf/quaternion.h"
 #include "pxr/base/gf/rotation.h"
+#include "pxr/base/gf/vec2d.h"
 #include "pxr/base/gf/vec2f.h"
 #include "pxr/base/gf/vec3f.h"
+#include "pxr/base/gf/vec3h.h"
 #include "pxr/base/gf/vec3i.h"
 #include "pxr/base/gf/vec4f.h"
 #include "pxr/base/tf/registryManager.h"
@@ -31,6 +33,7 @@
 #include "pxr/base/vt/value.h"
 #include "pxr/imaging/hd/aov.h"
 #include "pxr/imaging/hd/camera.h"
+#include "pxr/imaging/hd/geomSubset.h"
 #include "pxr/imaging/hd/instancer.h"
 #include "pxr/imaging/hd/light.h"
 #include "pxr/imaging/hd/material.h"
@@ -62,6 +65,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -79,6 +83,7 @@ TF_DEFINE_PRIVATE_TOKENS(
     (maxBounces)
     (exposure)
     (denoise)
+    (stageUpAxis)
 );
 
 std::string resolveSpirvFile(const char* envVar, const char* filename) {
@@ -140,11 +145,12 @@ inline uint64_t computeGeometryHash(
     const std::vector<float>& positions,
     const std::vector<float>& normals,
     const std::vector<float>& uvs,
-    const std::vector<uint32_t>& indices) {
+    const std::vector<uint32_t>& indices,
+    bool hasDisplayColors) {
     uint64_t h = 14695981039346656037ull;
     h = fnv1aUpdate(h, primId.data(), primId.size());
-    const uint64_t counts[4] = {
-        positions.size(), normals.size(), uvs.size(), indices.size()
+    const uint64_t counts[5] = {
+        positions.size(), normals.size(), uvs.size(), indices.size(), hasDisplayColors ? 1ull : 0ull
     };
     h = fnv1aUpdate(h, counts, sizeof(counts));
     if (!positions.empty()) h = fnv1aUpdate(h, positions.data(), positions.size() * sizeof(float));
@@ -152,6 +158,64 @@ inline uint64_t computeGeometryHash(
     if (!uvs.empty()) h = fnv1aUpdate(h, uvs.data(), uvs.size() * sizeof(float));
     if (!indices.empty()) h = fnv1aUpdate(h, indices.data(), indices.size() * sizeof(uint32_t));
     return (h == 0ull) ? 1ull : h;
+}
+
+struct Affine2 {
+    float a = 1.0f, b = 0.0f;
+    float c = 0.0f, d = 1.0f;
+    float tx = 0.0f, ty = 0.0f;
+};
+
+inline Affine2 makeSrtAffine2(float sx, float sy, float rotDeg, float tx, float ty) {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float rad = rotDeg * kDegToRad;
+    const float cs = std::cos(rad);
+    const float sn = std::sin(rad);
+    // UsdTransform2d & OmniPBR order: scale -> CCW rotate -> translate
+    // u' = (u*sx)*cos - (v*sy)*sin + tx
+    // v' = (u*sx)*sin + (v*sy)*cos + ty
+    Affine2 m;
+    m.a = sx * cs;
+    m.b = -sy * sn;
+    m.c = sx * sn;
+    m.d = sy * cs;
+    m.tx = tx;
+    m.ty = ty;
+    return m;
+}
+
+inline Affine2 composeAffine2(const Affine2& outer, const Affine2& inner) {
+    Affine2 r;
+    r.a = outer.a * inner.a + outer.b * inner.c;
+    r.b = outer.a * inner.b + outer.b * inner.d;
+    r.c = outer.c * inner.a + outer.d * inner.c;
+    r.d = outer.c * inner.b + outer.d * inner.d;
+    r.tx = outer.a * inner.tx + outer.b * inner.ty + outer.tx;
+    r.ty = outer.c * inner.tx + outer.d * inner.ty + outer.ty;
+    return r;
+}
+
+inline std::array<float, 12> extractOrthonormalBasis3x3(const GfMatrix4d& m) {
+    GfVec3d x = m.TransformDir(GfVec3d(1.0, 0.0, 0.0));
+    GfVec3d y = m.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+    GfVec3d z = m.TransformDir(GfVec3d(0.0, 0.0, 1.0));
+    if (x.GetLengthSq() > 1e-12) x.Normalize();
+    else x = GfVec3d(1.0, 0.0, 0.0);
+    y = y - x * GfDot(y, x);
+    if (y.GetLengthSq() > 1e-12) y.Normalize();
+    else {
+        GfVec3d tmp = (std::abs(x[0]) < 0.9) ? GfVec3d(1.0, 0.0, 0.0) : GfVec3d(0.0, 1.0, 0.0);
+        y = GfCross(x, tmp).GetNormalized();
+    }
+    GfVec3d zOrtho = GfCross(x, y);
+    if (GfDot(zOrtho, z) < 0.0) zOrtho = -zOrtho;
+    if (zOrtho.GetLengthSq() > 1e-12) zOrtho.Normalize();
+    else zOrtho = GfVec3d(0.0, 0.0, 1.0);
+    return {
+        float(x[0]), float(x[1]), float(x[2]), 0.0f,
+        float(y[0]), float(y[1]), float(y[2]), 0.0f,
+        float(zOrtho[0]), float(zOrtho[1]), float(zOrtho[2]), 0.0f,
+    };
 }
 
 inline std::string toLowerCopy(std::string s) {
@@ -340,7 +404,10 @@ struct MeshRecord {
     std::vector<float> positions;
     std::vector<float> normals;
     std::vector<float> uvs;
+    std::vector<float> displayColors; // 3 floats per resolved vertex (optional)
     std::vector<uint32_t> indices;
+    std::vector<uint32_t> triMaterialSlots; // per-tri index into subsetMaterialIds, or UINT32_MAX
+    std::vector<SdfPath> subsetMaterialIds;
     std::vector<GfMatrix4d> transforms;
     SdfPath materialId;
     GfVec3f displayColor{0.72f, 0.72f, 0.72f};
@@ -351,6 +418,8 @@ struct MeshRecord {
 struct LightRecord {
     TfToken typeId;
     GfMatrix4d transform{1.0};
+    GfMatrix4d domeOffset{1.0};
+    bool hasDomeOffset = false;
     GfVec3f color{1.0f, 1.0f, 1.0f};
     float intensity = 1.0f;
     float exposure = 0.0f;
@@ -358,6 +427,8 @@ struct LightRecord {
     float radius = 0.25f;
     float width = 1.0f;
     float height = 1.0f;
+    float coneHalfAngleRad = 0.0f; // 0 = no cone shaping
+    float coneSoftness = 0.0f;     // [0..1]
     int32_t hdriTexId = -1;
     bool visible = true;
 };
@@ -391,6 +462,8 @@ public:
     std::atomic<float> exposure{1.0f};
     std::atomic<bool> denoiseEnabled{true};
     std::atomic<bool> logStats{false};
+    std::atomic<int> stageUpAxis{2}; // 0=Y-up, 1=Z-up, 2=auto
+    bool activeDomeHasZOffset = false;
 
     int32_t registerTextureLocked(const std::string& rawPath, bool isSrgb, bool flipVertical) {
         if (rawPath.empty()) return -1;
@@ -421,7 +494,7 @@ public:
                 const std::string spv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_SPV", "radeon-pathtracer.comp.spv");
                 const std::string denoiseSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_DENOISE_SPV", "radeon-pathtracer-denoise.comp.spv");
                 engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv);
-                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v2 initialized on: "
+                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v3 initialized on: "
                           << engine->deviceName()
                           << " (SPV: " << spv
                           << ", Denoise: " << (denoiseSpv.empty() ? "off" : denoiseSpv) << ")\n";
@@ -438,14 +511,39 @@ public:
         if (curVer == uploadedVersion && !texturesDirty) return;
         if (!engine) return;
 
-        // Resolve active HDRI DomeLight texture ID
+        // Resolve active HDRI DomeLight texture ID & orientation
         int32_t activeHdriTexId = -1;
+        const LightRecord* activeDome = nullptr;
         for (const auto& [path, lr] : lights) {
             if (!lr.visible) continue;
-            if (lr.typeId == HdPrimTypeTokens->domeLight && lr.hdriTexId >= 0) {
-                activeHdriTexId = lr.hdriTexId;
-                break;
+            if (lr.typeId == HdPrimTypeTokens->domeLight) {
+                if (!activeDome) activeDome = &lr;
+                if (lr.hdriTexId >= 0) {
+                    activeHdriTexId = lr.hdriTexId;
+                    activeDome = &lr;
+                    break;
+                }
             }
+        }
+        activeDomeHasZOffset = false;
+        std::array<float, 12> domeEnvToWorld = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+        };
+        bool domeHasExplicitOffset = false;
+        if (activeDome) {
+            domeHasExplicitOffset = activeDome->hasDomeOffset;
+            if (activeDome->hasDomeOffset) {
+                const GfVec3d yMapped = activeDome->domeOffset.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+                if (std::abs(yMapped[2]) > 0.7) {
+                    activeDomeHasZOffset = true;
+                }
+            }
+            const GfMatrix4d envToWorldMat = activeDome->hasDomeOffset
+                ? (activeDome->domeOffset * activeDome->transform)
+                : activeDome->transform;
+            domeEnvToWorld = extractOrthonormalBasis3x3(envToWorldMat);
         }
 
         if (texturesDirty || activeHdriTexId != uploadedHdriTexId) {
@@ -458,7 +556,7 @@ public:
 
         std::vector<radeon_pt::GpuMaterialData> gpuMats;
         std::map<SdfPath, uint32_t> matIndex;
-        // Material 0 = default neutral PBR
+        // Material 0 = default neutral PBR (opacityFlags bit3=0 -> allows displayColor tint)
         gpuMats.push_back(radeon_pt::GpuMaterialData{});
         for (const auto& [path, mat] : materials) {
             matIndex[path] = static_cast<uint32_t>(gpuMats.size());
@@ -471,7 +569,8 @@ public:
 
             uint32_t mId = 0;
             auto mit = matIndex.find(rec.materialId);
-            if (mit != matIndex.end()) {
+            const bool materialBound = (mit != matIndex.end());
+            if (materialBound) {
                 mId = mit->second;
             } else if (rec.hasDisplayColor) {
                 radeon_pt::GpuMaterialData dispMat{};
@@ -480,8 +579,29 @@ public:
                 dispMat.albedoMetallic[2] = rec.displayColor[2];
                 dispMat.albedoMetallic[3] = 0.0f;
                 dispMat.roughnessIorTrans[0] = 0.50f;
+                // Keep bit3 (hasAuthoredDiffuse) = 0 so per-vertex displayColors override cleanly
                 mId = static_cast<uint32_t>(gpuMats.size());
                 gpuMats.push_back(dispMat);
+            }
+
+            std::shared_ptr<const std::vector<uint32_t>> triMats;
+            if (!rec.triMaterialSlots.empty()) {
+                auto tm = std::make_shared<std::vector<uint32_t>>(rec.triMaterialSlots.size(), mId);
+                for (size_t t = 0; t < tm->size(); ++t) {
+                    const uint32_t sl = rec.triMaterialSlots[t];
+                    if (sl != std::numeric_limits<uint32_t>::max() && sl < rec.subsetMaterialIds.size()) {
+                        auto sit = matIndex.find(rec.subsetMaterialIds[sl]);
+                        if (sit != matIndex.end()) {
+                            (*tm)[t] = sit->second;
+                        }
+                    }
+                }
+                triMats = std::move(tm);
+            }
+
+            std::shared_ptr<const std::vector<float>> dispCols;
+            if (!rec.displayColors.empty() && rec.displayColors.size() == rec.positions.size()) {
+                dispCols = std::make_shared<std::vector<float>>(rec.displayColors);
             }
 
             const auto& xforms = rec.transforms.empty()
@@ -495,6 +615,9 @@ public:
                 mi.uvs = rec.uvs;
                 mi.indices = rec.indices;
                 mi.materialId = mId;
+                mi.triMaterialIds = triMats;
+                mi.displayColors = dispCols;
+                mi.materialBound = materialBound;
                 gfMatrix4dToRowMajor3x4(xf, mi.transform);
                 gpuMeshes.push_back(std::move(mi));
             }
@@ -546,6 +669,8 @@ public:
                 gl.colorIntensity[3] = std::clamp(normI, 0.2f, 12.0f);
                 const float halfRad = std::clamp(lr.angleDeg, 0.25f, 15.0f) * 0.5f * (3.14159265f / 180.0f);
                 gl.sizeParams[0] = std::sin(halfRad);
+                gl.sizeParams[2] = lr.coneHalfAngleRad;
+                gl.rightVec[3] = lr.coneSoftness;
             } else if (lr.typeId == HdPrimTypeTokens->sphereLight || lr.typeId == HdPrimTypeTokens->simpleLight) {
                 gl.posDirType[0] = float(pos[0]);
                 gl.posDirType[1] = float(pos[1]);
@@ -554,6 +679,10 @@ public:
                 const float normI = (power > 200.0f) ? (power / 1000.0f) : power;
                 gl.colorIntensity[3] = std::clamp(normI, 0.1f, 80.0f);
                 gl.sizeParams[0] = std::max(lr.radius, 0.05f);
+                gl.sizeParams[2] = lr.coneHalfAngleRad;
+                gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
+                gl.rightVec[3] = lr.coneSoftness;
+                gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
             } else if (lr.typeId == HdPrimTypeTokens->rectLight) {
                 gl.posDirType[0] = float(pos[0]);
                 gl.posDirType[1] = float(pos[1]);
@@ -563,7 +692,9 @@ public:
                 gl.colorIntensity[3] = std::clamp(normI, 0.1f, 80.0f);
                 gl.sizeParams[0] = std::max(lr.width, 0.05f);
                 gl.sizeParams[1] = std::max(lr.height, 0.05f);
+                gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
+                gl.rightVec[3] = lr.coneSoftness;
                 gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
             } else if (lr.typeId == HdPrimTypeTokens->diskLight) {
                 gl.posDirType[0] = float(pos[0]);
@@ -573,7 +704,9 @@ public:
                 const float normI = (power > 200.0f) ? (power / 1000.0f) : power;
                 gl.colorIntensity[3] = std::clamp(normI, 0.1f, 80.0f);
                 gl.sizeParams[0] = std::max(lr.radius, 0.05f);
+                gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
+                gl.rightVec[3] = lr.coneSoftness;
                 gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
             } else {
                 continue;
@@ -581,7 +714,7 @@ public:
             gpuLights.push_back(gl);
         }
 
-        engine->uploadScene(gpuMeshes, gpuMats, gpuLights, domeTint);
+        engine->uploadScene(gpuMeshes, gpuMats, gpuLights, domeTint, domeEnvToWorld, domeHasExplicitOffset);
         uploadedVersion = curVer;
     }
 };
@@ -677,6 +810,7 @@ public:
             | HdChangeTracker::DirtyTopology
             | HdChangeTracker::DirtyTransform
             | HdChangeTracker::DirtyVisibility
+            | HdChangeTracker::DirtyRenderTag
             | HdChangeTracker::DirtyPrimvar
             | HdChangeTracker::DirtyMaterialId
             | HdChangeTracker::DirtyInstancer
@@ -694,9 +828,13 @@ public:
         _UpdateInstancer(sceneDelegate, dirtyBits);
         HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), GetInstancerId());
 
-        if (*dirtyBits & HdChangeTracker::DirtyVisibility) {
+        if (*dirtyBits & (HdChangeTracker::DirtyVisibility | HdChangeTracker::DirtyRenderTag)) {
             _UpdateVisibility(sceneDelegate, dirtyBits);
-            _record.visible = IsVisible();
+            const TfToken renderTag = sceneDelegate->GetRenderTag(id);
+            const bool renderableTag =
+                renderTag != HdRenderTagTokens->guide &&
+                renderTag != HdRenderTagTokens->hidden;
+            _record.visible = IsVisible() && renderableTag;
         }
         if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
             SetMaterialId(sceneDelegate->GetMaterialId(id));
@@ -707,14 +845,19 @@ public:
         }
 
         bool geomDirty = false;
-        if (*dirtyBits & HdChangeTracker::DirtyTopology) {
+        bool subsetsDirty = false;
+        if (*dirtyBits & (HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyMaterialId)) {
             _topology = GetMeshTopology(sceneDelegate);
-            HdMeshUtil util(&_topology, id);
-            VtVec3iArray triIndices;
-            VtIntArray primParams;
-            util.ComputeTriangleIndices(&triIndices, &primParams);
-            _rawTriIndices = triIndices;
-            geomDirty = true;
+            subsetsDirty = true;
+            if (*dirtyBits & HdChangeTracker::DirtyTopology) {
+                HdMeshUtil util(&_topology, id);
+                VtVec3iArray triIndices;
+                VtIntArray primParams;
+                util.ComputeTriangleIndices(&triIndices, &primParams);
+                _rawTriIndices = triIndices;
+                _rawPrimParams = primParams;
+                geomDirty = true;
+            }
         }
         if (*dirtyBits & HdChangeTracker::DirtyPoints) {
             VtValue val = GetPoints(sceneDelegate);
@@ -724,11 +867,25 @@ public:
             }
         }
         if (*dirtyBits & HdChangeTracker::DirtyPrimvar) {
-            // Normals (vertex or face-varying)
+            // Normals (vertex, uniform/per-face, or face-varying); ignore degenerate all-zero fallback arrays
             VtValue nVal = GetNormals(sceneDelegate);
             if (nVal.IsHolding<VtVec3fArray>()) {
-                _rawNormals = nVal.UncheckedGet<VtVec3fArray>();
-                geomDirty = true;
+                const auto& cand = nVal.UncheckedGet<VtVec3fArray>();
+                bool hasValidNormal = false;
+                for (const GfVec3f& n : cand) {
+                    const float l2 = n.GetLengthSq();
+                    if (std::isfinite(l2) && l2 > 1e-8f) {
+                        hasValidNormal = true;
+                        break;
+                    }
+                }
+                if (hasValidNormal) {
+                    _rawNormals = cand;
+                    geomDirty = true;
+                } else if (!_rawNormals.empty()) {
+                    _rawNormals.clear();
+                    geomDirty = true;
+                }
             }
 
             // UV coordinates: check st, uv, primvars:st, map1
@@ -747,17 +904,29 @@ public:
                 }
             }
 
-            // displayColor primvar fallback
+            // displayColor primvar (constant / vertex / uniform / faceVarying)
             VtValue cVal = GetPrimvar(sceneDelegate, HdTokens->displayColor);
+            VtVec3fArray nextColors;
             if (cVal.IsHolding<VtVec3fArray>()) {
-                const auto& cs = cVal.UncheckedGet<VtVec3fArray>();
-                if (!cs.empty()) {
-                    _record.displayColor = cs[0];
-                    _record.hasDisplayColor = true;
-                }
+                nextColors = cVal.UncheckedGet<VtVec3fArray>();
             } else if (cVal.IsHolding<GfVec3f>()) {
-                _record.displayColor = cVal.UncheckedGet<GfVec3f>();
+                nextColors.push_back(cVal.UncheckedGet<GfVec3f>());
+            } else if (cVal.IsHolding<VtVec3hArray>()) {
+                const auto& hs = cVal.UncheckedGet<VtVec3hArray>();
+                nextColors.reserve(hs.size());
+                for (const GfVec3h& h : hs) {
+                    nextColors.push_back(GfVec3f(float(h[0]), float(h[1]), float(h[2])));
+                }
+            }
+            if (!nextColors.empty()) {
+                _rawDisplayColors = std::move(nextColors);
+                _record.displayColor = _rawDisplayColors[0];
                 _record.hasDisplayColor = true;
+                geomDirty = true;
+            } else if (!_rawDisplayColors.empty()) {
+                _rawDisplayColors.clear();
+                _record.hasDisplayColor = false;
+                geomDirty = true;
             }
         }
 
@@ -765,6 +934,10 @@ public:
         // Transform-only / animation frames leave geometryKey untouched -> zero BLAS rebuild!
         if (geomDirty || _record.geometryKey == 0) {
             _rebuildResolvedGeometry(id);
+            subsetsDirty = true;
+        }
+        if (subsetsDirty) {
+            _rebuildSubsets();
         }
 
         // Compute world transforms (handles single mesh OR PointInstancer!)
@@ -807,10 +980,48 @@ protected:
     void _InitRepr(TfToken const& /*reprToken*/, HdDirtyBits* /*dirtyBits*/) override {}
 
 private:
+    void _rebuildSubsets() {
+        _record.triMaterialSlots.clear();
+        _record.subsetMaterialIds.clear();
+        const size_t numTris = _rawTriIndices.size();
+        const size_t numFaces = _topology.GetFaceVertexCounts().size();
+        if (numTris == 0 || numFaces == 0 || _rawPrimParams.size() != numTris) {
+            return;
+        }
+        const HdGeomSubsets& subsets = _topology.GetGeomSubsets();
+        if (subsets.empty()) {
+            return;
+        }
+
+        std::vector<int32_t> faceSlot(numFaces, -1);
+        for (const HdGeomSubset& s : subsets) {
+            if (s.materialId.IsEmpty()) continue;
+            const int32_t slot = static_cast<int32_t>(_record.subsetMaterialIds.size());
+            _record.subsetMaterialIds.push_back(s.materialId);
+            for (int f : s.indices) {
+                if (f >= 0 && static_cast<size_t>(f) < numFaces && faceSlot[f] < 0) {
+                    faceSlot[f] = slot;
+                }
+            }
+        }
+        if (_record.subsetMaterialIds.empty()) {
+            return;
+        }
+
+        _record.triMaterialSlots.assign(numTris, std::numeric_limits<uint32_t>::max());
+        for (size_t t = 0; t < numTris; ++t) {
+            const int f = HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(_rawPrimParams[t]);
+            if (f >= 0 && static_cast<size_t>(f) < numFaces && faceSlot[f] >= 0) {
+                _record.triMaterialSlots[t] = static_cast<uint32_t>(faceSlot[f]);
+            }
+        }
+    }
+
     void _rebuildResolvedGeometry(const SdfPath& id) {
         _record.positions.clear();
         _record.normals.clear();
         _record.uvs.clear();
+        _record.displayColors.clear();
         _record.indices.clear();
 
         const size_t numPts = _rawPoints.size();
@@ -821,10 +1032,19 @@ private:
         }
 
         const size_t fviCount = _topology.GetFaceVertexIndices().size();
+        const size_t numFaces = _topology.GetFaceVertexCounts().size();
+        const bool hasPrimParams = (_rawPrimParams.size() == numTris);
+
         const bool uvIsVertex = (!_rawUvs.empty() && _rawUvs.size() == numPts);
         const bool uvIsFaceVarying = (!_rawUvs.empty() && !uvIsVertex && fviCount > 0 && _rawUvs.size() == fviCount);
         const bool normIsVertex = (!_rawNormals.empty() && _rawNormals.size() == numPts);
-        const bool normIsFaceVarying = (!_rawNormals.empty() && !normIsVertex && fviCount > 0 && _rawNormals.size() == fviCount);
+        const bool normIsUniform = (!_rawNormals.empty() && !normIsVertex && numFaces > 0 && _rawNormals.size() == numFaces && hasPrimParams);
+        const bool normIsFaceVarying = (!_rawNormals.empty() && !normIsVertex && !normIsUniform && fviCount > 0 && _rawNormals.size() == fviCount);
+
+        const bool dcIsConstant = (_rawDisplayColors.size() == 1);
+        const bool dcIsVertex = (!_rawDisplayColors.empty() && !dcIsConstant && _rawDisplayColors.size() == numPts);
+        const bool dcIsUniform = (!_rawDisplayColors.empty() && !dcIsConstant && !dcIsVertex && numFaces > 0 && _rawDisplayColors.size() == numFaces && hasPrimParams);
+        const bool dcIsFaceVarying = (!_rawDisplayColors.empty() && !dcIsConstant && !dcIsVertex && !dcIsUniform && fviCount > 0 && _rawDisplayColors.size() == fviCount);
 
         VtVec2fArray triUvs;
         bool hasTriUvs = false;
@@ -852,15 +1072,34 @@ private:
             }
         }
 
-        if (hasTriUvs || hasTriNorms) {
-            // Unroll triangles to preserve exact face-varying UVs and/or normals (e.g. USD Cubes)
+        VtVec3fArray triDisplayColors;
+        bool hasTriDisplayColors = false;
+        if (dcIsFaceVarying) {
+            HdMeshUtil util(&_topology, id);
+            VtValue triVal;
+            if (util.ComputeTriangulatedFaceVaryingPrimvar(
+                    _rawDisplayColors.data(), static_cast<int>(_rawDisplayColors.size()), HdTypeFloatVec3, &triVal) == HdMeshComputationResult::Success &&
+                triVal.IsHolding<VtVec3fArray>()) {
+                triDisplayColors = triVal.UncheckedGet<VtVec3fArray>();
+                hasTriDisplayColors = (triDisplayColors.size() == numTris * 3);
+            }
+        }
+
+        const bool hasAnyDisplayColor = dcIsConstant || dcIsVertex || dcIsUniform || hasTriDisplayColors;
+
+        if (hasTriUvs || hasTriNorms || normIsUniform || hasTriDisplayColors || dcIsUniform) {
+            // Unroll triangles to preserve exact face-varying / uniform UVs, normals, and displayColors
             _record.positions.reserve(numTris * 9);
             _record.indices.reserve(numTris * 3);
             if (hasTriUvs || uvIsVertex) _record.uvs.reserve(numTris * 6);
-            if (hasTriNorms || normIsVertex) _record.normals.reserve(numTris * 9);
+            if (hasTriNorms || normIsVertex || normIsUniform) _record.normals.reserve(numTris * 9);
+            if (hasAnyDisplayColor) _record.displayColors.reserve(numTris * 9);
 
             for (size_t t = 0; t < numTris; ++t) {
                 const GfVec3i& tri = _rawTriIndices[t];
+                const int coarseFace = hasPrimParams
+                    ? HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(_rawPrimParams[t])
+                    : -1;
                 for (int k = 0; k < 3; ++k) {
                     const uint32_t vi = static_cast<uint32_t>(std::clamp(tri[k], 0, int(numPts) - 1));
                     const GfVec3f& p = _rawPoints[vi];
@@ -883,11 +1122,28 @@ private:
                         _record.normals.push_back(n[0]);
                         _record.normals.push_back(n[1]);
                         _record.normals.push_back(n[2]);
+                    } else if (normIsUniform) {
+                        const int fi = std::clamp(coarseFace, 0, int(numFaces) - 1);
+                        const GfVec3f& n = _rawNormals[fi];
+                        _record.normals.push_back(n[0]);
+                        _record.normals.push_back(n[1]);
+                        _record.normals.push_back(n[2]);
                     } else if (normIsVertex) {
                         const GfVec3f& n = _rawNormals[vi];
                         _record.normals.push_back(n[0]);
                         _record.normals.push_back(n[1]);
                         _record.normals.push_back(n[2]);
+                    }
+
+                    if (hasAnyDisplayColor) {
+                        GfVec3f dc(1.0f, 1.0f, 1.0f);
+                        if (hasTriDisplayColors) dc = triDisplayColors[t * 3 + k];
+                        else if (dcIsUniform) dc = _rawDisplayColors[std::clamp(coarseFace, 0, int(numFaces) - 1)];
+                        else if (dcIsVertex) dc = _rawDisplayColors[vi];
+                        else if (dcIsConstant) dc = _rawDisplayColors[0];
+                        _record.displayColors.push_back(dc[0]);
+                        _record.displayColors.push_back(dc[1]);
+                        _record.displayColors.push_back(dc[2]);
                     }
 
                     _record.indices.push_back(static_cast<uint32_t>(_record.indices.size()));
@@ -916,6 +1172,15 @@ private:
                     _record.uvs.push_back(uv[1]);
                 }
             }
+            if (hasAnyDisplayColor) {
+                _record.displayColors.reserve(numPts * 3);
+                for (size_t v = 0; v < numPts; ++v) {
+                    const GfVec3f& dc = dcIsVertex ? _rawDisplayColors[v] : _rawDisplayColors[0];
+                    _record.displayColors.push_back(dc[0]);
+                    _record.displayColors.push_back(dc[1]);
+                    _record.displayColors.push_back(dc[2]);
+                }
+            }
             _record.indices.reserve(numTris * 3);
             for (const GfVec3i& tri : _rawTriIndices) {
                 _record.indices.push_back(static_cast<uint32_t>(tri[0]));
@@ -924,15 +1189,18 @@ private:
             }
         }
 
+        _record.hasDisplayColor = (!_record.displayColors.empty() && _record.displayColors.size() == _record.positions.size());
         _record.geometryKey = computeGeometryHash(
-            id.GetString(), _record.positions, _record.normals, _record.uvs, _record.indices);
+            id.GetString(), _record.positions, _record.normals, _record.uvs, _record.indices, _record.hasDisplayColor);
     }
 
     HdMeshTopology _topology;
     VtVec3fArray _rawPoints;
     VtVec3fArray _rawNormals;
     VtVec2fArray _rawUvs;
+    VtVec3fArray _rawDisplayColors;
     VtVec3iArray _rawTriIndices;
+    VtIntArray _rawPrimParams;
     GfMatrix4d _localTransform{1.0};
     MeshRecord _record;
 };
@@ -959,6 +1227,25 @@ public:
             std::string normalTexPath;
             std::string roughnessTexPath;
             std::string metallicTexPath;
+            std::string opacityTexPath;
+            std::array<Affine2, 5> slotXforms{};
+            std::array<bool, 5> slotUseOmni{false, false, false, false, false};
+
+            float scalarOpacity = 1.0f;
+            bool hasScalarOpacity = false;
+            float previewOpacityThreshold = 0.0f;
+            bool hasExplicitTransmission = false;
+            bool isGlassShader = false;
+
+            float omniScale[2] = {1.0f, 1.0f};
+            float omniTranslate[2] = {0.0f, 0.0f};
+            float omniRotateDeg = 0.0f;
+            bool omniXformSet = false;
+            bool omniEnableOpacity = false;
+            bool omniEnableOpacityTex = false;
+            float omniOpacityConst = 1.0f;
+            float omniOpacityThreshold = 0.0f;
+            uint32_t omniMonoMode = 1u; // OmniPBR default: mono_average
 
             VtValue val = sceneDelegate->GetMaterialResource(id);
             if (val.IsHolding<HdMaterialNetworkMap>()) {
@@ -976,18 +1263,50 @@ public:
                     }
                     return false;
                 };
+                auto extractVec2 = [](const VtValue& v, float dst[2]) -> bool {
+                    if (v.IsHolding<GfVec2f>()) {
+                        const auto c = v.UncheckedGet<GfVec2f>();
+                        dst[0] = c[0]; dst[1] = c[1];
+                        return true;
+                    }
+                    if (v.IsHolding<GfVec2d>()) {
+                        const auto c = v.UncheckedGet<GfVec2d>();
+                        dst[0] = float(c[0]); dst[1] = float(c[1]);
+                        return true;
+                    }
+                    return false;
+                };
                 auto extractFloat = [](const VtValue& v, float& dst) -> bool {
                     if (v.IsHolding<float>()) { dst = v.UncheckedGet<float>(); return true; }
                     if (v.IsHolding<double>()) { dst = float(v.UncheckedGet<double>()); return true; }
                     if (v.IsHolding<int>()) { dst = float(v.UncheckedGet<int>()); return true; }
                     return false;
                 };
+                auto extractBool = [](const VtValue& v, bool& dst) -> bool {
+                    if (v.IsHolding<bool>()) { dst = v.UncheckedGet<bool>(); return true; }
+                    if (v.IsHolding<int>()) { dst = (v.UncheckedGet<int>() != 0); return true; }
+                    return false;
+                };
 
                 for (const auto& [term, net] : netMap.map) {
                     (void)term;
-                    // Build lookup of UsdUVTexture / file-backed nodes by SdfPath
+                    // Build lookup of UsdUVTexture / file-backed nodes and UsdTransform2d nodes by SdfPath
                     std::map<SdfPath, std::string> nodeFilePaths;
+                    std::map<SdfPath, Affine2> xformLocal;
                     for (const HdMaterialNode& node : net.nodes) {
+                        const std::string ident = node.identifier.GetString();
+                        if (ident.find("UsdTransform2d") != std::string::npos) {
+                            float sc[2] = {1.0f, 1.0f};
+                            float tr[2] = {0.0f, 0.0f};
+                            float rot = 0.0f;
+                            for (const auto& [pName, pVal] : node.parameters) {
+                                const std::string k = pName.GetString();
+                                if (k == "scale") extractVec2(pVal, sc);
+                                else if (k == "translation") extractVec2(pVal, tr);
+                                else if (k == "rotation") extractFloat(pVal, rot);
+                            }
+                            xformLocal[node.path] = makeSrtAffine2(sc[0], sc[1], rot, tr[0], tr[1]);
+                        }
                         for (const auto& [pName, pVal] : node.parameters) {
                             const std::string k = pName.GetString();
                             if (k == "file" || k == "filename") {
@@ -999,30 +1318,70 @@ public:
                         }
                     }
 
+                    // Map (downstreamNode, downstreamInputName) -> upstreamNode for UsdTransform2d chain traversal
+                    std::map<std::pair<SdfPath, std::string>, SdfPath> upstreamOf;
+                    for (const HdMaterialRelationship& rel : net.relationships) {
+                        upstreamOf[{rel.outputId, rel.outputName.GetString()}] = rel.inputId;
+                    }
+                    std::map<SdfPath, Affine2> xformComposed;
+                    for (const auto& [tp, localA] : xformLocal) {
+                        Affine2 acc = localA;
+                        SdfPath cur = tp;
+                        for (int depth = 0; depth < 8; ++depth) {
+                            auto uit = upstreamOf.find({cur, "in"});
+                            if (uit == upstreamOf.end()) break;
+                            auto xit = xformLocal.find(uit->second);
+                            if (xit == xformLocal.end()) break;
+                            acc = composeAffine2(acc, xit->second);
+                            cur = uit->second;
+                        }
+                        xformComposed[tp] = acc;
+                    }
+                    auto xformForTexNode = [&](const SdfPath& texNodePath) -> Affine2 {
+                        auto uit = upstreamOf.find({texNodePath, "st"});
+                        if (uit == upstreamOf.end()) return Affine2{};
+                        auto xit = xformComposed.find(uit->second);
+                        return (xit != xformComposed.end()) ? xit->second : Affine2{};
+                    };
+
                     // Follow UsdUVTexture -> UsdPreviewSurface relationships
                     for (const HdMaterialRelationship& rel : net.relationships) {
                         auto fit = nodeFilePaths.find(rel.inputId);
                         if (fit == nodeFilePaths.end()) continue;
                         const std::string outName = rel.outputName.GetString();
+                        int slot = -1;
                         if (outName == "diffuseColor" || outName == "base_color" || outName == "albedo") {
                             albedoTexPath = fit->second;
+                            slot = 0;
                         } else if (outName == "normal" || outName == "normalmap") {
                             normalTexPath = fit->second;
+                            slot = 1;
                         } else if (outName == "roughness" || outName == "reflection_roughness") {
                             roughnessTexPath = fit->second;
+                            slot = 2;
                         } else if (outName == "metallic") {
                             metallicTexPath = fit->second;
+                            slot = 3;
+                        } else if (outName == "opacity") {
+                            opacityTexPath = fit->second;
+                            slot = 4;
+                        }
+                        if (slot >= 0) {
+                            slotXforms[slot] = xformForTexNode(rel.inputId);
+                            slotUseOmni[slot] = false;
                         }
                     }
 
                     // Parse scalar/vector params and direct OmniPBR SdfAssetPath textures
                     for (const HdMaterialNode& node : net.nodes) {
                         const std::string ident = node.identifier.GetString();
-                        if (ident.find("UsdUVTexture") != std::string::npos) {
+                        if (ident.find("UsdUVTexture") != std::string::npos ||
+                            ident.find("UsdTransform2d") != std::string::npos) {
                             continue;
                         }
                         if (ident.find("OmniGlass") != std::string::npos ||
                             ident.find("Glass") != std::string::npos) {
+                            isGlassShader = true;
                             mat.roughnessIorTrans[0] = 0.02f;
                             mat.roughnessIorTrans[1] = 1.52f;
                             mat.roughnessIorTrans[2] = 1.0f;
@@ -1031,16 +1390,45 @@ public:
                             const std::string k = pName.GetString();
                             if (k == "diffuse_texture" || k == "albedo_texture" || k == "base_color_texture") {
                                 const std::string p = extractAssetPathString(pVal);
-                                if (!p.empty()) albedoTexPath = p;
+                                if (!p.empty()) { albedoTexPath = p; slotUseOmni[0] = true; }
                             } else if (k == "normalmap_texture" || k == "normal_texture" || k == "bump_texture") {
                                 const std::string p = extractAssetPathString(pVal);
-                                if (!p.empty()) normalTexPath = p;
+                                if (!p.empty()) { normalTexPath = p; slotUseOmni[1] = true; }
                             } else if (k == "reflectionroughness_texture" || k == "roughness_texture") {
                                 const std::string p = extractAssetPathString(pVal);
-                                if (!p.empty()) roughnessTexPath = p;
+                                if (!p.empty()) { roughnessTexPath = p; slotUseOmni[2] = true; }
                             } else if (k == "metallic_texture") {
                                 const std::string p = extractAssetPathString(pVal);
-                                if (!p.empty()) metallicTexPath = p;
+                                if (!p.empty()) { metallicTexPath = p; slotUseOmni[3] = true; }
+                            } else if (k == "opacity_texture") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) { opacityTexPath = p; slotUseOmni[4] = true; }
+                            } else if (k == "texture_scale") {
+                                if (extractVec2(pVal, omniScale)) omniXformSet = true;
+                            } else if (k == "texture_translate") {
+                                if (extractVec2(pVal, omniTranslate)) omniXformSet = true;
+                            } else if (k == "texture_rotate") {
+                                if (extractFloat(pVal, omniRotateDeg)) omniXformSet = true;
+                            } else if (k == "enable_opacity") {
+                                extractBool(pVal, omniEnableOpacity);
+                            } else if (k == "enable_opacity_texture") {
+                                extractBool(pVal, omniEnableOpacityTex);
+                            } else if (k == "opacity_constant") {
+                                extractFloat(pVal, omniOpacityConst);
+                            } else if (k == "opacity_threshold") {
+                                extractFloat(pVal, omniOpacityThreshold);
+                            } else if (k == "opacity_mode") {
+                                if (pVal.IsHolding<int>()) {
+                                    omniMonoMode = static_cast<uint32_t>(std::clamp(pVal.UncheckedGet<int>(), 0, 3));
+                                } else {
+                                    std::string ms;
+                                    if (pVal.IsHolding<TfToken>()) ms = pVal.UncheckedGet<TfToken>().GetString();
+                                    else if (pVal.IsHolding<std::string>()) ms = pVal.UncheckedGet<std::string>();
+                                    if (ms.find("alpha") != std::string::npos) omniMonoMode = 0u;
+                                    else if (ms.find("average") != std::string::npos) omniMonoMode = 1u;
+                                    else if (ms.find("luminance") != std::string::npos) omniMonoMode = 2u;
+                                    else if (ms.find("maximum") != std::string::npos) omniMonoMode = 3u;
+                                }
                             } else if (k == "diffuseColor" || k == "diffuse_color_constant" ||
                                        k == "base_color" || k == "albedo" || k == "color") {
                                 if (extractVec3(pVal, mat.albedoMetallic)) {
@@ -1049,6 +1437,7 @@ public:
                             } else if (k == "glass_color" || k == "absorption_color") {
                                 extractVec3(pVal, mat.glassTintPad);
                                 mat.roughnessIorTrans[2] = 1.0f;
+                                hasExplicitTransmission = true;
                             } else if (k == "metallic" || k == "metallic_constant") {
                                 extractFloat(pVal, mat.albedoMetallic[3]);
                             } else if (k == "roughness" || k == "reflection_roughness_constant" ||
@@ -1057,15 +1446,16 @@ public:
                             } else if (k == "ior" || k == "glass_ior") {
                                 extractFloat(pVal, mat.roughnessIorTrans[1]);
                             } else if (k == "transmission" || k == "specular_transmission") {
-                                extractFloat(pVal, mat.roughnessIorTrans[2]);
-                            } else if (k == "opacity") {
-                                float op = 1.0f;
-                                if (extractFloat(pVal, op) && op < 0.95f) {
-                                    mat.roughnessIorTrans[2] = std::clamp(1.0f - op, 0.0f, 1.0f);
-                                    mat.glassTintPad[0] = mat.albedoMetallic[0];
-                                    mat.glassTintPad[1] = mat.albedoMetallic[1];
-                                    mat.glassTintPad[2] = mat.albedoMetallic[2];
+                                if (extractFloat(pVal, mat.roughnessIorTrans[2])) {
+                                    hasExplicitTransmission = true;
                                 }
+                            } else if (k == "opacity") {
+                                if (extractFloat(pVal, scalarOpacity)) {
+                                    hasScalarOpacity = true;
+                                    mat.opacityConst = scalarOpacity;
+                                }
+                            } else if (k == "opacityThreshold") {
+                                extractFloat(pVal, previewOpacityThreshold);
                             } else if (k == "clearcoat" || k == "coat_weight") {
                                 extractFloat(pVal, mat.roughnessIorTrans[3]);
                             } else if (k == "emissiveColor" || k == "emissive_color") {
@@ -1081,6 +1471,55 @@ public:
                         }
                     }
                 }
+            }
+
+            // Resolve UV transforms for OmniPBR slots & pack all 5 slots into GpuMaterialData::uvXform
+            if (omniXformSet) {
+                const Affine2 omniA = makeSrtAffine2(omniScale[0], omniScale[1], omniRotateDeg, omniTranslate[0], omniTranslate[1]);
+                for (int s = 0; s < 5; ++s) {
+                    if (slotUseOmni[s]) {
+                        slotXforms[s] = omniA;
+                    }
+                }
+            }
+            for (int s = 0; s < 5; ++s) {
+                float* dst = mat.uvXform + s * 8;
+                dst[0] = slotXforms[s].a;
+                dst[1] = slotXforms[s].b;
+                dst[2] = slotXforms[s].tx;
+                dst[3] = 0.0f;
+                dst[4] = slotXforms[s].c;
+                dst[5] = slotXforms[s].d;
+                dst[6] = slotXforms[s].ty;
+                dst[7] = 0.0f;
+            }
+
+            // Resolve alpha cutout vs dielectric glass semantics:
+            //  - Cutout when OmniPBR enable_opacity, UsdPreviewSurface opacityThreshold > 0, or opacity texture bound
+            //  - Dielectric glass when explicit transmission/OmniGlass OR UsdPreviewSurface opacity < 0.5 without cutout
+            //  - Slight opacity (e.g. rubber tyre opacity=0.85 with threshold=0) stays opaque instead of turning into glass!
+            bool isCutout = false;
+            if (omniEnableOpacity) {
+                isCutout = true;
+                mat.opacityFlags |= 1u | ((omniMonoMode & 3u) << 1u);
+                mat.opacityThreshold = (omniOpacityThreshold > 0.0f) ? omniOpacityThreshold : 0.5f;
+                if (!omniEnableOpacityTex) {
+                    opacityTexPath.clear();
+                    mat.opacityConst = omniOpacityConst;
+                }
+            } else if (previewOpacityThreshold > 0.0f || !opacityTexPath.empty()) {
+                isCutout = true;
+                // UsdPreviewSurface opacity texture reads alpha channel (.a, mode 0)
+                mat.opacityFlags |= 1u;
+                mat.opacityThreshold = (previewOpacityThreshold > 0.0f) ? previewOpacityThreshold : 0.5f;
+            } else if (!hasExplicitTransmission && !isGlassShader && hasScalarOpacity && scalarOpacity < 0.5f) {
+                mat.roughnessIorTrans[2] = std::clamp(1.0f - scalarOpacity, 0.0f, 1.0f);
+                mat.glassTintPad[0] = mat.albedoMetallic[0];
+                mat.glassTintPad[1] = mat.albedoMetallic[1];
+                mat.glassTintPad[2] = mat.albedoMetallic[2];
+            }
+            if (isCutout) {
+                mat.roughnessIorTrans[2] = 0.0f;
             }
 
             {
@@ -1105,6 +1544,16 @@ public:
                 if (!metallicTexPath.empty()) {
                     mat.texIds[3] = param->registerTextureLocked(
                         metallicTexPath, /*isSrgb=*/false, /*flipVertical=*/true);
+                }
+                if (!opacityTexPath.empty()) {
+                    mat.opacityTexId = param->registerTextureLocked(
+                        opacityTexPath, /*isSrgb=*/false, /*flipVertical=*/true);
+                    if (mat.opacityTexId < 0 && !omniEnableOpacity && previewOpacityThreshold <= 0.0f) {
+                        mat.opacityFlags &= ~1u;
+                    }
+                }
+                if (authoredDiffuse || mat.texIds[0] >= 0) {
+                    mat.opacityFlags |= 8u; // hasAuthoredDiffuse: do not tint by mesh displayColor
                 }
                 param->materials[id] = mat;
                 param->sceneVersion.fetch_add(1);
@@ -1161,10 +1610,27 @@ public:
         lr.width = readFloat(HdLightTokens->width, 1.0f);
         lr.height = readFloat(HdLightTokens->height, 1.0f);
 
+        // UsdLuxShapingAPI SpotLight cone angle & softness
+        VtValue coneVal = sceneDelegate->GetLightParamValue(id, HdLightTokens->shapingConeAngle);
+        if (!coneVal.IsEmpty()) {
+            float deg = 180.0f;
+            if (coneVal.IsHolding<float>()) deg = coneVal.UncheckedGet<float>();
+            else if (coneVal.IsHolding<double>()) deg = float(coneVal.UncheckedGet<double>());
+            if (deg > 0.0f && deg < 179.9f) {
+                lr.coneHalfAngleRad = std::clamp(deg, 0.5f, 179.5f) * (3.14159265358979323846f / 180.0f);
+            }
+        }
+        lr.coneSoftness = std::clamp(readFloat(HdLightTokens->shapingConeSoftness, 0.0f), 0.0f, 1.0f);
+
         std::string hdriPath;
         if (_typeId == HdPrimTypeTokens->domeLight) {
             VtValue texVal = sceneDelegate->GetLightParamValue(id, HdLightTokens->textureFile);
             hdriPath = extractAssetPathString(texVal);
+            VtValue offVal = sceneDelegate->GetLightParamValue(id, HdLightTokens->domeOffset);
+            if (offVal.IsHolding<GfMatrix4d>()) {
+                lr.domeOffset = offVal.UncheckedGet<GfMatrix4d>();
+                lr.hasDomeOffset = true;
+            }
         }
 
         {
@@ -1399,6 +1865,22 @@ protected:
         const float exposure = _param->exposure.load();
         const bool enableDenoise = _param->denoiseEnabled.load();
 
+        const int upMode = _param->stageUpAxis.load();
+        bool zUp = true;
+        if (upMode == 0) {
+            zUp = false;
+        } else if (upMode == 1) {
+            zUp = true;
+        } else {
+            // Auto-detect stage up-axis: explicit DomeLight_1 Z-offset wins, else camera world-up axis
+            if (_param->activeDomeHasZOffset) {
+                zUp = true;
+            } else {
+                const GfVec3d camUp = viewToWorld.TransformDir(GfVec3d(0.0, 1.0, 0.0));
+                zUp = !(std::abs(camUp[1]) > std::abs(camUp[2]) + 0.15);
+            }
+        }
+
         // Hydra HdRenderBuffer uses bottom-left (OpenGL) origin -> flipY = true
         // Output full float32 LINEAR tone-mapped RGBA into Float16Vec4/Float32Vec4
         // so OpenUSD HdxColorCorrectionTask performs exact single linear->sRGB!
@@ -1407,7 +1889,7 @@ protected:
             invView16, invProj16, viewProj16,
             spp, bounces,
             /*flipY=*/true,
-            /*zUp=*/true,
+            zUp,
             exposure,
             /*outRgba8=*/nullptr,
             depthBuf ? _depthScratch.data() : nullptr,
@@ -1498,6 +1980,7 @@ public:
             {"Max Bounces", _settingTokens->maxBounces, VtValue(6)},
             {"Exposure", _settingTokens->exposure, VtValue(1.0f)},
             {"A-Trous Denoiser", _settingTokens->denoise, VtValue(true)},
+            {"Stage Up Axis", _settingTokens->stageUpAxis, VtValue(std::string("auto"))},
         };
     }
 
@@ -1515,6 +1998,13 @@ public:
         } else if (key == _settingTokens->denoise) {
             if (value.IsHolding<bool>()) _renderParam->denoiseEnabled.store(value.UncheckedGet<bool>());
             else if (value.IsHolding<int>()) _renderParam->denoiseEnabled.store(value.UncheckedGet<int>() != 0);
+        } else if (key == _settingTokens->stageUpAxis) {
+            std::string s;
+            if (value.IsHolding<std::string>()) s = toLowerCopy(value.UncheckedGet<std::string>());
+            else if (value.IsHolding<TfToken>()) s = toLowerCopy(value.UncheckedGet<TfToken>().GetString());
+            if (s == "y") _renderParam->stageUpAxis.store(0);
+            else if (s == "z") _renderParam->stageUpAxis.store(1);
+            else if (s == "auto") _renderParam->stageUpAxis.store(2);
         }
     }
 
@@ -1523,7 +2013,7 @@ public:
         std::lock_guard<std::mutex> lock(_renderParam->mutex);
         if (_renderParam->engine) {
             const auto& st = _renderParam->engine->stats();
-            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v2 (Vulkan VK_KHR_ray_query)"));
+            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v3 (Vulkan VK_KHR_ray_query)"));
             stats["device"] = VtValue(st.deviceName);
             stats["accumulatedSamples"] = VtValue(static_cast<int>(st.accumulatedSamples));
             stats["lastRenderMs"] = VtValue(st.lastRenderMs);
@@ -1616,6 +2106,12 @@ private:
         }
         if (const char* envLog = std::getenv("ISAAC_RADEON_PT_LOG_STATS")) {
             _renderParam->logStats.store(std::atoi(envLog) != 0);
+        }
+        if (const char* envUp = std::getenv("ISAAC_RADEON_PT_UP_AXIS")) {
+            const std::string s = toLowerCopy(envUp);
+            if (s == "y") _renderParam->stageUpAxis.store(0);
+            else if (s == "z") _renderParam->stageUpAxis.store(1);
+            else if (s == "auto") _renderParam->stageUpAxis.store(2);
         }
     }
 

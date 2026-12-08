@@ -63,9 +63,9 @@
 
   <!-- KPI 4: Hardware Path Tracer -->
   <rect x="838" y="88" width="254" height="106" rx="12" fill="#162033" stroke="#06b6d4" stroke-width="1.5"/>
-  <text x="856" y="114" class="kpiLbl">RADEON PATH TRACER v2</text>
-  <text x="856" y="152" class="kpiNum">61+ FPS GPU</text>
-  <text x="856" y="176" class="kpiSub">2 SPP Denoised • 1.56 GRays/s</text>
+  <text x="856" y="114" class="kpiLbl">RADEON PATH TRACER v3</text>
+  <text x="856" y="152" class="kpiNum">1.12 s / 128 SPP</text>
+  <text x="856" y="176" class="kpiSub">Float16 HDR + OIDN • 1.56 GRays/s</text>
 
   <!-- Bottom Left Panel: GPU Acceleration Speedups -->
   <rect x="28" y="214" width="522" height="304" rx="12" fill="#141e30" stroke="#25344f" stroke-width="1.5"/>
@@ -92,30 +92,30 @@
   <rect x="48" y="442" width="214" height="18" rx="5" fill="url(#barPurple)"/>
   <text x="48" y="476" class="barDim">dma-buf Zero-Copy: 0.053 ms (147 B wire)  vs  CPU DDS: 0.113 ms (1.05 MB — 7,133× less)</text>
 
-  <!-- Bottom Right Panel: Radeon Path Tracer v2 Frame Timings -->
+  <!-- Bottom Right Panel: Radeon Path Tracer v3 Frame Timings -->
   <rect x="570" y="214" width="522" height="304" rx="12" fill="#141e30" stroke="#25344f" stroke-width="1.5"/>
-  <text x="590" y="244" class="sec">RADEON HARDWARE PATH TRACER v2 (LIVE ISAAC SIM 6.0.1)</text>
+  <text x="590" y="244" class="sec">RADEON HARDWARE PATH TRACER v3 (1280×720, OIDN + HDR)</text>
 
-  <!-- Scene 1: Animated Robot (Zero BLAS Rebuild) -->
-  <text x="590" y="276" class="barLbl">Animated Robot + 7 Textures/HDRI + A-Trous Denoiser (720p, 2 SPP)</text>
-  <text x="1072" y="276" text-anchor="end" class="barVal">15.8 ms GPU</text>
+  <!-- Scene 1: Robotics Lab / Studio Optics (128 SPP + OIDN) -->
+  <text x="590" y="276" class="barLbl">Robotics Lab &amp; Studio Optics (128 SPP + Veach MIS + OIDN)</text>
+  <text x="1072" y="276" text-anchor="end" class="barVal">1.12 s / 1.33 s</text>
   <rect x="590" y="286" width="482" height="18" rx="5" fill="#1e293b"/>
   <rect x="590" y="286" width="445" height="18" rx="5" fill="url(#barGreen)"/>
-  <text x="590" y="320" class="barDim">61–63 FPS GPU • 30/30 fast TLAS updates • 0 BLAS rebuilds • ~1.2 ms denoise</text>
+  <text x="590" y="320" class="barDim">Float16 Linear HDR AOV • 0 Mesa GL 1282 errors • 1.56 GRays/s peak</text>
 
-  <!-- Scene 2: Robotics Lab -->
-  <text x="590" y="354" class="barLbl">Robotics Lab Scene (1280×720, 6 bounces, 8 SPP/frame)</text>
-  <text x="1072" y="354" text-anchor="end" class="barVal">19.26 ms / frame</text>
+  <!-- Scene 2: Real TurtleBot3 Lime CAD USD (GeomSubsets) -->
+  <text x="590" y="354" class="barLbl">Real TurtleBot3 Lime CAD USD (35 meshes, GeomSubsets, 128 SPP)</text>
+  <text x="1072" y="354" text-anchor="end" class="barVal">1.93 s total</text>
   <rect x="590" y="364" width="482" height="18" rx="5" fill="#1e293b"/>
-  <rect x="590" y="364" width="380" height="18" rx="5" fill="url(#barCyan)"/>
-  <text x="590" y="398" class="barDim">51.9 FPS @ 8 SPP/frame (~415 SPP/s) • Full 128 SPP converged in 0.347 s</text>
+  <rect x="590" y="364" width="370" height="18" rx="5" fill="url(#barCyan)"/>
+  <text x="590" y="398" class="barDim">Multi-material subsets + uniform normals + guide-collider filter + OIDN</text>
 
-  <!-- Scene 3: Textured + Normal-Mapped + Radiance HDRI -->
-  <text x="590" y="432" class="barLbl">Textured + Normal-Mapped + .hdr DomeLight (1280×720, 128 SPP)</text>
-  <text x="1072" y="432" text-anchor="end" class="barVal">1.12 s total</text>
+  <!-- Scene 3: Textured + Normal-Mapped + Radiance HDRI + Animated TLAS -->
+  <text x="590" y="432" class="barLbl">Textured + Normal + .hdr DomeLight (7 textures, 2D CDF, 128 SPP)</text>
+  <text x="1072" y="432" text-anchor="end" class="barVal">2.45 s total</text>
   <rect x="590" y="442" width="482" height="18" rx="5" fill="#1e293b"/>
   <rect x="590" y="442" width="310" height="18" rx="5" fill="url(#barRed)"/>
-  <text x="590" y="476" class="barDim">59.2 ms / 8-SPP pass • Peak untextured throughput: 1.56 GRays/s (960×540)</text>
+  <text x="590" y="476" class="barDim">30/30 zero-BLAS-rebuild animated TLAS updates • Alpha cutout &amp; SpotLight</text>
 
   <text x="28" y="544" class="foot">Reproducible via ./python.sh scripts/verify-radeon-pathtracer-v2.py, scripts/verify-isaaclab-e2e.sh &amp; ros2/packages/</text>
   <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.7.0</text>

@@ -49,6 +49,13 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "G1_GGX" in text
     assert "sampleHdriImportance" in text
     assert "EnvCdfBuf" in text
+    assert "TriMaterialsBuf" in text
+    assert "DisplayColorsBuf" in text
+    assert "applyUvXform" in text
+    assert "checkCandidateAlpha" in text
+    assert "coneAttenuation" in text
+    assert "envToWorldMat" in text
+    assert "domeEnvX" in text
 
     denoise_shader = ROOT / "shaders" / "radeon-pathtracer-denoise.comp"
     denoise_text = denoise_shader.read_text(encoding="utf-8")
@@ -83,6 +90,11 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "uploadTextures" in hdr
     assert "tlasOnlyUpdates" in hdr
     assert "blasBuilds" in hdr
+    assert "static_assert(sizeof(GpuMaterialData) == 256)" in hdr
+    assert "static_assert(sizeof(GpuCameraParams) == 304)" in hdr
+    assert "VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR" in hdr
+    assert "triMaterialsBuf_" in hdr
+    assert "displayColorsBuf_" in hdr
 
     cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
     assert "HioImage::OpenForReading" in cpp
@@ -91,6 +103,13 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "radeon-pathtracer-denoise.comp.spv" in cpp
     assert "HdFormatFloat16Vec4" in cpp
     assert "WriteLinearRgba4" in cpp
+    assert "GetGeomSubsets" in cpp
+    assert "DecodeFaceIndexFromCoarseFaceParam" in cpp
+    assert "UsdTransform2d" in cpp
+    assert "shapingConeAngle" in cpp
+    assert "domeOffset" in cpp
+    assert "stageUpAxis" in cpp
+    assert "HdRenderTagTokens->guide" in cpp
 
     oidn_hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
     assert "libOpenImageDenoise.so.2" in oidn_hdr
@@ -134,6 +153,7 @@ def test_svg_charts_and_showcase_assets_valid() -> None:
         "radeon-pathtracer-robot-rx7800xt.png",
         "radeon-pathtracer-v2-textured-hdri-rx7800xt.png",
         "radeon-pathtracer-v2-denoised-2spp.png",
+        "radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png",
     ):
         png_path = ROOT / "docs" / "assets" / png_name
         assert png_path.exists(), f"Missing {png_path}"
@@ -155,3 +175,9 @@ def test_zluda_upstream_six_patch_series_complete() -> None:
     master_patches = sorted(p.name for p in master_dir.glob("000*.patch"))
     assert len(master_patches) == 5
     assert (master_dir / "README.md").exists()
+
+
+def test_docker_overlay_workflow_has_concurrency_guard() -> None:
+    wf = (ROOT / ".github" / "workflows" / "docker-overlay.yml").read_text(encoding="utf-8")
+    assert "concurrency:" in wf
+    assert "cancel-in-progress: true" in wf

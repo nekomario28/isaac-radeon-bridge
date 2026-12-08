@@ -1,11 +1,14 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Vulkan VK_KHR_ray_query progressive Monte Carlo Path Tracer v2 engine
+// Vulkan VK_KHR_ray_query progressive Monte Carlo Path Tracer v3 engine
 // for AMD Radeon GPUs (RDNA2 / RDNA3 / RDNA3.5 / RDNA4):
 //  - BLAS geometry cache + fast incremental TLAS transform updates (zero BLAS rebuild on motion)
-//  - UV 2D texture maps (Albedo, Tangent Normal Map, Roughness, Metallic) + HDRI DomeLight
-//  - Edge-preserving 3-pass A-Trous spatial denoiser (single command buffer, zero host round-trip)
+//  - Multi-material HdGeomSubset per-triangle material SSBO + per-vertex displayColor SSBO
+//  - UV 2D texture maps (Albedo, Normal, Roughness, Metallic, Opacity) + UsdTransform2d / OmniPBR UV transforms
+//  - Per-instance non-opaque alpha cutout ray-query testing (zero BLAS rebuild)
+//  - Rotatable HDRI DomeLight IBL (3x3 world rotation + 2D CDF MIS) + Y-up / Z-up support + SpotLight cone
+//  - Edge-preserving A-Trous spatial denoiser + Intel OIDN 2.x AI denoiser
 
 #pragma once
 
@@ -22,6 +25,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -44,19 +48,33 @@ struct alignas(16) GpuInstanceData {
 static_assert(sizeof(GpuInstanceData) == 112);
 
 struct alignas(16) GpuMaterialData {
-    float albedoMetallic[4] = {0.72f, 0.72f, 0.72f, 0.0f};
-    float roughnessIorTrans[4] = {0.45f, 1.5f, 0.0f, 0.0f};
-    float emissiveStrength[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float glassTintPad[4] = {0.95f, 0.99f, 0.98f, 1.0f};
-    int32_t texIds[4] = {-1, -1, -1, -1}; // albedo, normal, roughness, metallic
+    float albedoMetallic[4] = {0.72f, 0.72f, 0.72f, 0.0f};      // 0
+    float roughnessIorTrans[4] = {0.45f, 1.5f, 0.0f, 0.0f};     // 16
+    float emissiveStrength[4] = {0.0f, 0.0f, 0.0f, 0.0f};       // 32
+    float glassTintPad[4] = {0.95f, 0.99f, 0.98f, 1.0f};        // 48
+    int32_t texIds[4] = {-1, -1, -1, -1};                       // 64: albedo, normal, roughness, metallic
+    int32_t opacityTexId = -1;                                  // 80
+    float opacityConst = 1.0f;                                  // 84
+    float opacityThreshold = 0.5f;                              // 88
+    uint32_t opacityFlags = 0u;                                 // 92: bit0=cutout, bits1..2=monoMode, bit3=hasAuthoredDiffuse
+    // 5 texture slots (0=albedo, 1=normal, 2=roughness, 3=metallic, 4=opacity) x 2 vec4 rows:
+    // row0 = (a, b, tx, 0) -> u' = a*u + b*v + tx
+    // row1 = (c, d, ty, 0) -> v' = c*u + d*v + ty
+    float uvXform[40] = {
+        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f,
+    };
 };
-static_assert(sizeof(GpuMaterialData) == 80);
+static_assert(sizeof(GpuMaterialData) == 256);
 
 struct alignas(16) GpuLightData {
     float posDirType[4] = {0.4f, 0.6f, 0.7f, 0.0f}; // w: 0=Distant,1=Sphere,2=Rect,3=Disk,4=Dome
     float colorIntensity[4] = {1.0f, 0.98f, 0.95f, 2.5f};
-    float sizeParams[4] = {0.02f, 1.0f, 0.0f, 1.0f};
-    float rightVec[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float sizeParams[4] = {0.02f, 1.0f, 0.0f, 1.0f}; // z = coneHalfAngleRad (0 or >=PI = off), w = enabled
+    float rightVec[4] = {1.0f, 0.0f, 0.0f, 0.0f};    // w = coneSoftness [0..1]
     float upVec[4] = {0.0f, 1.0f, 0.0f, 0.0f};
 };
 static_assert(sizeof(GpuLightData) == 80);
@@ -65,12 +83,15 @@ struct alignas(16) GpuCameraParams {
     float invView[16]{};
     float invProj[16]{};
     float viewProj[16]{};
-    uint32_t dims[4]{};     // w, h, frameIndex, sppPerFrame
-    uint32_t counts[4]{};   // numLights, maxBounces, flipY, flags (bit0 = zUp)
-    float envParams[4]{};   // domeRgb, exposure
-    int32_t hdriParams[4]{}; // envTexId (-1=procedural), numTextures, denoiseMode, unused
+    uint32_t dims[4]{};          // w, h, frameIndex, sppPerFrame
+    uint32_t counts[4]{};        // numLights, maxBounces, flipY, flags (bit0=stageZUp, bit1=hasCutout, bit2=domeLocalZUp)
+    float envParams[4]{};        // domeRgb, exposure
+    int32_t hdriParams[4]{};     // envTexId (-1=procedural), numTextures, denoiseMode, envHasCdf
+    float domeEnvX[4] = {1.0f, 0.0f, 0.0f, 0.0f}; // env-local +X axis in world space
+    float domeEnvY[4] = {0.0f, 1.0f, 0.0f, 0.0f}; // env-local +Y axis in world space
+    float domeEnvZ[4] = {0.0f, 0.0f, 1.0f, 0.0f}; // env-local +Z axis in world space
 };
-static_assert(sizeof(GpuCameraParams) == 256);
+static_assert(sizeof(GpuCameraParams) == 304);
 
 struct DenoisePushConstants {
     uint32_t width = 0;
@@ -96,6 +117,9 @@ struct MeshInput {
     std::vector<float> uvs;       // uv packed (2 * numVerts, optional)
     std::vector<uint32_t> indices;
     uint32_t materialId = 0;
+    std::shared_ptr<const std::vector<uint32_t>> triMaterialIds; // optional per-triangle GPU material indices
+    std::shared_ptr<const std::vector<float>> displayColors;     // optional rgb per input vertex (3 * numVerts)
+    bool materialBound = true;
     float transform[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // row-major 3x4
 };
 
@@ -247,8 +271,16 @@ public:
         const std::vector<MeshInput>& meshes,
         const std::vector<GpuMaterialData>& materials,
         const std::vector<GpuLightData>& lights,
-        const std::array<float, 3>& domeTint = {0.85f, 0.90f, 1.0f}) {
+        const std::array<float, 3>& domeTint = {0.85f, 0.90f, 1.0f},
+        const std::array<float, 12>& domeEnvToWorld = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+        },
+        bool domeHasExplicitOffset = false) {
         domeTint_ = domeTint;
+        domeEnvToWorld_ = domeEnvToWorld;
+        domeHasExplicitOffset_ = domeHasExplicitOffset;
 
         std::vector<GpuMaterialData> mats = materials;
         if (mats.empty()) mats.push_back(GpuMaterialData{});
@@ -269,6 +301,14 @@ public:
         }
         if (lts.size() > 64) lts.resize(64);
         lightCount_ = static_cast<uint32_t>(lts.size());
+
+        sceneHasCutout_ = false;
+        for (const auto& mat : mats) {
+            if ((mat.opacityFlags & 1u) != 0u) {
+                sceneHasCutout_ = true;
+                break;
+            }
+        }
 
         // Check whether we can take the ZERO-BLAS-REBUILD fast path (same geometry layout, only transforms/materials/lights changed!)
         if (sceneReady_ && !meshes.empty() && meshes.size() == cachedInstLayout_.size()) {
@@ -292,6 +332,8 @@ public:
         std::vector<float> allVerts4;
         std::vector<float> allNorms4;
         std::vector<uint32_t> allIndices;
+        std::vector<uint32_t> allTriMats;
+        std::vector<float> allDisplayColors4;
         std::vector<GpuInstanceData> instInfos;
         std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
         cachedInstLayout_.clear();
@@ -300,8 +342,10 @@ public:
         struct BuiltGeom {
             uint32_t vertexOffset = 0;
             uint32_t indexOffset = 0;
+            uint32_t vertCount = 0;
             uint32_t triCount = 0;
             VkDeviceAddress blasAddress = 0;
+            std::shared_ptr<const std::vector<uint32_t>> displayColorSrc;
         };
         std::map<uint64_t, BuiltGeom> dedupGeom;
 
@@ -320,14 +364,20 @@ public:
                 std::vector<float> finalNorms;
                 std::vector<float> finalUvs;
                 std::vector<uint32_t> finalIdx;
+                std::vector<uint32_t> finalDcSrc;
 
                 const bool hasUvs = (m.uvs.size() == size_t(origVCount) * 2);
                 const bool hasNorms = (m.normals.size() == m.positions.size());
+                const bool hasDc = (m.displayColors && m.displayColors->size() == size_t(origVCount) * 3);
 
                 if (hasNorms) {
                     finalPos = m.positions;
                     finalNorms = m.normals;
                     finalIdx = m.indices;
+                    if (hasDc) {
+                        finalDcSrc.resize(origVCount);
+                        for (uint32_t v = 0; v < origVCount; ++v) finalDcSrc[v] = v;
+                    }
                     if (hasUvs) {
                         finalUvs = m.uvs;
                     } else {
@@ -388,6 +438,10 @@ public:
                         finalPos = m.positions;
                         finalNorms = std::move(avgN);
                         finalIdx = m.indices;
+                        if (hasDc) {
+                            finalDcSrc.resize(origVCount);
+                            for (uint32_t v = 0; v < origVCount; ++v) finalDcSrc[v] = v;
+                        }
                         if (hasUvs) {
                             finalUvs = m.uvs;
                         } else {
@@ -404,6 +458,7 @@ public:
                         finalNorms.reserve(triCount * 9);
                         finalUvs.reserve(triCount * 6);
                         finalIdx.reserve(triCount * 3);
+                        if (hasDc) finalDcSrc.reserve(triCount * 3);
                         for (uint32_t ti = 0; ti < triCount; ++ti) {
                             const auto& fn = faceN[ti];
                             for (uint32_t k = 0; k < 3; ++k) {
@@ -434,6 +489,7 @@ public:
                                     finalUvs.push_back(u);
                                     finalUvs.push_back(v);
                                 }
+                                if (hasDc) finalDcSrc.push_back(vi);
                                 finalIdx.push_back(static_cast<uint32_t>(finalIdx.size()));
                             }
                         }
@@ -446,10 +502,12 @@ public:
 
                 bg.vertexOffset = static_cast<uint32_t>(allVerts4.size() / 4);
                 bg.indexOffset = static_cast<uint32_t>(allIndices.size());
+                bg.vertCount = vCount;
                 bg.triCount = iCount / 3;
 
                 allVerts4.reserve(allVerts4.size() + vCount * 4);
                 allNorms4.reserve(allNorms4.size() + vCount * 4);
+                allDisplayColors4.reserve(allDisplayColors4.size() + vCount * 4);
                 for (uint32_t v = 0; v < vCount; ++v) {
                     allVerts4.push_back(finalPos[v * 3 + 0]);
                     allVerts4.push_back(finalPos[v * 3 + 1]);
@@ -460,8 +518,35 @@ public:
                     allNorms4.push_back(finalNorms[v * 3 + 1]);
                     allNorms4.push_back(finalNorms[v * 3 + 2]);
                     allNorms4.push_back(finalUvs[v * 2 + 1]);
+
+                    if (hasDc && v < finalDcSrc.size()) {
+                        const uint32_t sv = finalDcSrc[v];
+                        const auto& dcs = *m.displayColors;
+                        allDisplayColors4.push_back(dcs[sv * 3 + 0]);
+                        allDisplayColors4.push_back(dcs[sv * 3 + 1]);
+                        allDisplayColors4.push_back(dcs[sv * 3 + 2]);
+                        allDisplayColors4.push_back(1.0f);
+                    } else {
+                        allDisplayColors4.push_back(1.0f);
+                        allDisplayColors4.push_back(1.0f);
+                        allDisplayColors4.push_back(1.0f);
+                        allDisplayColors4.push_back(1.0f);
+                    }
+                }
+                if (hasDc && finalDcSrc.size() == vCount) {
+                    bg.displayColorSrc = std::make_shared<std::vector<uint32_t>>(std::move(finalDcSrc));
                 }
                 allIndices.insert(allIndices.end(), finalIdx.begin(), finalIdx.end());
+
+                const uint32_t clampedMatId = std::min<uint32_t>(m.materialId, static_cast<uint32_t>(mats.size() - 1));
+                if (m.triMaterialIds && m.triMaterialIds->size() == bg.triCount) {
+                    allTriMats.reserve(allTriMats.size() + bg.triCount);
+                    for (uint32_t tm : *m.triMaterialIds) {
+                        allTriMats.push_back(std::min<uint32_t>(tm, static_cast<uint32_t>(mats.size() - 1)));
+                    }
+                } else {
+                    allTriMats.insert(allTriMats.end(), bg.triCount, clampedMatId);
+                }
 
                 BlasEntry blasEntry = buildBlas(finalPos.data(), vCount, finalIdx.data(), iCount);
                 bg.blasAddress = blasEntry.as.address;
@@ -474,7 +559,8 @@ public:
             }
 
             const uint32_t instId = static_cast<uint32_t>(instInfos.size());
-            GpuInstanceData info = makeInstanceInfo(bg.indexOffset, bg.vertexOffset, m.materialId, mats.size(), m.transform);
+            const uint32_t instFlags = instanceInfoFlags(m);
+            GpuInstanceData info = makeInstanceInfo(bg.indexOffset, bg.vertexOffset, m.materialId, mats.size(), instFlags, m.transform);
             instInfos.push_back(info);
 
             VkAccelerationStructureInstanceKHR vkInst{};
@@ -482,11 +568,12 @@ public:
             vkInst.instanceCustomIndex = instId & 0x00FFFFFFu;
             vkInst.mask = 0xFF;
             vkInst.instanceShaderBindingTableRecordOffset = 0;
-            vkInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            vkInst.flags = instanceFlagsForMesh(m, mats);
             vkInst.accelerationStructureReference = bg.blasAddress;
             vkInstances.push_back(vkInst);
 
-            cachedInstLayout_.push_back({m.geometryKey, bg.vertexOffset, bg.indexOffset, bg.blasAddress});
+            cachedInstLayout_.push_back({
+                m.geometryKey, bg.vertexOffset, bg.indexOffset, bg.vertCount, bg.triCount, bg.blasAddress, bg.displayColorSrc});
             totalTris += bg.triCount;
         }
 
@@ -496,8 +583,10 @@ public:
             for (int v = 0; v < 3; ++v) {
                 allVerts4.insert(allVerts4.end(), {dummyV[v * 3], dummyV[v * 3 + 1], dummyV[v * 3 + 2], 0.0f});
                 allNorms4.insert(allNorms4.end(), {0.0f, 0.0f, 1.0f, 0.0f});
+                allDisplayColors4.insert(allDisplayColors4.end(), {1.0f, 1.0f, 1.0f, 1.0f});
             }
             allIndices.insert(allIndices.end(), {0, 1, 2});
+            allTriMats.push_back(0u);
             BlasEntry b = buildBlas(dummyV, 3, dummyI, 3);
             GpuInstanceData info{};
             instInfos.push_back(info);
@@ -518,6 +607,8 @@ public:
         verticesBuf_ = makeUploadSsbo(allVerts4.data(), allVerts4.size() * sizeof(float));
         normalsBuf_ = makeUploadSsbo(allNorms4.data(), allNorms4.size() * sizeof(float));
         indicesBuf_ = makeUploadSsbo(allIndices.data(), allIndices.size() * sizeof(uint32_t));
+        triMaterialsBuf_ = makeUploadSsbo(allTriMats.data(), allTriMats.size() * sizeof(uint32_t));
+        displayColorsBuf_ = makeUploadSsbo(allDisplayColors4.data(), allDisplayColors4.size() * sizeof(float));
         instancesBuf_ = makeUploadSsbo(instInfos.data(), instInfos.size() * sizeof(GpuInstanceData));
         materialsBuf_ = makeUploadSsbo(mats.data(), mats.size() * sizeof(GpuMaterialData));
         lightsBuf_ = makeUploadSsbo(lts.data(), lts.size() * sizeof(GpuLightData));
@@ -575,10 +666,11 @@ public:
         cam.dims[1] = height;
         cam.dims[2] = frameIndex_;
         cam.dims[3] = std::max<uint32_t>(sppPerFrame, 1u);
+        const bool domeLocalZUp = domeHasExplicitOffset_ ? false : zUp;
         cam.counts[0] = lightCount_;
         cam.counts[1] = std::clamp<uint32_t>(maxBounces, 1u, 10u);
         cam.counts[2] = flipY ? 1u : 0u;
-        cam.counts[3] = zUp ? 1u : 0u;
+        cam.counts[3] = (zUp ? 1u : 0u) | (sceneHasCutout_ ? 2u : 0u) | (domeLocalZUp ? 4u : 0u);
         cam.envParams[0] = domeTint_[0];
         cam.envParams[1] = domeTint_[1];
         cam.envParams[2] = domeTint_[2];
@@ -587,6 +679,9 @@ public:
         cam.hdriParams[1] = textureCount_;
         cam.hdriParams[2] = useAtrous ? 1 : (useOidn ? 2 : 0);
         cam.hdriParams[3] = envHasCdf_ ? 1 : 0;
+        std::memcpy(cam.domeEnvX, domeEnvToWorld_.data() + 0, sizeof(float) * 4);
+        std::memcpy(cam.domeEnvY, domeEnvToWorld_.data() + 4, sizeof(float) * 4);
+        std::memcpy(cam.domeEnvZ, domeEnvToWorld_.data() + 8, sizeof(float) * 4);
 
         std::memcpy(camUbo_.mapped, &cam, sizeof(cam));
         flush(camUbo_);
@@ -780,7 +875,10 @@ private:
         uint64_t geometryKey = 0;
         uint32_t vertexOffset = 0;
         uint32_t indexOffset = 0;
+        uint32_t vertCount = 0;
+        uint32_t triCount = 0;
         VkDeviceAddress blasAddress = 0;
+        std::shared_ptr<const std::vector<uint32_t>> displayColorSrc;
     };
 
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -825,6 +923,8 @@ private:
     Buffer verticesBuf_;
     Buffer normalsBuf_;
     Buffer indicesBuf_;
+    Buffer triMaterialsBuf_;
+    Buffer displayColorsBuf_;
     Buffer instancesBuf_;
     Buffer materialsBuf_;
     Buffer lightsBuf_;
@@ -856,7 +956,14 @@ private:
     int32_t envTexId_ = -1;
     bool envHasCdf_ = false;
     bool sceneReady_ = false;
+    bool sceneHasCutout_ = false;
+    bool domeHasExplicitOffset_ = false;
     std::array<float, 3> domeTint_ = {0.85f, 0.90f, 1.0f};
+    std::array<float, 12> domeEnvToWorld_ = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
     RenderStats stats_;
 
     static void check(VkResult r, const char* what) {
@@ -883,17 +990,46 @@ private:
         }
     }
 
+    static uint32_t instanceInfoFlags(const MeshInput& m) {
+        if (!m.displayColors || m.displayColors->empty()) return 0u;
+        return 1u | (m.materialBound ? 0u : 2u);
+    }
+
+    static VkGeometryInstanceFlagsKHR instanceFlagsForMesh(
+        const MeshInput& m,
+        const std::vector<GpuMaterialData>& mats) {
+        VkGeometryInstanceFlagsKHR flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        if (mats.empty()) return flags;
+        const uint32_t maxMid = static_cast<uint32_t>(mats.size() - 1u);
+        const uint32_t primaryMid = std::min<uint32_t>(m.materialId, maxMid);
+        bool hasCutout = ((mats[primaryMid].opacityFlags & 1u) != 0u);
+        if (!hasCutout && m.triMaterialIds) {
+            for (uint32_t tm : *m.triMaterialIds) {
+                const uint32_t mid = std::min<uint32_t>(tm, maxMid);
+                if ((mats[mid].opacityFlags & 1u) != 0u) {
+                    hasCutout = true;
+                    break;
+                }
+            }
+        }
+        if (hasCutout) {
+            flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+        }
+        return flags;
+    }
+
     static GpuInstanceData makeInstanceInfo(
         uint32_t indexOffset,
         uint32_t vertexOffset,
         uint32_t materialId,
         size_t matCount,
+        uint32_t flags,
         const float transform[12]) {
         GpuInstanceData info{};
         info.indexOffset = indexOffset;
         info.vertexOffset = vertexOffset;
         info.materialId = std::min<uint32_t>(materialId, static_cast<uint32_t>(matCount - 1));
-        info.flags = 0;
+        info.flags = flags;
         computeNormalMatrix3x3(transform, info.normalRow0, info.normalRow1, info.normalRow2);
         std::memcpy(info.modelRow0, transform + 0, sizeof(float) * 4);
         std::memcpy(info.modelRow1, transform + 4, sizeof(float) * 4);
@@ -941,22 +1077,71 @@ private:
         instInfos.reserve(count);
         vkInstances.reserve(count);
 
+        const uint32_t maxMid = static_cast<uint32_t>(mats.size() - 1u);
+        auto* triMatDst = static_cast<uint32_t*>(triMaterialsBuf_.mapped);
+        const size_t totalTriSlots = triMaterialsBuf_.size / sizeof(uint32_t);
+        auto* dcDst = static_cast<float*>(displayColorsBuf_.mapped);
+        const size_t totalVertSlots = displayColorsBuf_.size / (4u * sizeof(float));
+
         for (uint32_t i = 0; i < count; ++i) {
             const auto& m = meshes[i];
             const auto& lay = cachedInstLayout_[i];
-            instInfos.push_back(makeInstanceInfo(lay.indexOffset, lay.vertexOffset, m.materialId, mats.size(), m.transform));
+            const uint32_t instFlags = instanceInfoFlags(m);
+            instInfos.push_back(makeInstanceInfo(lay.indexOffset, lay.vertexOffset, m.materialId, mats.size(), instFlags, m.transform));
+
+            // Keep per-triangle material SSBO synchronized on subset/material updates
+            const size_t triBase = lay.indexOffset / 3u;
+            if (triMatDst && triBase + lay.triCount <= totalTriSlots) {
+                const uint32_t clampedMatId = std::min<uint32_t>(m.materialId, maxMid);
+                if (m.triMaterialIds && m.triMaterialIds->size() == lay.triCount) {
+                    for (uint32_t t = 0; t < lay.triCount; ++t) {
+                        triMatDst[triBase + t] = std::min<uint32_t>((*m.triMaterialIds)[t], maxMid);
+                    }
+                } else {
+                    for (uint32_t t = 0; t < lay.triCount; ++t) {
+                        triMatDst[triBase + t] = clampedMatId;
+                    }
+                }
+            }
+
+            // Keep per-vertex displayColor SSBO synchronized on color updates
+            if (dcDst && size_t(lay.vertexOffset) + lay.vertCount <= totalVertSlots) {
+                const bool hasDc = (m.displayColors && !m.displayColors->empty() &&
+                                    lay.displayColorSrc && lay.displayColorSrc->size() == lay.vertCount);
+                if (hasDc) {
+                    const auto& dcs = *m.displayColors;
+                    const size_t inVerts = dcs.size() / 3u;
+                    for (uint32_t v = 0; v < lay.vertCount; ++v) {
+                        const uint32_t sv = (*lay.displayColorSrc)[v];
+                        const size_t outIdx = (size_t(lay.vertexOffset) + v) * 4u;
+                        if (sv < inVerts) {
+                            dcDst[outIdx + 0] = dcs[sv * 3 + 0];
+                            dcDst[outIdx + 1] = dcs[sv * 3 + 1];
+                            dcDst[outIdx + 2] = dcs[sv * 3 + 2];
+                            dcDst[outIdx + 3] = 1.0f;
+                        } else {
+                            dcDst[outIdx + 0] = 1.0f;
+                            dcDst[outIdx + 1] = 1.0f;
+                            dcDst[outIdx + 2] = 1.0f;
+                            dcDst[outIdx + 3] = 1.0f;
+                        }
+                    }
+                }
+            }
 
             VkAccelerationStructureInstanceKHR vkInst{};
             std::memcpy(vkInst.transform.matrix, m.transform, sizeof(float) * 12);
             vkInst.instanceCustomIndex = i & 0x00FFFFFFu;
             vkInst.mask = 0xFF;
             vkInst.instanceShaderBindingTableRecordOffset = 0;
-            vkInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            vkInst.flags = instanceFlagsForMesh(m, mats);
             vkInst.accelerationStructureReference = lay.blasAddress;
             vkInstances.push_back(vkInst);
         }
 
-        // Update instance SSBO + TLAS instance buffer in place (no reallocation!)
+        // Update instance SSBO + triMat/displayColor SSBOs + TLAS instance buffer in place (no reallocation!)
+        flush(triMaterialsBuf_);
+        flush(displayColorsBuf_);
         std::memcpy(instancesBuf_.mapped, instInfos.data(), size_t(count) * sizeof(GpuInstanceData));
         flush(instancesBuf_);
         std::memcpy(tlasInstancesBuf_.mapped, vkInstances.data(), size_t(count) * sizeof(VkAccelerationStructureInstanceKHR));
@@ -1375,7 +1560,7 @@ private:
         aw.accelerationStructureCount = 1;
         aw.pAccelerationStructures = &tlas_.handle;
 
-        std::array<VkDescriptorBufferInfo, 15> bis{{
+        std::array<VkDescriptorBufferInfo, 17> bis{{
             {verticesBuf_.buffer, 0, verticesBuf_.size},          // 1
             {normalsBuf_.buffer, 0, normalsBuf_.size},            // 2
             {indicesBuf_.buffer, 0, indicesBuf_.size},            // 3
@@ -1391,9 +1576,11 @@ private:
             {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size}, // 13
             {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},      // 14
             {envCdfBuf_.buffer, 0, envCdfBuf_.size},              // 15 (HDRI 2D CDF)
+            {triMaterialsBuf_.buffer, 0, triMaterialsBuf_.size},  // 16 (per-triangle material ID)
+            {displayColorsBuf_.buffer, 0, displayColorsBuf_.size},// 17 (per-vertex displayColor)
         }};
 
-        std::array<VkWriteDescriptorSet, 16> w{};
+        std::array<VkWriteDescriptorSet, 18> w{};
         w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[0].pNext = &aw;
         w[0].dstSet = descriptorSet_;
@@ -1401,7 +1588,7 @@ private:
         w[0].descriptorCount = 1;
         w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 
-        for (uint32_t i = 0; i < 15; ++i) {
+        for (uint32_t i = 0; i < 17; ++i) {
             w[i + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i + 1].dstSet = descriptorSet_;
             w[i + 1].dstBinding = i + 1;
@@ -1458,6 +1645,8 @@ private:
         freeBuffer(verticesBuf_);
         freeBuffer(normalsBuf_);
         freeBuffer(indicesBuf_);
+        freeBuffer(triMaterialsBuf_);
+        freeBuffer(displayColorsBuf_);
         freeBuffer(instancesBuf_);
         freeBuffer(materialsBuf_);
         freeBuffer(lightsBuf_);
@@ -1578,10 +1767,10 @@ private:
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         check(vkCreateFence(device_, &fi, nullptr, &fence_), "vkCreateFence");
 
-        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11..15=SSBO (textures + G-buffers + HDRI CDF)
-        std::array<VkDescriptorSetLayoutBinding, 16> bindings{};
+        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11..17=SSBO (textures + G-buffers + HDRI CDF + triMats + displayColors)
+        std::array<VkDescriptorSetLayoutBinding, 18> bindings{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 1; i <= 15; ++i) {
+        for (uint32_t i = 1; i <= 17; ++i) {
             bindings[i] = {
                 i,
                 (i == 10) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1598,7 +1787,7 @@ private:
 
         std::array<VkDescriptorPoolSize, 3> psizes{{
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 14},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
         }};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};

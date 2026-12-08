@@ -7,29 +7,37 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
-### Fresh RX 7800 XT receipts on `main` (2026-12-08, `v0.6.0`)
+### Fresh RX 7800 XT receipts on `main` (2026-12-08, `v0.7.0` + Path Tracer v3)
 
 ```text
 GPU: AMD Radeon RX 7800 XT (RADV NAVI32, Mesa 26.3.1, PCI 0000:03:00.0, 1002:747e)
 Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
 
-0. Native AMD Radeon Hardware Path Tracer v2 (HdRadeonRendererPlugin / Vulkan VK_KHR_ray_query): PASS
+0. Native AMD Radeon Hardware Path Tracer v3 (HdRadeonRendererPlugin / Vulkan VK_KHR_ray_query): PASS
    plugin: plugins/hdRadeonPathTracer/ (libhdRadeonPathTracer.so + radeon-pathtracer.comp.spv
-           + radeon-pathtracer-denoise.comp.spv + OpenUSD HioImage)
-   gate: ./python.sh scripts/verify-radeon-pathtracer-v2.py --mode showcase|animate
-   - UV 2D textures (Albedo, Tangent-Space Normal Map, Roughness, Metallic via UsdUVTexture + HioImage)
-     + Equirectangular Radiance .hdr DomeLight IBL (7 textures live-loaded: 6x 512x512 PNG + 1024x512 HDR):
-       1280x720, 128 SPP, 6 bounces in 1.121 s (59.2 ms / 8-SPP pass, 436 MRays/s)
-       artifact: docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png (1,134,133 B)
+           + radeon-pathtracer-denoise.comp.spv + oidn_denoiser.hpp + OpenUSD HioImage)
+   gates:  ./python.sh scripts/verify-radeon-pathtracer-v2.py --mode showcase|animate
+           ./python.sh scripts/verify-radeon-pathtracer-v3-features.py --width 1280 --height 720 --passes 16
+   - Linear Float16Vec4 HDR color AOV (exact single linear->sRGB via HdxColorCorrectionTask)
+     + Intel OIDN 2.x AI Denoiser (2 ms self-test auto-fallback to AVX-512 CPU) + Mesa GL 1282 fix (0 GL errors)
+     + Veach Power-Heuristic MIS + Smith-GGX VNDF + 2D HDRI CDF importance sampling:
+       Textured + Normal-Mapped + Radiance .hdr DomeLight (7 textures, 1280x720, 128 SPP + OIDN): 2.45 s
+         artifact: docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png
+       Robotics Lab (1280x720, 128 SPP + OIDN): 1.12 s | Studio Optics (1280x720, 128 SPP + OIDN): 1.33 s
+   - Path Tracer v3 USD asset parity (multi-material HdGeomSubset + uniform/vertex/faceVarying normals
+     + per-vertex displayColor + UsdTransform2d/OmniPBR UV transforms + non-opaque ray-query alpha cutout
+     + UsdLux.ShapingAPI SpotLight + auto Y-up/Z-up + 3x3 DomeLight rotation + purpose="guide" collider filter):
+       Real TurtleBot3 Lime USD (turtlebot3_lime_tuned.usda, 35 visual CAD meshes, 18 guide colliders filtered):
+         1280x720, 128 SPP + OIDN in 1.932 s (lime_px=33,922, dark_chassis_tyre_px=124,917, 0 GL errors)
+         artifact: docs/assets/radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png
+       Feature matrix (GeomSubset cube + 4x 45-deg UsdTransform2d + 5-hole alpha cutout & shadow + SpotLight): PASS
+       Auto Y-up + DomeLight 90-deg rotation A/B: top_green=203.7 vs bot_green=48.0, rot_mean_diff=58.67: PASS
    - Animated 6-DOF robot arm + props (30 consecutive moving frames @ 1280x720, 2 SPP, 6 bounces,
      3-pass edge-preserving A-Trous spatial denoiser ON):
        blasBuilds=14 (CONSTANT — ZERO BLAS rebuilds across all 30 animated frames)
        tlasOnlyUpdates=30/30 (100% fast incremental TLAS path)
-       GPU render time: 15.76–16.45 ms/frame (61–63 FPS GPU, ~1.2 ms denoise overhead)
-       artifact: docs/assets/radeon-pathtracer-v2-denoised-2spp.png (863,486 B)
-   - Untextured Studio Optics & Robotics Lab showcases (scripts/showcase-radeon-pathtracer.py):
-       Robotics Lab 128 SPP in 0.347 s (19.26 ms / 8-SPP = 51.9 FPS); Studio Optics 128 SPP in 0.554 s;
-       Peak standalone ray-query throughput: 1.56 GRays/s
+       artifact: docs/assets/radeon-pathtracer-v2-denoised-2spp.png
+   - Peak standalone Vulkan ray-query throughput: 1.56 GRays/s
 
 1. Native OpenUSD 25.11 Hydra Storm dynamic shadow maps + PBR + normal maps: 4/4 PASS
    bridge: compat/pxr-storm-shadow-shim.cpp (HdxTaskController::SetEnableShadows(true),

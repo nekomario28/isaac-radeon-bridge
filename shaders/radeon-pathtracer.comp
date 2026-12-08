@@ -38,14 +38,19 @@ struct MaterialData {
     vec4 emissiveStrength;    // rgb = linear emissive, a = strength
     vec4 glassTintPad;        // rgb = glass absorption tint, a = specularWeight
     ivec4 texIds;             // x = albedoTex, y = normalTex, z = roughnessTex, w = metallicTex (-1 = none)
+    int opacityTexId;         // -1 = none
+    float opacityConst;       // scalar opacity fallback
+    float opacityThreshold;   // alpha cutout threshold
+    uint opacityFlags;        // bit0=cutout, bits1..2=monoMode, bit3=hasAuthoredDiffuse
+    vec4 uvXform[10];         // 5 slots (albedo, normal, roughness, metallic, opacity) x 2 rows
 };
 
 struct LightData {
     vec4 posDirType;          // xyz = world pos (or dir TO light for distant), w = type (0=Distant,1=Sphere,2=Rect,3=Disk,4=Dome)
     vec4 colorIntensity;      // rgb = linear color, a = intensity * 2^exposure
-    vec4 sizeParams;          // x = radius or sinHalfAngle or width, y = height, z = unused, w = enabled
-    vec4 rightVec;            // xyz = world right axis (Rect/Disk)
-    vec4 upVec;               // xyz = world up axis (Rect/Disk)
+    vec4 sizeParams;          // x = radius or sinHalfAngle or width, y = height, z = coneHalfAngleRad, w = enabled
+    vec4 rightVec;            // xyz = world right axis, w = coneSoftness [0..1]
+    vec4 upVec;               // xyz = world up axis
 };
 
 layout(binding = 0, set = 0) uniform accelerationStructureEXT uTlas;
@@ -93,9 +98,12 @@ layout(std140, binding = 10, set = 0) uniform CameraParams {
     mat4 invProj;
     mat4 viewProj;
     uvec4 dims;          // x = width, y = height, z = frameIndex, w = sppPerFrame
-    uvec4 counts;        // x = numLights, y = maxBounces, z = flipY, w = flags (bit0 = zUp)
+    uvec4 counts;        // x = numLights, y = maxBounces, z = flipY, w = flags (bit0=stageZUp, bit1=hasCutout, bit2=domeLocalZUp)
     vec4 envParams;      // rgb = domeTint * intensity, a = exposure
-    ivec4 hdriParams;    // x = envTexId (-1=procedural), y = numTextures, z = denoiseMode, w = unused
+    ivec4 hdriParams;    // x = envTexId (-1=procedural), y = numTextures, z = denoiseMode, w = envHasCdf
+    vec4 domeEnvX;       // env-local +X axis in world space
+    vec4 domeEnvY;       // env-local +Y axis in world space
+    vec4 domeEnvZ;       // env-local +Z axis in world space
 } uCam;
 
 // texMeta[id] = (pixelOffset, width, height, flags: bit0=srgbToLinear)
@@ -118,6 +126,14 @@ layout(std430, binding = 14, set = 0) writeonly buffer GbufAlbedoBuf {
 
 layout(std430, binding = 15, set = 0) readonly buffer EnvCdfBuf {
     float envCdf[]; // [0]=totalWeight, [1]=W, [2]=H, [3]=0, [4..4+H-1]=marginal, [4+H..]=conditional
+};
+
+layout(std430, binding = 16, set = 0) readonly buffer TriMaterialsBuf {
+    uint triMaterialIds[];
+};
+
+layout(std430, binding = 17, set = 0) readonly buffer DisplayColorsBuf {
+    vec4 displayColors[];
 };
 
 const float PI = 3.14159265359;
@@ -172,6 +188,61 @@ vec4 sampleTex2D(int texId, vec2 uv, bool clampV) {
         res.rgb = srgbToLinear3(clamp(res.rgb, 0.0, 1.0));
     }
     return res;
+}
+
+vec2 applyUvXform(uint matId, int slot, vec2 uv) {
+    int i = slot * 2;
+    vec3 p = vec3(uv, 1.0);
+    return vec2(dot(materials[matId].uvXform[i].xyz, p), dot(materials[matId].uvXform[i + 1].xyz, p));
+}
+
+float opacityMono(vec4 t, uint mode) {
+    if (mode == 0u) return t.a;
+    if (mode == 1u) return (t.r + t.g + t.b) * (1.0 / 3.0);
+    if (mode == 2u) return dot(t.rgb, vec3(0.2126, 0.7152, 0.0722));
+    return max(t.r, max(t.g, t.b));
+}
+
+uint resolveTriMaterialId(uint indexOffset, uint primIdx) {
+    return triMaterialIds[(indexOffset / 3u) + primIdx];
+}
+
+bool checkCandidateAlpha(uint instIdx, uint primIdx, vec2 bary) {
+    uint idxOff = instances[instIdx].indexOffset;
+    uint matId = resolveTriMaterialId(idxOff, primIdx);
+    uint opFlags = materials[matId].opacityFlags;
+    if ((opFlags & 1u) == 0u) return true;
+
+    uint vOff = instances[instIdx].vertexOffset;
+    float w0 = 1.0 - bary.x - bary.y;
+    uint i0 = indices[idxOff + primIdx * 3u + 0u] + vOff;
+    uint i1 = indices[idxOff + primIdx * 3u + 1u] + vOff;
+    uint i2 = indices[idxOff + primIdx * 3u + 2u] + vOff;
+    vec2 uv0 = vec2(vertices[i0].w, normals[i0].w);
+    vec2 uv1 = vec2(vertices[i1].w, normals[i1].w);
+    vec2 uv2 = vec2(vertices[i2].w, normals[i2].w);
+    vec2 uv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
+
+    float alphaVal = materials[matId].opacityConst;
+    int opTexId = materials[matId].opacityTexId;
+    if (opTexId >= 0) {
+        vec2 opUv = applyUvXform(matId, 4, uv);
+        alphaVal = opacityMono(sampleTex2D(opTexId, opUv, false), (opFlags >> 1u) & 3u);
+    }
+    return alphaVal >= materials[matId].opacityThreshold;
+}
+
+mat3 envToWorldMat() {
+    return mat3(uCam.domeEnvX.xyz, uCam.domeEnvY.xyz, uCam.domeEnvZ.xyz);
+}
+
+float coneAttenuation(float cosOffAxis, float halfAngleRad, float softness) {
+    if (halfAngleRad <= 0.0 || halfAngleRad >= PI) return 1.0;
+    float cosCut = cos(halfAngleRad);
+    if (softness <= 1e-4) return step(cosCut, cosOffAxis);
+    float cosStart = cos(halfAngleRad * (1.0 - clamp(softness, 0.0, 1.0)));
+    if (abs(cosStart - cosCut) < 1e-5) return step(cosCut, cosOffAxis);
+    return smoothstep(cosCut, cosStart, cosOffAxis);
 }
 
 // ── Orthonormal Basis (Duff et al. 2017) ─────────────────────────────────────
@@ -288,19 +359,21 @@ vec3 evalCookTorranceBRDF(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic, f
 
 // ── Sky / HDRI DomeLight Environment Evaluation ──────────────────────────────
 vec3 evalEnvironment(vec3 dir, bool isPrimary) {
-    bool zUp = (uCam.counts.w & 1u) != 0u;
+    bool stageZUp = (uCam.counts.w & 1u) != 0u;
+    bool domeLocalZUp = (uCam.counts.w & 4u) != 0u;
     vec3 env = vec3(0.0);
 
     if (uCam.hdriParams.x >= 0) {
-        // Equirectangular HDRI DomeLight lookup
-        float phi = zUp ? atan(dir.y, dir.x) : atan(dir.z, dir.x);
-        float up = clamp(zUp ? dir.z : dir.y, -1.0, 1.0);
+        // Equirectangular HDRI DomeLight lookup in dome-local rotated frame
+        vec3 dEnv = normalize(transpose(envToWorldMat()) * dir);
+        float phi = domeLocalZUp ? atan(dEnv.y, dEnv.x) : atan(dEnv.z, dEnv.x);
+        float up = clamp(domeLocalZUp ? dEnv.z : dEnv.y, -1.0, 1.0);
         float u = fract(phi * (0.5 * INV_PI) + 0.5);
         float v = acos(up) * INV_PI;
         vec3 hdri = sampleTex2D(uCam.hdriParams.x, vec2(u, v), true).rgb;
         env = hdri * uCam.envParams.rgb;
     } else {
-        float up = zUp ? dir.z : dir.y;
+        float up = stageZUp ? dir.z : dir.y;
         vec3 groundCol = vec3(0.08, 0.085, 0.095);
         vec3 horizonCol = vec3(0.62, 0.72, 0.86);
         vec3 zenithCol = vec3(0.14, 0.30, 0.62);
@@ -338,9 +411,10 @@ float evalHdriPdf(vec3 dir) {
     if (totalW <= 1e-8) return 0.0;
     float fw = envCdf[1];
     float fh = envCdf[2];
-    bool zUp = (uCam.counts.w & 1u) != 0u;
-    float phi = zUp ? atan(dir.y, dir.x) : atan(dir.z, dir.x);
-    float up = clamp(zUp ? dir.z : dir.y, -1.0, 1.0);
+    bool domeLocalZUp = (uCam.counts.w & 4u) != 0u;
+    vec3 dEnv = normalize(transpose(envToWorldMat()) * dir);
+    float phi = domeLocalZUp ? atan(dEnv.y, dEnv.x) : atan(dEnv.z, dEnv.x);
+    float up = clamp(domeLocalZUp ? dEnv.z : dEnv.y, -1.0, 1.0);
     float u = fract(phi * (0.5 * INV_PI) + 0.5);
     float v = acos(up) * INV_PI;
     vec3 hdri = sampleTex2D(uCam.hdriParams.x, vec2(u, v), true).rgb;
@@ -386,10 +460,11 @@ bool sampleHdriImportance(inout uint rng, out vec3 outDir, out vec3 outRad, out 
     float phi = (u - 0.5) * (2.0 * PI);
     float sinT = sin(theta);
     float cosT = cos(theta);
-    bool zUp = (uCam.counts.w & 1u) != 0u;
-    outDir = zUp
+    bool domeLocalZUp = (uCam.counts.w & 4u) != 0u;
+    vec3 localDir = domeLocalZUp
         ? normalize(vec3(sinT * cos(phi), sinT * sin(phi), cosT))
         : normalize(vec3(sinT * cos(phi), cosT, sinT * sin(phi)));
+    outDir = normalize(envToWorldMat() * localDir);
 
     vec3 hdri = sampleTex2D(uCam.hdriParams.x, vec2(u, v), true).rgb;
     float lum = max(dot(hdri, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
@@ -398,34 +473,44 @@ bool sampleHdriImportance(inout uint rng, out vec3 outDir, out vec3 outRad, out 
     return outPdf > 1e-7;
 }
 
-// ── Shadow Ray with Glass Transmission Support ───────────────────────────────
+// ── Shadow Ray with Alpha Cutout + Glass Transmission Support ────────────────
 vec3 traceShadowTransmittance(vec3 origin, vec3 dir, float maxDist) {
     vec3 transmittance = vec3(1.0);
     vec3 ro = origin;
     float remaining = maxDist;
+    uint rFlags = ((uCam.counts.w & 2u) != 0u) ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
 
     for (int step = 0; step < 3; ++step) {
         rayQueryEXT rq;
         rayQueryInitializeEXT(
             rq, uTlas,
-            gl_RayFlagsOpaqueEXT,
+            rFlags,
             0xFF, ro, EPS * 2.0, dir, max(remaining - EPS * 4.0, EPS)
         );
-        while (rayQueryProceedEXT(rq)) {}
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                uint cInst = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                uint cPrim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                if (checkCandidateAlpha(cInst, cPrim, cBary)) {
+                    rayQueryConfirmIntersectionEXT(rq);
+                }
+            }
+        }
 
         if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
             return transmittance;
         }
 
         uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
-        InstanceData inst = instances[instIdx];
-        MaterialData mat = materials[inst.materialId];
-        float trans = mat.roughnessIorTrans.z;
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        uint matId = resolveTriMaterialId(instances[instIdx].indexOffset, primIdx);
+        float trans = materials[matId].roughnessIorTrans.z;
         if (trans <= 0.05) {
             return vec3(0.0);
         }
 
-        vec3 tint = mix(vec3(0.95), mat.glassTintPad.rgb, 0.55);
+        vec3 tint = mix(vec3(0.95), materials[matId].glassTintPad.rgb, 0.55);
         transmittance *= tint * (0.35 + 0.55 * trans);
         float tHit = rayQueryGetIntersectionTEXT(rq, true);
         ro = ro + dir * (tHit + EPS * 4.0);
@@ -512,9 +597,14 @@ vec3 evalAreaLightIntersection(
         }
 
         if (t > 0.0) {
+            float coneAtten = 1.0;
+            if (L.sizeParams.z > 0.0 && L.sizeParams.z < PI) {
+                vec3 spotAxis = normalize(cross(L.upVec.xyz, L.rightVec.xyz));
+                coneAtten = coneAttenuation(dot(spotAxis, -rd), L.sizeParams.z, L.rightVec.w);
+            }
             hitLightT = t;
             float w = (isPrimary || prevWasDelta) ? 1.0 : misPowerHeuristic(prevBrdfPdf, pdfLight);
-            hitRad = L.colorIntensity.rgb * L.colorIntensity.a * w;
+            hitRad = L.colorIntensity.rgb * L.colorIntensity.a * w * coneAtten;
         }
     }
     return hitRad;
@@ -607,6 +697,15 @@ vec3 evalDirectLighting(
         float NdotL = dot(N, lDir);
         if (NdotL <= 0.0) continue;
 
+        float coneAtten = 1.0;
+        if (L.sizeParams.z > 0.0 && L.sizeParams.z < PI) {
+            vec3 spotAxis = (ltype == 0)
+                ? -normalize(L.posDirType.xyz)
+                : normalize(cross(L.upVec.xyz, L.rightVec.xyz));
+            coneAtten = coneAttenuation(dot(spotAxis, -lDir), L.sizeParams.z, L.rightVec.w);
+            if (coneAtten <= 1e-5) continue;
+        }
+
         vec3 vis = traceShadowTransmittance(P + N * EPS * 2.0, lDir, lDist);
         if (max(vis.r, max(vis.g, vis.b)) <= 0.0) continue;
 
@@ -616,7 +715,7 @@ vec3 evalDirectLighting(
             float pdfBrdf = evalBrdfPdf(N, V, lDir, roughness, specProb);
             wMis = misPowerHeuristic(pdfLight, pdfBrdf);
         }
-        vec3 contrib = f * li * vis * NdotL * wMis;
+        vec3 contrib = f * li * vis * NdotL * wMis * coneAtten;
         // Soft firefly guard on extreme direct grazing spikes
         float cLum = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
         if (cLum > 12.0) contrib *= (12.0 / cLum);
@@ -710,14 +809,24 @@ void main() {
         bool prevWasDelta = true;
         float minBounceRoughness = 0.0;
 
+        uint rFlags = ((uCam.counts.w & 2u) != 0u) ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
         for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
             rayQueryEXT rq;
             rayQueryInitializeEXT(
                 rq, uTlas,
-                gl_RayFlagsOpaqueEXT,
+                rFlags,
                 0xFF, rayOrig, EPS, rayDir, 1e5
             );
-            while (rayQueryProceedEXT(rq)) {}
+            while (rayQueryProceedEXT(rq)) {
+                if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                    uint cInst = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                    uint cPrim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                    vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                    if (checkCandidateAlpha(cInst, cPrim, cBary)) {
+                        rayQueryConfirmIntersectionEXT(rq);
+                    }
+                }
+            }
 
             bool hitGeom = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
             float geomT = hitGeom ? rayQueryGetIntersectionTEXT(rq, true) : 1e5;
@@ -776,47 +885,63 @@ void main() {
             vec2 uv2 = vec2(v2.w, n2.w);
             vec2 uv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
 
-            vec3 nLocal = normalize(n0.xyz * w0 + n1.xyz * bary.x + n2.xyz * bary.y);
             mat3 normalMat = transpose(mat3(
                 inst.normalRow0.xyz,
                 inst.normalRow1.xyz,
                 inst.normalRow2.xyz
             ));
-            vec3 N = normalize(normalMat * nLocal);
 
             vec3 e1 = v1.xyz - v0.xyz;
             vec3 e2 = v2.xyz - v0.xyz;
             vec3 ngLocal = cross(e1, e2);
             float ngLen = length(ngLocal);
-            vec3 Ng = (ngLen > 1e-8) ? normalize(normalMat * (ngLocal / ngLen)) : N;
+            vec3 nInterp = n0.xyz * w0 + n1.xyz * bary.x + n2.xyz * bary.y;
+            float nLen = length(nInterp);
+            vec3 Ng = (ngLen > 1e-8) ? normalize(normalMat * (ngLocal / ngLen)) : vec3(0.0, 0.0, 1.0);
+            vec3 N = (nLen > 1e-6) ? normalize(normalMat * (nInterp / nLen)) : Ng;
 
             bool entering = dot(Ng, rayDir) < 0.0;
             vec3 Nface = entering ? N : -N;
             vec3 NgFace = entering ? Ng : -Ng;
             if (dot(Nface, NgFace) < 0.0) Nface = NgFace;
 
-            MaterialData mat = materials[inst.materialId];
-            vec3 albedo = mat.albedoMetallic.rgb;
-            float metallic = clamp(mat.albedoMetallic.a, 0.0, 1.0);
-            float roughness = clamp(mat.roughnessIorTrans.x, 0.02, 1.0);
-            float ior = max(mat.roughnessIorTrans.y, 1.01);
-            float transmission = clamp(mat.roughnessIorTrans.z, 0.0, 1.0);
-            float clearcoat = clamp(mat.roughnessIorTrans.w, 0.0, 1.0);
+            uint matId = resolveTriMaterialId(inst.indexOffset, primIdx);
+            vec4 mAlbMet = materials[matId].albedoMetallic;
+            vec4 mRghIor = materials[matId].roughnessIorTrans;
+            ivec4 mTexIds = materials[matId].texIds;
+            uint mOpFlags = materials[matId].opacityFlags;
+            vec3 albedo = mAlbMet.rgb;
+            float metallic = clamp(mAlbMet.a, 0.0, 1.0);
+            float roughness = clamp(mRghIor.x, 0.02, 1.0);
+            float ior = max(mRghIor.y, 1.01);
+            float transmission = clamp(mRghIor.z, 0.0, 1.0);
+            float clearcoat = clamp(mRghIor.w, 0.0, 1.0);
 
-            // Sample bound 2D UV textures (Albedo, Roughness, Metallic, Tangent-Space Normal Map)
-            if (mat.texIds.x >= 0) {
-                albedo *= sampleTex2D(mat.texIds.x, uv, false).rgb;
+            // Sample bound 2D UV textures with per-slot UsdTransform2d / OmniPBR UV transforms
+            if (mTexIds.x >= 0) {
+                albedo *= sampleTex2D(mTexIds.x, applyUvXform(matId, 0, uv), false).rgb;
             }
-            if (mat.texIds.z >= 0) {
-                roughness = clamp(sampleTex2D(mat.texIds.z, uv, false).g, 0.02, 1.0);
+            if (mTexIds.z >= 0) {
+                roughness = clamp(sampleTex2D(mTexIds.z, applyUvXform(matId, 2, uv), false).g, 0.02, 1.0);
             }
-            if (mat.texIds.w >= 0) {
-                metallic = clamp(sampleTex2D(mat.texIds.w, uv, false).b, 0.0, 1.0);
+            if (mTexIds.w >= 0) {
+                metallic = clamp(sampleTex2D(mTexIds.w, applyUvXform(matId, 3, uv), false).b, 0.0, 1.0);
             }
-            if (mat.texIds.y >= 0) {
-                // Build triangle tangent-bitangent frame from UV derivatives
-                vec2 duv1 = uv1 - uv0;
-                vec2 duv2 = uv2 - uv0;
+            if ((inst.flags & 1u) != 0u && (mOpFlags & 8u) == 0u) {
+                vec3 dc = displayColors[i0].rgb * w0 + displayColors[i1].rgb * bary.x + displayColors[i2].rgb * bary.y;
+                if ((inst.flags & 2u) != 0u && matId == inst.materialId) {
+                    albedo = dc;
+                } else {
+                    albedo *= dc;
+                }
+            }
+            if (mTexIds.y >= 0) {
+                // Build triangle tangent-bitangent frame from transformed UV derivatives
+                vec2 tuv0 = applyUvXform(matId, 1, uv0);
+                vec2 tuv1 = applyUvXform(matId, 1, uv1);
+                vec2 tuv2 = applyUvXform(matId, 1, uv2);
+                vec2 duv1 = tuv1 - tuv0;
+                vec2 duv2 = tuv2 - tuv0;
                 float det = duv1.x * duv2.y - duv1.y * duv2.x;
                 vec3 T, B;
                 if (abs(det) > 1e-7) {
@@ -839,7 +964,7 @@ void main() {
                 } else {
                     buildBasis(Nface, T, B);
                 }
-                vec3 mapN = sampleTex2D(mat.texIds.y, uv, false).xyz * 2.0 - 1.0;
+                vec3 mapN = sampleTex2D(mTexIds.y, applyUvXform(matId, 1, uv), false).xyz * 2.0 - 1.0;
                 vec3 perturbed = normalize(T * mapN.x + B * mapN.y + Nface * max(mapN.z, 0.15));
                 if (dot(perturbed, NgFace) > 0.05) {
                     Nface = perturbed;
@@ -854,8 +979,9 @@ void main() {
             }
 
             // Emissive contribution (clamped on indirect bounces to prevent small-emitter fireflies)
-            if (mat.emissiveStrength.a > 0.0) {
-                vec3 em = mat.emissiveStrength.rgb * mat.emissiveStrength.a;
+            vec4 mEmissive = materials[matId].emissiveStrength;
+            if (mEmissive.a > 0.0) {
+                vec3 em = mEmissive.rgb * mEmissive.a;
                 if (bounce > 0u) {
                     float emLum = dot(em, vec3(0.2126, 0.7152, 0.0722));
                     if (emLum > 4.0) em *= (4.0 / emLum);
@@ -868,7 +994,7 @@ void main() {
             // ── Dielectric Glass / Refractive Surface ────────────────────────
             if (transmission > 0.05) {
                 if (!entering) {
-                    vec3 sigmaA = -log(max(mat.glassTintPad.rgb, vec3(0.05))) * 1.2;
+                    vec3 sigmaA = -log(max(materials[matId].glassTintPad.rgb, vec3(0.05))) * 1.2;
                     throughput *= exp(-sigmaA * tHit);
                 }
                 float etaI = entering ? 1.0 : ior;
