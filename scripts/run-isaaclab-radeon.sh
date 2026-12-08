@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Copyright 2026 isaac-radeon-bridge contributors
+# SPDX-License-Identifier: Apache-2.0
+# Bootstrap and run official unmodified NVIDIA Isaac Lab (v3.0.0+) on AMD Radeon Linux
+# using native PyTorch ROCm + Warp/Newton via patched ZLUDA zero-copy GPU interop.
+#
+# Usage:
+#   ./scripts/run-isaaclab-radeon.sh --bootstrap
+#   ./scripts/run-isaaclab-radeon.sh --verify
+#   ./scripts/run-isaaclab-radeon.sh train --task Isaac-Cartpole-Direct --num_envs 256 --max_iterations 30
+#   ./scripts/run-isaaclab-radeon.sh list_envs
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ISAACLAB_DIR="${ISAACLAB_DIR:-$ROOT/_deps/IsaacLab}"
+ISAACLAB_VENV="${ISAACLAB_VENV:-$ROOT/_deps/isaaclab-venv}"
+ISAACLAB_TAG="${ISAACLAB_TAG:-v3.0.0}"
+PYTORCH_ROCM_INDEX="${PYTORCH_ROCM_INDEX:-https://download.pytorch.org/whl/rocm7.1}"
+PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch==2.11.0+rocm7.1}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./scripts/run-isaaclab-radeon.sh --bootstrap
+  ./scripts/run-isaaclab-radeon.sh --verify
+  ./scripts/run-isaaclab-radeon.sh list_envs
+  ./scripts/run-isaaclab-radeon.sh train [train.py args...]
+  ./scripts/run-isaaclab-radeon.sh zero_agent [zero_agent.py args...]
+EOF
+}
+
+bootstrap_isaaclab() {
+  # shellcheck source=radeon-compat-env.sh
+  source "$ROOT/scripts/radeon-compat-env.sh"
+  isaac_radeon_configure_runtime_env "$ROOT"
+
+  command -v uv >/dev/null 2>&1 || {
+    echo "uv is required for --bootstrap (https://docs.astral.sh/uv/)" >&2
+    exit 2
+  }
+  local py312="${ISAACLAB_BASE_PYTHON:-$ISAAC_ROOT/kit/python/bin/python3}"
+  [[ -x "$py312" ]] || py312="$(command -v python3.12 || command -v python3)"
+
+  mkdir -p "$ROOT/_deps"
+  if [[ ! -d "$ISAACLAB_DIR/.git" ]]; then
+    git clone --depth 1 --branch "$ISAACLAB_TAG" https://github.com/isaac-sim/IsaacLab.git "$ISAACLAB_DIR"
+  fi
+
+  if [[ ! -x "$ISAACLAB_VENV/bin/python" ]]; then
+    uv venv --python "$py312" "$ISAACLAB_VENV"
+  fi
+
+  uv pip install --python "$ISAACLAB_VENV/bin/python" --index-url "$PYTORCH_ROCM_INDEX" "$PYTORCH_ROCM_SPEC"
+  uv pip install --python "$ISAACLAB_VENV/bin/python" --extra-index-url https://pypi.nvidia.com \
+    "numpy>=2" "warp-lang==1.17.0" "newton[sim]==1.6.1" "usd-exchange==3.0.1" \
+    "newton-usd-schemas>=0.5.0" "gymnasium>=1.2.0" "rsl-rl-lib==5.5.1" \
+    "omniverseclient==2.74.0" "hydra-core" "omegaconf" "prettytable" "einops" \
+    "trimesh>=4.6.8" "scipy>=1.11.0" "psutil" "tqdm>=4.67.1" "rich" \
+    "tensorboard" "h5py>=3.15.0" "tensordict" "filelock" "lazy_loader>=0.4" \
+    "packaging" "gitpython" "requests" "pyyaml" "toml" "pillow>=12.3.0" \
+    "pyglet>=2.1.6,<3" "onnx>=1.18.0" "numba>=0.63.1"
+
+  uv pip install --python "$ISAACLAB_VENV/bin/python" --no-deps \
+    -e "$ISAACLAB_DIR/source/isaaclab" \
+    -e "$ISAACLAB_DIR/source/isaaclab_assets" \
+    -e "$ISAACLAB_DIR/source/isaaclab_contrib" \
+    -e "$ISAACLAB_DIR/source/isaaclab_experimental" \
+    -e "$ISAACLAB_DIR/source/isaaclab_mimic" \
+    -e "$ISAACLAB_DIR/source/isaaclab_newton" \
+    -e "$ISAACLAB_DIR/source/isaaclab_ov" \
+    -e "$ISAACLAB_DIR/source/isaaclab_physx" \
+    -e "$ISAACLAB_DIR/source/isaaclab_ppisp" \
+    -e "$ISAACLAB_DIR/source/isaaclab_rl" \
+    -e "$ISAACLAB_DIR/source/isaaclab_tasks" \
+    -e "$ISAACLAB_DIR/source/isaaclab_tasks_experimental" \
+    -e "$ISAACLAB_DIR/source/isaaclab_teleop" \
+    -e "$ISAACLAB_DIR/source/isaaclab_visualizers"
+
+  echo "ISAACLAB_BOOTSTRAP=PASS dir=$ISAACLAB_DIR venv=$ISAACLAB_VENV"
+}
+
+ensure_ready() {
+  if [[ ! -x "$ISAACLAB_VENV/bin/python" || ! -d "$ISAACLAB_DIR/scripts" ]]; then
+    echo "Isaac Lab environment not bootstrapped yet. Run: $0 --bootstrap" >&2
+    exit 3
+  fi
+  # shellcheck source=radeon-compat-env.sh
+  source "$ROOT/scripts/radeon-compat-env.sh"
+  isaac_radeon_configure_runtime_env "$ROOT"
+  # Isolate discrete AMD Radeon GPU index 0 so PyTorch ROCm and Warp ZLUDA agree on cuda:0.
+  export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
+  export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+  export PYTHONDONTWRITEBYTECODE=1
+}
+
+cmd="${1:-}"
+if [[ -z "$cmd" || "$cmd" == "-h" || "$cmd" == "--help" ]]; then
+  usage
+  exit 0
+fi
+shift
+
+case "$cmd" in
+  --bootstrap)
+    bootstrap_isaaclab
+    ;;
+  --verify)
+    ensure_ready
+    tmp_run="$(mktemp -d "${TMPDIR:-/tmp}/isaaclab-radeon-verify.XXXXXX")"
+    trap 'rm -rf "$tmp_run"' EXIT
+    cat > "$tmp_run/interop_check.py" <<'PY'
+import json, torch, warp as wp
+wp.init()
+t = torch.arange(8, dtype=torch.float32, device="cuda:0") * 2.0
+w = wp.from_torch(t)
+
+@wp.kernel
+def add_one(x: wp.array(dtype=float)):
+    i = wp.tid()
+    x[i] = x[i] + 1.0
+
+wp.launch(add_one, dim=8, inputs=[w], device="cuda:0")
+wp.synchronize()
+vals = t.cpu().tolist()
+assert vals == [1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0], vals
+print("TORCH_ROCM_WARP_ZLUDA_INTEROP=" + json.dumps({
+    "torch_version": torch.__version__,
+    "torch_hip": torch.version.hip,
+    "torch_device": torch.cuda.get_device_name(0),
+    "warp_version": wp.__version__,
+    "warp_device": wp.get_device("cuda:0").name,
+    "zero_copy_pass": True,
+}, sort_keys=True))
+PY
+    "$ISAACLAB_VENV/bin/python" "$tmp_run/interop_check.py"
+    (
+      cd "$tmp_run"
+      "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/reinforcement_learning/train.py" \
+        --task Isaac-Cartpole-Direct --num_envs 256 --max_iterations 15 \
+        env.sim.physics.use_cuda_graph=false
+    )
+    echo "ISAACLAB_RADEON_VERIFY=PASS"
+    ;;
+  list_envs)
+    ensure_ready
+    exec "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/environments/list_envs.py" "$@"
+    ;;
+  zero_agent)
+    ensure_ready
+    exec "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/environments/zero_agent.py" "$@"
+    ;;
+  train)
+    ensure_ready
+    has_graph_override=0
+    for a in "$@"; do
+      [[ "$a" == *use_cuda_graph* ]] && has_graph_override=1
+    done
+    if [[ "$has_graph_override" -eq 0 ]]; then
+      exec "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/reinforcement_learning/train.py" "$@" env.sim.physics.use_cuda_graph=false
+    else
+      exec "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/reinforcement_learning/train.py" "$@"
+    fi
+    ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

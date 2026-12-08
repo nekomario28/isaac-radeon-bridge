@@ -39,6 +39,8 @@ OFFICIAL_SCRIPTS = [
     "scripts/install-official-compat.sh",
     "scripts/probe-official-compat-suite.sh",
     "scripts/verify-ros2-rolling-colcon-docker.sh",
+    "scripts/benchmark-ros2-rolling-zerocopy-e2e.sh",
+    "scripts/run-isaaclab-radeon.sh",
 ]
 
 
@@ -200,16 +202,45 @@ def test_radeon_camera_and_lidar_dropin_adapters() -> None:
     cam.add_distance_to_image_plane_to_frame()
     frame = cam.get_current_frame()
     assert frame["rgba"].shape == (24, 32, 4)
-    assert frame["backend"] == "radeon-storm-rayquery"
+    assert frame["backend"] == "radeon-cpu-raycast"
+    assert frame["depth_backend"] == "radeon-cpu-raycast"
     depth = frame["distance_to_image_plane"]
     finite = depth[np.isfinite(depth)]
     assert finite.size > 0
     assert abs(float(finite.min()) - 2.0) < 0.05
+
+    # Injected Hydra Storm RGBA reports storm+raycast honestly and resizes to camera resolution.
+    cam.set_storm_rgba(np.full((12, 16, 4), 180, dtype=np.uint8))
+    storm_frame = cam.get_current_frame()
+    assert storm_frame["backend"] == "radeon-storm-viewport+cpu-raycast"
+    assert storm_frame["rgba"].shape == (24, 32, 4)
+    assert int(storm_frame["rgba"][0, 0, 0]) == 180
 
     lidar = mod.RadeonLidar("/World/Lidar", position=[0.0, 0.0, 0.0], horizontal_samples=72, vertical_channels=4)
     lidar._override_triangles = (v0, v1, v2)
     lframe = lidar.get_current_frame()
     assert lframe["num_points"] > 0
     assert lframe["data"].shape == (lframe["num_points"], 3)
-    assert lframe["backend"] == "radeon-vulkan-rayquery-compat"
+    assert lframe["backend"] == "radeon-cpu-raycast"
+
+
+def test_sitecustomize_opt_in_sensor_compat_hook() -> None:
+    import sys
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO / "compat/python")
+    env["ISAAC_RADEON_SENSOR_COMPAT"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    code = (
+        "import types, sys; "
+        "pkg = types.ModuleType('isaacsim'); pkg.__path__ = []; sys.modules['isaacsim'] = pkg; "
+        "spkg = types.ModuleType('isaacsim.sensors'); spkg.__path__ = []; sys.modules['isaacsim.sensors'] = spkg; "
+        "from isaacsim.sensors.camera import Camera; "
+        "from isaacsim.sensors.rtx import LidarRtx; "
+        "assert Camera.__name__ == 'RadeonCamera'; "
+        "assert LidarRtx.__name__ == 'RadeonLidar'; "
+        "print('HOOK_OK')"
+    )
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert "HOOK_OK" in res.stdout
 

@@ -4,29 +4,91 @@
 
 Provides:
   - `RadeonCamera`: API-compatible with `isaacsim.sensors.camera.Camera`
-    (USD Camera prim, intrinsics matrix K, world pose, Hydra Storm RGBA/RGB,
-     and ray-traced `distance_to_image_plane` float32 depth).
+    (USD Camera prim, intrinsics matrix K, world pose, live Hydra Storm RGBA/RGB
+     viewport capture when available, and hardware Vulkan Ray-Query P17
+     `distance_to_image_plane` float32 depth with CPU raycast fallback).
   - `RadeonLidar`: API-compatible with `isaacsim.sensors.rtx.LidarRtx`
     (3D multi-channel rotary LiDAR returning `(N, 3)` float32 XYZ + distance +
-     azimuth + intensity via Radeon Vulkan Ray-Query / USD mesh raycasting).
-  - `install_official_sensor_aliases()`: optional runtime alias registration so
-    unmodified scripts importing `isaacsim.sensors.camera.Camera` or
-    `isaacsim.sensors.rtx.LidarRtx` run seamlessly on AMD Radeon without
-    requiring NVIDIA `omni.hydra.rtx` or `omni.syntheticdata`.
+     azimuth + elevation + intensity via AMD Radeon Vulkan Ray-Query P17
+     with CPU raycast fallback).
+  - `install_official_sensor_aliases()`: safe runtime hook registering
+    `RadeonCamera` / `RadeonLidar` under `isaacsim.sensors.camera`,
+    `isaacsim.sensors.rtx`, and `isaacsim.sensors.experimental.rtx` without
+    shadowing real `isaacsim.*` packages (such as `isaacsim.sensors.experimental.physics`).
 
 Honest backend policy:
-  Every frame dictionary explicitly reports `"backend"` (`"radeon-storm-rayquery"`
-  or `"radeon-vulkan-rayquery"` / `"radeon-cpu-raycast"`) — never spoofing RTX.
+  Every frame dictionary explicitly reports the actual execution `"backend"`:
+    - `"radeon-storm-viewport+vulkan-rayquery-p17"` (Hydra Storm RGBA + Vulkan P17 depth)
+    - `"vulkan-ray-query-p17"` (AMD Radeon hardware Vulkan Ray-Query BLAS/TLAS)
+    - `"radeon-cpu-raycast"` (CPU Moller-Trumbore fallback when Vulkan/stage unavailable)
+  Never spoofs NVIDIA RTX, DLSS, or OptiX.
 """
 
 from __future__ import annotations
 
+import asyncio
+import importlib
+import importlib.abc
+import importlib.machinery
 import math
+import os
+from pathlib import Path
 import sys
+import time
 import types
 from typing import Any
 
 import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SENSOR_TARGET_MODULES = {
+    "isaacsim.sensors.camera",
+    "isaacsim.sensors.rtx",
+    "isaacsim.sensors.experimental.rtx",
+}
+
+
+def _ensure_repo_on_syspath() -> None:
+    repo_str = str(_REPO_ROOT)
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+
+
+def _try_create_p17_backend(stage: Any, include_visual_geometry: bool = True) -> Any | None:
+    """Instantiate persistent P17 Vulkan Ray-Query backend on AMD Radeon when available."""
+    if stage is None:
+        return None
+    if os.environ.get("ISAAC_RADEON_FORCE_CPU_RAYCAST", "0") == "1":
+        return None
+    lib_path = Path(
+        os.environ.get(
+            "ISAAC_RADEON_VULKAN_RAY_LIB",
+            _REPO_ROOT / "build/p17/libisaac_radeon_vulkan_ray.so",
+        )
+    )
+    spv_path = Path(
+        os.environ.get(
+            "ISAAC_RADEON_VULKAN_RAY_SPV",
+            _REPO_ROOT / "build/p17/shaders/ray-query.comp.spv",
+        )
+    )
+    if not lib_path.is_file() or not spv_path.is_file():
+        return None
+    try:
+        _ensure_repo_on_syspath()
+        from experiments.sensory_lite.vulkan_scene_cache_p17_filters import (
+            VulkanSceneBackendP17Filtered,
+        )
+
+        return VulkanSceneBackendP17Filtered(
+            stage,
+            library_path=lib_path,
+            spirv_path=spv_path,
+            observe=True,
+            include_visual_geometry=include_visual_geometry,
+        )
+    except Exception:
+        return None
 
 
 def _quat_wxyz_to_rot_matrix(q: tuple[float, float, float, float]) -> np.ndarray:
@@ -134,17 +196,15 @@ def raycast_triangles_batch(
     tri_n_norm = np.linalg.norm(tri_n, axis=1, keepdims=True)
     tri_n = tri_n / np.maximum(tri_n_norm, 1e-8)
 
-    # Chunk triangles to bound peak memory on dense stages.
     chunk = 256
     eps = 1e-7
     for start in range(0, v0.shape[0], chunk):
         end = min(v0.shape[0], start + chunk)
-        c_v0 = v0[start:end]  # (C, 3)
+        c_v0 = v0[start:end]
         c_e1 = e1[start:end]
         c_e2 = e2[start:end]
         c_n = tri_n[start:end]
 
-        # Broadcast (R, 1, 3) x (1, C, 3) -> (R, C, 3)
         h = np.cross(directions[:, None, :], c_e2[None, :, :])
         a = np.einsum("rcd,cd->rc", h, c_e1)
         valid = np.abs(a) > eps
@@ -172,6 +232,15 @@ def raycast_triangles_batch(
     return dists, normals
 
 
+def _resize_rgba_nearest(rgba: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+    src_h, src_w = rgba.shape[:2]
+    if src_w == target_w and src_h == target_h:
+        return rgba
+    ys = np.clip((np.arange(target_h) * src_h) // target_h, 0, src_h - 1)
+    xs = np.clip((np.arange(target_w) * src_w) // target_w, 0, src_w - 1)
+    return rgba[np.ix_(ys, xs)].copy()
+
+
 class RadeonCamera:
     """Drop-in AMD Radeon adapter matching `isaacsim.sensors.camera.Camera`."""
 
@@ -185,12 +254,14 @@ class RadeonCamera:
         position: Any = None,
         orientation: Any = None,
         translation: Any = None,
+        max_range: float = 50.0,
     ) -> None:
         self.prim_path = str(prim_path)
         self.name = str(name)
         self.resolution = (int(resolution[0]), int(resolution[1]))
         self._frequency = frequency
         self._dt = dt
+        self._max_range = float(max_range)
         pos = translation if translation is not None else position
         self._position = np.array(pos if pos is not None else [0.0, 0.0, 1.0], dtype=np.float64)
         self._orientation = np.array(
@@ -203,6 +274,26 @@ class RadeonCamera:
         self._prim: Any = None
         self._distance_enabled = False
         self._override_triangles: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._p17_backend: Any | None = None
+        self._p17_stage: Any | None = None
+        self._last_storm_rgba: np.ndarray | None = None
+        self._last_depth_backend: str = "radeon-cpu-raycast"
+        self._last_ray_ms: float = 0.0
+
+    def close(self) -> None:
+        if self._p17_backend is not None:
+            try:
+                self._p17_backend.close()
+            except Exception:
+                pass
+        self._p17_backend = None
+        self._p17_stage = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def initialize(self, physics_sim_view: Any = None) -> None:
         del physics_sim_view
@@ -250,6 +341,17 @@ class RadeonCamera:
             self._position = np.array(position, dtype=np.float64)
         if orientation is not None:
             self._orientation = np.array(orientation, dtype=np.float64)
+        if self._prim is not None:
+            try:
+                from pxr import Gf, UsdGeom  # type: ignore
+
+                xf = UsdGeom.Xformable(self._prim)
+                xf.ClearXformOpOrder()
+                xf.AddTranslateOp().Set(Gf.Vec3d(*self._position.tolist()))
+                w, x, y, z = self._orientation.tolist()
+                xf.AddOrientOp().Set(Gf.Quatf(float(w), Gf.Vec3f(float(x), float(y), float(z))))
+            except Exception:
+                pass
 
     def get_world_pose(self) -> tuple[np.ndarray, np.ndarray]:
         return self._position.copy(), self._orientation.copy()
@@ -262,6 +364,66 @@ class RadeonCamera:
         cy = h * 0.5
         return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
 
+    def _ensure_p17(self) -> Any | None:
+        if self._override_triangles is not None or self._stage is None:
+            return None
+        if self._p17_backend is not None and self._p17_stage is self._stage:
+            return self._p17_backend
+        self.close()
+        self._p17_backend = _try_create_p17_backend(self._stage, include_visual_geometry=True)
+        self._p17_stage = self._stage if self._p17_backend is not None else None
+        return self._p17_backend
+
+    async def capture_storm_rgba_async(self, timeout_s: float = 5.0) -> np.ndarray | None:
+        """Capture live Hydra Storm LdrColor RGBA buffer from the active Kit viewport."""
+        try:
+            from omni.kit.viewport.utility import (  # type: ignore
+                capture_viewport_to_buffer,
+                get_active_viewport,
+            )
+            import omni.kit.renderer_capture  # type: ignore
+
+            viewport = get_active_viewport()
+            if viewport is None:
+                return None
+            if self._prim is not None and hasattr(viewport, "camera_path"):
+                try:
+                    viewport.camera_path = self.prim_path
+                except Exception:
+                    pass
+            captured: dict[str, Any] = {}
+
+            def _on_capture(buffer: Any, buffer_size: int, width: int, height: int, byte_format: Any) -> None:
+                try:
+                    raw = bytes(
+                        omni.kit.renderer_capture.convert_raw_bytes_to_list(
+                            buffer, buffer_size, width, height, byte_format
+                        )
+                    )
+                    arr = np.frombuffer(raw, dtype=np.uint8).reshape(int(height), int(width), 4).copy()
+                    captured["rgba"] = arr
+                except BaseException as exc:
+                    captured["error"] = exc
+
+            cap = capture_viewport_to_buffer(viewport, _on_capture, is_hdr=False)
+            await asyncio.wait_for(cap.wait_for_result(), timeout=timeout_s)
+            if "rgba" not in captured:
+                return None
+            w, h = self.resolution
+            rgba = _resize_rgba_nearest(captured["rgba"], w, h)
+            self._last_storm_rgba = rgba
+            return rgba
+        except Exception:
+            return None
+
+    def set_storm_rgba(self, rgba: np.ndarray) -> None:
+        """Inject a Hydra Storm captured RGBA array (H, W, 4 uint8)."""
+        arr = np.asarray(rgba, dtype=np.uint8)
+        if arr.ndim != 3 or arr.shape[2] != 4:
+            raise ValueError(f"Expected (H, W, 4) RGBA array, got {arr.shape}")
+        w, h = self.resolution
+        self._last_storm_rgba = _resize_rgba_nearest(arr, w, h)
+
     def _triangles(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if self._override_triangles is not None:
             return self._override_triangles
@@ -270,7 +432,7 @@ class RadeonCamera:
         empty = np.zeros((0, 3), dtype=np.float32)
         return empty, empty, empty
 
-    def _render_raycast_depth_and_rgba(self) -> tuple[np.ndarray, np.ndarray]:
+    def _render_raycast_depth_and_rgba(self) -> tuple[np.ndarray, np.ndarray, str]:
         w, h = self.resolution
         K = self.get_intrinsics_matrix()
         fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
@@ -278,21 +440,56 @@ class RadeonCamera:
         xs = (np.arange(w, dtype=np.float32) + 0.5 - cx) / fx
         ys = -(np.arange(h, dtype=np.float32) + 0.5 - cy) / fy
         gx, gy = np.meshgrid(xs, ys)
-        # USD camera looks down -Z, +X right, +Y up
         dirs_cam = np.stack([gx, gy, -np.ones_like(gx)], axis=-1).reshape(-1, 3)
         dirs_cam /= np.maximum(np.linalg.norm(dirs_cam, axis=1, keepdims=True), 1e-8)
 
         rot = _quat_wxyz_to_rot_matrix(tuple(self._orientation.tolist())).astype(np.float32)
         dirs_world = dirs_cam @ rot.T
-        origins = np.broadcast_to(self._position.astype(np.float32), dirs_world.shape).copy()
-
-        v0, v1, v2 = self._triangles()
-        dists, normals = raycast_triangles_batch(origins, dirs_world, v0, v1, v2)
-        # Convert ray distance to image-plane Z depth
+        origin = self._position.astype(np.float32)
         z_scale = np.abs(dirs_cam[:, 2])
-        depth = (dists * z_scale).reshape(h, w).astype(np.float32)
 
-        # Lambertian shaded RGBA fallback when viewport texture is unavailable/headless
+        t0 = time.perf_counter()
+        p17 = self._ensure_p17()
+        if p17 is not None:
+            try:
+                origins_list = [tuple(float(v) for v in origin)] * dirs_world.shape[0]
+                dirs_list = [tuple(float(v) for v in d) for d in dirs_world]
+                hits = p17.cast_batch(origins_list, dirs_list, max_distance=self._max_range, tmin=0.05)
+                dists = np.array(
+                    [float(item["distance"]) if item.get("hit") else np.inf for item in hits],
+                    dtype=np.float32,
+                )
+                depth = (dists * z_scale).reshape(h, w).astype(np.float32)
+                self._last_ray_ms = (time.perf_counter() - t0) * 1000.0
+                self._last_depth_backend = "vulkan-ray-query-p17"
+
+                if self._last_storm_rgba is not None:
+                    rgba = _resize_rgba_nearest(self._last_storm_rgba, w, h)
+                    return depth, rgba, "radeon-storm-viewport+vulkan-rayquery-p17"
+
+                # Depth-gradient fallback RGBA when Storm viewport capture wasn't triggered.
+                hit_mask = np.isfinite(depth)
+                norm_d = np.clip(1.0 - np.where(hit_mask, depth, self._max_range) / max(1.0, self._max_range), 0.15, 1.0)
+                rgba = np.zeros((h, w, 4), dtype=np.uint8)
+                rgba[..., 0] = np.where(hit_mask, np.clip(norm_d * 210.0, 0, 255), 24).astype(np.uint8)
+                rgba[..., 1] = np.where(hit_mask, np.clip(norm_d * 220.0, 0, 255), 30).astype(np.uint8)
+                rgba[..., 2] = np.where(hit_mask, np.clip(norm_d * 235.0, 0, 255), 42).astype(np.uint8)
+                rgba[..., 3] = 255
+                return depth, rgba, "vulkan-ray-query-p17"
+            except Exception:
+                pass
+
+        origins = np.broadcast_to(origin, dirs_world.shape).copy()
+        v0, v1, v2 = self._triangles()
+        dists, normals = raycast_triangles_batch(origins, dirs_world, v0, v1, v2, max_range=self._max_range)
+        depth = (dists * z_scale).reshape(h, w).astype(np.float32)
+        self._last_ray_ms = (time.perf_counter() - t0) * 1000.0
+        self._last_depth_backend = "radeon-cpu-raycast"
+
+        if self._last_storm_rgba is not None:
+            rgba = _resize_rgba_nearest(self._last_storm_rgba, w, h)
+            return depth, rgba, "radeon-storm-viewport+cpu-raycast"
+
         light_dir = np.array([0.4, 0.5, 0.76], dtype=np.float32)
         ndotl = np.clip(np.abs(np.sum(normals * light_dir[None, :], axis=1)), 0.15, 1.0).reshape(h, w)
         hit = np.isfinite(depth)
@@ -301,28 +498,30 @@ class RadeonCamera:
         rgba[..., 1] = np.where(hit, np.clip(ndotl * 220.0, 0, 255), 30).astype(np.uint8)
         rgba[..., 2] = np.where(hit, np.clip(ndotl * 235.0, 0, 255), 42).astype(np.uint8)
         rgba[..., 3] = 255
-        return depth, rgba
+        return depth, rgba, "radeon-cpu-raycast"
 
     def get_rgba(self) -> np.ndarray:
-        _, rgba = self._render_raycast_depth_and_rgba()
+        _, rgba, _ = self._render_raycast_depth_and_rgba()
         return rgba
 
     def get_rgb(self) -> np.ndarray:
         return self.get_rgba()[..., :3].copy()
 
     def get_depth(self) -> np.ndarray:
-        depth, _ = self._render_raycast_depth_and_rgba()
+        depth, _, _ = self._render_raycast_depth_and_rgba()
         return depth
 
     def get_distance_to_image_plane(self) -> np.ndarray:
         return self.get_depth()
 
     def get_current_frame(self) -> dict[str, Any]:
-        depth, rgba = self._render_raycast_depth_and_rgba()
+        depth, rgba, backend = self._render_raycast_depth_and_rgba()
         frame: dict[str, Any] = {
             "rgba": rgba,
             "rgb": rgba[..., :3],
-            "backend": "radeon-storm-rayquery",
+            "backend": backend,
+            "depth_backend": self._last_depth_backend,
+            "ray_time_ms": round(self._last_ray_ms, 3),
         }
         if self._distance_enabled:
             frame["distance_to_image_plane"] = depth
@@ -363,7 +562,24 @@ class RadeonLidar:
         self.max_range = float(max_range)
         self._stage: Any = None
         self._override_triangles: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._p17_backend: Any | None = None
+        self._p17_stage: Any | None = None
         self._initialized = False
+
+    def close(self) -> None:
+        if self._p17_backend is not None:
+            try:
+                self._p17_backend.close()
+            except Exception:
+                pass
+        self._p17_backend = None
+        self._p17_stage = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def initialize(self, physics_sim_view: Any = None) -> None:
         del physics_sim_view
@@ -382,17 +598,27 @@ class RadeonLidar:
         self._initialized = True
 
     def attach_annotator(self, annotator_name: str) -> None:
-        # Accepted for API compatibility with LidarRtx
         _ = annotator_name
+
+    def _ensure_p17(self) -> Any | None:
+        if self._override_triangles is not None or self._stage is None:
+            return None
+        if self._p17_backend is not None and self._p17_stage is self._stage:
+            return self._p17_backend
+        self.close()
+        self._p17_backend = _try_create_p17_backend(self._stage, include_visual_geometry=True)
+        self._p17_stage = self._stage if self._p17_backend is not None else None
+        return self._p17_backend
 
     def get_current_frame(self) -> dict[str, Any]:
         az = np.linspace(-math.pi, math.pi, self.horizontal_samples, endpoint=False, dtype=np.float32)
         if self.vertical_channels == 1:
-            el = np.array([0.0], dtype=np.float32)
+            el_deg = np.array([0.0], dtype=np.float32)
         else:
-            el = np.deg2rad(
-                np.linspace(self.min_elevation_deg, self.max_elevation_deg, self.vertical_channels, dtype=np.float32)
+            el_deg = np.linspace(
+                self.min_elevation_deg, self.max_elevation_deg, self.vertical_channels, dtype=np.float32
             )
+        el = np.deg2rad(el_deg)
         az_g, el_g = np.meshgrid(az, el)
         az_f = az_g.reshape(-1)
         el_f = el_g.reshape(-1)
@@ -401,20 +627,61 @@ class RadeonLidar:
 
         rot = _quat_wxyz_to_rot_matrix(tuple(self._orientation.tolist())).astype(np.float32)
         dirs_world = dirs_local @ rot.T
-        origins = np.broadcast_to(self._position.astype(np.float32), dirs_world.shape).copy()
+        origin = self._position.astype(np.float32)
 
-        if self._override_triangles is not None:
-            v0, v1, v2 = self._override_triangles
-        elif self._stage is not None:
-            v0, v1, v2 = _extract_stage_triangles_usd(self._stage)
-        else:
-            empty = np.zeros((0, 3), dtype=np.float32)
-            v0, v1, v2 = empty, empty, empty
+        t0 = time.perf_counter()
+        backend_name = "radeon-cpu-raycast"
+        p17 = self._ensure_p17()
+        dists: np.ndarray | None = None
 
-        dists, _ = raycast_triangles_batch(
-            origins, dirs_world, v0, v1, v2, min_range=self.min_range, max_range=self.max_range
-        )
-        hit = np.isfinite(dists)
+        if p17 is not None:
+            try:
+                is_identity_rot = bool(np.allclose(rot, np.eye(3, dtype=np.float32), atol=1e-4))
+                if is_identity_rot:
+                    # Fast GPU-native rotary pattern shader (no host ray upload).
+                    scan = p17.lidar_scan_gpu(
+                        tuple(float(v) for v in origin),
+                        azimuth_samples=self.horizontal_samples,
+                        vertical_angles=tuple(float(v) for v in el_deg),
+                        max_distance=self.max_range,
+                        yaw_offset_deg=-180.0,
+                        tmin=self.min_range,
+                    )
+                    dists = np.array(
+                        [float(item["distance"]) if item.get("hit") else np.inf for item in scan["hits"]],
+                        dtype=np.float32,
+                    )
+                    backend_name = "vulkan-ray-query-p17-gpu-lidar"
+                else:
+                    origins_list = [tuple(float(v) for v in origin)] * dirs_world.shape[0]
+                    dirs_list = [tuple(float(v) for v in d) for d in dirs_world]
+                    hits = p17.cast_batch(
+                        origins_list, dirs_list, max_distance=self.max_range, tmin=self.min_range
+                    )
+                    dists = np.array(
+                        [float(item["distance"]) if item.get("hit") else np.inf for item in hits],
+                        dtype=np.float32,
+                    )
+                    backend_name = "vulkan-ray-query-p17"
+            except Exception:
+                dists = None
+
+        if dists is None:
+            origins = np.broadcast_to(origin, dirs_world.shape).copy()
+            if self._override_triangles is not None:
+                v0, v1, v2 = self._override_triangles
+            elif self._stage is not None:
+                v0, v1, v2 = _extract_stage_triangles_usd(self._stage)
+            else:
+                empty = np.zeros((0, 3), dtype=np.float32)
+                v0, v1, v2 = empty, empty, empty
+            dists, _ = raycast_triangles_batch(
+                origins, dirs_world, v0, v1, v2, min_range=self.min_range, max_range=self.max_range
+            )
+            backend_name = "radeon-cpu-raycast"
+
+        ray_ms = (time.perf_counter() - t0) * 1000.0
+        hit = np.isfinite(dists) & (dists >= self.min_range) & (dists <= self.max_range)
         hit_dists = dists[hit]
         hit_pts = dirs_local[hit] * hit_dists[:, None]
         hit_az = az_f[hit]
@@ -427,27 +694,71 @@ class RadeonLidar:
             "elevation": hit_el.astype(np.float32),
             "intensity": intensity,
             "num_points": int(hit_pts.shape[0]),
-            "backend": "radeon-vulkan-rayquery-compat",
+            "backend": backend_name,
+            "ray_time_ms": round(ray_ms, 3),
         }
 
 
+class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Non-invasive import hook intercepting only NVIDIA-RTX-dependent sensor modules."""
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        del path, target
+        if fullname in _SENSOR_TARGET_MODULES:
+            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
+        return None
+
+    def create_module(self, spec: Any) -> types.ModuleType:
+        mod = types.ModuleType(spec.name)
+        mod.__path__ = []  # type: ignore[attr-defined]
+        return mod
+
+    def exec_module(self, module: types.ModuleType) -> None:
+        if module.__name__ == "isaacsim.sensors.camera":
+            setattr(module, "Camera", RadeonCamera)
+        elif module.__name__ == "isaacsim.sensors.rtx":
+            setattr(module, "LidarRtx", RadeonLidar)
+        elif module.__name__ == "isaacsim.sensors.experimental.rtx":
+            setattr(module, "LidarRtx", RadeonLidar)
+            setattr(module, "Camera", RadeonCamera)
+
+
+_META_FINDER = _RadeonSensorMetaFinder()
+
+
 def install_official_sensor_aliases() -> None:
-    """Register RadeonCamera and RadeonLidar under official isaacsim.sensors.* import paths."""
+    """Register RadeonCamera and RadeonLidar under official isaacsim.sensors.* import paths.
+
+    Preserves real installed `isaacsim` and `isaacsim.sensors` packages (e.g.
+    `isaacsim.sensors.experimental.physics` IMU/Contact sensors) when present.
+    """
+    if _META_FINDER not in sys.meta_path:
+        sys.meta_path.insert(0, _META_FINDER)
+
     def _ensure_pkg(fullname: str) -> types.ModuleType:
         parts = fullname.split(".")
         cur = ""
-        mod = None
+        parent = None
         for part in parts:
             cur = f"{cur}.{part}" if cur else part
-            if cur not in sys.modules:
-                m = types.ModuleType(cur)
-                m.__path__ = []  # type: ignore[attr-defined]
-                sys.modules[cur] = m
-                if mod is not None:
-                    setattr(mod, part, m)
-            mod = sys.modules[cur]
-        assert mod is not None
-        return mod
+            if cur in sys.modules:
+                mod = sys.modules[cur]
+            else:
+                mod = None
+                if cur not in _SENSOR_TARGET_MODULES:
+                    try:
+                        mod = importlib.import_module(cur)
+                    except Exception:
+                        mod = None
+                if mod is None:
+                    mod = types.ModuleType(cur)
+                    mod.__path__ = []  # type: ignore[attr-defined]
+                    sys.modules[cur] = mod
+                if parent is not None:
+                    setattr(parent, part, mod)
+            parent = mod
+        assert parent is not None
+        return parent
 
     cam_mod = _ensure_pkg("isaacsim.sensors.camera")
     setattr(cam_mod, "Camera", RadeonCamera)

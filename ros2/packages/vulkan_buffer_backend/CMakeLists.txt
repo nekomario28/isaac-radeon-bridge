@@ -30,9 +30,13 @@ target_link_libraries(vulkan_buffer_backend PUBLIC
 pluginlib_export_plugin_description_file(rosidl_buffer_backend vulkan_buffer_backend_plugins.xml)
 
 install(TARGETS vulkan_buffer_backend
+  EXPORT export_${PROJECT_NAME}
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
 )
 install(DIRECTORY include/ DESTINATION include)
+ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
+ament_export_include_directories(include)
+ament_export_dependencies(pluginlib rosidl_buffer rosidl_buffer_backend vulkan_buffer vulkan_buffer_backend_msgs)
 ament_package()
