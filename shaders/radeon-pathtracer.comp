@@ -116,6 +116,10 @@ layout(std430, binding = 14, set = 0) writeonly buffer GbufAlbedoBuf {
     vec4 gbufAlbedo[];
 };
 
+layout(std430, binding = 15, set = 0) readonly buffer EnvCdfBuf {
+    float envCdf[]; // [0]=totalWeight, [1]=W, [2]=H, [3]=0, [4..4+H-1]=marginal, [4+H..]=conditional
+};
+
 const float PI = 3.14159265359;
 const float INV_PI = 0.31830988618;
 const float EPS = 1e-4;
@@ -325,6 +329,73 @@ vec3 evalEnvironment(vec3 dir, bool isPrimary) {
         }
     }
     return env;
+}
+
+// ── 2D HDRI Importance Sampling (Marginal + Conditional CDF + Exact PDF) ─────
+float evalHdriPdf(vec3 dir) {
+    if (uCam.hdriParams.x < 0 || uCam.hdriParams.w == 0) return 0.0;
+    float totalW = envCdf[0];
+    if (totalW <= 1e-8) return 0.0;
+    float fw = envCdf[1];
+    float fh = envCdf[2];
+    bool zUp = (uCam.counts.w & 1u) != 0u;
+    float phi = zUp ? atan(dir.y, dir.x) : atan(dir.z, dir.x);
+    float up = clamp(zUp ? dir.z : dir.y, -1.0, 1.0);
+    float u = fract(phi * (0.5 * INV_PI) + 0.5);
+    float v = acos(up) * INV_PI;
+    vec3 hdri = sampleTex2D(uCam.hdriParams.x, vec2(u, v), true).rgb;
+    float lum = max(dot(hdri, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+    return (lum * fw * fh) / (2.0 * PI * PI * totalW);
+}
+
+bool sampleHdriImportance(inout uint rng, out vec3 outDir, out vec3 outRad, out float outPdf) {
+    outDir = vec3(0.0, 0.0, 1.0);
+    outRad = vec3(0.0);
+    outPdf = 0.0;
+    if (uCam.hdriParams.x < 0 || uCam.hdriParams.w == 0) return false;
+    float totalW = envCdf[0];
+    uint ew = uint(envCdf[1] + 0.5);
+    uint eh = uint(envCdf[2] + 0.5);
+    if (totalW <= 1e-8 || ew < 2u || eh < 2u) return false;
+
+    float u1 = rand01(rng);
+    float u2 = rand01(rng);
+
+    // Binary search marginal CDF for row y in [0, eh - 1]
+    uint lo = 0u, hi = eh - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (envCdf[4u + mid] < u1) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint y = lo;
+
+    // Binary search conditional CDF for col x in [0, ew - 1]
+    uint rowBase = 4u + eh + y * ew;
+    lo = 0u; hi = ew - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (envCdf[rowBase + mid] < u2) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint x = lo;
+
+    float u = (float(x) + rand01(rng)) / float(ew);
+    float v = (float(y) + rand01(rng)) / float(eh);
+    float theta = v * PI;
+    float phi = (u - 0.5) * (2.0 * PI);
+    float sinT = sin(theta);
+    float cosT = cos(theta);
+    bool zUp = (uCam.counts.w & 1u) != 0u;
+    outDir = zUp
+        ? normalize(vec3(sinT * cos(phi), sinT * sin(phi), cosT))
+        : normalize(vec3(sinT * cos(phi), cosT, sinT * sin(phi)));
+
+    vec3 hdri = sampleTex2D(uCam.hdriParams.x, vec2(u, v), true).rgb;
+    float lum = max(dot(hdri, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+    outPdf = (lum * float(ew * eh)) / (2.0 * PI * PI * totalW);
+    outRad = hdri * uCam.envParams.rgb;
+    return outPdf > 1e-7;
 }
 
 // ── Shadow Ray with Glass Transmission Support ───────────────────────────────
@@ -551,6 +622,27 @@ vec3 evalDirectLighting(
         if (cLum > 12.0) contrib *= (12.0 / cLum);
         direct += contrib;
     }
+
+    // Importance-sample equirectangular HDRI DomeLight with Veach Power-Heuristic MIS
+    if (uCam.hdriParams.x >= 0 && uCam.hdriParams.w != 0) {
+        vec3 hDir, hRad;
+        float hPdf;
+        if (sampleHdriImportance(rng, hDir, hRad, hPdf)) {
+            float NdotL = dot(N, hDir);
+            if (NdotL > 0.0) {
+                vec3 vis = traceShadowTransmittance(P + N * EPS * 2.0, hDir, 1e5);
+                if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
+                    vec3 f = evalCookTorranceBRDF(N, V, hDir, albedo, metallic, roughness);
+                    float pdfBrdf = evalBrdfPdf(N, V, hDir, roughness, specProb);
+                    float wMis = misPowerHeuristic(hPdf, pdfBrdf);
+                    vec3 contrib = (f * hRad * vis * NdotL * wMis) / max(hPdf, 1e-6);
+                    float cLum = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+                    if (cLum > 10.0) contrib *= (10.0 / cLum);
+                    direct += contrib;
+                }
+            }
+        }
+    }
     return direct;
 }
 
@@ -646,6 +738,12 @@ void main() {
             if (!hitGeom) {
                 vec3 envRad = evalEnvironment(rayDir, bounce == 0u);
                 if (bounce > 0u) {
+                    if (uCam.hdriParams.x >= 0 && uCam.hdriParams.w != 0 && !prevWasDelta) {
+                        float pdfHdri = evalHdriPdf(rayDir);
+                        if (pdfHdri > 1e-7) {
+                            envRad *= misPowerHeuristic(prevBrdfPdf, pdfHdri);
+                        }
+                    }
                     float eLum = dot(envRad, vec3(0.2126, 0.7152, 0.0722));
                     if (eLum > 10.0) envRad *= (10.0 / eLum);
                 }

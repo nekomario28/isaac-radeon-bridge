@@ -1233,6 +1233,32 @@ public:
 
     void SetConverged(bool c) { _converged.store(c); }
 
+    void WriteLinearRgba4(const float* linearRgba4, uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (w != _width || h != _height || _buffer.empty() || !linearRgba4) return;
+        const size_t n = size_t(w) * size_t(h);
+        if (_format == HdFormatFloat16Vec4) {
+            auto* dst = reinterpret_cast<GfHalf*>(_buffer.data());
+            for (size_t i = 0; i < n * 4u; ++i) {
+                dst[i] = GfHalf(linearRgba4[i]);
+            }
+        } else if (_format == HdFormatFloat32Vec4) {
+            std::memcpy(_buffer.data(), linearRgba4, n * 4u * sizeof(float));
+        } else if (_format == HdFormatUNorm8Vec4) {
+            auto linToSrgbByte = [](float c) -> uint8_t {
+                c = std::clamp(c, 0.0f, 1.0f);
+                const float s = (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+                return static_cast<uint8_t>(std::clamp(s * 255.0f + 0.5f, 0.0f, 255.0f));
+            };
+            for (size_t i = 0; i < n; ++i) {
+                _buffer[i * 4 + 0] = linToSrgbByte(linearRgba4[i * 4 + 0]);
+                _buffer[i * 4 + 1] = linToSrgbByte(linearRgba4[i * 4 + 1]);
+                _buffer[i * 4 + 2] = linToSrgbByte(linearRgba4[i * 4 + 2]);
+                _buffer[i * 4 + 3] = 255u;
+            }
+        }
+    }
+
     void WriteRgba8(const uint8_t* rgba, uint32_t w, uint32_t h) {
         std::lock_guard<std::mutex> lock(_mutex);
         if (w != _width || h != _height || _buffer.empty() || !rgba) return;
@@ -1363,7 +1389,7 @@ protected:
         gfMatrix4dToGlslMat4(invProj, invProj16);
         gfMatrix4dToGlslMat4(viewProj, viewProj16);
 
-        _rgbaScratch.resize(size_t(width) * size_t(height) * 4);
+        _linearRgbaScratch.resize(size_t(width) * size_t(height) * 4u);
         if (depthBuf) {
             _depthScratch.resize(size_t(width) * size_t(height));
         }
@@ -1374,6 +1400,8 @@ protected:
         const bool enableDenoise = _param->denoiseEnabled.load();
 
         // Hydra HdRenderBuffer uses bottom-left (OpenGL) origin -> flipY = true
+        // Output full float32 LINEAR tone-mapped RGBA into Float16Vec4/Float32Vec4
+        // so OpenUSD HdxColorCorrectionTask performs exact single linear->sRGB!
         engine->renderPass(
             width, height,
             invView16, invProj16, viewProj16,
@@ -1381,11 +1409,13 @@ protected:
             /*flipY=*/true,
             /*zUp=*/true,
             exposure,
-            _rgbaScratch.data(),
+            /*outRgba8=*/nullptr,
             depthBuf ? _depthScratch.data() : nullptr,
-            enableDenoise);
+            enableDenoise,
+            _linearRgbaScratch.data(),
+            static_cast<uint32_t>(maxSamples));
 
-        colorBuf->WriteRgba8(_rgbaScratch.data(), width, height);
+        colorBuf->WriteLinearRgba4(_linearRgbaScratch.data(), width, height);
         if (depthBuf) {
             depthBuf->WriteDepth(_depthScratch.data(), width, height);
         }
@@ -1401,7 +1431,7 @@ protected:
                       << " tlasOnlyUpdates=" << st.tlasOnlyUpdates
                       << " textures=" << st.textureCount
                       << " hdri=" << (st.hasHdriEnv ? 1 : 0)
-                      << " denoise=" << (enableDenoise ? 1 : 0)
+                      << " denoiser=" << st.denoiserBackend
                       << "\n";
         }
 
@@ -1417,7 +1447,7 @@ private:
     uint32_t _lastWidth = 0;
     uint32_t _lastHeight = 0;
     bool _converged = false;
-    std::vector<uint8_t> _rgbaScratch;
+    std::vector<float> _linearRgbaScratch;
     std::vector<float> _depthScratch;
 };
 
@@ -1503,13 +1533,14 @@ public:
             stats["tlasOnlyUpdates"] = VtValue(static_cast<int>(st.tlasOnlyUpdates));
             stats["textureCount"] = VtValue(static_cast<int>(st.textureCount));
             stats["hasHdriEnv"] = VtValue(st.hasHdriEnv);
+            stats["denoiser"] = VtValue(st.denoiserBackend);
         }
         return stats;
     }
 
     HdAovDescriptor GetDefaultAovDescriptor(TfToken const& name) const override {
         if (name == HdAovTokens->color) {
-            return HdAovDescriptor(HdFormatUNorm8Vec4, false, VtValue(GfVec4f(0.0f, 0.0f, 0.0f, 1.0f)));
+            return HdAovDescriptor(HdFormatFloat16Vec4, false, VtValue(GfVec4f(0.0f, 0.0f, 0.0f, 1.0f)));
         }
         if (name == HdAovTokens->depth || name == HdAovTokens->cameraDepth) {
             return HdAovDescriptor(HdFormatFloat32, false, VtValue(1.0f));

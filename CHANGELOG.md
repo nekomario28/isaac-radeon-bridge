@@ -9,6 +9,27 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.0] - 2026-12-08
+
+Major Milestone: **Film-Grade Linear HDR (`HdFormatFloat16Vec4`) + Intel OpenImageDenoise (OIDN 2.x) AI Denoiser + 2D HDRI CDF Importance Sampling** in `HdRadeonPathTracer`.
+
+### Fixed
+- **Eliminated Double-Gamma & 8-Bit Color Quantization in `omni.hydra.pxr` (`plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp`)**:
+  - Disassembly of `libomni.hydra.pxr.plugin.so` (`SimpleUsdGLEngine::SetColorCorrectionSettings` → `HdxTaskController::SetColorCorrectionParams`) confirmed that OpenUSD's `HdxColorCorrectionTask` applies `linear → sRGB` on top of the `color` AOV buffer. Previously returning sRGB-encoded `HdFormatUNorm8Vec4` caused double gamma (`x^(1/4.84)`), washing out shadows, colors, and glass.
+  - Upgraded `GetDefaultAovDescriptor(HdAovTokens->color)` to **`HdFormatFloat16Vec4`** (16-bit half-float scene-linear HDR) and added `HdRadeonRenderBuffer::WriteLinearRgba4`, restoring true contrast, deep shadows, saturated PBR materials, and crystal-clear glass.
+
+### Added
+- **Intel OpenImageDenoise 2.x AI Denoiser Integration (`plugins/hdRadeonPathTracer/oidn_denoiser.hpp`)**:
+  - Zero-link-dependency `dlopen("libOpenImageDenoise.so.2")` runtime loader with automatic numerical 64×64 self-test (guards against upstream ROCm/HIP kernel corruption on affected builds, falling back seamlessly to OIDN CPU AVX-512, and to built-in Vulkan A-Trous when OIDN is not installed).
+  - Hybrid scheduling: interactive/moving frames stay on `~1.2 ms` Vulkan A-Trous (`35–65 FPS` GPU, 0 BLAS rebuilds), while converged final frames run full linear HDR + Albedo + Normal guided **OIDN `OIDN_QUALITY_HIGH`** (~0.35 s once).
+  - Configurable via `ISAAC_RADEON_PT_DENOISER=auto|oidn|oidn-cpu|atrous|off`.
+- **2D HDRI DomeLight CDF Importance Sampling (`shaders/radeon-pathtracer.comp`, `radeon_pathtracer_vk.hpp`)**:
+  - Builds a `sin(theta)`-weighted luminance marginal + conditional 2D CDF (`binding = 15`, `EnvCdfBuf`) in `uploadTextures()` and importance-samples equirectangular `.hdr`/`.exr` DomeLights in `evalDirectLighting()` with Veach power-heuristic MIS.
+- **Live RX 7800 XT Verification (`1280×720`, 128 SPP, 0 OpenGL errors)**:
+  - Studio Optics (`radeon-pathtracer-studio-rx7800xt.png`, `452 KB`): **`1.33 s`** total (128 SPP + OIDN High Quality).
+  - Robotics Lab (`radeon-pathtracer-robot-rx7800xt.png`, `460 KB`): **`1.12 s`** total (128 SPP + OIDN High Quality).
+  - Textured + Normal-Mapped + Radiance `.hdr` Lab (`radeon-pathtracer-v2-textured-hdri-rx7800xt.png`, `712 KB`): **`2.45 s`** total (128 SPP + 7 textures + 2D HDRI CDF MIS + OIDN High Quality).
+
 ## [0.6.2] - 2026-12-08
 
 Patch upgrade: **Veach Power-Heuristic MIS + Exact Smith-GGX + Path Space Regularization + R2 QMC + Firefly-Suppressing A-Trous Denoiser** for film-smooth Radeon Path Tracing.

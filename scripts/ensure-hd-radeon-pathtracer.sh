@@ -64,6 +64,7 @@ fi
 if [[ ! -f "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$PLUGIN_SO" \
+   || "$ROOT/plugins/hdRadeonPathTracer/oidn_denoiser.hpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/CMakeLists.txt" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/plugInfo.json" -nt "$PLUGIN_SO" \
    || ! -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" \

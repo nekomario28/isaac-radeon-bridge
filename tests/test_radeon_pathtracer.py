@@ -47,6 +47,8 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "evalAreaLightIntersection" in text
     assert "misPowerHeuristic" in text
     assert "G1_GGX" in text
+    assert "sampleHdriImportance" in text
+    assert "EnvCdfBuf" in text
 
     denoise_shader = ROOT / "shaders" / "radeon-pathtracer-denoise.comp"
     denoise_text = denoise_shader.read_text(encoding="utf-8")
@@ -87,6 +89,12 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "ComputeTriangulatedFaceVaryingPrimvar" in cpp
     assert "computeGeometryHash" in cpp
     assert "radeon-pathtracer-denoise.comp.spv" in cpp
+    assert "HdFormatFloat16Vec4" in cpp
+    assert "WriteLinearRgba4" in cpp
+
+    oidn_hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
+    assert "libOpenImageDenoise.so.2" in oidn_hdr
+    assert "selfTestDevice" in oidn_hdr
 
     pkg_sh = (ROOT / "scripts" / "package-prebuilt-bundle.sh").read_text(encoding="utf-8")
     assert "libhdRadeonPathTracer.so" in pkg_sh

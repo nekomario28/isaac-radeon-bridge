@@ -118,5 +118,5 @@
   <text x="590" y="476" class="barDim">59.2 ms / 8-SPP pass • Peak untextured throughput: 1.56 GRays/s (960×540)</text>
 
   <text x="28" y="544" class="foot">Reproducible via ./python.sh scripts/verify-radeon-pathtracer-v2.py, scripts/verify-isaaclab-e2e.sh &amp; ros2/packages/</text>
-  <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.6.0</text>
+  <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.7.0</text>
 </svg>

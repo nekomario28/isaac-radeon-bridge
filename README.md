@@ -8,15 +8,15 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Hardware Path Tracing**, URDF/USD 
 
 ## Live RX 7800 XT Showcase
 
-### 1. AMD Radeon Hardware Path Tracer v2 inside Isaac Sim 6.0.1 (`HdRadeonRendererPlugin` / `VK_KHR_ray_query`)
+### 1. AMD Radeon Hardware Path Tracer inside Isaac Sim 6.0.1 (`HdRadeonRendererPlugin` / `VK_KHR_ray_query`)
 
-Real multi-bounce **Monte Carlo Path Tracing** running live inside Isaac Sim 6.0.1's `omni.hydra.pxr` viewport on an **AMD Radeon RX 7800 XT** (`1280×720`, `6 bounces`, Heitz GGX VNDF specular, dielectric Fresnel glass refraction, **UV 2D Albedo / Tangent-Space Normal / Roughness / Metallic textures**, **equirectangular Radiance `.hdr` DomeLight IBL**, **Zero-BLAS-Rebuild incremental TLAS animation at 61+ FPS GPU**, and **3-pass edge-preserving A-Trous spatial denoising**):
+Film-grade multi-bounce **Monte Carlo Path Tracing** running live inside Isaac Sim 6.0.1's `omni.hydra.pxr` viewport on an **AMD Radeon RX 7800 XT** (`1280×720`, `HdFormatFloat16Vec4` linear HDR, `6 bounces`, exact Smith-GGX VNDF, **Veach Power-Heuristic MIS**, dielectric Fresnel glass refraction, **UV 2D Albedo / Tangent-Space Normal / Roughness / Metallic textures**, **2D HDRI CDF importance-sampled `.hdr` DomeLight IBL**, **Zero-BLAS-Rebuild incremental TLAS animation**, and hybrid **Intel OpenImageDenoise (OIDN 2.x) AI Denoiser + Vulkan A-Trous**):
 
-| Textured + Normal-Mapped + Radiance HDRI Lab (`1.12 s` for 128 SPP) | Animated 2-SPP + A-Trous Denoiser (`15.8 ms` GPU = `61+ FPS`, `0` BLAS rebuilds) |
+| Textured + Normal-Mapped + Radiance HDRI Lab (`128 SPP` + OIDN AI Denoiser) | Animated 2-SPP + Vulkan A-Trous (`0` BLAS rebuilds, `30/30` fast TLAS) |
 |---|---|
-| ![Live Isaac Sim 6.0.1 Radeon Path Tracer v2 textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Live Isaac Sim 6.0.1 Radeon Path Tracer v2 animated 2-SPP A-Trous denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
+| ![Live Isaac Sim 6.0.1 Radeon Path Tracer textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Live Isaac Sim 6.0.1 Radeon Path Tracer animated 2-SPP A-Trous denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
 
-| Studio Optics (`0.55 s` for 128 SPP — Chrome, Dielectric Glass, Gold, GI) | Robotics Lab Manipulator (`0.35 s` for 128 SPP — 51.9 FPS @ 8 SPP/frame) |
+| Studio Optics (`1.33 s` — Chrome, Dielectric Glass, Gold, GI + OIDN) | Robotics Lab Manipulator (`1.12 s` — 128 SPP + OIDN High Quality) |
 |---|---|
 | ![Live Isaac Sim 6.0.1 Radeon Path Tracer studio showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) | ![Live Isaac Sim 6.0.1 Radeon Path Tracer robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) |
 
@@ -44,7 +44,7 @@ Reproduce all live renders & the 30-frame zero-BLAS-rebuild animation benchmark 
 
 ## Architecture & API Coverage Map
 
-![isaac-radeon-bridge v0.6.0 Architecture and API Coverage Map](docs/assets/api-coverage-map.svg)
+![isaac-radeon-bridge v0.7.0 Architecture and API Coverage Map](docs/assets/api-coverage-map.svg)
 
 ## Measured RX 7800 XT Benchmarks
 
