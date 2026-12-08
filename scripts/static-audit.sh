@@ -912,13 +912,15 @@ echo "=== CMake configure smoke ==="
 if command -v cmake >/dev/null 2>&1; then
   FAKE_ISAAC="$TMP/fake isaac cmake"
   FAKE_USD="$TMP/fake usd cmake"
+  FAKE_PHYSX="$TMP/fake physx cmake"
   mkdir -p \
     "$FAKE_ISAAC/kit/python/include/python3.12" \
     "$FAKE_ISAAC/kit/python/lib" \
     "$FAKE_ISAAC/kit/dev/fabric/include/omni/fabric/core" \
     "$FAKE_ISAAC/kit/dev/fabric/include/omni/fabric/stage/interface" \
     "$FAKE_ISAAC/extscache/omni.usd.libs-test/bin" \
-    "$FAKE_USD/include"
+    "$FAKE_USD/include" \
+    "$FAKE_PHYSX/omni/ovruntime/include/omni/physx"
   : > "$FAKE_ISAAC/kit/python/include/python3.12/Python.h"
   : > "$FAKE_ISAAC/kit/python/lib/libpython3.12.so"
   : > "$FAKE_ISAAC/kit/libcarb.so"
@@ -926,6 +928,10 @@ if command -v cmake >/dev/null 2>&1; then
   : > "$FAKE_ISAAC/kit/dev/fabric/include/omni/fabric/FabricTime.h"
   : > "$FAKE_ISAAC/kit/dev/fabric/include/omni/fabric/core/RationalTime.h"
   : > "$FAKE_ISAAC/kit/dev/fabric/include/omni/fabric/stage/interface/IStageReaderWriter.h"
+  : > "$FAKE_PHYSX/omni/ovruntime/include/omni/physx/IPhysxSimulation.h"
+  : > "$FAKE_PHYSX/omni/ovruntime/include/omni/physx/ContactEvent.h"
+  : > "$FAKE_PHYSX/omni/ovruntime/include/omni/physx/EventSubscriptionRegistry.h"
+  : > "$FAKE_PHYSX/omni/ovruntime/include/omni/physx/TriggerEvent.h"
   for n in tf sdf vt hd hf plug usd usdGeom usdUtils gf; do
     : > "$FAKE_ISAAC/extscache/omni.usd.libs-test/bin/libusd_${n}.so"
   done
@@ -951,7 +957,7 @@ if command -v cmake >/dev/null 2>&1; then
   audit_run 30 cmake -S "$ROOT/experiments/null-hydra-delegate" -B "$TMP/cmake-null" \
     -DISAAC_ROOT="$FAKE_ISAAC" -DUSD_DEV_ROOT="$FAKE_USD" >/dev/null
   audit_run 30 cmake -S "$ROOT/extensions/isaac.radeon.primdata.cpu" -B "$TMP/cmake-cpu-provider" \
-    -DISAAC_ROOT="$FAKE_ISAAC" -DUSD_DEV_ROOT="$FAKE_USD" >/dev/null
+    -DISAAC_ROOT="$FAKE_ISAAC" -DUSD_DEV_ROOT="$FAKE_USD" -DPHYSX_SDK_ROOT="$FAKE_PHYSX" >/dev/null
 else
   echo "SKIP: cmake not installed"
 fi
