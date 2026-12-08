@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(vulkan_buffer STATIC
   src/rendezvous.cpp
 )
+set_target_properties(vulkan_buffer PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(vulkan_buffer PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -25,5 +26,6 @@ if(ament_cmake_FOUND)
   install(DIRECTORY include/ DESTINATION include)
   ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
   ament_export_include_directories(include)
+  ament_export_dependencies(Threads)
   ament_package()
 endif()

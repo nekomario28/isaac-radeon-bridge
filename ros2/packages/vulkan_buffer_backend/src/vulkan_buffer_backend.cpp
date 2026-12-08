@@ -95,7 +95,9 @@ std::unique_ptr<rosidl::BufferImplBase<T>> VulkanBufferImpl<T>::to_cpu() const
       std::min(attachment_.cpu_staging.size(), host_copy.size() * sizeof(T));
     std::memcpy(host_copy.data(), attachment_.cpu_staging.data(), copy_bytes);
   }
-  return std::make_unique<rosidl::CpuBufferImpl<T>>(std::move(host_copy));
+  auto cpu = std::make_unique<rosidl::CpuBufferImpl<T>>();
+  cpu->get_storage() = std::move(host_copy);
+  return cpu;
 }
 
 template<typename T>

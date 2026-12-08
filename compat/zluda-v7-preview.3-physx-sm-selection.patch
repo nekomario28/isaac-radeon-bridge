@@ -202,11 +202,226 @@ index d5005c8..387b959 100644
                  }
                  Statement::Instruction(ast::Instruction::Cvt {
                      data:
+diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
+index 9776c16..76b8c98 100644
+--- a/zluda/src/impl/graph.rs
++++ b/zluda/src/impl/graph.rs
+@@ -68,6 +68,96 @@ pub(crate) unsafe fn get_nodes(
+     hipGraphGetNodes(graph, nodes, num_nodes)
+ }
+ 
++pub(crate) unsafe fn get_root_nodes(
++    graph: hipGraph_t,
++    root_nodes: *mut hipGraphNode_t,
++    num_root_nodes: *mut usize,
++) -> hipError_t {
++    hipGraphGetRootNodes(graph, root_nodes, num_root_nodes)
++}
++
++pub(crate) unsafe fn get_edges(
++    graph: hipGraph_t,
++    from: *mut hipGraphNode_t,
++    to: *mut hipGraphNode_t,
++    num_edges: *mut usize,
++) -> hipError_t {
++    hipGraphGetEdges(graph, from, to, num_edges)
++}
++
++pub(crate) unsafe fn get_edges_v2(
++    graph: hipGraph_t,
++    from: *mut hipGraphNode_t,
++    to: *mut hipGraphNode_t,
++    edge_data: Option<&mut cuda_types::cuda::CUgraphEdgeData>,
++    num_edges: *mut usize,
++) -> hipError_t {
++    if edge_data.is_some() {
++        return hipError_t::ErrorNotSupported;
++    }
++    hipGraphGetEdges(graph, from, to, num_edges)
++}
++
++pub(crate) unsafe fn node_get_dependencies(
++    node: hipGraphNode_t,
++    dependencies: *mut hipGraphNode_t,
++    num_dependencies: *mut usize,
++) -> hipError_t {
++    hipGraphNodeGetDependencies(node, dependencies, num_dependencies)
++}
++
++pub(crate) unsafe fn node_get_dependencies_v2(
++    node: hipGraphNode_t,
++    dependencies: *mut hipGraphNode_t,
++    edge_data: Option<&mut cuda_types::cuda::CUgraphEdgeData>,
++    num_dependencies: *mut usize,
++) -> hipError_t {
++    if edge_data.is_some() {
++        return hipError_t::ErrorNotSupported;
++    }
++    hipGraphNodeGetDependencies(node, dependencies, num_dependencies)
++}
++
++pub(crate) unsafe fn node_get_dependent_nodes(
++    node: hipGraphNode_t,
++    dependent_nodes: *mut hipGraphNode_t,
++    num_dependent_nodes: *mut usize,
++) -> hipError_t {
++    hipGraphNodeGetDependentNodes(node, dependent_nodes, num_dependent_nodes)
++}
++
++pub(crate) unsafe fn node_get_dependent_nodes_v2(
++    node: hipGraphNode_t,
++    dependent_nodes: *mut hipGraphNode_t,
++    edge_data: Option<&mut cuda_types::cuda::CUgraphEdgeData>,
++    num_dependent_nodes: *mut usize,
++) -> hipError_t {
++    if edge_data.is_some() {
++        return hipError_t::ErrorNotSupported;
++    }
++    hipGraphNodeGetDependentNodes(node, dependent_nodes, num_dependent_nodes)
++}
++
++pub(crate) unsafe fn instantiate(
++    graph_exec: *mut hipGraphExec_t,
++    graph: hipGraph_t,
++    error_node: *mut hipGraphNode_t,
++    log_buffer: *mut ::core::ffi::c_char,
++    buffer_size: usize,
++) -> hipError_t {
++    hipGraphInstantiate(graph_exec, graph, error_node, log_buffer, buffer_size)
++}
++
++pub(crate) unsafe fn instantiate_v2(
++    graph_exec: *mut hipGraphExec_t,
++    graph: hipGraph_t,
++    error_node: *mut hipGraphNode_t,
++    log_buffer: *mut ::core::ffi::c_char,
++    buffer_size: usize,
++) -> hipError_t {
++    hipGraphInstantiate(graph_exec, graph, error_node, log_buffer, buffer_size)
++}
++
+ pub(crate) unsafe fn instantiate_with_flags(
+     graph_exec: *mut hipGraphExec_t,
+     graph: hipGraph_t,
+@@ -76,6 +166,65 @@ pub(crate) unsafe fn instantiate_with_flags(
+     hipGraphInstantiateWithFlags(graph_exec, graph, flags)
+ }
+ 
++pub(crate) unsafe fn instantiate_with_params(
++    graph_exec: *mut hipGraphExec_t,
++    graph: hipGraph_t,
++    params: Option<&mut cuda_types::cuda::CUDA_GRAPH_INSTANTIATE_PARAMS>,
++) -> CUresult {
++    let Some(cu_params) = params else {
++        hipGraphInstantiateWithFlags(graph_exec, graph, 0)?;
++        return Ok(());
++    };
++    let upload_stream: hipStream_t =
++        FromCuda::<_, CUerror>::from_cuda(&cu_params.hUploadStream)?;
++    let mut hip_params = hipGraphInstantiateParams {
++        errNode_out: std::mem::zeroed(),
++        flags: cu_params.flags,
++        result_out: hipGraphInstantiateResult::hipGraphInstantiateSuccess,
++        uploadStream: upload_stream,
++    };
++    hipGraphInstantiateWithParams(graph_exec, graph, &mut hip_params)?;
++    let err_ptr: *mut hipGraphNode_t =
++        FromCuda::<_, CUerror>::from_cuda(&std::ptr::from_mut(&mut cu_params.hErrNode_out))?;
++    *err_ptr = hip_params.errNode_out;
++    cu_params.result_out = match hip_params.result_out {
++        hipGraphInstantiateResult::hipGraphInstantiateSuccess => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_SUCCESS
++        }
++        hipGraphInstantiateResult::hipGraphInstantiateError => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_ERROR
++        }
++        hipGraphInstantiateResult::hipGraphInstantiateInvalidStructure => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_INVALID_STRUCTURE
++        }
++        hipGraphInstantiateResult::hipGraphInstantiateNodeOperationNotSupported => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_NODE_OPERATION_NOT_SUPPORTED
++        }
++        _ => cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_ERROR,
++    };
++    Ok(())
++}
++
++pub(crate) unsafe fn instantiate_with_params_ptsz(
++    graph_exec: *mut hipGraphExec_t,
++    graph: hipGraph_t,
++    params: Option<&mut cuda_types::cuda::CUDA_GRAPH_INSTANTIATE_PARAMS>,
++) -> CUresult {
++    instantiate_with_params(graph_exec, graph, params)
++}
++
++pub(crate) unsafe fn upload(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
++    hipGraphUpload(graph_exec, stream)
++}
++
++pub(crate) unsafe fn upload_ptsz(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
++    hipGraphUpload(graph_exec, stream)
++}
++
+ pub(crate) unsafe fn launch(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
+     hipGraphLaunch(graph_exec, stream)
+ }
++
++pub(crate) unsafe fn launch_ptsz(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
++    hipGraphLaunch(graph_exec, stream)
++}
+diff --git a/zluda/src/impl/memory.rs b/zluda/src/impl/memory.rs
+index 800fad6..f7f9076 100644
+--- a/zluda/src/impl/memory.rs
++++ b/zluda/src/impl/memory.rs
+@@ -239,6 +239,19 @@ pub(crate) unsafe fn copy_dto_d_async_v2(
+     hipMemcpyDtoDAsync(dst_device, src_device, byte_count, stream)
+ }
+ 
++pub(crate) unsafe fn copy(
++    dst: hipDeviceptr_t,
++    src: hipDeviceptr_t,
++    byte_count: usize,
++) -> hipError_t {
++    hipMemcpy(
++        dst.0,
++        src.0,
++        byte_count,
++        hipMemcpyKind::hipMemcpyDefault,
++    )
++}
++
+ pub(crate) unsafe fn copy_async(
+     dst: hipDeviceptr_t,
+     src: hipDeviceptr_t,
+@@ -330,3 +343,23 @@ pub(crate) unsafe fn copy_dto_d_v2(
+ pub(crate) unsafe fn copy_3d_v2(memcpy: HIP_MEMCPY3D) -> hipError_t {
+     hipDrvMemcpy3D(&memcpy)
+ }
++
++pub(crate) unsafe fn host_register(
++    p: *mut ::core::ffi::c_void,
++    bytesize: usize,
++    flags: ::core::ffi::c_uint,
++) -> hipError_t {
++    hipHostRegister(p, bytesize, flags)
++}
++
++pub(crate) unsafe fn host_register_v2(
++    p: *mut ::core::ffi::c_void,
++    bytesize: usize,
++    flags: ::core::ffi::c_uint,
++) -> hipError_t {
++    hipHostRegister(p, bytesize, flags)
++}
++
++pub(crate) unsafe fn host_unregister(p: *mut ::core::ffi::c_void) -> hipError_t {
++    hipHostUnregister(p)
++}
 diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
-index f49c724..f8a14e6 100644
+index f49c724..df50bb1 100644
 --- a/zluda/src/impl/module.rs
 +++ b/zluda/src/impl/module.rs
-@@ -162,6 +162,45 @@ impl Module {
+@@ -162,6 +162,365 @@ impl Module {
      }
  }
  
@@ -249,24 +464,344 @@ index f49c724..f8a14e6 100644
 +    Cow::Owned(out)
 +}
 +
++fn count_paren_params(inside: &str) -> usize {
++    let trimmed = inside.trim();
++    if trimmed.is_empty() {
++        return 0;
++    }
++    trimmed.split(',').count()
++}
++
++fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
++    let bytes = s.as_bytes();
++    let mut depth = 0usize;
++    for i in open_idx..bytes.len() {
++        match bytes[i] {
++            b'(' => depth += 1,
++            b')' => {
++                depth = depth.saturating_sub(1);
++                if depth == 0 {
++                    return Some(i);
++                }
++            }
++            _ => {}
++        }
++    }
++    None
++}
++
++fn is_ptx_ident_char(b: u8) -> bool {
++    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
++}
++
++fn devirtualize_callprototypes<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
++    if !text.contains(".callprototype") {
++        return text;
++    }
++    let src = text.as_ref();
++
++    // 1. Collect all `.func` definitions and their (ret_count, arg_count).
++    let mut func_sigs: FxHashMap<String, (usize, usize)> = FxHashMap::default();
++    let mut pos = 0usize;
++    while let Some(rel) = src[pos..].find(".func") {
++        let start = pos + rel;
++        let prev_ok = start == 0
++            || matches!(src.as_bytes()[start - 1], b' ' | b'\t' | b'\n' | b'\r');
++        let after = start + ".func".len();
++        let next_ok = after < src.len()
++            && matches!(src.as_bytes()[after], b' ' | b'\t' | b'\n' | b'\r' | b'(');
++        pos = after;
++        if !(prev_ok && next_ok) {
++            continue;
++        }
++        let mut p = after;
++        while p < src.len() && src.as_bytes()[p].is_ascii_whitespace() {
++            p += 1;
++        }
++        let ret_count = if p < src.len() && src.as_bytes()[p] == b'(' {
++            let Some(close) = find_matching_paren(src, p) else {
++                continue;
++            };
++            let rc = count_paren_params(&src[p + 1..close]);
++            p = close + 1;
++            while p < src.len() && src.as_bytes()[p].is_ascii_whitespace() {
++                p += 1;
++            }
++            rc
++        } else {
++            0
++        };
++        let name_start = p;
++        while p < src.len() && is_ptx_ident_char(src.as_bytes()[p]) {
++            p += 1;
++        }
++        if p == name_start {
++            continue;
++        }
++        let name = &src[name_start..p];
++        while p < src.len() && src.as_bytes()[p].is_ascii_whitespace() {
++            p += 1;
++        }
++        if p >= src.len() || src.as_bytes()[p] != b'(' {
++            continue;
++        }
++        let Some(arg_close) = find_matching_paren(src, p) else {
++            continue;
++        };
++        let arg_count = count_paren_params(&src[p + 1..arg_close]);
++        func_sigs.entry(name.to_string()).or_insert((ret_count, arg_count));
++        pos = arg_close + 1;
++    }
++
++    if func_sigs.is_empty() {
++        return text;
++    }
++
++    // 2. Replace `mov.u64 %reg, <func_name>;` with unique 64-bit integer tags.
++    let mut func_tags: FxHashMap<String, u64> = FxHashMap::default();
++    let mut tagged_funcs: Vec<(String, u64, usize, usize)> = Vec::new();
++    let mut pass1 = String::with_capacity(src.len() + 1024);
++    for line in src.split_inclusive('\n') {
++        let trimmed = line.trim();
++        let mut rewritten = false;
++        if let Some(mov_pos) = trimmed.find("mov.u64") {
++            let prefix = trimmed[..mov_pos].trim();
++            let prefix_ok = prefix.is_empty() || prefix.starts_with('@');
++            if prefix_ok && trimmed.ends_with(';') {
++                let rest = trimmed[mov_pos + "mov.u64".len()..trimmed.len() - 1].trim();
++                if let Some((dst, rhs)) = rest.split_once(',') {
++                    let sym = rhs.trim();
++                    if let Some(&(rc, ac)) = func_sigs.get(sym) {
++                        let tag = *func_tags.entry(sym.to_string()).or_insert_with(|| {
++                            let id = (tagged_funcs.len() as u64) + 1;
++                            let t = 0x4650_0000_0000_0000u64 | id;
++                            tagged_funcs.push((sym.to_string(), t, rc, ac));
++                            t
++                        });
++                        if !prefix.is_empty() {
++                            pass1.push_str(prefix);
++                            pass1.push(' ');
++                        }
++                        pass1.push_str("mov.u64 ");
++                        pass1.push_str(dst.trim());
++                        pass1.push_str(", ");
++                        pass1.push_str(&tag.to_string());
++                        pass1.push_str(";\n");
++                        rewritten = true;
++                    }
++                }
++            }
++        }
++        if !rewritten {
++            pass1.push_str(line);
++        }
++    }
++
++    if tagged_funcs.is_empty() {
++        return text;
++    }
++
++    // 3. Parse and strip `prototype_N : .callprototype ...;` declarations.
++    let mut proto_sigs: FxHashMap<String, (usize, usize)> = FxHashMap::default();
++    let mut pass2 = String::with_capacity(pass1.len());
++    for line in pass1.split_inclusive('\n') {
++        if let Some(cp_pos) = line.find(".callprototype") {
++            let before = line[..cp_pos].trim();
++            if let Some(proto_name) = before.strip_suffix(':') {
++                let pname = proto_name.trim();
++                let after = &line[cp_pos + ".callprototype".len()..];
++                if let Some(p1) = after.find('(') {
++                    if let Some(c1) = find_matching_paren(after, p1) {
++                        let rc = count_paren_params(&after[p1 + 1..c1]);
++                        if let Some(p2_rel) = after[c1 + 1..].find('(') {
++                            let p2 = c1 + 1 + p2_rel;
++                            if let Some(c2) = find_matching_paren(after, p2) {
++                                let ac = count_paren_params(&after[p2 + 1..c2]);
++                                proto_sigs.insert(pname.to_string(), (rc, ac));
++                                pass2.push('\n');
++                                continue;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        pass2.push_str(line);
++    }
++
++    if proto_sigs.is_empty() {
++        return Cow::Owned(pass2);
++    }
++
++    // 4. Rewrite indirect `call ... , prototype_N;` statements into direct dispatch blocks.
++    let mut out = String::with_capacity(pass2.len() + 8192);
++    let mut cursor = 0usize;
++    let mut site_id = 0usize;
++    let bytes = pass2.as_bytes();
++    while cursor < bytes.len() {
++        // Find next `call` keyword
++        let Some(rel) = pass2[cursor..].find("call") else {
++            out.push_str(&pass2[cursor..]);
++            break;
++        };
++        let call_start = cursor + rel;
++        let prev_ok = call_start == 0
++            || matches!(bytes[call_start - 1], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'{');
++        let after_call = call_start + 4;
++        let next_ok = after_call < bytes.len()
++            && matches!(bytes[after_call], b' ' | b'\t' | b'\n' | b'\r' | b'.');
++        if !(prev_ok && next_ok) {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        }
++
++        // Check for optional predicate `@%p...` on the same line immediately preceding `call`.
++        let line_start = pass2[..call_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
++        let leading = pass2[line_start..call_start].trim();
++        let (stmt_start, predicate) = if leading.starts_with('@') {
++            (line_start, Some(leading))
++        } else if leading.is_empty() {
++            (call_start, None)
++        } else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++
++        let Some(semi_rel) = pass2[after_call..].find(';') else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++        let semi = after_call + semi_rel;
++        let body = pass2[after_call..semi].trim();
++        // Check if it ends with `, prototype_name`
++        let Some(last_comma) = body.rfind(',') else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++        let proto_name = body[last_comma + 1..].trim();
++        let Some(&(rc, ac)) = proto_sigs.get(proto_name) else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++
++        // Parse optional `.uni`, optional `(ret),`, `%reg,`, `(args)` from `body[..last_comma]`
++        let mut rest = body[..last_comma].trim();
++        if let Some(stripped) = rest.strip_prefix(".uni") {
++            rest = stripped.trim();
++        }
++        let (ret_part, after_ret) = if rest.starts_with('(') {
++            let Some(c) = find_matching_paren(rest, 0) else {
++                out.push_str(&pass2[cursor..after_call]);
++                cursor = after_call;
++                continue;
++            };
++            let ret_str = rest[..=c].trim();
++            let rem = rest[c + 1..].trim();
++            let Some(rem) = rem.strip_prefix(',') else {
++                out.push_str(&pass2[cursor..after_call]);
++                cursor = after_call;
++                continue;
++            };
++            (Some(ret_str), rem.trim())
++        } else {
++            (None, rest)
++        };
++
++        let Some((target_reg_raw, args_raw)) = after_ret.split_once(',') else {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        };
++        let target_reg = target_reg_raw.trim();
++        let args_str = args_raw.trim();
++        if !target_reg.starts_with('%') || !args_str.starts_with('(') || !args_str.ends_with(')') {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        }
++
++        // Emit direct dispatch chain for all tagged functions matching (rc, ac).
++        let candidates: Vec<&(String, u64, usize, usize)> = tagged_funcs
++            .iter()
++            .filter(|(_, _, frc, fac)| *frc == rc && *fac == ac)
++            .collect();
++        if candidates.is_empty() {
++            out.push_str(&pass2[cursor..after_call]);
++            cursor = after_call;
++            continue;
++        }
++
++        site_id += 1;
++        out.push_str(&pass2[cursor..stmt_start]);
++        out.push_str("{\n");
++        let preg = format!("%p_ic_s{site_id}");
++        let done_lbl = format!("$L_ic_s{site_id}_done");
++        out.push_str(&format!("\t.reg .pred {preg};\n"));
++        if let Some(pred) = predicate {
++            let inv = if let Some(inner) = pred.strip_prefix("@!") {
++                format!("@{inner}")
++            } else if let Some(inner) = pred.strip_prefix('@') {
++                format!("@!{inner}")
++            } else {
++                String::new()
++            };
++            if !inv.is_empty() {
++                out.push_str(&format!("\t{inv} bra {done_lbl};\n"));
++            }
++        }
++        for (i, (fname, tag, _, _)) in candidates.iter().enumerate() {
++            let next_lbl = if i + 1 < candidates.len() {
++                format!("$L_ic_s{site_id}_{}", i + 1)
++            } else {
++                done_lbl.clone()
++            };
++            out.push_str(&format!("\tsetp.eq.u64 {preg}, {target_reg}, {tag};\n"));
++            out.push_str(&format!("\t@!{preg} bra {next_lbl};\n"));
++            if let Some(rp) = ret_part {
++                out.push_str(&format!("\tcall {rp}, {fname}, {args_str};\n"));
++            } else {
++                out.push_str(&format!("\tcall {fname}, {args_str};\n"));
++            }
++            if i + 1 < candidates.len() {
++                out.push_str(&format!("\tbra {done_lbl};\n"));
++                out.push_str(&format!("{next_lbl}:\n"));
++            }
++        }
++        out.push_str(&format!("{done_lbl}:\n}}\n"));
++        cursor = semi + 1;
++    }
++
++    Cow::Owned(out)
++}
++
++fn rewrite_ptx_for_zluda<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
++    let text = rewrite_red_global_add_f32(text);
++    devirtualize_callprototypes(text)
++}
++
  fn get_best_ptx_and_compile(
      global_state: &GlobalState,
      image: CodeLibraryRef<'_>,
-@@ -170,7 +209,7 @@ fn get_best_ptx_and_compile(
+@@ -170,7 +529,7 @@ fn get_best_ptx_and_compile(
      unsafe {
          CodeLibraryRef::iterate_modules(image, |_, module| match module {
              Ok(CodeModuleRef::Text(ptx)) => {
 -                ptx_modules.push(Cow::Borrowed(ptx));
-+                ptx_modules.push(rewrite_red_global_add_f32(Cow::Borrowed(ptx)));
++                ptx_modules.push(rewrite_ptx_for_zluda(Cow::Borrowed(ptx)));
              }
              Ok(CodeModuleRef::File(file)) => {
                  if file.header.kind != FatbinFileHeader::HEADER_KIND_PTX {
-@@ -178,16 +217,18 @@ fn get_best_ptx_and_compile(
+@@ -178,16 +537,18 @@ fn get_best_ptx_and_compile(
                  }
                  if let Ok(text) = file.get_or_decompress_content(true) {
                      if let Some(text) = cow_bytes_to_str(text) {
 -                        ptx_modules.push(text);
-+                        ptx_modules.push(rewrite_red_global_add_f32(text));
++                        ptx_modules.push(rewrite_ptx_for_zluda(text));
                      }
                  }
              }
@@ -282,7 +817,7 @@ index f49c724..f8a14e6 100644
          .try_fold(
              None,
              |acc: Option<(&Cow<'_, str>, ptx_parser::Module<'_>)>, src| {
-@@ -198,6 +239,7 @@ fn get_best_ptx_and_compile(
+@@ -198,6 +559,7 @@ fn get_best_ptx_and_compile(
                  };
                  match maybe_ast {
                      Err(_) => ControlFlow::Continue(acc),
@@ -290,3 +825,62 @@ index f49c724..f8a14e6 100644
                      Ok(ast) => {
                          if ast.invalid_directives == 0 {
                              return ControlFlow::Break((src, ast));
+diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
+index 54e1598..5c07837 100644
+--- a/zluda/src/lib.rs
++++ b/zluda/src/lib.rs
+@@ -127,9 +127,23 @@ cuda_macros::cuda_function_declarations!(
+             cuGraphDestroy,
+             cuGraphExecDestroy,
+             cuGraphExecUpdate_v2,
++            cuGraphGetEdges,
++            cuGraphGetEdges_v2,
+             cuGraphGetNodes,
++            cuGraphGetRootNodes,
++            cuGraphInstantiate,
++            cuGraphInstantiate_v2,
+             cuGraphInstantiateWithFlags,
++            cuGraphInstantiateWithParams,
++            cuGraphInstantiateWithParams_ptsz,
+             cuGraphLaunch,
++            cuGraphLaunch_ptsz,
++            cuGraphNodeGetDependencies,
++            cuGraphNodeGetDependencies_v2,
++            cuGraphNodeGetDependentNodes,
++            cuGraphNodeGetDependentNodes_v2,
++            cuGraphUpload,
++            cuGraphUpload_ptsz,
+             cuInit,
+             cuKernelGetAttribute,
+             cuKernelGetFunction,
+@@ -143,6 +157,7 @@ cuda_macros::cuda_function_declarations!(
+             cuLibraryUnload,
+             cuMemAlloc_v2,
+             cuMemAllocPitch_v2,
++            cuMemcpy,
+             cuMemcpy2D_v2,
+             cuMemcpy2DUnaligned_v2,
+             cuMemcpy3D_v2,
+@@ -163,6 +178,9 @@ cuda_macros::cuda_function_declarations!(
+             cuMemGetInfo_v2,
+             cuMemHostAlloc,
+             cuMemHostGetDevicePointer_v2,
++            cuMemHostRegister,
++            cuMemHostRegister_v2,
++            cuMemHostUnregister,
+             cuMemRetainAllocationHandle,
+             cuMemsetD16_v2,
+             cuMemsetD16Async,
+diff --git a/zluda_common/src/lib.rs b/zluda_common/src/lib.rs
+index 5a701ac..181a371 100644
+--- a/zluda_common/src/lib.rs
++++ b/zluda_common/src/lib.rs
+@@ -228,6 +228,8 @@ from_cuda_nop!(
+     cublasHandle_t,
+     cublasStatus_t,
+     CUlaunchConfig,
++    CUgraphEdgeData,
++    CUDA_GRAPH_INSTANTIATE_PARAMS,
+     cublasMath_t,
+     nvmlDevice_t,
+     nvmlProcessInfo_v1_t,

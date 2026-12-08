@@ -33,6 +33,11 @@ export ISAAC_PATH="$ISAAC_ROOT"
 export EXP_PATH="${ISAAC_RADEON_EXP_PATH:-$_irb_py_root/compat/apps}"
 export RESOURCE_NAME="IsaacSim"
 
+case ":${PYTHONPATH:-}:" in
+  *":$_irb_py_root/compat/python:"*) ;;
+  *) export PYTHONPATH="$_irb_py_root/compat/python${PYTHONPATH:+:$PYTHONPATH}" ;;
+esac
+
 # Ensure libcarb.so is preloaded (matches official python.sh WAR) while keeping shims intact.
 if [[ -f "$ISAAC_ROOT/kit/libcarb.so" ]]; then
   case ":${LD_PRELOAD:-}:" in

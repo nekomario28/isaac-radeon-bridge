@@ -1,0 +1,38 @@
+[package]
+title = "Isaac Sim Full (Fabric Scene Delegate, Radeon Storm)"
+description = "Full Omniverse Isaac Sim Editor with Fabric Scene Delegate settings on AMD Radeon Linux"
+version = "6.0.1"
+execFile = "isaac-sim.fabric"
+keywords = ["experience", "app", "usd", "isaacsim", "fabric", "radeon"]
+
+[dependencies]
+"isaac.radeon.compat.base" = {}
+"isaacsim.app.setup" = { order = 1000 }
+"isaacsim.asset.importer.mjcf.ui" = {}
+"isaacsim.asset.importer.urdf.ui" = {}
+"isaacsim.gui.components" = {}
+"omni.physx.bundle" = {}
+"omni.kit.window.extensions" = {}
+"omni.kit.window.file" = {}
+"omni.kit.window.script_editor" = {}
+"omni.kit.widget.timeline" = {}
+"omni.kit.uiapp" = {}
+
+[settings.app]
+name = "Isaac-Sim Full (Fabric)"
+version = "6.0.1"
+window.title = "Isaac Sim Full (Fabric — Radeon Storm)"
+vulkan = true
+fastShutdown = true
+useFabricSceneDelegate = true
+enableDeveloperWarnings = false
+
+[settings.app.exts.folders]
+'++' = [
+    "${app}",
+    "${app}/../../extensions",
+    "${exe-path}/../exts",
+    "${exe-path}/../extscache",
+    "${exe-path}/../extsUser",
+    "${exe-path}/../extsDeprecated",
+]

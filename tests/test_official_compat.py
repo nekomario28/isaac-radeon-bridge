@@ -19,18 +19,26 @@ COMPAT_KITS = [
     "compat/apps/isaacsim.exp.full.kit",
     "compat/apps/isaacsim.exp.full.newton.kit",
     "compat/apps/isaacsim.exp.base.newton.python.kit",
+    "compat/apps/isaacsim.exp.full.fabric.kit",
+    "compat/apps/isaacsim.exp.full.streaming.kit",
 ]
 
 OFFICIAL_SCRIPTS = [
     "isaac-sim.sh",
     "isaac-sim.newton.sh",
+    "isaac-sim.fabric.sh",
+    "isaac-sim.streaming.sh",
     "isaac-sim.compatibility_check.sh",
+    "jupyter_notebook.sh",
+    "warmup.sh",
+    "clear_caches.sh",
     "python.sh",
     "setup_python_env.sh",
     "setup_ros_env.sh",
     "scripts/radeon-compat-env.sh",
     "scripts/install-official-compat.sh",
     "scripts/probe-official-compat-suite.sh",
+    "scripts/verify-ros2-rolling-colcon-docker.sh",
 ]
 
 
@@ -149,3 +157,59 @@ def test_isaac_sim_sh_forwards_flags_and_headless(tmp_path: Path) -> None:
         check=True,
     )
     assert str(REPO / "compat/apps/isaacsim.exp.full.newton.kit") in res_newton.stdout.splitlines()
+
+
+def test_version_semver_changelog_and_zluda_v060_patch() -> None:
+    import re
+
+    ver = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+    assert re.match(r"^\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?$", ver)
+    changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{ver}]" in changelog
+
+    patch = (REPO / "compat/zluda-v7-preview.3-physx-sm-selection.patch").read_text(encoding="utf-8")
+    for needle in [
+        "devirtualize_callprototypes",
+        "hipGraphInstantiateWithParams",
+        "hipHostRegister",
+        "hipMemcpyDefault",
+    ]:
+        assert needle in patch, f"Missing {needle} in ZLUDA patch"
+
+
+def test_radeon_camera_and_lidar_dropin_adapters() -> None:
+    import importlib.util
+    import sys
+    import numpy as np
+
+    spec = importlib.util.spec_from_file_location(
+        "isaac_radeon_sensors_test", REPO / "compat/python/isaac_radeon_sensors.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["isaac_radeon_sensors_test"] = mod
+    spec.loader.exec_module(mod)
+
+    # Create a 2x2m vertical wall at x = 2.0m (facing -X)
+    v0 = np.array([[2.0, -1.0, -1.0], [2.0, -1.0, -1.0]], dtype=np.float32)
+    v1 = np.array([[2.0, 1.0, -1.0], [2.0, 1.0, 1.0]], dtype=np.float32)
+    v2 = np.array([[2.0, 1.0, 1.0], [2.0, -1.0, 1.0]], dtype=np.float32)
+
+    cam = mod.RadeonCamera("/World/Cam", resolution=(32, 24), position=[0.0, 0.0, 0.0], orientation=[0.5, 0.5, -0.5, -0.5])
+    cam._override_triangles = (v0, v1, v2)
+    cam.add_distance_to_image_plane_to_frame()
+    frame = cam.get_current_frame()
+    assert frame["rgba"].shape == (24, 32, 4)
+    assert frame["backend"] == "radeon-storm-rayquery"
+    depth = frame["distance_to_image_plane"]
+    finite = depth[np.isfinite(depth)]
+    assert finite.size > 0
+    assert abs(float(finite.min()) - 2.0) < 0.05
+
+    lidar = mod.RadeonLidar("/World/Lidar", position=[0.0, 0.0, 0.0], horizontal_samples=72, vertical_channels=4)
+    lidar._override_triangles = (v0, v1, v2)
+    lframe = lidar.get_current_frame()
+    assert lframe["num_points"] > 0
+    assert lframe["data"].shape == (lframe["num_points"], 3)
+    assert lframe["backend"] == "radeon-vulkan-rayquery-compat"
+
