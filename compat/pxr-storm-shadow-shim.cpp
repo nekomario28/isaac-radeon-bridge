@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <link.h>
 #include <memory>
 #include <mutex>
@@ -31,9 +33,16 @@
  * When ISAAC_RADEON_STORM_SHADOWS=1 is set, this shim:
  *   - calls OpenUSD's own HdxTaskController::SetEnableShadows(true);
  *   - bridges UsdImagingDelegate::GetLightParamValue("hasShadow") -> "shadow:enable";
+ *   - tracks live world-space scene bounds via UsdImagingDelegate::GetExtent + GetTransform
+ *     (separating 3D shadow casters from large flat ground planes so shadow texels stay tight);
  *   - captures the active scene HdRprimCollection from HdxTaskController::SetCollection;
- *   - supplies HdxShadowParams (with an orthographic HdxShadowMatrixComputation aligned
- *     to each shadow-enabled non-dome light) and scene shadowCollection to HdStLight::Get.
+ *   - supplies HdxShadowParams for every shadow-enabled non-dome light:
+ *       * Directional (DistantLight, w < 0.5): texel-snapped orthographic shadow frustum
+ *         auto-fitted to the live scene bounding box;
+ *       * Positional (SphereLight / RectLight / DiskLight / SpotLight, w >= 0.5):
+ *         perspective shadow frustum aimed along spotDirection (if focused spot) or at
+ *         the live scene center with auto-computed FOV and tight [z_near, z_far];
+ *       * Soft PCF blur + depth-scaled bias + quality presets (low|medium|high|ultra).
  *
  * Strictly honors UsdLux.ShadowAPI: lights with inputs:shadow:enable=false cast no shadow.
  * Zero NVIDIA/CUDA capability spoofing; zero fake geometry.
@@ -51,6 +60,10 @@
     "_ZNK35pxrInternal_v0_25_11__pxrReserved__9HdStLight3GetERKNS_7TfTokenE"
 #define SYM_USDI_GET_LIGHT_PARAM \
     "_ZN35pxrInternal_v0_25_11__pxrReserved__18UsdImagingDelegate18GetLightParamValueERKNS_7SdfPathERKNS_7TfTokenE"
+#define SYM_USDI_GET_EXTENT \
+    "_ZN35pxrInternal_v0_25_11__pxrReserved__18UsdImagingDelegate9GetExtentERKNS_7SdfPathE"
+#define SYM_USDI_GET_TRANSFORM \
+    "_ZN35pxrInternal_v0_25_11__pxrReserved__18UsdImagingDelegate12GetTransformERKNS_7SdfPathE"
 
 #define SYM_TF_TOKEN_CTOR \
     "_ZN35pxrInternal_v0_25_11__pxrReserved__7TfTokenC1EPKcNS0_12_ImmortalTagE"
@@ -62,6 +75,16 @@
     "_ZNK35pxrInternal_v0_25_11__pxrReserved__14GlfSimpleLight18IsCameraSpaceLightEv"
 #define SYM_GLF_GET_POS \
     "_ZNK35pxrInternal_v0_25_11__pxrReserved__14GlfSimpleLight11GetPositionEv"
+#define SYM_GLF_GET_SPOT_DIR \
+    "_ZNK35pxrInternal_v0_25_11__pxrReserved__14GlfSimpleLight16GetSpotDirectionEv"
+#define SYM_GLF_GET_SPOT_CUTOFF \
+    "_ZNK35pxrInternal_v0_25_11__pxrReserved__14GlfSimpleLight13GetSpotCutoffEv"
+#define SYM_GLF_GET_SHADOW_BIAS \
+    "_ZNK35pxrInternal_v0_25_11__pxrReserved__14GlfSimpleLight13GetShadowBiasEv"
+#define SYM_GLF_GET_SHADOW_BLUR \
+    "_ZNK35pxrInternal_v0_25_11__pxrReserved__14GlfSimpleLight13GetShadowBlurEv"
+#define SYM_GLF_GET_SHADOW_RES \
+    "_ZNK35pxrInternal_v0_25_11__pxrReserved__14GlfSimpleLight19GetShadowResolutionEv"
 #define SYM_GLF_SET_LIGHTS \
     "_ZN35pxrInternal_v0_25_11__pxrReserved__24GlfSimpleLightingContext9SetLightsERKSt6vectorINS_14GlfSimpleLightESaIS2_EE"
 #define SYM_COLLECTION_COPY_CTOR \
@@ -78,6 +101,8 @@
 
 namespace {
 
+constexpr double kPi = 3.14159265358979323846;
+
 struct alignas(8) RawTfToken {
     uintptr_t rep;
 };
@@ -87,13 +112,398 @@ struct alignas(8) RawVtValue {
     uintptr_t info;
 };
 
+struct RawGfVec3f {
+    float v[3];
+};
+
 struct RawGfVec4f {
     float v[4];
 };
 
+struct RawGfRange3d {
+    double min[3];
+    double max[3];
+};
+static_assert(sizeof(RawGfRange3d) == 48, "GfRange3d ABI mismatch");
+
 struct RawGfMatrix4d {
     double m[4][4];
 };
+static_assert(sizeof(RawGfMatrix4d) == 128, "GfMatrix4d ABI mismatch");
+
+struct Aabb {
+    double min[3];
+    double max[3];
+    bool valid;
+
+    void reset() {
+        min[0] = min[1] = min[2] = std::numeric_limits<double>::infinity();
+        max[0] = max[1] = max[2] = -std::numeric_limits<double>::infinity();
+        valid = false;
+    }
+
+    void expand(double x, double y, double z) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+        if (!valid) {
+            min[0] = max[0] = x;
+            min[1] = max[1] = y;
+            min[2] = max[2] = z;
+            valid = true;
+        } else {
+            min[0] = std::min(min[0], x);
+            min[1] = std::min(min[1], y);
+            min[2] = std::min(min[2], z);
+            max[0] = std::max(max[0], x);
+            max[1] = std::max(max[1], y);
+            max[2] = std::max(max[2], z);
+        }
+    }
+
+    void expand_box(const double bmin[3], const double bmax[3]) {
+        expand(bmin[0], bmin[1], bmin[2]);
+        expand(bmax[0], bmax[1], bmax[2]);
+    }
+};
+
+struct SceneBoundsSnapshot {
+    double center[3];
+    double radius;
+    bool valid;
+};
+
+static std::mutex g_bounds_mu;
+static const void *g_bounds_delegate = nullptr;
+static Aabb g_all_bounds{{0, 0, 0}, {0, 0, 0}, false};
+static Aabb g_caster_bounds{{0, 0, 0}, {0, 0, 0}, false};
+
+static bool env_truthy(const char *name) {
+    const char *v = std::getenv(name);
+    if (!v || !*v) return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0 ||
+           std::strcmp(v, "on") == 0;
+}
+
+static bool env_falsy(const char *name) {
+    const char *v = std::getenv(name);
+    if (!v || !*v) return false;
+    return std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+           std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "no") == 0 ||
+           std::strcmp(v, "off") == 0;
+}
+
+static bool env_present(const char *name) {
+    const char *v = std::getenv(name);
+    return v != nullptr && *v != '\0';
+}
+
+static bool shadows_enabled_by_env() {
+    return env_truthy("ISAAC_RADEON_STORM_SHADOWS");
+}
+
+static bool stage_lighting_only_by_env() {
+    return env_truthy("ISAAC_RADEON_STORM_STAGE_LIGHTING");
+}
+
+static bool auto_fit_enabled_by_env() {
+    return !env_falsy("ISAAC_RADEON_STORM_SHADOW_AUTO_FIT");
+}
+
+static double env_double(const char *name, double fallback) {
+    const char *v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    char *end = nullptr;
+    double parsed = std::strtod(v, &end);
+    return (end != v && std::isfinite(parsed)) ? parsed : fallback;
+}
+
+static int env_int(const char *name, int fallback) {
+    const char *v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    char *end = nullptr;
+    long parsed = std::strtol(v, &end, 10);
+    return (end != v && parsed > 0) ? static_cast<int>(parsed) : fallback;
+}
+
+struct QualityPreset {
+    int resolution;
+    double blur_scale;
+    double bias_scale;
+};
+
+static QualityPreset resolve_quality_preset() {
+    const char *q = std::getenv("ISAAC_RADEON_STORM_SHADOW_QUALITY");
+    if (q && *q) {
+        if (std::strcmp(q, "low") == 0) {
+            return {1024, 0.0028, 1.35};
+        }
+        if (std::strcmp(q, "medium") == 0) {
+            return {2048, 0.0024, 1.15};
+        }
+        if (std::strcmp(q, "ultra") == 0) {
+            return {4096, 0.0014, 0.75};
+        }
+    }
+    // Default "high": 2048x2048 with soft PCF blur and tight depth-scaled bias.
+    return {2048, 0.0020, 1.0};
+}
+
+static void record_world_aabb(const void *delegate, const double wmin[3], const double wmax[3]) {
+    const double sx = wmax[0] - wmin[0];
+    const double sy = wmax[1] - wmin[1];
+    const double sz = wmax[2] - wmin[2];
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) return;
+    if (sx < 0.0 || sy < 0.0 || sz < 0.0) return;
+
+    const double diag = std::sqrt(sx * sx + sy * sy + sz * sz);
+    if (!std::isfinite(diag) || diag < 1e-4 || diag > 500.0) return;
+
+    // Classify 3D shadow-casting subjects vs huge thin ground planes.
+    // A large flat ground plane (e.g. 50x50x0.01 m) has one tiny axis and a large
+    // horizontal span; excluding it from caster_bounds keeps shadow texels concentrated
+    // on robots, props, cloth, and fluid without wasting resolution on empty floor.
+    double dims[3] = {sx, sy, sz};
+    std::sort(dims, dims + 3);
+    const bool is_large_flat_plane = (dims[2] > 16.0 && dims[0] < 0.25);
+    const bool is_caster = (!is_large_flat_plane && diag <= 45.0);
+
+    std::lock_guard<std::mutex> lk(g_bounds_mu);
+    if (delegate != nullptr && delegate != g_bounds_delegate) {
+        g_bounds_delegate = delegate;
+        g_all_bounds.reset();
+        g_caster_bounds.reset();
+    }
+    g_all_bounds.expand_box(wmin, wmax);
+    if (is_caster) {
+        g_caster_bounds.expand_box(wmin, wmax);
+    }
+}
+
+static SceneBoundsSnapshot compute_snapshot_from_aabbs(const Aabb &caster, const Aabb &all) {
+    SceneBoundsSnapshot snap{{0.0, 0.0, 0.0}, 4.5, false};
+    const Aabb *chosen = caster.valid ? &caster : (all.valid ? &all : nullptr);
+    if (!chosen) return snap;
+
+    snap.center[0] = 0.5 * (chosen->min[0] + chosen->max[0]);
+    snap.center[1] = 0.5 * (chosen->min[1] + chosen->max[1]);
+    snap.center[2] = 0.5 * (chosen->min[2] + chosen->max[2]);
+    const double hx = 0.5 * (chosen->max[0] - chosen->min[0]);
+    const double hy = 0.5 * (chosen->max[1] - chosen->min[1]);
+    const double hz = 0.5 * (chosen->max[2] - chosen->min[2]);
+    snap.radius = std::sqrt(hx * hx + hy * hy + hz * hz);
+    snap.valid = std::isfinite(snap.radius) && snap.radius > 1e-4;
+    return snap;
+}
+
+static SceneBoundsSnapshot snapshot_scene_bounds() {
+    std::lock_guard<std::mutex> lk(g_bounds_mu);
+    return compute_snapshot_from_aabbs(g_caster_bounds, g_all_bounds);
+}
+
+static RawGfMatrix4d mat_mul(const RawGfMatrix4d &A, const RawGfMatrix4d &B) {
+    RawGfMatrix4d M{};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            double s = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                s += A.m[r][k] * B.m[k][c];
+            }
+            M.m[r][c] = s;
+        }
+    }
+    return M;
+}
+
+static void build_ortho_basis(double lx, double ly, double lz,
+                              double &rx, double &ry, double &rz,
+                              double &tx, double &ty, double &tz) {
+    double ux = 0.0, uy = 1.0, uz = 0.0;
+    if (std::fabs(ly) > 0.95) {
+        ux = 0.0;
+        uy = 0.0;
+        uz = 1.0;
+    }
+    rx = uy * lz - uz * ly;
+    ry = uz * lx - ux * lz;
+    rz = ux * ly - uy * lx;
+    const double rlen = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (rlen > 1e-9) {
+        rx /= rlen;
+        ry /= rlen;
+        rz /= rlen;
+    } else {
+        rx = 1.0;
+        ry = 0.0;
+        rz = 0.0;
+    }
+    tx = ly * rz - lz * ry;
+    ty = lz * rx - lx * rz;
+    tz = lx * ry - ly * rx;
+}
+
+static RawGfMatrix4d make_look_at(double ex, double ey, double ez,
+                                  double lx, double ly, double lz) {
+    double rx, ry, rz, tx, ty, tz;
+    build_ortho_basis(lx, ly, lz, rx, ry, rz, tx, ty, tz);
+
+    // OpenUSD row-major View matrix (p_cam = p_world * V), camera looks down -L.
+    RawGfMatrix4d V{};
+    V.m[0][0] = rx;
+    V.m[1][0] = ry;
+    V.m[2][0] = rz;
+    V.m[3][0] = -(rx * ex + ry * ey + rz * ez);
+
+    V.m[0][1] = tx;
+    V.m[1][1] = ty;
+    V.m[2][1] = tz;
+    V.m[3][1] = -(tx * ex + ty * ey + tz * ez);
+
+    V.m[0][2] = lx;
+    V.m[1][2] = ly;
+    V.m[2][2] = lz;
+    V.m[3][2] = -(lx * ex + ly * ey + lz * ez);
+
+    V.m[3][3] = 1.0;
+    return V;
+}
+
+static RawGfMatrix4d compute_directional_matrix(RawGfVec4f light_pos,
+                                                const SceneBoundsSnapshot &bounds,
+                                                double extent_override,
+                                                double depth_override,
+                                                int resolution,
+                                                bool auto_fit) {
+    double lx = static_cast<double>(light_pos.v[0]);
+    double ly = static_cast<double>(light_pos.v[1]);
+    double lz = static_cast<double>(light_pos.v[2]);
+    double len = std::sqrt(lx * lx + ly * ly + lz * lz);
+    if (len < 1e-6) {
+        lx = 0.4;
+        ly = 0.8;
+        lz = 0.4;
+        len = std::sqrt(lx * lx + ly * ly + lz * lz);
+    }
+    lx /= len;
+    ly /= len;
+    lz /= len;
+
+    double cx = 0.0, cy = 0.0, cz = 0.0;
+    double extent = (extent_override > 0.0) ? extent_override : 8.0;
+    if (auto_fit && bounds.valid) {
+        cx = bounds.center[0];
+        cy = bounds.center[1];
+        cz = bounds.center[2];
+        if (extent_override <= 0.0) {
+            extent = std::clamp(bounds.radius * 1.45 + 0.65, 2.5, 40.0);
+        }
+    }
+    const double near_far = (depth_override > 0.0) ? depth_override : std::max(24.0, extent * 5.0);
+
+    // Snap frustum center to shadow-map texel grid in light space to prevent edge shimmer.
+    double rx, ry, rz, tx, ty, tz;
+    build_ortho_basis(lx, ly, lz, rx, ry, rz, tx, ty, tz);
+    if (resolution >= 64) {
+        const double texel = (2.0 * extent) / static_cast<double>(resolution);
+        const double cu = cx * rx + cy * ry + cz * rz;
+        const double cv = cx * tx + cy * ty + cz * tz;
+        const double cw = cx * lx + cy * ly + cz * lz;
+        const double su = std::floor(cu / texel + 0.5) * texel;
+        const double sv = std::floor(cv / texel + 0.5) * texel;
+        cx = su * rx + sv * tx + cw * lx;
+        cy = su * ry + sv * ty + cw * ly;
+        cz = su * rz + sv * tz + cw * lz;
+    }
+
+    const double dist = near_far * 0.5;
+    const double ex = cx + lx * dist;
+    const double ey = cy + ly * dist;
+    const double ez = cz + lz * dist;
+    const RawGfMatrix4d V = make_look_at(ex, ey, ez, lx, ly, lz);
+
+    const double inv_e = 1.0 / extent;
+    const double z_near = 0.1;
+    const double z_far = near_far;
+    RawGfMatrix4d P{};
+    P.m[0][0] = inv_e;
+    P.m[1][1] = inv_e;
+    P.m[2][2] = -2.0 / (z_far - z_near);
+    P.m[3][2] = -(z_far + z_near) / (z_far - z_near);
+    P.m[3][3] = 1.0;
+    return mat_mul(V, P);
+}
+
+static RawGfMatrix4d compute_positional_matrix(RawGfVec4f light_pos,
+                                               RawGfVec3f spot_dir,
+                                               float spot_cutoff_deg,
+                                               const SceneBoundsSnapshot &bounds,
+                                               double extent_override,
+                                               double depth_override,
+                                               bool auto_fit) {
+    const double px = static_cast<double>(light_pos.v[0]);
+    const double py = static_cast<double>(light_pos.v[1]);
+    const double pz = static_cast<double>(light_pos.v[2]);
+
+    double cx = 0.0, cy = 0.0, cz = 0.0;
+    double radius = (extent_override > 0.0) ? extent_override : 6.0;
+    if (auto_fit && bounds.valid) {
+        cx = bounds.center[0];
+        cy = bounds.center[1];
+        cz = bounds.center[2];
+        if (extent_override <= 0.0) {
+            radius = std::clamp(bounds.radius * 1.25 + 0.5, 2.0, 35.0);
+        }
+    }
+
+    // Determine forward direction (from light toward scene) and half-angle FOV.
+    double fx = cx - px;
+    double fy = cy - py;
+    double fz = cz - pz;
+    double dist = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if (dist < 1e-4) {
+        fx = 0.0;
+        fy = -1.0;
+        fz = 0.0;
+        dist = 1.0;
+    } else {
+        fx /= dist;
+        fy /= dist;
+        fz /= dist;
+    }
+
+    double fov_deg = 90.0;
+    const double sdx = static_cast<double>(spot_dir.v[0]);
+    const double sdy = static_cast<double>(spot_dir.v[1]);
+    const double sdz = static_cast<double>(spot_dir.v[2]);
+    const double sd_len = std::sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
+    if (spot_cutoff_deg > 1.0f && spot_cutoff_deg < 89.0f && sd_len > 1e-4) {
+        fx = sdx / sd_len;
+        fy = sdy / sd_len;
+        fz = sdz / sd_len;
+        fov_deg = std::clamp(static_cast<double>(spot_cutoff_deg) * 2.0, 15.0, 130.0);
+    } else {
+        const double half_rad = std::atan2(radius, std::max(dist, 0.35));
+        fov_deg = std::clamp((half_rad * 2.0) * (180.0 / kPi) + 12.0, 28.0, 120.0);
+    }
+
+    // Camera looks down -Z, so +Z axis is L = -forward.
+    const RawGfMatrix4d V = make_look_at(px, py, pz, -fx, -fy, -fz);
+
+    const double z_near = std::clamp(dist - radius * 1.5, 0.08, 1.5);
+    const double z_far = (depth_override > 0.0)
+                             ? std::max(z_near + 2.0, depth_override)
+                             : std::max(z_near + 4.0, dist + radius * 2.5);
+    const double f = 1.0 / std::tan(0.5 * fov_deg * (kPi / 180.0));
+
+    // OpenUSD row-major right-handed OpenGL perspective matrix (z_ndc in [-1, 1]).
+    RawGfMatrix4d P{};
+    P.m[0][0] = f;
+    P.m[1][1] = f;
+    P.m[2][2] = -(z_far + z_near) / (z_far - z_near);
+    P.m[2][3] = -1.0;
+    P.m[3][2] = -(2.0 * z_far * z_near) / (z_far - z_near);
+    P.m[3][3] = 0.0;
+    return mat_mul(V, P);
+}
 
 // Matches pxrInternal_v0_25_11__pxrReserved__::HdxShadowMatrixComputation vtable layout:
 //   vtable[0]    = Compute(GfVec4f const&, CameraUtilConformWindowPolicy)
@@ -101,106 +511,49 @@ struct RawGfMatrix4d {
 //   vtable[2..3] = virtual ~HdxShadowMatrixComputation()
 class RadeonShadowMatrixComputation {
 public:
-    explicit RadeonShadowMatrixComputation(RawGfVec4f light_pos, double extent, double near_far)
-        : light_pos_(light_pos), extent_(extent), near_far_(near_far) {}
+    RadeonShadowMatrixComputation(RawGfVec4f light_pos,
+                                  RawGfVec3f spot_dir,
+                                  float spot_cutoff,
+                                  double extent_override,
+                                  double depth_override,
+                                  int resolution,
+                                  bool auto_fit)
+        : light_pos_(light_pos),
+          spot_dir_(spot_dir),
+          spot_cutoff_(spot_cutoff),
+          extent_override_(extent_override),
+          depth_override_(depth_override),
+          resolution_(resolution),
+          auto_fit_(auto_fit) {}
 
     virtual std::vector<RawGfMatrix4d> ComputeViewport(const void * /*viewport*/, int /*policy*/) {
-        return compute_ortho();
+        return compute_matrix();
     }
 
     virtual std::vector<RawGfMatrix4d> ComputeFraming(const void * /*framing*/, int /*policy*/) {
-        return compute_ortho();
+        return compute_matrix();
     }
 
     virtual ~RadeonShadowMatrixComputation() = default;
 
 private:
-    std::vector<RawGfMatrix4d> compute_ortho() const {
-        double lx = static_cast<double>(light_pos_.v[0]);
-        double ly = static_cast<double>(light_pos_.v[1]);
-        double lz = static_cast<double>(light_pos_.v[2]);
-        double len = std::sqrt(lx * lx + ly * ly + lz * lz);
-        if (len < 1e-6) {
-            lx = 0.4;
-            ly = 0.8;
-            lz = 0.4;
-            len = std::sqrt(lx * lx + ly * ly + lz * lz);
+    std::vector<RawGfMatrix4d> compute_matrix() const {
+        const SceneBoundsSnapshot bounds = snapshot_scene_bounds();
+        if (light_pos_.v[3] >= 0.5f) {
+            return std::vector<RawGfMatrix4d>{compute_positional_matrix(
+                light_pos_, spot_dir_, spot_cutoff_, bounds, extent_override_, depth_override_, auto_fit_)};
         }
-        lx /= len;
-        ly /= len;
-        lz /= len;
-
-        const double dist = near_far_ * 0.5;
-        const double ex = lx * dist;
-        const double ey = ly * dist;
-        const double ez = lz * dist;
-
-        double ux = 0.0, uy = 1.0, uz = 0.0;
-        if (std::fabs(ly) > 0.95) {
-            ux = 0.0;
-            uy = 0.0;
-            uz = 1.0;
-        }
-
-        // right = normalize(cross(up, L))
-        double rx = uy * lz - uz * ly;
-        double ry = uz * lx - ux * lz;
-        double rz = ux * ly - uy * lx;
-        double rlen = std::sqrt(rx * rx + ry * ry + rz * rz);
-        rx /= rlen;
-        ry /= rlen;
-        rz /= rlen;
-
-        // true_up = cross(L, right)
-        double tx = ly * rz - lz * ry;
-        double ty = lz * rx - lx * rz;
-        double tz = lx * ry - ly * rx;
-
-        // OpenUSD row-major View matrix (p_cam = p_world * V)
-        RawGfMatrix4d V{};
-        V.m[0][0] = rx;
-        V.m[1][0] = ry;
-        V.m[2][0] = rz;
-        V.m[3][0] = -(rx * ex + ry * ey + rz * ez);
-
-        V.m[0][1] = tx;
-        V.m[1][1] = ty;
-        V.m[2][1] = tz;
-        V.m[3][1] = -(tx * ex + ty * ey + tz * ez);
-
-        V.m[0][2] = lx;
-        V.m[1][2] = ly;
-        V.m[2][2] = lz;
-        V.m[3][2] = -(lx * ex + ly * ey + lz * ez);
-
-        V.m[3][3] = 1.0;
-
-        const double inv_e = 1.0 / extent_;
-        const double z_near = 0.1;
-        const double z_far = near_far_;
-        RawGfMatrix4d P{};
-        P.m[0][0] = inv_e;
-        P.m[1][1] = inv_e;
-        P.m[2][2] = -2.0 / (z_far - z_near);
-        P.m[3][2] = -(z_far + z_near) / (z_far - z_near);
-        P.m[3][3] = 1.0;
-
-        RawGfMatrix4d M{};
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) {
-                double s = 0.0;
-                for (int k = 0; k < 4; ++k) {
-                    s += V.m[r][k] * P.m[k][c];
-                }
-                M.m[r][c] = s;
-            }
-        }
-        return std::vector<RawGfMatrix4d>{M};
+        return std::vector<RawGfMatrix4d>{compute_directional_matrix(
+            light_pos_, bounds, extent_override_, depth_override_, resolution_, auto_fit_)};
     }
 
     RawGfVec4f light_pos_;
-    double extent_;
-    double near_far_;
+    RawGfVec3f spot_dir_;
+    float spot_cutoff_;
+    double extent_override_;
+    double depth_override_;
+    int resolution_;
+    bool auto_fit_;
 };
 
 // Byte-exact layout verified against OpenUSD 25.11 libusd_hdx.so
@@ -237,9 +590,15 @@ using set_enable_shadows_fn = void (*)(void *, bool);
 using set_collection_fn = void (*)(void *, const void *);
 using hdst_light_get_fn = RawVtValue *(*)(RawVtValue *, const void *, const RawTfToken *);
 using usdi_get_light_param_fn = RawVtValue *(*)(RawVtValue *, void *, const void *, const RawTfToken *);
+using usdi_get_extent_fn = RawGfRange3d *(*)(RawGfRange3d *, void *, const void *);
+using usdi_get_transform_fn = RawGfMatrix4d *(*)(RawGfMatrix4d *, void *, const void *);
 using tf_token_immortal_ctor_fn = void (*)(RawTfToken *, const char *, int);
 using glf_bool_fn = bool (*)(const void *);
 using glf_get_pos_fn = const RawGfVec4f &(*)(const void *);
+using glf_get_vec3_fn = const RawGfVec3f &(*)(const void *);
+using glf_get_float_ref_fn = const float &(*)(const void *);
+using glf_get_float_val_fn = float (*)(const void *);
+using glf_get_int_val_fn = int (*)(const void *);
 using glf_set_lights_fn = void (*)(void *, const void *);
 using collection_copy_ctor_fn = void (*)(void *, const void *);
 using collection_dtor_fn = void (*)(void *);
@@ -257,11 +616,18 @@ static set_enable_shadows_fn g_real_set_enable_shadows = nullptr;
 static set_collection_fn g_real_set_collection = nullptr;
 static hdst_light_get_fn g_real_hdst_light_get = nullptr;
 static usdi_get_light_param_fn g_real_usdi_get_light_param = nullptr;
+static usdi_get_extent_fn g_real_usdi_get_extent = nullptr;
+static usdi_get_transform_fn g_real_usdi_get_transform = nullptr;
 static tf_token_immortal_ctor_fn g_tf_token_ctor = nullptr;
 static glf_bool_fn g_glf_has_shadow = nullptr;
 static glf_bool_fn g_glf_is_dome = nullptr;
 static glf_bool_fn g_glf_is_cam_light = nullptr;
 static glf_get_pos_fn g_glf_get_pos = nullptr;
+static glf_get_vec3_fn g_glf_get_spot_dir = nullptr;
+static glf_get_float_ref_fn g_glf_get_spot_cutoff = nullptr;
+static glf_get_float_val_fn g_glf_get_shadow_bias = nullptr;
+static glf_get_float_val_fn g_glf_get_shadow_blur = nullptr;
+static glf_get_int_val_fn g_glf_get_shadow_res = nullptr;
 static glf_set_lights_fn g_real_glf_set_lights = nullptr;
 static collection_copy_ctor_fn g_collection_copy_ctor = nullptr;
 static collection_dtor_fn g_collection_dtor = nullptr;
@@ -285,38 +651,6 @@ static int g_logged_shadow_params = 0;
 static int g_logged_shadow_collection = 0;
 static int g_logged_stage_lighting = 0;
 static std::atomic<bool> g_scene_light_seen{false};
-
-static bool env_truthy(const char *name) {
-    const char *v = std::getenv(name);
-    if (!v || !*v) return false;
-    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0 ||
-           std::strcmp(v, "on") == 0;
-}
-
-static bool shadows_enabled_by_env() {
-    return env_truthy("ISAAC_RADEON_STORM_SHADOWS");
-}
-
-static bool stage_lighting_only_by_env() {
-    return env_truthy("ISAAC_RADEON_STORM_STAGE_LIGHTING");
-}
-
-static double env_double(const char *name, double fallback) {
-    const char *v = std::getenv(name);
-    if (!v || !*v) return fallback;
-    char *end = nullptr;
-    double parsed = std::strtod(v, &end);
-    return (end != v && std::isfinite(parsed)) ? parsed : fallback;
-}
-
-static int env_int(const char *name, int fallback) {
-    const char *v = std::getenv(name);
-    if (!v || !*v) return fallback;
-    char *end = nullptr;
-    long parsed = std::strtol(v, &end, 10);
-    return (end != v && parsed > 0) ? static_cast<int>(parsed) : fallback;
-}
 
 static int find_libs_cb(struct dl_phdr_info *info, size_t /*size*/, void * /*data*/) {
     if (!info->dlpi_name) return 0;
@@ -363,6 +697,12 @@ static void resolve_symbols() {
         if (!g_real_usdi_get_light_param)
             g_real_usdi_get_light_param =
                 reinterpret_cast<usdi_get_light_param_fn>(dlsym(g_usdi, SYM_USDI_GET_LIGHT_PARAM));
+        if (!g_real_usdi_get_extent)
+            g_real_usdi_get_extent =
+                reinterpret_cast<usdi_get_extent_fn>(dlsym(g_usdi, SYM_USDI_GET_EXTENT));
+        if (!g_real_usdi_get_transform)
+            g_real_usdi_get_transform =
+                reinterpret_cast<usdi_get_transform_fn>(dlsym(g_usdi, SYM_USDI_GET_TRANSFORM));
     }
     if (g_hd) {
         if (!g_collection_copy_ctor)
@@ -379,6 +719,16 @@ static void resolve_symbols() {
             g_glf_is_cam_light = reinterpret_cast<glf_bool_fn>(dlsym(g_glf, SYM_GLF_IS_CAM_LIGHT));
         if (!g_glf_get_pos)
             g_glf_get_pos = reinterpret_cast<glf_get_pos_fn>(dlsym(g_glf, SYM_GLF_GET_POS));
+        if (!g_glf_get_spot_dir)
+            g_glf_get_spot_dir = reinterpret_cast<glf_get_vec3_fn>(dlsym(g_glf, SYM_GLF_GET_SPOT_DIR));
+        if (!g_glf_get_spot_cutoff)
+            g_glf_get_spot_cutoff = reinterpret_cast<glf_get_float_ref_fn>(dlsym(g_glf, SYM_GLF_GET_SPOT_CUTOFF));
+        if (!g_glf_get_shadow_bias)
+            g_glf_get_shadow_bias = reinterpret_cast<glf_get_float_val_fn>(dlsym(g_glf, SYM_GLF_GET_SHADOW_BIAS));
+        if (!g_glf_get_shadow_blur)
+            g_glf_get_shadow_blur = reinterpret_cast<glf_get_float_val_fn>(dlsym(g_glf, SYM_GLF_GET_SHADOW_BLUR));
+        if (!g_glf_get_shadow_res)
+            g_glf_get_shadow_res = reinterpret_cast<glf_get_int_val_fn>(dlsym(g_glf, SYM_GLF_GET_SHADOW_RES));
         if (!g_real_glf_set_lights)
             g_real_glf_set_lights = reinterpret_cast<glf_set_lights_fn>(dlsym(g_glf, SYM_GLF_SET_LIGHTS));
     }
@@ -428,6 +778,57 @@ static void maybe_enable_shadows(void *self, const char *hook_name) {
 } // namespace
 
 extern "C" {
+
+// Pure-C helpers exported for offline unit tests (tests/test_pxr_storm_shadow_shim.py).
+void isaac_radeon_fit_scene_bounds(const double *aabbs_xyz_minmax,
+                                   int count,
+                                   double out_center[3],
+                                   double *out_radius,
+                                   int *out_valid) {
+    Aabb all{}, caster{};
+    all.reset();
+    caster.reset();
+    for (int i = 0; i < count; ++i) {
+        const double *b = aabbs_xyz_minmax + i * 6;
+        const double sx = b[3] - b[0];
+        const double sy = b[4] - b[1];
+        const double sz = b[5] - b[2];
+        if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) continue;
+        if (sx < 0.0 || sy < 0.0 || sz < 0.0) continue;
+        const double diag = std::sqrt(sx * sx + sy * sy + sz * sz);
+        if (!std::isfinite(diag) || diag < 1e-4 || diag > 500.0) continue;
+        double dims[3] = {sx, sy, sz};
+        std::sort(dims, dims + 3);
+        const bool is_large_flat_plane = (dims[2] > 16.0 && dims[0] < 0.25);
+        all.expand_box(b, b + 3);
+        if (!is_large_flat_plane && diag <= 45.0) {
+            caster.expand_box(b, b + 3);
+        }
+    }
+    const SceneBoundsSnapshot snap = compute_snapshot_from_aabbs(caster, all);
+    out_center[0] = snap.center[0];
+    out_center[1] = snap.center[1];
+    out_center[2] = snap.center[2];
+    *out_radius = snap.radius;
+    *out_valid = snap.valid ? 1 : 0;
+}
+
+void isaac_radeon_compute_shadow_matrix(const float light_pos[4],
+                                        const float spot_dir[3],
+                                        float spot_cutoff_deg,
+                                        const double scene_center[3],
+                                        double scene_radius,
+                                        int scene_valid,
+                                        int resolution,
+                                        double out_mat16[16]) {
+    RawGfVec4f lp{{light_pos[0], light_pos[1], light_pos[2], light_pos[3]}};
+    RawGfVec3f sd{{spot_dir[0], spot_dir[1], spot_dir[2]}};
+    SceneBoundsSnapshot snap{{scene_center[0], scene_center[1], scene_center[2]}, scene_radius, scene_valid != 0};
+    RawGfMatrix4d M = (lp.v[3] >= 0.5f)
+                          ? compute_positional_matrix(lp, sd, spot_cutoff_deg, snap, 0.0, 0.0, true)
+                          : compute_directional_matrix(lp, snap, 0.0, 0.0, resolution, true);
+    std::memcpy(out_mat16, M.m, sizeof(M.m));
+}
 
 void _ZN35pxrInternal_v0_25_11__pxrReserved__17HdxTaskController15SetRenderParamsERKNS_19HdxRenderTaskParamsE(
     void *self, const void *params) {
@@ -488,6 +889,45 @@ void _ZN35pxrInternal_v0_25_11__pxrReserved__24GlfSimpleLightingContext9SetLight
     g_real_glf_set_lights(self, lights_vec);
 }
 
+RawGfRange3d *_ZN35pxrInternal_v0_25_11__pxrReserved__18UsdImagingDelegate9GetExtentERKNS_7SdfPathE(
+    RawGfRange3d *sret, void *self, const void *id) {
+    resolve_symbols();
+    if (!g_real_usdi_get_extent) {
+        sret->min[0] = sret->min[1] = sret->min[2] = std::numeric_limits<double>::infinity();
+        sret->max[0] = sret->max[1] = sret->max[2] = -std::numeric_limits<double>::infinity();
+        return sret;
+    }
+    g_real_usdi_get_extent(sret, self, id);
+    if (shadows_enabled_by_env() && auto_fit_enabled_by_env() && g_real_usdi_get_transform &&
+        sret->min[0] <= sret->max[0] && sret->min[1] <= sret->max[1] && sret->min[2] <= sret->max[2] &&
+        std::isfinite(sret->min[0]) && std::isfinite(sret->max[0])) {
+        RawGfMatrix4d xf{};
+        g_real_usdi_get_transform(&xf, self, id);
+        double wmin[3] = {std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::infinity()};
+        double wmax[3] = {-std::numeric_limits<double>::infinity(),
+                          -std::numeric_limits<double>::infinity(),
+                          -std::numeric_limits<double>::infinity()};
+        for (int mask = 0; mask < 8; ++mask) {
+            const double lx = (mask & 1) ? sret->max[0] : sret->min[0];
+            const double ly = (mask & 2) ? sret->max[1] : sret->min[1];
+            const double lz = (mask & 4) ? sret->max[2] : sret->min[2];
+            const double wx = lx * xf.m[0][0] + ly * xf.m[1][0] + lz * xf.m[2][0] + xf.m[3][0];
+            const double wy = lx * xf.m[0][1] + ly * xf.m[1][1] + lz * xf.m[2][1] + xf.m[3][1];
+            const double wz = lx * xf.m[0][2] + ly * xf.m[1][2] + lz * xf.m[2][2] + xf.m[3][2];
+            wmin[0] = std::min(wmin[0], wx);
+            wmin[1] = std::min(wmin[1], wy);
+            wmin[2] = std::min(wmin[2], wz);
+            wmax[0] = std::max(wmax[0], wx);
+            wmax[1] = std::max(wmax[1], wy);
+            wmax[2] = std::max(wmax[2], wz);
+        }
+        record_world_aabb(self, wmin, wmax);
+    }
+    return sret;
+}
+
 RawVtValue *_ZN35pxrInternal_v0_25_11__pxrReserved__18UsdImagingDelegate18GetLightParamValueERKNS_7SdfPathERKNS_7TfTokenE(
     RawVtValue *sret, void *self, const void *id, const RawTfToken *token) {
     resolve_symbols();
@@ -507,9 +947,30 @@ RawVtValue *_ZN35pxrInternal_v0_25_11__pxrReserved__18UsdImagingDelegate18GetLig
 RawVtValue *_ZNK35pxrInternal_v0_25_11__pxrReserved__9HdStLight3GetERKNS_7TfTokenE(
     RawVtValue *sret, const void *self, const RawTfToken *token) {
     resolve_symbols();
-    if (!g_real_hdst_light_get) {
+    if (!g_real_hdst_light_get || !token) {
         sret->storage = nullptr;
         sret->info = 0;
+        return sret;
+    }
+
+    // OpenUSD 25.11 HdxShadowTask::Sync only queries GetSprim for simpleLight/distantLight;
+    // for SphereLight/RectLight/DiskLight it can invoke HdStLight::Get(nullptr, shadowCollection).
+    // Guard against the NULL dereference and still supply the active scene collection.
+    if (!self) {
+        sret->storage = nullptr;
+        sret->info = 0;
+        if (shadows_enabled_by_env() && g_tokens_ready &&
+            same_token(token, &g_tok_shadow_collection) &&
+            g_ti_collection && g_collection_copy_ctor) {
+            std::lock_guard<std::mutex> lk(g_collection_mu);
+            if (g_has_scene_collection) {
+                auto *counted = static_cast<CountedCollection *>(::operator new(sizeof(CountedCollection)));
+                g_collection_copy_ctor(&counted->data, &g_scene_collection);
+                new (&counted->count) std::atomic<int32_t>(1);
+                sret->storage = counted;
+                sret->info = reinterpret_cast<uintptr_t>(g_ti_collection);
+            }
+        }
         return sret;
     }
 
@@ -551,6 +1012,11 @@ RawVtValue *_ZNK35pxrInternal_v0_25_11__pxrReserved__9HdStLight3GetERKNS_7TfToke
         g_real_hdst_light_get(&params_val, self, &g_tok_params);
         bool make_shadow = false;
         RawGfVec4f light_pos{{0.0f, 1.0f, 0.0f, 0.0f}};
+        RawGfVec3f spot_dir{{0.0f, 0.0f, -1.0f}};
+        float spot_cutoff = 180.0f;
+        float usd_bias = 0.0f;
+        float usd_blur = 0.0f;
+        int usd_res = 0;
         if (params_val.info != 0 &&
             (params_val.info & ~7ULL) == reinterpret_cast<uintptr_t>(g_ti_glf_light) &&
             params_val.storage != nullptr) {
@@ -558,20 +1024,63 @@ RawVtValue *_ZNK35pxrInternal_v0_25_11__pxrReserved__9HdStLight3GetERKNS_7TfToke
             if (g_glf_has_shadow(glf_light) && !g_glf_is_dome(glf_light)) {
                 make_shadow = true;
                 light_pos = g_glf_get_pos(glf_light);
+                if (g_glf_get_spot_dir) spot_dir = g_glf_get_spot_dir(glf_light);
+                if (g_glf_get_spot_cutoff) spot_cutoff = g_glf_get_spot_cutoff(glf_light);
+                if (g_glf_get_shadow_bias) usd_bias = g_glf_get_shadow_bias(glf_light);
+                if (g_glf_get_shadow_blur) usd_blur = g_glf_get_shadow_blur(glf_light);
+                if (g_glf_get_shadow_res) usd_res = g_glf_get_shadow_res(glf_light);
             }
         }
         destroy_vt_value(params_val);
 
         if (make_shadow) {
-            const double extent = env_double("ISAAC_RADEON_STORM_SHADOW_EXTENT", 8.0);
-            const double near_far = env_double("ISAAC_RADEON_STORM_SHADOW_DEPTH", 40.0);
-            const double bias = env_double("ISAAC_RADEON_STORM_SHADOW_BIAS", -0.001);
-            const double blur = env_double("ISAAC_RADEON_STORM_SHADOW_BLUR", 0.002);
-            const int resolution = env_int("ISAAC_RADEON_STORM_SHADOW_RES", 2048);
+            const QualityPreset preset = resolve_quality_preset();
+            const bool auto_fit = auto_fit_enabled_by_env();
+            const SceneBoundsSnapshot bounds = snapshot_scene_bounds();
+            const double extent_override =
+                env_present("ISAAC_RADEON_STORM_SHADOW_EXTENT")
+                    ? env_double("ISAAC_RADEON_STORM_SHADOW_EXTENT", 8.0)
+                    : 0.0;
+            const double depth_override =
+                env_present("ISAAC_RADEON_STORM_SHADOW_DEPTH")
+                    ? env_double("ISAAC_RADEON_STORM_SHADOW_DEPTH", 40.0)
+                    : 0.0;
+            const double effective_extent =
+                (extent_override > 0.0)
+                    ? extent_override
+                    : ((auto_fit && bounds.valid) ? std::clamp(bounds.radius * 1.45 + 0.65, 2.5, 40.0) : 8.0);
+            const double effective_depth =
+                (depth_override > 0.0) ? depth_override : std::max(24.0, effective_extent * 5.0);
+
+            int resolution = preset.resolution;
+            if (usd_res >= 256 && usd_res <= 8192 && usd_res != 512) {
+                resolution = usd_res;
+            }
+            if (env_present("ISAAC_RADEON_STORM_SHADOW_RES")) {
+                resolution = env_int("ISAAC_RADEON_STORM_SHADOW_RES", preset.resolution);
+            }
+
+            const bool is_positional = (light_pos.v[3] >= 0.5f);
+            double default_bias =
+                is_positional
+                    ? (-0.0008 * preset.bias_scale)
+                    : -std::clamp(((2.0 * effective_extent / static_cast<double>(resolution)) / effective_depth) *
+                                      3.2 * preset.bias_scale,
+                                  0.00035, 0.0020);
+            double bias = (std::fabs(usd_bias) > 1e-6f) ? static_cast<double>(usd_bias) : default_bias;
+            if (env_present("ISAAC_RADEON_STORM_SHADOW_BIAS")) {
+                bias = env_double("ISAAC_RADEON_STORM_SHADOW_BIAS", default_bias);
+            }
+
+            double default_blur = std::clamp(effective_extent * preset.blur_scale, 0.005, 0.032);
+            double blur = (usd_blur > 1e-5f) ? static_cast<double>(usd_blur) : default_blur;
+            if (env_present("ISAAC_RADEON_STORM_SHADOW_BLUR")) {
+                blur = env_double("ISAAC_RADEON_STORM_SHADOW_BLUR", default_blur);
+            }
 
             auto *counted = new CountedShadowParams();
-            counted->data.shadowMatrix =
-                std::make_shared<RadeonShadowMatrixComputation>(light_pos, extent, near_far);
+            counted->data.shadowMatrix = std::make_shared<RadeonShadowMatrixComputation>(
+                light_pos, spot_dir, spot_cutoff, extent_override, depth_override, resolution, auto_fit);
             counted->data.bias = bias;
             counted->data.blur = blur;
             counted->data.resolution = resolution;
@@ -581,12 +1090,18 @@ RawVtValue *_ZNK35pxrInternal_v0_25_11__pxrReserved__9HdStLight3GetERKNS_7TfToke
             sret->storage = counted;
             sret->info = reinterpret_cast<uintptr_t>(g_ti_shadow_params);
 
-            if (!g_logged_shadow_params) {
-                g_logged_shadow_params = 1;
-                std::fprintf(stderr,
-                             "[isaac-radeon-storm-shadow-shim] synthesized HdxShadowParams "
-                             "(res=%d, extent=%.1f, lightPos=[%.2f,%.2f,%.2f,%.1f])\n",
-                             resolution, extent, light_pos.v[0], light_pos.v[1], light_pos.v[2], light_pos.v[3]);
+            if (g_logged_shadow_params < 4) {
+                ++g_logged_shadow_params;
+                std::fprintf(
+                    stderr,
+                    "[isaac-radeon-storm-shadow-shim] synthesized HdxShadowParams #%d "
+                    "(kind=%s, res=%d, extent=%.2f, bias=%.5f, blur=%.4f, autoFit=%d, "
+                    "center=[%.2f,%.2f,%.2f], lightPos=[%.2f,%.2f,%.2f,%.1f])\n",
+                    g_logged_shadow_params,
+                    is_positional ? "positional" : "directional",
+                    resolution, effective_extent, bias, blur, auto_fit ? 1 : 0,
+                    bounds.center[0], bounds.center[1], bounds.center[2],
+                    light_pos.v[0], light_pos.v[1], light_pos.v[2], light_pos.v[3]);
             }
             return sret;
         }

@@ -59,11 +59,15 @@ fi
 
 source_status="$(git -C "$SOURCE_DIR" status --porcelain --untracked-files=normal)"
 if [[ -n "$source_status" ]]; then
-  if [[ "$source_status" != " M zluda/src/impl/module.rs" ]] || \
-     ! git -C "$SOURCE_DIR" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
     echo "ZLUDA source checkout contains changes outside the pinned PhysX patch: $SOURCE_DIR" >&2
     exit 4
   fi
+fi
+
+if command -v git-lfs >/dev/null 2>&1; then
+  git -C "$SOURCE_DIR" lfs install --local >/dev/null 2>&1 || true
+  git -C "$SOURCE_DIR" lfs pull >/dev/null 2>&1 || true
 fi
 
 git -C "$SOURCE_DIR" submodule update --init --recursive ext/HiGHS ext/llvm-project

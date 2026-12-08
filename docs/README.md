@@ -8,6 +8,7 @@ Curated documentation for `isaac-radeon-bridge`. All hardware status claims are 
 - [`CURRENT_P22_FRONTIER.md`](CURRENT_P22_FRONTIER.md) — Linux Vulkan external-memory / DMA-BUF / ROS zero-copy transport frontier.
 
 ## Setup & Component Guides
+- [`INSTALL_AND_TROUBLESHOOTING.md`](INSTALL_AND_TROUBLESHOOTING.md) — Cross-distro (Ubuntu / Fedora / Arch / CachyOS) & RDNA2/3/3.5/4 setup, Storm shadow tuning, and troubleshooting.
 - [`BOOTSTRAP.md`](BOOTSTRAP.md) — Minimal host prerequisite notes.
 - [`CACHYOS_COMPAT.md`](CACHYOS_COMPAT.md) — Arch / CachyOS Mesa RADV and ROCm compatibility notes.
 - [`CPU_PRIMDATA_PROVIDER.md`](CPU_PRIMDATA_PROVIDER.md) — Experimental Radeon CPU prim-data provider extension guide.
@@ -19,7 +20,7 @@ Curated documentation for `isaac-radeon-bridge`. All hardware status claims are 
 - [`THIRD_PARTY_SOURCE_NOTES.md`](THIRD_PARTY_SOURCE_NOTES.md) — Third-party source attribution and license hygiene.
 
 ## Technical Research & Audits (`docs/research/`)
-- [`research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) — PhysX GPU 61-module / 485-kernel resolution audit and `initializeSapBox1DLaunch` runtime fault trace.
+- [`research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) — PhysX GPU 61-module / 485-kernel audit (473/485 resolved), ZLUDA `shfl.sync` 5-bit lane-mask root cause, and live 4,767-launch GPU-PhysX breakthrough on RX 7800 XT.
 - [`research/CI_PHASE_ROUTING.md`](research/CI_PHASE_ROUTING.md) — Phase-local CI routing policy.
 - [`research/P18_ASYNC_GPU_LIDAR_REUSE.md`](research/P18_ASYNC_GPU_LIDAR_REUSE.md) & [`research/P18_PAPER_NOTES.md`](research/P18_PAPER_NOTES.md) — P18 async GPU LiDAR ownership design.
 - [`research/P19_GPU_POINTCLOUD_REUSE.md`](research/P19_GPU_POINTCLOUD_REUSE.md) — P19 GPU point-cloud compaction design.

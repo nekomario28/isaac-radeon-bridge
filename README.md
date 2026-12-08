@@ -33,22 +33,29 @@ One unified USD stage running simultaneously on **AMD Radeon RX 7800 XT** (`./sc
 | Area | Status | Measured RX 7800 XT Result | Entry Point |
 |---|---|---|---|
 | **Interactive Editor & URDF** | Proven | Kit 110 Stage/Property/Content/Console UI + URDF import + startup dialog suppression | `./scripts/run-isaac-radeon.sh` |
-| **Hydra Storm Rendering** | Proven | PBR (`diffuseColor`, `roughness`, `metallic`), UV textures, DomeLight IBL, tangent normal maps (`315,125 px` relief delta), native 2048×2048 dynamic cast shadows (`26,504` darkened px, `0` brightened, `174.5 px` sun-rotation sweep) | `./scripts/run-radeon-visual-fidelity.sh` |
+| **Hydra Storm Rendering** | Proven | PBR (`diffuseColor`, `roughness`, `metallic`), UV textures, DomeLight IBL, tangent normal maps (`315,125 px` relief delta), native 2048×2048 soft-PCF dynamic shadows with live scene BBox auto-fit (`center=[18.9,-12.4,1.1]` off-center PASS) & multi-light `DistantLight` + `SphereLight` (`89,550` + `76,415` darkened px, `0` brightened) | `./scripts/run-radeon-visual-fidelity.sh` |
+| **Stock GPU-PhysX (ZLUDA)** | Proven (rigid/TGS) | **61/61** modules load, **473/485** kernels resolve (`97.5%`), live Isaac Sim 6.0.1 GPU dynamics (`broadphaseType="GPU"`, `solverType="TGS"`) passes 45 steps (**4,767 / 4,767** GPU launches across 64 kernels, `0` failures, 0.5 m cube settles at `z = 0.2500 m`); 12 `.func` indirect-call kernels (`convexCore*`/`ps_*`) remain upstream-bounded | `scripts/probe-zluda-isaac-gpu-physx.py` |
 | **GPU Physics (Newton 1.2.1)** | Proven | 5/5 PASS on `cuda:0` (Warp 1.16.0 + ZLUDA): rigid stack contact (`XPBD`), articulation PD (`Featherstone`), 16×16 cloth drape (`VBD`), 768-particle MPM fluid dam-break (`ImplicitMPM`), 256-env stepping (**1,003,155 env-steps/sec**) | `scripts/probe-zluda-newton-full-physics.py` |
 | **GPU Parallel Robot RL** | Proven | 256-env CartPole (`1.536M` env-steps in `2.56 s`, **599,035 env-steps/sec**): held-out return `30.17 → 119.43 / 120.0`, upright **`0% → 100%`** (`0.77°` mean abs angle) | `scripts/probe-zluda-newton-rl-train.py` |
 | **Real-Time Showcase Demo** | Proven | Robot + cloth + MPM fluid + dynamic Storm shadows in one live Isaac Sim scene (`9.14 s` for 75 steps + 4× 1280×720 captures) | `./scripts/run-radeon-showcase-demo.sh` |
 | **ROS 2 (Bundled Humble)** | Proven | `/clock`, `/joint_states`, `joint_command` (pos/vel/effort), Storm `/camera/image_raw` + `/camera/image/compressed`, Vulkan ray-query `/camera/depth/image_raw` (`1.9999..4.0000 m` metric oracle) | `./scripts/run-isaac-radeon.sh --with-cpu-provider --with-ros2` |
 | **Vulkan Ray / GPU LiDAR (P13–P22)** | Proven | Persistent USD BLAS/TLAS cache, async loaned LiDAR frames, single-CB chained P18+P19 compaction (`0.547 → 0.110 ms`, **4.96×**, bit-exact), DMA-BUF + timeline external-memory primitives | `scripts/run-p17..p22-*.sh` |
-| **GPU-PhysX under ZLUDA** | Bounded | 61/61 modules load, 465/485 kernels resolve, 18 broadphase kernels pass, first runtime HSA fault isolated at `initializeSapBox1DLaunch` (use **Newton 1.2.1** for GPU physics/RL or **CPU PhysX** for legacy PhysX stages) | `docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md` |
 | **NVIDIA RTX Path Tracing** | Out of scope | Not claimed or spoofed; Hydra Storm + Vulkan ray queries are used instead | — |
 
 ---
 
 ## Quick Start
 
-### Prerequisites
-- Linux x86_64 with AMD Radeon GPU (tested on RX 7800 XT / Navi 32, Mesa RADV Vulkan 1.4, ROCm/HIP in `/opt/rocm/lib`)
-- Local NVIDIA Isaac Sim 6.0.1 installation (default path: `$HOME/isaacsim`, override with `ISAAC_ROOT=/path/to/isaacsim`)
+### Prerequisites & One-Command Setup (Ubuntu / Fedora / Arch / CachyOS; RDNA2 / RDNA3 / RDNA4)
+```bash
+# Inspect GPU architecture, Mesa RADV, ROCm/HIP, /dev/kfd permissions, and Isaac Sim path
+./scripts/setup-radeon-env.sh --doctor
+
+# Preview or install distro-specific packages, then build native shims
+./scripts/setup-radeon-env.sh --install-deps
+./scripts/setup-radeon-env.sh --bootstrap
+```
+See [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) for the RDNA2/RDNA3/RDNA3.5/RDNA4 matrix, `HSA_OVERRIDE_GFX_VERSION` notes, Storm shadow quality presets (`ISAAC_RADEON_STORM_SHADOW_QUALITY=low|medium|high|ultra`), and troubleshooting.
 
 ### 1. Launch the Radeon Isaac Sim Editor
 ```bash
@@ -123,12 +130,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider tests/test_pxr_s
 
 ## Documentation
 
+- [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Cross-distro setup (Ubuntu/Fedora/Arch/CachyOS), RDNA2/3/4 GPU matrix, Storm shadow tuning & troubleshooting
 - [`docs/README.md`](docs/README.md) — Documentation index
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Exact RX 7800 XT hardware receipts and active boundaries
 - [`scripts/README.md`](scripts/README.md) — Entry-point script map
 - [`RUNBOOK_FISH.md`](RUNBOOK_FISH.md) — Local validation runbook
 - [`AGENTS.md`](AGENTS.md) — Repository engineering and evidence discipline
-- [`docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) — PhysX GPU 61-module / 485-kernel & runtime fault audit
+- [`docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) — PhysX GPU 61-module / 485-kernel audit (473/485 resolved) & live 4,767-launch GPU-PhysX breakthrough
 
 ---
 

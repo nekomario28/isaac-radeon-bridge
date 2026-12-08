@@ -1,4 +1,4 @@
-# PhysX GPU 61-Module / 485-Kernel Audit under Patched ZLUDA v7-preview.3
+# PhysX GPU 61-Module / 485-Kernel Audit & Live Breakthrough under Patched ZLUDA v7-preview.3
 
 Date: 2026-12-08
 
@@ -11,49 +11,45 @@ ZLUDA revision: `vosen/ZLUDA@af8a3b185660460a6ea1f4c7925bdafd30dcefcd` (`v7-prev
 | Tier | Count | Share | Status / Root cause |
 |---|---:|---:|---|
 | Modules loaded via `cuModuleLoadDataEx` | **61 / 61** | 100.0% | **PASS** — `sm_86 <= advertised sm_88` selected after SM-selection patch |
-| Kernel functions resolved out-of-the-box (`cuModuleGetFunction`) | **465 / 485** | 95.9% | **PASS** across 57 fully-resolved + 2 partially-resolved modules |
-| Missing due to `red.global.add.f32` (Modules 3 & 44) | **8 / 485** | 1.6% | **Root cause proven** — rewriting `red.global.add.f32` to sink-register `atom.global.add.f32` resolves **8 / 8** (`473 / 485 = 97.5%`) |
-| Missing due to `.func` indirect `call ... prototype_N` (Modules 17 & 22) | **12 / 485** | 2.5% | **Upstream ZLUDA PTX boundary** — the only 2 modules using non-inlined `.func` + indirect calls (292 / 136 call sites) |
+| Kernel functions resolved out-of-the-box (`cuModuleGetFunction`) | **473 / 485** | **97.5%** | **PASS** across 59 fully-resolved modules (including `computeArtiCOM` + all 7 `iso_*` kernels after `red.global.add.f32` rewrite in `zluda/src/impl/module.rs`) |
+| Missing due to `.func` indirect `call ... prototype_N` (Modules 17 & 22) | **12 / 485** | 2.5% | **Upstream ZLUDA PTX boundary** — only `convexCore*` (5) and `ps_*` particle-system collision (7) use non-inlined `.func` + indirect calls |
+| Live Isaac Sim 6.0.1 stock GPU-PhysX (`probe-zluda-isaac-gpu-physx.py`) | **4,767 / 4,767** launches | **100.0%** | **PASS (`EXIT=0`)** across 64 unique PhysX GPU kernels (SAP broadphase, radix sort, narrowphase, TGS island solver, friction patches, body writeback); 0.5 m drop cube settles at `z = 0.250000 m` |
 
-## Evidence
+## Root-Cause Discovery: Why `initializeSapBox1DLaunch` Previously Faulted
 
-### 1. Static fatbin structure (`scripts/inspect-cuda-fatbins.py --max-sm 88`)
+### 1. The symptom
+Before our `shfl.sync` fix, `initializeSapBox1DLaunch` crashed with an HSA GPU page fault (`Page not present or supervisor privilege`).
 
-All 61 modules in `libPhysXGpu_64.so` embed 8 PTX targets and 8 CUBIN targets (`sm_52, 70, 80, 86, 89, 90, 100, 120`, LZ4/ZLIB compressed). Stock ZLUDA picked the trailing `sm_120` PTX and failed; `compat/zluda-v7-preview.3-physx-sm-selection.patch` bounds selection to `<= 88`, cleanly selecting `sm_86` across all 61 modules.
+### 2. The true root cause (ZLUDA `shfl.sync` missing 5-bit lane mask)
+Instrumenting `PxgBroadPhaseDesc` buffers between every broadphase launch revealed that:
+- `markCreatedPairsLaunch` populated valid endpoints and box handles `[3, 2, 0xb, 0xa]`.
+- Immediately after `radixSortMultiBlockLaunchWithCount` + `radixSortMultiCalculateRanksLaunchWithCount` (Module 7, `block=(1024,1,1)`), buckets `1..15` were **all zero** while only bucket `0` (warp 0, `tid.x ∈ [0, 31]`) survived — scrambling the sorted handles with out-of-bounds memory (`0x3f1f6094`), which then caused `initializeSapBox1DLaunch` to index `box1d + (handle & -8)` gigabytes out of bounds.
 
-### 2. Live 485-function resolution (`scripts/probe-zluda-physx-modules.py`)
+Inspecting Module 7's `sm_86` PTX (`radixSortMultiBlockLaunchWithCount` lines 645–680) pinpointed the exact PTX ISA violation in ZLUDA:
+- PhysX passes `b = %tid.x - offset` directly into `shfl.sync.idx.b32 d|p, a, b, 31, -1`.
+- Per the NVIDIA PTX ISA specification, `shfl.sync.{up,down,bfly,idx}` uses **only the low 5 bits** of `b` (`bval = b[4:0] = b & 0x1F`).
+- ZLUDA v7-preview.3 passed the unmasked `delta` into `__zluda_ptx_impl_shfl_sync_*`, where warps `1..15` had `delta >= 32`, triggering `idx > subsection_end` (out of bounds) and returning `self` instead of `lane - offset`.
 
-- `loaded = 61 / 61` (`modules_ok = true`)
-- `functions_resolved = 465 / 485`
-- All 20 unresolved symbols return `CUDA_ERROR_NOT_FOUND (500)` and belong to only 4 modules:
-  - **Module 3 (1/6 missing)**: `computeArtiCOM`
-  - **Module 44 (7/34 missing)**: `iso_ComputeNormalsSparse`, `iso_ComputeNormals`, `iso_SmoothNormalsSparse`, `iso_SmoothNormals`, `iso_SmoothVerts`, `iso_ComputeParticleDensitySparse`, `iso_ComputeParticleDensity`
-  - **Module 17 (5/5 missing)**: `convexCoreClothmeshNphase_Kernel32`, `convexCoreTetmeshNphase_Kernel32`, `convexCoreTrimeshNphase_Kernel32`, `convexCoreConvexNphase_Kernel`, `convexCorePlaneNphase_Kernel`
-  - **Module 22 (7/7 missing)**: `ps_reorderPrimitiveContactsLaunch`, `ps_convexDiffuseCollisionLaunch`, `ps_convexCollisionLaunch`, `ps_primitivesDiffuseCollisionLaunch`, `ps_primitivesCollisionLaunch`, `ps_primitivesBoundSecondPassLaunch`, `ps_primitivesBoundFirstPassLaunch`
+### 3. The fix (`compat/zluda-v7-preview.3-physx-sm-selection.patch`)
+1. **`ptx/src/pass/replace_instructions_with_functions.rs`**: Mask `src_lane` with `0x1F` (`And { B32, src_lane, 31 }`) for all four `ShflSync` modes (`up`, `down`, `bfly`, `idx`) and both predicated/unpredicated forms before calling `__zluda_ptx_impl_shfl_sync_*`.
+2. **`zluda/src/impl/module.rs`**:
+   - Select the highest PTX `sm_version <= advertised compute_capability` (`sm_86 <= 88`).
+   - Rewrite `red.global.add.f32 [addr], val;` to semantically identical scoped sink-register `{ .reg .f32 %f_zluda_red_sink; atom.global.add.f32 %f_zluda_red_sink, [addr], val; }`, resolving all 8 remaining kernels in Modules 3 (`computeArtiCOM`) and 44 (`iso_*`).
 
-### 3. Proof of `red.global.add.f32` root cause (`scripts/probe-zluda-physx-red-f32-equiv.py`)
+## Live RX 7800 XT Verification Receipts
 
-Opcode diff against the 57 fully-resolved modules isolated `red.global.add.f32` as the exact instruction present in all 8 missing kernels of Modules 3 and 44 and absent from all 32 resolved kernels in those same two modules. Replacing `red.global.add.f32 [addr], val;` with a scoped sink-register `atom.global.add.f32 %f_red_sink, [addr], val;` (20 sites in Module 3, 58 sites in Module 44) yields:
+1. **Standalone PhysX Module 7 radix sort**:
+   - `radixSortMultiBlockLaunchWithCount`: exact histogram `[(0, 1), (128, 1), (352, 1), (480, 1)]`
+   - `radixSortMultiCalculateRanksLaunchWithCount`: bit-exact sorted keys `['0x180000', '0x417ae14', '0xbe851eb', '0xfe7ffff']` and ranks `['0xb', '0x3', '0x2', '0xa']` (`STANDALONE_RADIX_SORT=PASS`).
+2. **61-module / 485-kernel resolution (`scripts/probe-zluda-physx-modules.py`)**:
+   - `loaded = 61 / 61`, `functions_resolved = 473 / 485` (`97.5%`).
+   - Remaining 12 unresolved functions belong exclusively to Modules 17 (`convexCore*`) and 22 (`ps_*`).
+3. **Live Isaac Sim 6.0.1 stock GPU-PhysX (`scripts/probe-zluda-isaac-gpu-physx.py`)**:
+   - `enableGPUDynamics=True`, `broadphaseType="GPU"`, `solverType="TGS"`, 45 steps:
+   - `initial_z = 2.0` → `final_z = 0.24999994` (exact 0.25 m resting height of 0.5 m cube on ground plane), `gpu_physx_pass = true`, `EXIT=0`.
+   - Synchronous `cuLaunchKernel` + `cuStreamSynchronize` trace verified **4,767 / 4,767** successful GPU kernel launches across **64 unique PhysX GPU kernels** (`0` failures), including `radixSortMultiBlockLaunchWithCount` (720×), `radixSortMultiCalculateRanksLaunchWithCount` (720×), `initializeSapBox1DLaunch` (90×), `performIncrementalSAP` (88×), `solveWholeIslandTGS` (1,440×), `computeAverageSolverBodyVelocityTGS` (1,530×), `propagateAverageSolverBodyVelocityTGS` (1,530×), and `writeBackBodiesTGS` (90×).
 
-- Module 3: `computeArtiCOM -> 0`
-- Module 44: all 7 `iso_*` kernels `-> 0`
+## Bounded Remaining Scope
 
-### 4. Boundary for Modules 17 & 22 (12 functions)
-
-Modules 17 (`convexCore*`, 28 `.func` helpers, 292 indirect calls) and 22 (`ps_*` particle-system collision, 15 `.func` helpers, 136 indirect calls) are the only modules in `libPhysXGpu_64.so` relying on PTX `.func` + indirect `call ... prototype_N`. Core rigid-body / articulation / broadphase / solver kernels (outside `computeArtiCOM` and `convexCore*` / particle-system `ps_*` / isosurface `iso_*`) already resolve 100% under the current SM-selection-patched ZLUDA.
-
-### 5. Live Isaac Sim 6.0.1 GPU-PhysX runtime trace (`scripts/probe-zluda-isaac-gpu-physx.py`)
-
-With Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` restored at `/data/isaacsim` and launched through `scripts/run-isaac-radeon.sh --no-window`:
-
-- `CudaKernelWrangler` loads all 61 modules and logs the exact 20 expected missing functions above.
-- Instrumenting every `cuLaunchKernel` with synchronous `cuStreamSynchronize` during the first `iface.update_simulation()` step proves that the first **18 GPU broadphase kernel launches** execute and synchronize cleanly (`launch=0, sync=0`):
-  - `radixSortMultiBlockLaunchWithCount` × 8 (`grid=(32,3,1)`, `block=(1024,1,1)`)
-  - `radixSortMultiCalculateRanksLaunchWithCount` × 8 (`grid=(32,3,1)`, `block=(1024,1,1)`)
-  - `computeEndPtsHistogram` (`grid=(32,3,1)`, `block=(256,1,1)`)
-  - `outputEndPtsHistogram` (`grid=(32,3,1)`, `block=(256,1,1)`)
-- The **exact first runtime fault** occurs on kernel #19, **`initializeSapBox1DLaunch`** (`grid=(1,1,1)`, `block=(256,1,1)`), raising `Memory access fault by GPU node-1 ... Reason: Page not present or supervisor privilege` (same fault with `HSA_ENABLE_SDMA=0`).
-
-## Claims still bounded
-
-Live GPU-PhysX simulation on ZLUDA remains blocked at `initializeSapBox1DLaunch` (HSA GPU page fault) and the 20 unresolved kernels above. For verified GPU rigid-body, contact, articulation, cloth, fluid, and parallel RL simulation on RX 7800 XT today, use Isaac Sim 6.0.1's bundled **Newton 1.2.1** on `cuda:0` (`scripts/probe-zluda-newton-full-physics.py` and `scripts/probe-zluda-newton-rl-train.py`), and CPU PhysX for legacy PhysX-only USD stages.
+- Modules 17 (`convexCore*`, 5 kernels) and 22 (`ps_*` particle-system collision, 7 kernels) still require upstream ZLUDA PTX `.func` + indirect `call ... prototype_N` support.
+- For GPU cloth (`SolverVBD`), MPM fluid (`SolverImplicitMPM`), and high-throughput 256-env parallel RL (`1,003,155 env-steps/s`), Isaac Sim 6.0.1's bundled **Newton 1.2.1** on `cuda:0` remains the verified flagship path alongside stock **GPU-PhysX** for rigid-body USD stages.

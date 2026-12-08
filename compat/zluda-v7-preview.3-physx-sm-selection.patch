@@ -1,8 +1,275 @@
+diff --git a/ptx/src/pass/replace_instructions_with_functions.rs b/ptx/src/pass/replace_instructions_with_functions.rs
+index d5005c8..387b959 100644
+--- a/ptx/src/pass/replace_instructions_with_functions.rs
++++ b/ptx/src/pass/replace_instructions_with_functions.rs
+@@ -102,12 +102,12 @@ fn run_statements<'input>(
+     statements
+         .into_iter()
+         .map(|statement| {
+-            Ok::<SmallVec<[_; 3]>, _>(match statement {
++            Ok::<SmallVec<[_; 5]>, _>(match statement {
+                 Statement::Instruction(ast::Instruction::ShflSync {
+                     data,
+                     arguments:
+                         ast::ShflSyncArgs {
+-                            dst_pred: Some(dst_pred),
++                            dst_pred,
+                             dst,
+                             src,
+                             src_lane,
+@@ -121,19 +121,18 @@ fn run_statements<'input>(
+                         ptx_parser::ShuffleMode::BFly => "bfly",
+                         ptx_parser::ShuffleMode::Idx => "idx",
+                     };
+-                    let packed_var = resolver.register_unnamed(Some((
+-                        ast::Type::Vector(2, ast::ScalarType::U32),
++                    // PTX ISA shfl.sync uses only the low 5 bits of b (bval = b[4:0])
++                    // for all four modes (up/down/bfly/idx). Mask before calling
++                    // __zluda_ptx_impl_shfl_sync_* so lane indices >= 32 (e.g. PhysX
++                    // multi-warp radix sort passing tid.x - offset) wrap per PTX spec.
++                    let mask_31 = resolver.register_unnamed(Some((
++                        ast::Type::Scalar(ast::ScalarType::U32),
+                         ptx_parser::StateSpace::Reg,
+                     )));
+-                    let dst_pred_wide = resolver.register_unnamed(Some((
++                    let masked_lane = resolver.register_unnamed(Some((
+                         ast::Type::Scalar(ast::ScalarType::U32),
+                         ptx_parser::StateSpace::Reg,
+                     )));
+-                    let name = ["shfl_sync_", mode, "_b32_pred"].concat();
+-                    let return_arguments = vec![(
+-                        ast::Type::Vector(2, ast::ScalarType::U32),
+-                        ptx_parser::StateSpace::Reg,
+-                    )];
+                     let input_arguments = vec![
+                         (
+                             ast::Type::Scalar(ast::ScalarType::U32),
+@@ -152,47 +151,116 @@ fn run_statements<'input>(
+                             ptx_parser::StateSpace::Reg,
+                         ),
+                     ];
+-                    let func = get_or_declare_function(
+-                        resolver,
+-                        fn_declarations,
+-                        name,
+-                        &return_arguments,
+-                        &input_arguments,
+-                    );
+-                    smallvec![
+-                        Statement::Instruction::<_, SpirvWord>(ast::Instruction::Call {
+-                            data: ptx_parser::CallDetails {
+-                                uniform: false,
+-                                return_arguments,
+-                                input_arguments
+-                            },
+-                            arguments: ptx_parser::CallArgs {
+-                                return_arguments: vec![packed_var],
+-                                func,
+-                                input_arguments: vec![src, src_lane, src_opts, src_membermask],
+-                                is_external: true
+-                            },
+-                        }),
+-                        Statement::RepackVector(RepackVectorDetails {
+-                            is_extract: true,
+-                            typ: ast::ScalarType::U32,
+-                            packed: packed_var,
+-                            unpacked: vec![dst, dst_pred_wide],
+-                            relaxed_type_check: false,
+-                        }),
+-                        Statement::Instruction(ast::Instruction::Cvt {
+-                            data: ast::CvtDetails {
+-                                from: ast::ScalarType::U32,
+-                                to: ast::ScalarType::Pred,
+-                                mode: ast::CvtMode::Truncate
+-                            },
+-                            arguments: ast::CvtArgs {
+-                                dst: dst_pred,
+-                                src: dst_pred_wide,
+-                                src2: None,
+-                            },
+-                        })
+-                    ]
++                    if let Some(dst_pred) = dst_pred {
++                        let packed_var = resolver.register_unnamed(Some((
++                            ast::Type::Vector(2, ast::ScalarType::U32),
++                            ptx_parser::StateSpace::Reg,
++                        )));
++                        let dst_pred_wide = resolver.register_unnamed(Some((
++                            ast::Type::Scalar(ast::ScalarType::U32),
++                            ptx_parser::StateSpace::Reg,
++                        )));
++                        let name = ["shfl_sync_", mode, "_b32_pred"].concat();
++                        let return_arguments = vec![(
++                            ast::Type::Vector(2, ast::ScalarType::U32),
++                            ptx_parser::StateSpace::Reg,
++                        )];
++                        let func = get_or_declare_function(
++                            resolver,
++                            fn_declarations,
++                            name,
++                            &return_arguments,
++                            &input_arguments,
++                        );
++                        smallvec![
++                            Statement::Constant(ConstantDefinition {
++                                dst: mask_31,
++                                typ: ast::ScalarType::U32,
++                                value: ast::ImmediateValue::U64(0x1f),
++                            }),
++                            Statement::Instruction(ast::Instruction::And {
++                                data: ast::ScalarType::B32,
++                                arguments: ast::AndArgs {
++                                    dst: masked_lane,
++                                    src1: src_lane,
++                                    src2: mask_31,
++                                },
++                            }),
++                            Statement::Instruction::<_, SpirvWord>(ast::Instruction::Call {
++                                data: ptx_parser::CallDetails {
++                                    uniform: false,
++                                    return_arguments,
++                                    input_arguments
++                                },
++                                arguments: ptx_parser::CallArgs {
++                                    return_arguments: vec![packed_var],
++                                    func,
++                                    input_arguments: vec![src, masked_lane, src_opts, src_membermask],
++                                    is_external: true
++                                },
++                            }),
++                            Statement::RepackVector(RepackVectorDetails {
++                                is_extract: true,
++                                typ: ast::ScalarType::U32,
++                                packed: packed_var,
++                                unpacked: vec![dst, dst_pred_wide],
++                                relaxed_type_check: false,
++                            }),
++                            Statement::Instruction(ast::Instruction::Cvt {
++                                data: ast::CvtDetails {
++                                    from: ast::ScalarType::U32,
++                                    to: ast::ScalarType::Pred,
++                                    mode: ast::CvtMode::Truncate
++                                },
++                                arguments: ast::CvtArgs {
++                                    dst: dst_pred,
++                                    src: dst_pred_wide,
++                                    src2: None,
++                                },
++                            })
++                        ]
++                    } else {
++                        let name = ["shfl_sync_", mode, "_b32"].concat();
++                        let return_arguments = vec![(
++                            ast::Type::Scalar(ast::ScalarType::U32),
++                            ptx_parser::StateSpace::Reg,
++                        )];
++                        let func = get_or_declare_function(
++                            resolver,
++                            fn_declarations,
++                            name,
++                            &return_arguments,
++                            &input_arguments,
++                        );
++                        smallvec![
++                            Statement::Constant(ConstantDefinition {
++                                dst: mask_31,
++                                typ: ast::ScalarType::U32,
++                                value: ast::ImmediateValue::U64(0x1f),
++                            }),
++                            Statement::Instruction(ast::Instruction::And {
++                                data: ast::ScalarType::B32,
++                                arguments: ast::AndArgs {
++                                    dst: masked_lane,
++                                    src1: src_lane,
++                                    src2: mask_31,
++                                },
++                            }),
++                            Statement::Instruction::<_, SpirvWord>(ast::Instruction::Call {
++                                data: ptx_parser::CallDetails {
++                                    uniform: false,
++                                    return_arguments,
++                                    input_arguments
++                                },
++                                arguments: ptx_parser::CallArgs {
++                                    return_arguments: vec![dst],
++                                    func,
++                                    input_arguments: vec![src, masked_lane, src_opts, src_membermask],
++                                    is_external: true
++                                },
++                            })
++                        ]
++                    }
+                 }
+                 Statement::Instruction(ast::Instruction::Cvt {
+                     data:
 diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
-index f49c724..8a72d62 100644
+index f49c724..f8a14e6 100644
 --- a/zluda/src/impl/module.rs
 +++ b/zluda/src/impl/module.rs
-@@ -185,9 +185,11 @@ fn get_best_ptx_and_compile(
+@@ -162,6 +162,45 @@ impl Module {
+     }
+ }
+ 
++fn rewrite_red_global_add_f32<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
++    const NEEDLE: &str = "red.global.add.f32";
++    if !text.contains(NEEDLE) {
++        return text;
++    }
++    let src = text.as_ref();
++    let mut out = String::with_capacity(src.len() + 256);
++    let mut cursor = 0usize;
++    while let Some(rel) = src[cursor..].find(NEEDLE) {
++        let start = cursor + rel;
++        let prev_ok = start == 0
++            || matches!(
++                src.as_bytes()[start - 1],
++                b' ' | b'\t' | b'\n' | b'\r' | b'{' | b';'
++            );
++        let after_needle = start + NEEDLE.len();
++        let next_ok = after_needle < src.len()
++            && matches!(src.as_bytes()[after_needle], b' ' | b'\t');
++        if prev_ok && next_ok {
++            if let Some(semi_rel) = src[after_needle..].find(';') {
++                let semi = after_needle + semi_rel;
++                let operands = src[after_needle..semi].trim();
++                if operands.starts_with('[') && operands.contains("],") {
++                    out.push_str(&src[cursor..start]);
++                    out.push_str("{ .reg .f32 %f_zluda_red_sink; atom.global.add.f32 %f_zluda_red_sink, ");
++                    out.push_str(operands);
++                    out.push_str("; }");
++                    cursor = semi + 1;
++                    continue;
++                }
++            }
++        }
++        out.push_str(&src[cursor..after_needle]);
++        cursor = after_needle;
++    }
++    out.push_str(&src[cursor..]);
++    Cow::Owned(out)
++}
++
+ fn get_best_ptx_and_compile(
+     global_state: &GlobalState,
+     image: CodeLibraryRef<'_>,
+@@ -170,7 +209,7 @@ fn get_best_ptx_and_compile(
+     unsafe {
+         CodeLibraryRef::iterate_modules(image, |_, module| match module {
+             Ok(CodeModuleRef::Text(ptx)) => {
+-                ptx_modules.push(Cow::Borrowed(ptx));
++                ptx_modules.push(rewrite_red_global_add_f32(Cow::Borrowed(ptx)));
+             }
+             Ok(CodeModuleRef::File(file)) => {
+                 if file.header.kind != FatbinFileHeader::HEADER_KIND_PTX {
+@@ -178,16 +217,18 @@ fn get_best_ptx_and_compile(
+                 }
+                 if let Ok(text) = file.get_or_decompress_content(true) {
+                     if let Some(text) = cow_bytes_to_str(text) {
+-                        ptx_modules.push(text);
++                        ptx_modules.push(rewrite_red_global_add_f32(text));
+                     }
+                 }
+             }
              _ => {}
          })
      };
@@ -15,7 +282,7 @@ index f49c724..8a72d62 100644
          .try_fold(
              None,
              |acc: Option<(&Cow<'_, str>, ptx_parser::Module<'_>)>, src| {
-@@ -198,6 +200,7 @@ fn get_best_ptx_and_compile(
+@@ -198,6 +239,7 @@ fn get_best_ptx_and_compile(
                  };
                  match maybe_ast {
                      Err(_) => ControlFlow::Continue(acc),

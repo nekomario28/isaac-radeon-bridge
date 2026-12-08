@@ -37,6 +37,8 @@ import sys
 from pathlib import Path
 root = Path(sys.argv[1])
 for p in sorted(root.rglob("*.py")):
+    if any(part in {"_deps", "build", "results", ".runtime", ".git"} for part in p.parts):
+        continue
     compile(p.read_text(encoding="utf-8"), str(p), "exec")
 PY_STATIC
 
