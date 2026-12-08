@@ -9,6 +9,16 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.6.1] - 2026-12-08
+
+Patch fix: **Eliminate per-frame Mesa OpenGL `GL_INVALID_OPERATION (1282)` error in `carb::glinterop::GLInteropContext::signalSemaphoreAsync`**.
+
+### Fixed
+- **Mesa OpenGL Binary-Semaphore Interop Guard (`compat/pxr-storm-shadow-shim.cpp`)**:
+  - Root cause: NVIDIA's `carb.glinterop.plugin` (`signalSemaphoreAsync`) unconditionally calls `glSemaphoreParameterui64vEXT(sem, 0x9595 /* GL_TIMELINE_SEMAPHORE_VALUE_NV */, &val)` immediately after `glSignalSemaphoreEXT()` + `glFlush()` even when `sem` is a Linux binary Vulkan-imported FD semaphore (`GL_SEMAPHORE_TYPE_BINARY_NV = 0x95B4`). Per the `GL_NV_timeline_semaphore` specification, Mesa RadeonSI strictly raises `GL_INVALID_OPERATION (1282)` on every frame (flooding GUI/headless logs with thousands of `OpenGL error on exit of ... signalSemaphoreAsync, 1282` warnings).
+  - Fix: `libisaac-pxr-storm-shadow-shim.so` patches `libGLEW`'s `__glewSemaphoreParameterui64vEXT` pointer on `glFlush()` (covering both GLX GUI and headless EGL) and checks `glGetSemaphoreParameterivNV(sem, GL_SEMAPHORE_TYPE_NV)`: timeline semaphores (`0x95B5`) and all other pnames are forwarded untouched, while `0x9595` on binary semaphores becomes a clean no-op (opt-out via `ISAAC_RADEON_DISABLE_GLINTEROP_SEMAPHORE_FIX=1`).
+  - Live RX 7800 XT verification: **`OpenGL error` count = `0`** across both `HdRadeonPathTracer` v2 (`verify-radeon-pathtracer-v2.py --mode animate`) and `HdStormRendererPlugin` (`run-radeon-visual-fidelity.sh`, 4/4 PASS).
+
 ## [0.6.0] - 2026-12-08
 
 Major Milestone: **AMD Radeon Hardware Path Tracer v2** (UV Textures + Tangent-Space Normal Maps + Radiance `.hdr` DomeLight IBL + Zero-BLAS-Rebuild 61 FPS Incremental TLAS Animation + 3-Pass Edge-Preserving A-Trous Spatial Denoiser) + Prebuilt Bundle & Setup Integration + Upstream `vosen/ZLUDA#707` & 5-PR `master` Queue.

@@ -36,9 +36,16 @@ def test_storm_shadow_shim_builds_and_exports_expected_openusd_symbols(tmp_path:
         "_ZN35pxrInternal_v0_25_11__pxrReserved__24GlfSimpleLightingContext9SetLightsERKSt6vectorINS_14GlfSimpleLightESaIS2_EE",
         "isaac_radeon_fit_scene_bounds",
         "isaac_radeon_compute_shadow_matrix",
+        "glFlush",
     ]
     for sym in expected:
         assert sym in nm, f"missing exported OpenUSD bridge symbol: {sym}"
+
+    src = (ROOT / "compat" / "pxr-storm-shadow-shim.cpp").read_text(encoding="utf-8")
+    assert "__glewSemaphoreParameterui64vEXT" in src
+    assert "glGetSemaphoreParameterivNV" in src
+    assert "0x9595u" in src
+    assert "0x95B5u" in src
 
 
 def test_storm_shadow_shim_bbox_autofit_and_multilight_matrices(tmp_path: Path) -> None:

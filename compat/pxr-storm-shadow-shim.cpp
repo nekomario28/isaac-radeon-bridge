@@ -1147,3 +1147,196 @@ RawVtValue *_ZNK35pxrInternal_v0_25_11__pxrReserved__9HdStLight3GetERKNS_7TfToke
 }
 
 } // extern "C"
+
+// ── Mesa OpenGL Interop Binary-Semaphore Guard ───────────────────────────────
+// NVIDIA's carb.glinterop.plugin unconditionally invokes
+//   glSemaphoreParameterui64vEXT(sem, 0x9595 /* GL_TIMELINE_SEMAPHORE_VALUE_NV */, &val)
+// right after glSignalSemaphoreEXT() + glFlush() on every frame, even when `sem`
+// was imported as a binary Vulkan FD semaphore (GL_SEMAPHORE_TYPE_BINARY_NV = 0x95B4).
+// Per GL_NV_timeline_semaphore, setting GL_TIMELINE_SEMAPHORE_VALUE_NV (0x9595)
+// on a binary semaphore is strictly GL_INVALID_OPERATION (1282), which Mesa
+// RadeonSI enforces on every frame (flooding logs with 1282 warnings).
+//
+// This guard patches libGLEW's __glewSemaphoreParameterui64vEXT pointer on
+// glFlush() (covering both GLX GUI and headless EGL without hooking glX/egl
+// proc-address loaders). When pname == 0x9595, it queries the semaphore's actual
+// type via glGetSemaphoreParameterivNV(sem, GL_SEMAPHORE_TYPE_NV):
+//   - Timeline semaphores (GL_SEMAPHORE_TYPE_TIMELINE_NV = 0x95B5): forwarded!
+//   - Binary semaphores (GL_SEMAPHORE_TYPE_BINARY_NV = 0x95B4) or contexts
+//     without GL_NV_timeline_semaphore: clean no-op (zero GL_INVALID_OPERATION).
+
+namespace {
+
+using pfn_gl_sem_param_ui64v_t = void (*)(uint32_t, uint32_t, const uint64_t *);
+using pfn_gl_get_sem_param_iv_t = void (*)(uint32_t, uint32_t, int32_t *);
+using pfn_gl_get_integerv_t = void (*)(uint32_t, int32_t *);
+using pfn_gl_get_stringi_t = const unsigned char *(*)(uint32_t, uint32_t);
+using pfn_gl_flush_t = void (*)(void);
+using pfn_glx_get_proc_t = void (*(*)(const unsigned char *))(void);
+using pfn_egl_get_proc_t = void (*(*)(const char *))(void);
+
+constexpr uint32_t kGlNumExtensions = 0x821Du;
+constexpr uint32_t kGlExtensions = 0x1F03u;
+constexpr uint32_t kGlTimelineSemaphoreValueNv = 0x9595u;
+constexpr uint32_t kGlSemaphoreTypeNv = 0x95B3u;
+constexpr uint32_t kGlSemaphoreTypeTimelineNv = 0x95B5u;
+
+static std::atomic<pfn_gl_sem_param_ui64v_t> g_real_gl_sem_param{nullptr};
+static std::atomic<pfn_gl_get_sem_param_iv_t> g_gl_get_sem_param_iv{nullptr};
+static std::atomic<bool> g_gl_get_sem_param_iv_resolved{false};
+static std::atomic<void **> g_glew_sem_param_slot{nullptr};
+static std::atomic<int> g_has_nv_timeline_sem{-1};
+static std::atomic<int> g_logged_gl_sem_guard{0};
+
+static void *resolve_gl_symbol(const char *name) {
+    if (void *s = dlsym(RTLD_NEXT, name)) return s;
+    static const char *const kGlLibs[] = {
+        "libGL.so.1",
+        "libGLX.so.0",
+        "libEGL.so.1",
+        "libOpenGL.so.0",
+        "libGLdispatch.so.0",
+    };
+    for (const char *lib : kGlLibs) {
+        if (void *h = dlopen(lib, RTLD_LAZY | RTLD_NOLOAD)) {
+            if (void *s = dlsym(h, name)) return s;
+        }
+    }
+    return nullptr;
+}
+
+static void *resolve_gl_proc_address(const char *name) {
+    if (auto *glx_gpa = reinterpret_cast<pfn_glx_get_proc_t>(resolve_gl_symbol("glXGetProcAddressARB"))) {
+        if (void *p = reinterpret_cast<void *>(glx_gpa(reinterpret_cast<const unsigned char *>(name)))) {
+            return p;
+        }
+    }
+    if (auto *egl_gpa = reinterpret_cast<pfn_egl_get_proc_t>(resolve_gl_symbol("eglGetProcAddress"))) {
+        if (void *p = reinterpret_cast<void *>(egl_gpa(name))) {
+            return p;
+        }
+    }
+    return resolve_gl_symbol(name);
+}
+
+static bool gl_context_supports_nv_timeline_semaphore() {
+    int cached = g_has_nv_timeline_sem.load(std::memory_order_acquire);
+    if (cached >= 0) return cached == 1;
+
+    auto *fn_get_int = reinterpret_cast<pfn_gl_get_integerv_t>(resolve_gl_symbol("glGetIntegerv"));
+    auto *fn_get_str = reinterpret_cast<pfn_gl_get_stringi_t>(resolve_gl_symbol("glGetStringi"));
+    if (!fn_get_int || !fn_get_str) {
+        return false;
+    }
+
+    int32_t num_ext = 0;
+    fn_get_int(kGlNumExtensions, &num_ext);
+    if (num_ext <= 0 || num_ext > 16384) {
+        return false;
+    }
+
+    bool found = false;
+    for (int32_t i = 0; i < num_ext; ++i) {
+        const unsigned char *ext = fn_get_str(kGlExtensions, static_cast<uint32_t>(i));
+        if (ext && std::strcmp(reinterpret_cast<const char *>(ext), "GL_NV_timeline_semaphore") == 0) {
+            found = true;
+            break;
+        }
+    }
+    g_has_nv_timeline_sem.store(found ? 1 : 0, std::memory_order_release);
+    return found;
+}
+
+static bool is_timeline_semaphore(uint32_t semaphore) {
+    if (!gl_context_supports_nv_timeline_semaphore()) {
+        return false;
+    }
+    if (!g_gl_get_sem_param_iv_resolved.load(std::memory_order_acquire)) {
+        auto *fn = reinterpret_cast<pfn_gl_get_sem_param_iv_t>(
+            resolve_gl_proc_address("glGetSemaphoreParameterivNV"));
+        g_gl_get_sem_param_iv.store(fn, std::memory_order_release);
+        g_gl_get_sem_param_iv_resolved.store(true, std::memory_order_release);
+    }
+    auto *fn_get_iv = g_gl_get_sem_param_iv.load(std::memory_order_acquire);
+    if (!fn_get_iv) {
+        return false;
+    }
+    int32_t sem_type = 0;
+    fn_get_iv(semaphore, kGlSemaphoreTypeNv, &sem_type);
+    return static_cast<uint32_t>(sem_type) == kGlSemaphoreTypeTimelineNv;
+}
+
+static void radeon_glSemaphoreParameterui64vEXT(
+    uint32_t semaphore,
+    uint32_t pname,
+    const uint64_t *params) {
+    if (pname == kGlTimelineSemaphoreValueNv &&
+        !env_truthy("ISAAC_RADEON_DISABLE_GLINTEROP_SEMAPHORE_FIX") &&
+        !is_timeline_semaphore(semaphore)) {
+        if (g_logged_gl_sem_guard.exchange(1, std::memory_order_relaxed) == 0) {
+            std::fprintf(
+                stderr,
+                "[isaac-radeon-storm-shadow-shim] guarded binary-semaphore "
+                "glSemaphoreParameterui64vEXT(0x9595) to prevent Mesa GL_INVALID_OPERATION (1282)\n");
+        }
+        return;
+    }
+    auto *real_fn = g_real_gl_sem_param.load(std::memory_order_acquire);
+    if (real_fn) {
+        real_fn(semaphore, pname, params);
+    }
+}
+
+static int find_glew_slot_cb(struct dl_phdr_info *info, size_t /*size*/, void *data) {
+    if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libGLEW.so")) {
+        return 0;
+    }
+    void *h = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) return 0;
+    void *sym = dlsym(h, "__glewSemaphoreParameterui64vEXT");
+    if (sym) {
+        *static_cast<void ***>(data) = static_cast<void **>(sym);
+        return 1;
+    }
+    return 0;
+}
+
+static void maybe_patch_glew_semaphore_param_slot() {
+    if (env_truthy("ISAAC_RADEON_DISABLE_GLINTEROP_SEMAPHORE_FIX")) return;
+    void **slot = g_glew_sem_param_slot.load(std::memory_order_acquire);
+    if (!slot) {
+        slot = static_cast<void **>(dlsym(RTLD_DEFAULT, "__glewSemaphoreParameterui64vEXT"));
+        if (!slot) {
+            dl_iterate_phdr(find_glew_slot_cb, &slot);
+        }
+        if (slot) {
+            g_glew_sem_param_slot.store(slot, std::memory_order_release);
+        } else {
+            return;
+        }
+    }
+    void *cur = *slot;
+    void *wrapper = reinterpret_cast<void *>(&radeon_glSemaphoreParameterui64vEXT);
+    if (cur && cur != wrapper) {
+        g_real_gl_sem_param.store(reinterpret_cast<pfn_gl_sem_param_ui64v_t>(cur), std::memory_order_release);
+        *slot = wrapper;
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+__attribute__((visibility("default")))
+void glFlush(void) {
+    static std::atomic<pfn_gl_flush_t> real_gl_flush{nullptr};
+    auto *fn = real_gl_flush.load(std::memory_order_acquire);
+    if (!fn) {
+        fn = reinterpret_cast<pfn_gl_flush_t>(resolve_gl_symbol("glFlush"));
+        if (fn) real_gl_flush.store(fn, std::memory_order_release);
+    }
+    if (fn) fn();
+    maybe_patch_glew_semaphore_param_slot();
+}
+
+} // extern "C"

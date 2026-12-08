@@ -11,3 +11,6 @@ __pycache__/
 .pytest_cache/
 
 extensions/*/bin/*.so*
+
+# Release tarballs (attached to GitHub Releases, never tracked in git)
+dist/
