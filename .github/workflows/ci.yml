@@ -1,4 +1,4 @@
-name: isaac-radeon-static
+name: isaac-radeon-ci
 
 on:
   push:
@@ -11,13 +11,31 @@ permissions:
   contents: read
 
 jobs:
-  static:
+  static-and-unit-tests:
+    name: Static Audit & Pytest
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-      - run: chmod +x scripts/*.sh scripts/*.py
-      - name: Provider quick audit
-        run: ./scripts/provider-quick-audit.sh
-      - name: Classifier regressions
-        run: python3 -m unittest tests.test_classifier tests.test_cuda_boundary_classifier tests.test_imu_classifier tests.test_live_imu_classifier tests.test_ci_phase_routing tests.test_p22_ros_lifecycle_classifier -q
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python3 -m pip install --quiet pytest numpy
+      - name: Run full pytest suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m pytest -p no:cacheprovider tests/
+      - name: Run static audit
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: bash scripts/static-audit.sh
+
+  ros2-rolling-colcon:
+    name: ROS 2 Rolling Colcon & Pluginlib
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Build Phase 3 packages and verify pluginlib in ROS 2 Rolling Docker
+        run: bash scripts/verify-ros2-rolling-colcon-docker.sh

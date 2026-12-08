@@ -1,0 +1,46 @@
+# Copyright 2026 isaac-radeon-bridge contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Usage:
+#   ISAAC_ROOT=/data/isaacsim docker compose -f docker/compose.yml run --rm isaac-radeon ./isaac-sim.compatibility_check.sh
+#   docker compose -f docker/compose.yml run --rm ros2-rolling-colcon
+
+services:
+  isaac-radeon:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.radeon-dev
+    image: isaac-radeon-bridge:dev
+    working_dir: /workspace
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/kfd:/dev/kfd
+    group_add:
+      - video
+      - render
+    ipc: host
+    network_mode: host
+    environment:
+      - ISAAC_ROOT=/opt/isaacsim
+      - DISPLAY=${DISPLAY:-}
+      - ISAAC_RADEON_VK_DEVICE=${ISAAC_RADEON_VK_DEVICE:-}
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-}
+    volumes:
+      - ..:/workspace
+      - ${ISAAC_ROOT:-~/isaacsim}:/opt/isaacsim:ro
+      - /opt/rocm:/opt/rocm:ro
+
+  ros2-rolling-colcon:
+    image: ros:rolling-ros-base
+    working_dir: /ws
+    volumes:
+      - ../ros2/packages:/ws/src/packages:ro
+    command:
+      - bash
+      - -lc
+      - |
+        set -e
+        apt-get update -qq
+        apt-get install -y -qq python3-colcon-common-extensions ros-rolling-pluginlib ros-rolling-rosidl-buffer ros-rolling-rosidl-buffer-backend ros-rolling-rosidl-buffer-backend-registry >/dev/null
+        source /opt/ros/rolling/setup.bash
+        colcon build --event-handlers console_direct+

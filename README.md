@@ -55,7 +55,7 @@ One unified USD stage running simultaneously on **AMD Radeon RX 7800 XT** (`./sc
 ./scripts/setup-radeon-env.sh --install-deps
 ./scripts/setup-radeon-env.sh --bootstrap
 ```
-See [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) for the RDNA2/RDNA3/RDNA3.5/RDNA4 matrix, `HSA_OVERRIDE_GFX_VERSION` notes, Storm shadow quality presets (`ISAAC_RADEON_STORM_SHADOW_QUALITY=low|medium|high|ultra`), and troubleshooting.
+See [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) for the RDNA2/RDNA3/RDNA3.5/RDNA4 setup guide, [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) for verified GPUs, [`docker/compose.yml`](docker/compose.yml) for containerized workflows, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution and hardware-report instructions.
 
 ### 1. Official Isaac Sim Commands (100% Drop-In Parity)
 Use the **exact same commands and unmodified official Python scripts** as NVIDIA Isaac Sim:

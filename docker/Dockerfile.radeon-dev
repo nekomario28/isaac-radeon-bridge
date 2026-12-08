@@ -1,0 +1,51 @@
+# Copyright 2026 isaac-radeon-bridge contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Reproducible Ubuntu 24.04 development container for isaac-radeon-bridge on AMD Radeon Linux.
+# Mount your host Isaac Sim installation at /opt/isaacsim and pass /dev/dri + /dev/kfd.
+#
+# Build:
+#   docker build -f docker/Dockerfile.radeon-dev -t isaac-radeon-bridge:dev .
+# Run doctor:
+#   docker run --rm --device=/dev/kfd --device=/dev/dri \
+#     -v "${ISAAC_ROOT:-$HOME/isaacsim}:/opt/isaacsim:ro" \
+#     -v "$PWD:/workspace" -w /workspace \
+#     isaac-radeon-bridge:dev ./isaac-sim.compatibility_check.sh
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ISAAC_ROOT=/opt/isaacsim \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PATH="/root/.cargo/bin:/opt/rocm/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      build-essential \
+      ca-certificates \
+      clang \
+      cmake \
+      curl \
+      git \
+      libgl1 \
+      libglib2.0-0 \
+      libvulkan1 \
+      libx11-6 \
+      libxext6 \
+      libxrandr2 \
+      mesa-vulkan-drivers \
+      ninja-build \
+      pciutils \
+      pkg-config \
+      python3 \
+      python3-numpy \
+      python3-pip \
+      python3-pytest \
+      vulkan-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Rust toolchain for building patched ZLUDA when bootstrapping from source.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+
+WORKDIR /workspace
+CMD ["./isaac-sim.compatibility_check.sh"]

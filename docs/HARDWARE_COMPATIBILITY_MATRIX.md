@@ -1,0 +1,19 @@
+# AMD Radeon Hardware Compatibility Matrix
+
+This matrix records **verified** live test results on real AMD Radeon hardware.
+Unverified GPUs are marked **Community Report Needed** (never assumed working without live evidence).
+
+Want to add your GPU? Run `./isaac-sim.compatibility_check.sh` and `./scripts/probe-official-compat-suite.sh`, then submit a [Hardware Compatibility Report](https://github.com/nekomario28/isaac-radeon-bridge/issues/new?template=hardware_report.yml).
+
+| GPU | Architecture (`gfx`) | Distro / Driver | Official CLI & Scripts | Hydra Storm + Shadows | Stock GPU-PhysX (485/485) | Newton + CUDA Graph RL | Vulkan Ray-Query + 2-PID IPC | Notes |
+|---|---|---|---|---|---|---|---|---|
+| **Radeon RX 7800 XT** (16 GB) | RDNA3 (`gfx1101`) | CachyOS / Arch, Linux 7.3, Mesa 26.3.1 RADV, ROCm | **PASS** (11/11) | **PASS** (4/4 + multi-light) | **PASS** (485/485, 0 err) | **PASS** (1.78M env-steps/s) | **PASS** (`dma-buf`, 4096/4096) | Reference validation host |
+| Radeon RX 7900 XT / XTX | RDNA3 (`gfx1100`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Native ROCm gfx1100 target |
+| Radeon RX 7700 XT / 7600 | RDNA3 (`gfx1101`/`gfx1102`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | RX 7600 may require `HSA_OVERRIDE_GFX_VERSION=11.0.2` |
+| Radeon RX 6700 XT / 6800 XT / 6900 XT | RDNA2 (`gfx1030`/`gfx1031`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | May require `HSA_OVERRIDE_GFX_VERSION=10.3.0` |
+| Radeon 890M / 8060S (Strix / Strix Halo) | RDNA3.5 (`gfx1150`/`gfx1151`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Unified memory iGPU |
+| Radeon RX 9070 / 9070 XT | RDNA4 (`gfx1201`) | Ubuntu / Fedora / Arch | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Community Report Needed | Requires ROCm 6.4+ & Mesa 25.0+ |
+
+## Legend
+- **PASS**: Verified live on physical hardware with structured assertion markers and zero tracebacks.
+- **Community Report Needed**: Expected to work with the documented setup in [`INSTALL_AND_TROUBLESHOOTING.md`](INSTALL_AND_TROUBLESHOOTING.md), awaiting live verification receipt.

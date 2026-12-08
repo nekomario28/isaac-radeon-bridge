@@ -1,0 +1,34 @@
+name: Hardware Compatibility Report
+description: Submit a test result for your AMD Radeon GPU / Linux distribution to update the compatibility matrix.
+labels: ["hardware-report"]
+body:
+  - type: input
+    id: gpu
+    attributes:
+      label: AMD GPU Model & Architecture
+      placeholder: "e.g., Radeon RX 7900 XTX (RDNA3 / gfx1100) or RX 9070 XT (RDNA4 / gfx1201)"
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Linux Distro, Kernel & Mesa / ROCm Versions
+      placeholder: "e.g., Ubuntu 24.04, Linux 6.14, Mesa 25.x RADV, ROCm 6.4"
+    validations:
+      required: true
+  - type: checkboxes
+    id: gates
+    attributes:
+      label: Which verification suites passed?
+      options:
+        - label: "`./isaac-sim.compatibility_check.sh` (Doctor)"
+        - label: "`./scripts/probe-official-compat-suite.sh` (Official CLI & Standalone Scripts)"
+        - label: "`./scripts/run-radeon-visual-fidelity.sh` (Hydra Storm Shadows & PBR)"
+        - label: "`./scripts/probe-zluda-cuda-graph-newton-rl.py` (Newton + CUDA Graph RL)"
+        - label: "`./scripts/run-p22-two-process-ipc.sh` (Two-Process Vulkan DMA-BUF IPC)"
+  - type: textarea
+    id: notes
+    attributes:
+      label: Environment Variables & Notes
+      description: Did you need `HSA_OVERRIDE_GFX_VERSION`, `ISAAC_RADEON_VK_DEVICE`, or other overrides? Paste summary JSON markers if available.
+      render: shell

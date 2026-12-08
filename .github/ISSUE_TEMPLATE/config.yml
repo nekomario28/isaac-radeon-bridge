@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Installation & Troubleshooting Guide
+    url: https://github.com/nekomario28/isaac-radeon-bridge/blob/main/docs/INSTALL_AND_TROUBLESHOOTING.md
+    about: Check RDNA2/3/4 setup, HSA_OVERRIDE_GFX_VERSION, and common Linux fixes first.
+  - name: Hardware Compatibility Matrix
+    url: https://github.com/nekomario28/isaac-radeon-bridge/blob/main/docs/HARDWARE_COMPATIBILITY_MATRIX.md
+    about: See verified AMD Radeon GPUs and Linux distributions.

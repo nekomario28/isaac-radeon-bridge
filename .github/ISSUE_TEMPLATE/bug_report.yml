@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug or compatibility issue on AMD Radeon Linux.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and the exact command you ran (e.g. `./isaac-sim.sh`, `./python.sh ...`).
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `./isaac-sim.compatibility_check.sh`
+      description: Paste the output of `./isaac-sim.compatibility_check.sh` (or `./scripts/setup-radeon-env.sh --doctor`).
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: isaac_version
+    attributes:
+      label: Isaac Sim Version
+      placeholder: "6.0.1"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Traceback
+      description: Paste the relevant error lines (avoid pasting full multi-MB logs).
+      render: shell
