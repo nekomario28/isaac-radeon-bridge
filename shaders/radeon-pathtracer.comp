@@ -189,20 +189,40 @@ vec3 sampleCosineHemisphere(vec3 n, inout uint rng) {
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
 }
 
-// ── GGX Microfacet Helpers ───────────────────────────────────────────────────
+// ── Exact Smith GGX Microfacet Helpers (matches Heitz 2018 VNDF) ─────────────
 float D_GGX(float NdotH, float alpha) {
     float a2 = alpha * alpha;
     float d = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
     return a2 / max(PI * d * d, 1e-7);
 }
 
-float G1_SchlickGGX(float NdotV, float alpha) {
-    float k = alpha * 0.5;
-    return NdotV / max(NdotV * (1.0 - k) + k, 1e-7);
+float G1_GGX(float NdotX, float alpha) {
+    float c = max(NdotX, 1e-5);
+    float a2 = alpha * alpha;
+    return (2.0 * c) / max(c + sqrt(a2 + (1.0 - a2) * c * c), 1e-6);
 }
 
 float G_Smith(float NdotV, float NdotL, float alpha) {
-    return G1_SchlickGGX(NdotV, alpha) * G1_SchlickGGX(NdotL, alpha);
+    return G1_GGX(NdotV, alpha) * G1_GGX(NdotL, alpha);
+}
+
+float misPowerHeuristic(float pdfA, float pdfB) {
+    float a2 = pdfA * pdfA;
+    float b2 = pdfB * pdfB;
+    return a2 / max(a2 + b2, 1e-12);
+}
+
+float evalBrdfPdf(vec3 N, vec3 V, vec3 L, float roughness, float specProb) {
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 1e-5);
+    if (NdotL <= 0.0) return 0.0;
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float alpha = max(roughness * roughness, 0.0016);
+    // Exact VNDF reflection PDF: D(H) * G1(V) / (4 * NdotV)
+    float pdfSpec = (D_GGX(NdotH, alpha) * G1_GGX(NdotV, alpha)) / max(4.0 * NdotV, 1e-6);
+    float pdfDiff = NdotL * INV_PI;
+    return specProb * pdfSpec + (1.0 - specProb) * pdfDiff;
 }
 
 vec3 F_Schlick(float cosTheta, vec3 F0) {
@@ -344,8 +364,96 @@ vec3 traceShadowTransmittance(vec3 origin, vec3 dir, float maxDist) {
     return transmittance;
 }
 
-// ── Next Event Estimation (Direct Lighting from All USD Lights) ──────────────
-vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, float roughness, inout uint rng) {
+// ── Analytical Area Light Intersection for Veach Power-Heuristic MIS ─────────
+// Ensures glossy/mirror bounces cleanly sample RectLight / SphereLight / DiskLight
+// with exact softbox reflections and zero fireflies!
+vec3 evalAreaLightIntersection(
+    vec3 ro,
+    vec3 rd,
+    float maxT,
+    bool isPrimary,
+    float prevBrdfPdf,
+    bool prevWasDelta,
+    out float hitLightT) {
+    hitLightT = maxT;
+    vec3 hitRad = vec3(0.0);
+    uint numLights = min(uCam.counts.x, 64u);
+
+    for (uint i = 0u; i < numLights; ++i) {
+        LightData L = lights[i];
+        if (L.sizeParams.w < 0.5) continue;
+        int ltype = int(L.posDirType.w + 0.5);
+        if (ltype == 0 || ltype == 4) continue;
+
+        float t = -1.0;
+        float pdfLight = 0.0;
+
+        if (ltype == 1) {
+            // SphereLight intersection
+            float radius = max(L.sizeParams.x, 0.02);
+            vec3 oc = ro - L.posDirType.xyz;
+            float b = dot(oc, rd);
+            float c = dot(oc, oc) - radius * radius;
+            float disc = b * b - c;
+            if (disc > 0.0) {
+                float cand = -b - sqrt(disc);
+                if (cand > EPS * 4.0 && cand < hitLightT) {
+                    t = cand;
+                    float area = PI * radius * radius;
+                    pdfLight = (t * t) / max(area, 1e-5);
+                }
+            }
+        } else if (ltype == 2) {
+            // RectLight intersection
+            vec3 lightN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
+            float denom = dot(rd, lightN);
+            if (abs(denom) > 1e-5) {
+                float cand = dot(L.posDirType.xyz - ro, lightN) / denom;
+                if (cand > EPS * 4.0 && cand < hitLightT) {
+                    vec3 p = ro + rd * cand;
+                    vec3 d = p - L.posDirType.xyz;
+                    float hw = max(L.sizeParams.x, 0.05) * 0.5;
+                    float hh = max(L.sizeParams.y, 0.05) * 0.5;
+                    if (abs(dot(d, L.rightVec.xyz)) <= hw && abs(dot(d, L.upVec.xyz)) <= hh) {
+                        t = cand;
+                        float area = max(L.sizeParams.x, 0.05) * max(L.sizeParams.y, 0.05);
+                        pdfLight = (t * t) / max(area * abs(denom), 1e-5);
+                    }
+                }
+            }
+        } else if (ltype == 3) {
+            // DiskLight intersection
+            vec3 lightN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
+            float denom = dot(rd, lightN);
+            if (abs(denom) > 1e-5) {
+                float cand = dot(L.posDirType.xyz - ro, lightN) / denom;
+                if (cand > EPS * 4.0 && cand < hitLightT) {
+                    vec3 p = ro + rd * cand;
+                    vec3 d = p - L.posDirType.xyz;
+                    float radius = max(L.sizeParams.x, 0.05);
+                    if (dot(d, d) <= radius * radius) {
+                        t = cand;
+                        float area = PI * radius * radius;
+                        pdfLight = (t * t) / max(area * abs(denom), 1e-5);
+                    }
+                }
+            }
+        }
+
+        if (t > 0.0) {
+            hitLightT = t;
+            float w = (isPrimary || prevWasDelta) ? 1.0 : misPowerHeuristic(prevBrdfPdf, pdfLight);
+            hitRad = L.colorIntensity.rgb * L.colorIntensity.a * w;
+        }
+    }
+    return hitRad;
+}
+
+// ── Next Event Estimation (MIS-Weighted Direct Lighting from All USD Lights) ─
+vec3 evalDirectLighting(
+    vec3 P, vec3 N, vec3 V,
+    vec3 albedo, float metallic, float roughness, float specProb,
+    inout uint rng) {
     vec3 direct = vec3(0.0);
     uint numLights = min(uCam.counts.x, 64u);
 
@@ -358,6 +466,8 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
         vec3 lDir = vec3(0.0);
         float lDist = 1e6;
         vec3 li = vec3(0.0);
+        float pdfLight = 0.0;
+        bool useMis = false;
 
         if (ltype == 0) {
             vec3 sunDir = normalize(L.posDirType.xyz);
@@ -385,7 +495,9 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
             lDist = sqrt(max(sDist2, 1e-6));
             lDir = toSample / lDist;
             float area = PI * radius * radius;
-            li = (L.colorIntensity.rgb * L.colorIntensity.a * area) / max(sDist2, 0.04);
+            pdfLight = max(sDist2, 0.04) / max(area, 1e-5);
+            li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
+            useMis = true;
         } else if (ltype == 2) {
             float w = max(L.sizeParams.x, 0.05);
             float h = max(L.sizeParams.y, 0.05);
@@ -398,8 +510,11 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
             lDist = sqrt(max(sDist2, 1e-6));
             lDir = toSample / lDist;
             float cosLight = abs(dot(lightN, -lDir));
+            if (cosLight < 1e-4) continue;
             float area = w * h;
-            li = (L.colorIntensity.rgb * L.colorIntensity.a * area * cosLight) / max(sDist2, 0.04);
+            pdfLight = max(sDist2, 0.04) / max(area * cosLight, 1e-5);
+            li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
+            useMis = true;
         } else if (ltype == 3) {
             float radius = max(L.sizeParams.x, 0.05);
             float r = sqrt(rand01(rng)) * radius;
@@ -411,8 +526,11 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
             lDist = sqrt(max(sDist2, 1e-6));
             lDir = toSample / lDist;
             float cosLight = abs(dot(lightN, -lDir));
+            if (cosLight < 1e-4) continue;
             float area = PI * radius * radius;
-            li = (L.colorIntensity.rgb * L.colorIntensity.a * area * cosLight) / max(sDist2, 0.04);
+            pdfLight = max(sDist2, 0.04) / max(area * cosLight, 1e-5);
+            li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
+            useMis = true;
         }
 
         float NdotL = dot(N, lDir);
@@ -422,7 +540,16 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
         if (max(vis.r, max(vis.g, vis.b)) <= 0.0) continue;
 
         vec3 f = evalCookTorranceBRDF(N, V, lDir, albedo, metallic, roughness);
-        direct += f * li * vis * NdotL;
+        float wMis = 1.0;
+        if (useMis) {
+            float pdfBrdf = evalBrdfPdf(N, V, lDir, roughness, specProb);
+            wMis = misPowerHeuristic(pdfLight, pdfBrdf);
+        }
+        vec3 contrib = f * li * vis * NdotL * wMis;
+        // Soft firefly guard on extreme direct grazing spikes
+        float cLum = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+        if (cLum > 12.0) contrib *= (12.0 / cLum);
+        direct += contrib;
     }
     return direct;
 }
@@ -462,9 +589,15 @@ void main() {
     vec4 primaryNormalDist = vec4(0.0, 0.0, 0.0, 1e5);
     vec4 primaryAlbedoRough = vec4(0.0, 0.0, 0.0, 1.0);
 
+    // Per-pixel Cranley-Patterson hash shift for Martin Roberts R2 QMC sequence
+    uint shiftSeed = (gid.x * 374761393u) ^ (gid.y * 668265263u) | 1u;
+    float shiftX = rand01(shiftSeed);
+    float shiftY = rand01(shiftSeed);
+
     for (uint s = 0u; s < spp; ++s) {
-        float jx = rand01(rng);
-        float jy = rand01(rng);
+        uint sampleIdx = frameIdx * spp + s + 1u;
+        float jx = fract(shiftX + float(sampleIdx) * 0.7548776662466927);
+        float jy = fract(shiftY + float(sampleIdx) * 0.5698402909980532);
         float u = (float(gid.x) + jx) / float(width);
         float v = (float(gid.y) + jy) / float(height);
         if (uCam.counts.z != 0u) {
@@ -481,6 +614,9 @@ void main() {
 
         vec3 throughput = vec3(1.0);
         vec3 sampleRad = vec3(0.0);
+        float prevBrdfPdf = 0.0;
+        bool prevWasDelta = true;
+        float minBounceRoughness = 0.0;
 
         for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
             rayQueryEXT rq;
@@ -491,12 +627,33 @@ void main() {
             );
             while (rayQueryProceedEXT(rq)) {}
 
-            if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-                sampleRad += throughput * evalEnvironment(rayDir, bounce == 0u);
+            bool hitGeom = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+            float geomT = hitGeom ? rayQueryGetIntersectionTEXT(rq, true) : 1e5;
+
+            // Check analytical area lights closer than scene geometry (Veach MIS complement to NEE)
+            if (bounce > 0u) {
+                float hitLightT = geomT;
+                vec3 lightRad = evalAreaLightIntersection(
+                    rayOrig, rayDir, geomT, false, prevBrdfPdf, prevWasDelta, hitLightT);
+                if (hitLightT < geomT) {
+                    float lLum = dot(lightRad, vec3(0.2126, 0.7152, 0.0722));
+                    if (lLum > 10.0) lightRad *= (10.0 / lLum);
+                    sampleRad += throughput * lightRad;
+                    break;
+                }
+            }
+
+            if (!hitGeom) {
+                vec3 envRad = evalEnvironment(rayDir, bounce == 0u);
+                if (bounce > 0u) {
+                    float eLum = dot(envRad, vec3(0.2126, 0.7152, 0.0722));
+                    if (eLum > 10.0) envRad *= (10.0 / eLum);
+                }
+                sampleRad += throughput * envRad;
                 break;
             }
 
-            float tHit = rayQueryGetIntersectionTEXT(rq, true);
+            float tHit = geomT;
             vec3 hitPos = rayOrig + rayDir * tHit;
 
             uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
@@ -598,9 +755,14 @@ void main() {
                 primaryAlbedoRough = vec4(albedo, roughness);
             }
 
-            // Emissive contribution
+            // Emissive contribution (clamped on indirect bounces to prevent small-emitter fireflies)
             if (mat.emissiveStrength.a > 0.0) {
-                sampleRad += throughput * mat.emissiveStrength.rgb * mat.emissiveStrength.a;
+                vec3 em = mat.emissiveStrength.rgb * mat.emissiveStrength.a;
+                if (bounce > 0u) {
+                    float emLum = dot(em, vec3(0.2126, 0.7152, 0.0722));
+                    if (emLum > 4.0) em *= (4.0 / emLum);
+                }
+                sampleRad += throughput * em;
             }
 
             vec3 V = -rayDir;
@@ -634,25 +796,33 @@ void main() {
                         rayDir = normalize(T);
                     }
                 }
+                prevWasDelta = true;
+                prevBrdfPdf = 0.0;
                 continue;
             }
 
-            // ── Direct Lighting (NEE) ────────────────────────────────────────
-            vec3 direct = evalDirectLighting(hitPos, Nface, V, albedo, metallic, roughness, rng);
+            // Smooth deterministic clearcoat + Path Space Regularization on indirect bounces
+            float effRough = mix(roughness, 0.06, clearcoat * 0.35);
             if (bounce > 0u) {
-                float dLum = dot(direct, vec3(0.2126, 0.7152, 0.0722));
-                if (dLum > 8.0) direct *= (8.0 / dLum);
+                effRough = max(effRough, minBounceRoughness);
             }
-            sampleRad += throughput * direct;
 
-            // ── Indirect Bounce Importance Sampling (VNDF, zero fireflies) ───
             vec3 F0 = mix(vec3(0.04), albedo, metallic);
             vec3 F_view = F_Schlick(max(dot(Nface, V), 0.0), F0);
             float fMax = max(F_view.r, max(F_view.g, F_view.b));
-            float specProb = clamp(mix(max(fMax, 0.15), 1.0, metallic) + clearcoat * 0.25, 0.15, 1.0);
+            float specProb = clamp(mix(max(fMax, 0.15), 1.0, metallic) + clearcoat * 0.20, 0.15, 1.0);
 
+            // ── Direct Lighting (Veach MIS-Weighted NEE) ─────────────────────
+            vec3 direct = evalDirectLighting(hitPos, Nface, V, albedo, metallic, effRough, specProb, rng);
+            if (bounce > 0u) {
+                float dLum = dot(direct, vec3(0.2126, 0.7152, 0.0722));
+                if (dLum > 5.0) direct *= (5.0 / dLum);
+            }
+            sampleRad += throughput * direct;
+
+            // ── Indirect Bounce Importance Sampling (Exact Smith-GGX VNDF) ───
+            vec3 nextDir = vec3(0.0);
             if (rand01(rng) < specProb) {
-                float effRough = (clearcoat > 0.5 && rand01(rng) < 0.35) ? 0.04 : roughness;
                 float alpha = max(effRough * effRough, 0.0016);
                 vec3 H = sampleGGX_VNDF(Nface, V, alpha, rng);
                 vec3 L = reflect(-V, H);
@@ -660,17 +830,25 @@ void main() {
                 if (NdotL <= 0.0) break;
                 float VdotH = max(dot(V, H), 0.0);
                 vec3 F = F_Schlick(VdotH, F0);
-                float G1L = G1_SchlickGGX(NdotL, alpha);
+                float G1L = G1_GGX(NdotL, alpha);
                 throughput *= (F * G1L) / specProb;
-                rayOrig = hitPos + NgFace * EPS * 2.0;
-                rayDir = normalize(L);
+                nextDir = normalize(L);
+                prevWasDelta = (effRough < 0.035);
+                if (effRough > 0.18) {
+                    minBounceRoughness = max(minBounceRoughness, 0.25);
+                }
             } else {
                 vec3 L = sampleCosineHemisphere(Nface, rng);
                 vec3 kd = (vec3(1.0) - F_view) * (1.0 - metallic);
                 throughput *= (kd * albedo) / max(1.0 - specProb, 1e-4);
-                rayOrig = hitPos + NgFace * EPS * 2.0;
-                rayDir = L;
+                nextDir = L;
+                prevWasDelta = false;
+                minBounceRoughness = max(minBounceRoughness, 0.30);
             }
+
+            prevBrdfPdf = prevWasDelta ? 0.0 : evalBrdfPdf(Nface, V, nextDir, effRough, specProb);
+            rayOrig = hitPos + NgFace * EPS * 2.0;
+            rayDir = nextDir;
 
             if (bounce >= 2u) {
                 float p = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
@@ -680,8 +858,8 @@ void main() {
         }
 
         float lum = dot(sampleRad, vec3(0.2126, 0.7152, 0.0722));
-        if (lum > 18.0) {
-            sampleRad *= (18.0 / lum);
+        if (lum > 14.0) {
+            sampleRad *= (14.0 / lum);
         }
         if (any(isnan(sampleRad)) || any(isinf(sampleRad))) {
             sampleRad = vec3(0.0);

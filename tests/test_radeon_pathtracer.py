@@ -44,6 +44,9 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "sampleTex2D" in text
     assert "hdriParams" in text
     assert "gbufNormalDepth" in text
+    assert "evalAreaLightIntersection" in text
+    assert "misPowerHeuristic" in text
+    assert "G1_GGX" in text
 
     denoise_shader = ROOT / "shaders" / "radeon-pathtracer-denoise.comp"
     denoise_text = denoise_shader.read_text(encoding="utf-8")

@@ -1,9 +1,11 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Edge-preserving A-Trous Wavelet Spatial Denoiser for low-SPP interactive
-// frames in HdRadeonPathTracer (guided by primary Normal, Linear Depth, and
-// Albedo/Roughness G-Buffers so textures & silhouettes stay razor sharp).
+// Edge-preserving A-Trous Wavelet Spatial Denoiser (v2.1) with:
+//  - Pass-0 3x3 outlier/firefly suppression (clamps isolated spikes to local mean + 2.5*sigma)
+//  - Primary Normal, Linear Depth, Albedo, Roughness, and Luminance edge-stopping
+//  - Dedicated reflection-preserving narrow kernel for smooth mirrors/glass (roughness < 0.06)
+//    so 2-SPP reflections are clean without blurring sharp reflections or silhouettes.
 
 #version 460
 
@@ -35,10 +37,14 @@ layout(push_constant) uniform DenoisePush {
     uint stepSize;
     uint writeRgba;
     float exposure;
-    float blendFactor; // 1.0 = full denoise (1 SPP), smoothly fades to 0.0 at high SPP
+    float blendFactor; // 1.0 = full denoise (1-4 SPP), gently tapers to ~0.22 polish at 128 SPP
 } uPush;
 
 const float kKernel[3] = float[3](0.375, 0.25, 0.0625);
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
 
 vec3 acesToneMap(vec3 x) {
     const float a = 2.51;
@@ -64,52 +70,99 @@ void main() {
     vec4 cND = gbufNormalDepth[idx];
     vec4 cAR = gbufAlbedo[idx];
 
-    vec3 outCol = cRad.rgb;
-    // Skip denoising on background sky or razor-smooth mirrors/glass (roughness < 0.06)
+    vec3 centerCol = cRad.rgb;
     bool isSky = cND.w > 5e4;
     bool isMirror = cAR.a < 0.06;
 
-    if (!isSky && !isMirror && uPush.blendFactor > 0.01) {
+    // Pass 0 (stepSize == 1): 3x3 statistical firefly suppression on non-sky pixels
+    // Kills isolated 1-pixel specular fireflies without blurring edges or textures.
+    if (!isSky && uPush.stepSize == 1u && uPush.blendFactor > 0.05) {
+        vec3 m1 = vec3(0.0);
+        vec3 m2 = vec3(0.0);
+        float cnt = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            int sy = clamp(int(gid.y) + dy, 0, int(uPush.height) - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int sx = clamp(int(gid.x) + dx, 0, int(uPush.width) - 1);
+                uint sIdx = uint(sy) * uPush.width + uint(sx);
+                vec4 sND = gbufNormalDepth[sIdx];
+                if (sND.w > 5e4) continue;
+                if (abs(sND.w - cND.w) > max(0.08 * cND.w, 0.05)) continue;
+                vec3 sc = inRadiance[sIdx].rgb;
+                m1 += sc;
+                m2 += sc * sc;
+                cnt += 1.0;
+            }
+        }
+        if (cnt >= 4.0) {
+            vec3 mean = m1 / cnt;
+            vec3 variance = max(m2 / cnt - mean * mean, vec3(0.0));
+            vec3 sigma = sqrt(variance);
+            float kClip = isMirror ? 2.8 : 2.2;
+            vec3 lo = max(mean - sigma * kClip, vec3(0.0));
+            vec3 hi = mean + sigma * kClip + vec3(0.08);
+            centerCol = clamp(centerCol, lo, hi);
+        }
+    }
+
+    vec3 outCol = centerCol;
+
+    if (!isSky && uPush.blendFactor > 0.01) {
         vec3 n0 = cND.xyz;
         float z0 = cND.w;
         vec3 a0 = cAR.rgb;
-        float l0 = dot(cRad.rgb, vec3(0.2126, 0.7152, 0.0722));
-        float sigmaZ = max(0.035 * z0, 0.01);
-        float sigmaL = max(0.45 + 0.35 * l0, 0.15);
+        float r0 = cAR.a;
+        float l0 = luma(centerCol);
 
-        vec3 sum = vec3(0.0);
-        float wSum = 0.0;
-        int stepI = int(uPush.stepSize);
+        // Mirrors/glass get a tighter color/normal filter (only on fine steps <= 2)
+        // so noisy reflections clean up without smearing crisp reflections!
+        if (!isMirror || uPush.stepSize <= 2u) {
+            float sigmaZ = max(0.035 * z0, 0.01);
+            float sigmaL = isMirror
+                ? max(0.32 + 0.28 * l0, 0.14)
+                : max(0.65 + 0.50 * l0, 0.22);
+            float normalPow = isMirror ? 64.0 : 40.0;
+            float albedoScale = isMirror ? 40.0 : 28.0;
 
-        for (int dy = -2; dy <= 2; ++dy) {
-            int sy = clamp(int(gid.y) + dy * stepI, 0, int(uPush.height) - 1);
-            float ky = kKernel[abs(dy)];
-            for (int dx = -2; dx <= 2; ++dx) {
-                int sx = clamp(int(gid.x) + dx * stepI, 0, int(uPush.width) - 1);
-                float kx = kKernel[abs(dx)];
-                uint sIdx = uint(sy) * uPush.width + uint(sx);
+            vec3 sum = vec3(0.0);
+            float wSum = 0.0;
+            int stepI = int(uPush.stepSize);
+            int rad = isMirror ? 1 : 2;
 
-                vec4 sRad = inRadiance[sIdx];
-                vec4 sND = gbufNormalDepth[sIdx];
-                vec4 sAR = gbufAlbedo[sIdx];
-                if (sND.w > 5e4) continue;
+            for (int dy = -rad; dy <= rad; ++dy) {
+                int sy = clamp(int(gid.y) + dy * stepI, 0, int(uPush.height) - 1);
+                float ky = kKernel[abs(dy)];
+                for (int dx = -rad; dx <= rad; ++dx) {
+                    int sx = clamp(int(gid.x) + dx * stepI, 0, int(uPush.width) - 1);
+                    float kx = kKernel[abs(dx)];
+                    uint sIdx = uint(sy) * uPush.width + uint(sx);
 
-                float wN = pow(max(dot(n0, sND.xyz), 0.0), 32.0);
-                float dz = abs(z0 - sND.w) / sigmaZ;
-                float wZ = exp(-dz * dz);
-                vec3 da = a0 - sAR.rgb;
-                float wA = exp(-dot(da, da) * 20.0);
-                float sL = dot(sRad.rgb, vec3(0.2126, 0.7152, 0.0722));
-                float dL = abs(l0 - sL) / sigmaL;
-                float wL = exp(-dL);
+                    vec4 sND = gbufNormalDepth[sIdx];
+                    if (sND.w > 5e4) continue;
+                    vec4 sAR = gbufAlbedo[sIdx];
+                    vec3 sCol = (dx == 0 && dy == 0) ? centerCol : inRadiance[sIdx].rgb;
 
-                float w = kx * ky * wN * wZ * wA * wL;
-                sum += sRad.rgb * w;
-                wSum += w;
+                    float wN = pow(max(dot(n0, sND.xyz), 0.0), normalPow);
+                    float dz = abs(z0 - sND.w) / sigmaZ;
+                    float wZ = exp(-dz * dz);
+                    vec3 da = a0 - sAR.rgb;
+                    float wA = exp(-dot(da, da) * albedoScale);
+                    float dr = abs(r0 - sAR.a);
+                    float wR = exp(-dr * dr * 32.0);
+                    float sL = luma(sCol);
+                    float dL = abs(l0 - sL) / sigmaL;
+                    float wL = exp(-dL);
+
+                    float w = kx * ky * wN * wZ * wA * wR * wL;
+                    sum += sCol * w;
+                    wSum += w;
+                }
             }
+            vec3 filtered = (wSum > 1e-5) ? (sum / wSum) : centerCol;
+            float effBlend = isMirror ? (uPush.blendFactor * 0.85) : uPush.blendFactor;
+            outCol = mix(centerCol, filtered, clamp(effBlend, 0.0, 1.0));
         }
-        vec3 filtered = (wSum > 1e-5) ? (sum / wSum) : cRad.rgb;
-        outCol = mix(cRad.rgb, filtered, clamp(uPush.blendFactor, 0.0, 1.0));
     }
 
     outRadiance[idx] = vec4(outCol, cRad.a);

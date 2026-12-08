@@ -160,8 +160,8 @@ def generate_procedural_textures(tex_dir: Path) -> dict[str, Path]:
     Image.fromarray(np.clip(np.stack([cw_r, cw_g, cw_b], axis=-1) * 255.0, 0, 255).astype(np.uint8), mode="RGB").save(carbon_albedo)
     paths["carbon_albedo"] = carbon_albedo
 
-    cdhdx = (np.roll(weave_h, -1, axis=1) - np.roll(weave_h, 1, axis=1)) * 18.0
-    cdhdy = (np.roll(weave_h, -1, axis=0) - np.roll(weave_h, 1, axis=0)) * 18.0
+    cdhdx = (np.roll(weave_h, -1, axis=1) - np.roll(weave_h, 1, axis=1)) * 5.5
+    cdhdy = (np.roll(weave_h, -1, axis=0) - np.roll(weave_h, 1, axis=0)) * 5.5
     cnx, cny, cnz = -cdhdx, cdhdy, np.ones_like(weave_h)
     cinv = 1.0 / np.sqrt(cnx * cnx + cny * cny + cnz * cnz + 1e-8)
     cnmap = np.stack([(cnx * cinv) * 0.5 + 0.5, (cny * cinv) * 0.5 + 0.5, (cnz * cinv) * 0.5 + 0.5], axis=-1)

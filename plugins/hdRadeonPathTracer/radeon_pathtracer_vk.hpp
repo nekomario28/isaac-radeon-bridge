@@ -488,7 +488,7 @@ public:
         ensureRenderTargets(width, height);
 
         const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
-        const bool runDenoise = enableDenoise && denoisePipeline_ != VK_NULL_HANDLE && nextAccumSamples < 32u;
+        const bool runDenoise = enableDenoise && denoisePipeline_ != VK_NULL_HANDLE;
 
         GpuCameraParams cam{};
         std::memcpy(cam.invView, invView16, sizeof(cam.invView));
@@ -534,13 +534,19 @@ public:
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0, nullptr);
         vkCmdDispatch(cmd_, gx, gy, 1u);
 
-        // Pass 2..4: Edge-preserving A-Trous Spatial Denoiser (low SPP only, zero extra host sync!)
+        // Pass 2..4: Edge-preserving A-Trous Spatial Denoiser + 3x3 Firefly Filter (zero extra host sync!)
+        //   - Low SPP (< 32): full 3-pass A-Trous (stepSize = 1, 2, 4) for clean 65-FPS interactive motion
+        //   - High SPP (>= 32): 2 fine edge-preserving passes (stepSize = 1, 2, ~0.8ms) that keep
+        //     textures & normal maps razor-sharp while eliminating residual Monte Carlo grain
         if (runDenoise) {
+            const int numPasses = (nextAccumSamples < 32u) ? 3 : 2;
             const float blend = (nextAccumSamples <= 4u)
                 ? 1.0f
-                : std::clamp(1.0f - float(nextAccumSamples - 4u) / 28.0f, 0.0f, 1.0f);
+                : ((nextAccumSamples < 32u)
+                    ? std::clamp(1.0f - float(nextAccumSamples - 4u) / 80.0f, 0.78f, 1.0f)
+                    : 0.80f);
             const uint32_t steps[3] = {1u, 2u, 4u};
-            for (int p = 0; p < 3; ++p) {
+            for (int p = 0; p < numPasses; ++p) {
                 VkMemoryBarrier dmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 dmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                 dmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -554,7 +560,7 @@ public:
                 pc.width = width;
                 pc.height = height;
                 pc.stepSize = steps[p];
-                pc.writeRgba = (p == 2) ? 1u : 0u;
+                pc.writeRgba = (p == numPasses - 1) ? 1u : 0u;
                 pc.exposure = exposure;
                 pc.blendFactor = blend;
 

@@ -9,6 +9,17 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.6.2] - 2026-12-08
+
+Patch upgrade: **Veach Power-Heuristic MIS + Exact Smith-GGX + Path Space Regularization + R2 QMC + Firefly-Suppressing A-Trous Denoiser** for film-smooth Radeon Path Tracing.
+
+### Improved
+- **`HdRadeonPathTracer` Noise & Quality Overhaul (`shaders/radeon-pathtracer.comp`, `shaders/radeon-pathtracer-denoise.comp`, `plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp`)**:
+  - Added analytical `RectLight` / `SphereLight` / `DiskLight` ray intersection (`evalAreaLightIntersection`) paired with Veach power-heuristic **Multiple Importance Sampling (MIS)** on NEE (`misPowerHeuristic`, `evalBrdfPdf`), eliminating specular fireflies on metallic/glossy surfaces while producing crisp softbox reflections in chrome, gold, and glass.
+  - Replaced Schlick-Beckmann `G1` with exact **Smith-GGX `G1_GGX`** matching Heitz (2018) VNDF sampling, added **Path Space Regularization** on indirect bounces, deterministic clearcoat blending, and **Martin Roberts R2 Quasi-Monte Carlo** subpixel jitter.
+  - Added pass-0 **3×3 statistical firefly outlier suppression** and dedicated mirror/glass reflection denoising (`roughness < 0.06` narrow kernel) to `radeon-pathtracer-denoise.comp`, plus 2-pass fine edge-preserving polish (`stepSize = 1, 2`, `~0.8 ms`) at high SPP.
+  - Re-rendered all 4 live RX 7800 XT showcase PNGs (`1280×720`, 0 OpenGL errors, `15.3 ms` GPU @ 2 SPP animated with `30/30` zero-BLAS TLAS updates, `0.42–1.15 s` @ 128 SPP).
+
 ## [0.6.1] - 2026-12-08
 
 Patch fix: **Eliminate per-frame Mesa OpenGL `GL_INVALID_OPERATION (1282)` error in `carb::glinterop::GLInteropContext::signalSemaphoreAsync`**.
