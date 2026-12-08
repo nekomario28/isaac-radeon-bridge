@@ -2,8 +2,9 @@
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
 # Package locally built & verified Radeon compatibility binaries (patched ZLUDA,
-# RADV UUID shim, Hydra Storm shadow shim, and P17 Vulkan Ray-Query backend) into
-# a versioned release tarball + SHA-256 checksum for 10-second first-time installs.
+# RADV UUID shim, Hydra Storm shadow shim, P17 Vulkan Ray-Query backend, and
+# HdRadeonPathTracer v2 plugin + SPIR-V shaders when built) into a versioned
+# release tarball + SHA-256 checksum for 10-second first-time installs.
 #
 # Usage:
 #   ./scripts/package-prebuilt-bundle.sh --profile arch-rocm7 --out-dir dist/
@@ -60,6 +61,7 @@ mkdir -p \
   "$STAGE/build/pxr-storm-shadow-shim" \
   "$STAGE/build/p17/shaders"
 
+PT_STATUS="not-included"
 if [[ -n "$FROM_DOCKER" ]]; then
   cid="$(docker create "$FROM_DOCKER")"
   trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$STAGE"' EXIT
@@ -68,18 +70,37 @@ if [[ -n "$FROM_DOCKER" ]]; then
   docker cp "$cid:/opt/isaac-radeon-bridge/build/pxr-storm-shadow-shim/libisaac-pxr-storm-shadow-shim.so" "$STAGE/build/pxr-storm-shadow-shim/"
   docker cp "$cid:/opt/isaac-radeon-bridge/build/p17/libisaac_radeon_vulkan_ray.so" "$STAGE/build/p17/"
   docker cp "$cid:/opt/isaac-radeon-bridge/build/p17/shaders/ray-query.comp.spv" "$STAGE/build/p17/shaders/"
+  if docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/plugin" "$STAGE/build/hd-radeon-pathtracer/plugin" >/dev/null 2>&1; then
+    PT_STATUS="plugin"
+  elif docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/radeon-pathtracer.comp.spv" "$STAGE/build/hd-radeon-pathtracer/" >/dev/null 2>&1; then
+    docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/radeon-pathtracer-denoise.comp.spv" "$STAGE/build/hd-radeon-pathtracer/" >/dev/null 2>&1 || true
+    PT_STATUS="spirv-only"
+  fi
 else
   cp -a "$ROOT/_deps/zluda-v7-preview.3/zluda/." "$STAGE/_deps/zluda-v7-preview.3/zluda/"
   cp -a "$ROOT/build/zluda-radv-uuid-shim/libisaac-radv-uuid-shim.so" "$STAGE/build/zluda-radv-uuid-shim/"
   cp -a "$ROOT/build/pxr-storm-shadow-shim/libisaac-pxr-storm-shadow-shim.so" "$STAGE/build/pxr-storm-shadow-shim/"
   cp -a "$ROOT/build/p17/libisaac_radeon_vulkan_ray.so" "$STAGE/build/p17/"
   cp -a "$ROOT/build/p17/shaders/ray-query.comp.spv" "$STAGE/build/p17/shaders/"
+  if [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" \
+     && -f "$ROOT/build/hd-radeon-pathtracer/plugin/plugInfo.json" \
+     && -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer.comp.spv" \
+     && -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-denoise.comp.spv" ]]; then
+    mkdir -p "$STAGE/build/hd-radeon-pathtracer/plugin"
+    cp -a "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" \
+          "$ROOT/build/hd-radeon-pathtracer/plugin/plugInfo.json" \
+          "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer.comp.spv" \
+          "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-denoise.comp.spv" \
+          "$STAGE/build/hd-radeon-pathtracer/plugin/"
+    PT_STATUS="plugin"
+  fi
 fi
 
 cat > "$STAGE/PREBUILT_MANIFEST.txt" <<EOF
 version=${VER}
 profile=${PROFILE}
 arch=x86_64
+hd_radeon_pathtracer=${PT_STATUS}
 zluda_patch_sha256=$(sha256sum "$ROOT/compat/zluda-v7-preview.3-physx-sm-selection.patch" | awk '{print $1}')
 EOF
 

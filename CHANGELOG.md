@@ -9,6 +9,29 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.y` (patch) is used for bug fixes, docs, and non-breaking polish between milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.6.0] - 2026-12-08
+
+Major Milestone: **AMD Radeon Hardware Path Tracer v2** (UV Textures + Tangent-Space Normal Maps + Radiance `.hdr` DomeLight IBL + Zero-BLAS-Rebuild 61 FPS Incremental TLAS Animation + 3-Pass Edge-Preserving A-Trous Spatial Denoiser) + Prebuilt Bundle & Setup Integration + Upstream `vosen/ZLUDA#707` & 5-PR `master` Queue.
+
+### Added
+- **AMD Radeon Hardware Path Tracer v2 (`plugins/hdRadeonPathTracer/`, `shaders/radeon-pathtracer.comp`, `shaders/radeon-pathtracer-denoise.comp`)**:
+  - **2D UV Textures via OpenUSD `HioImage` (`libusd_hio.so`)**: zero external image dependencies; supports `UsdUVTexture` connections on `UsdPreviewSurface` AND direct `OmniPBR` `SdfAssetPath` parameters for **Albedo** (sRGB→Linear), **Tangent-Space Normal Map** (per-triangle UV derivative TBN frame), **Roughness**, and **Metallic**, with both vertex-interpolated and `faceVarying` UV primvars (`HdMeshUtil::ComputeTriangulatedFaceVaryingPrimvar`).
+  - **Equirectangular HDRI `DomeLight` IBL**: loads `.hdr` / `.exr` / `.png` / `.jpg` `texture:file` assets directly into the Vulkan path tracer for true high-dynamic-range reflections, refractions, and multi-bounce diffuse illumination.
+  - **BLAS Geometry Cache + Zero-BLAS-Rebuild Incremental TLAS Fast Path**: hashes mesh geometry only on `DirtyPoints | DirtyTopology | DirtyPrimvar`, deduplicates identical BLASes, and updates `instancesBuf_` + `tlasInstancesBuf_` + TLAS in-place (`updateTransformsMaterialsLightsFast`) on animated/physics frames — **0 BLAS rebuilds** during motion!
+  - **3-Pass Edge-Preserving A-Trous Spatial Denoiser (`shaders/radeon-pathtracer-denoise.comp`)**: 5×5 B3-spline wavelet filter guided by primary-hit world normal, linear depth, albedo, and luminance in a single GPU command buffer (`~1.2 ms` overhead at `1280×720`), smoothly fading out by 32 SPP (`denoise` render setting / `ISAAC_RADEON_PT_DENOISE`).
+  - **Live RX 7800 XT Verification inside Isaac Sim 6.0.1 (`scripts/verify-radeon-pathtracer-v2.py`)**:
+    - Textured + Normal-Mapped + Radiance `.hdr` DomeLight Robotics Lab (`1280×720`, `128 SPP`, `6 bounces`, 7 live textures): **`1.121 s`** (`59.2 ms` / 8-SPP pass, `436 MRays/s`) → [`docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png`](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png).
+    - 30-frame animated 6-DOF robot arm + orbiting props (`1280×720`, `2 SPP`, `6 bounces`, A-Trous denoiser ON): **`15.76–16.45 ms` GPU (`61–63 FPS`)**, **`blasBuilds=14` constant (0 rebuilds)**, **`tlasOnlyUpdates=30/30` (100% fast path)** → [`docs/assets/radeon-pathtracer-v2-denoised-2spp.png`](docs/assets/radeon-pathtracer-v2-denoised-2spp.png).
+- **Prebuilt Bundle, Environment Doctor & Docker Integration**:
+  - `scripts/package-prebuilt-bundle.sh` now bundles `build/hd-radeon-pathtracer/plugin/{libhdRadeonPathTracer.so,plugInfo.json,radeon-pathtracer.comp.spv,radeon-pathtracer-denoise.comp.spv}` cleanly when built (and records `hd_radeon_pathtracer` status in `PREBUILT_MANIFEST.txt`).
+  - `scripts/setup-radeon-env.sh` adds `--with-pathtracer` to `--bootstrap` and reports `Radeon PathTracer` / `hd_radeon_pathtracer_built` in `--doctor` & `--json`.
+  - `docker/Dockerfile.isaac-radeon-overlay` precompiles both `radeon-pathtracer.comp.spv` and `radeon-pathtracer-denoise.comp.spv` during container build.
+- **Upstream `vosen/ZLUDA` `master` Contributions**:
+  - Submitted upstream PR #1 ([`vosen/ZLUDA#707`](https://github.com/vosen/ZLUDA/pull/707)) and staged the full 5-patch `master`-rebased (`v7-preview.21`), RX 7800 XT GPU-tested queue under [`compat/zluda-upstream-master-prs/`](compat/zluda-upstream-master-prs/).
+- **Docs, SVGs & Tests**:
+  - Updated `README.md`, `docs/CURRENT_STATUS.md`, `docs/assets/api-coverage-map.svg`, and `docs/assets/benchmarks-rx7800xt.svg` to `v0.6.0`.
+  - Expanded `tests/test_radeon_pathtracer.py` to compile & validate both v2 path-tracer and A-Trous denoiser SPIR-V shaders, incremental TLAS/HioImage integration, bundle/doctor wiring, showcase PNGs, and the 5-patch `zluda-upstream-master-prs` queue.
+
 ## [0.5.0] - 2026-12-08
 
 Major Milestone: **Native AMD Radeon Hardware Path Tracer inside Isaac Sim 6.0.1** (`HdRadeonRendererPlugin` via Vulkan `VK_KHR_ray_query`) + Architecture/API Coverage SVG + Live RX 7800 XT Benchmark Charts + Upstream ZLUDA 6-Patch Showcase.

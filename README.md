@@ -8,17 +8,23 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Hardware Path Tracing**, URDF/USD 
 
 ## Live RX 7800 XT Showcase
 
-### 1. AMD Radeon Hardware Path Tracer inside Isaac Sim 6.0.1 (`HdRadeonRendererPlugin` / `VK_KHR_ray_query`)
+### 1. AMD Radeon Hardware Path Tracer v2 inside Isaac Sim 6.0.1 (`HdRadeonRendererPlugin` / `VK_KHR_ray_query`)
 
-Real multi-bounce **Monte Carlo Path Tracing** running live inside Isaac Sim 6.0.1's `omni.hydra.pxr` viewport on an **AMD Radeon RX 7800 XT** (`1280×720`, `128 SPP`, `6 bounces`, Heitz GGX VNDF, dielectric Fresnel glass refraction + Beer-Lambert tint, soft area shadows, and crimson/cyan Global Illumination):
+Real multi-bounce **Monte Carlo Path Tracing** running live inside Isaac Sim 6.0.1's `omni.hydra.pxr` viewport on an **AMD Radeon RX 7800 XT** (`1280×720`, `6 bounces`, Heitz GGX VNDF specular, dielectric Fresnel glass refraction, **UV 2D Albedo / Tangent-Space Normal / Roughness / Metallic textures**, **equirectangular Radiance `.hdr` DomeLight IBL**, **Zero-BLAS-Rebuild incremental TLAS animation at 61+ FPS GPU**, and **3-pass edge-preserving A-Trous spatial denoising**):
+
+| Textured + Normal-Mapped + Radiance HDRI Lab (`1.12 s` for 128 SPP) | Animated 2-SPP + A-Trous Denoiser (`15.8 ms` GPU = `61+ FPS`, `0` BLAS rebuilds) |
+|---|---|
+| ![Live Isaac Sim 6.0.1 Radeon Path Tracer v2 textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Live Isaac Sim 6.0.1 Radeon Path Tracer v2 animated 2-SPP A-Trous denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
 
 | Studio Optics (`0.55 s` for 128 SPP — Chrome, Dielectric Glass, Gold, GI) | Robotics Lab Manipulator (`0.35 s` for 128 SPP — 51.9 FPS @ 8 SPP/frame) |
 |---|---|
 | ![Live Isaac Sim 6.0.1 Radeon Path Tracer studio showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) | ![Live Isaac Sim 6.0.1 Radeon Path Tracer robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) |
 
-Reproduce both live renders on your AMD GPU:
+Reproduce all live renders & the 30-frame zero-BLAS-rebuild animation benchmark on your AMD GPU:
 ```bash
 ./scripts/ensure-hd-radeon-pathtracer.sh
+./python.sh scripts/verify-radeon-pathtracer-v2.py --mode showcase
+./python.sh scripts/verify-radeon-pathtracer-v2.py --mode animate
 ./python.sh scripts/showcase-radeon-pathtracer.py
 # Or launch the full Isaac Sim GUI directly in Radeon Hardware Path Tracing mode:
 ./isaac-sim.sh --radeon-pathtracer
@@ -38,7 +44,7 @@ Reproduce both live renders on your AMD GPU:
 
 ## Architecture & API Coverage Map
 
-![isaac-radeon-bridge v0.5.0 Architecture and API Coverage Map](docs/assets/api-coverage-map.svg)
+![isaac-radeon-bridge v0.6.0 Architecture and API Coverage Map](docs/assets/api-coverage-map.svg)
 
 ## Measured RX 7800 XT Benchmarks
 
@@ -58,7 +64,7 @@ Reproduce both live renders on your AMD GPU:
 
 | Feature | Status | Details |
 |---|---|---|
-| **Hardware Path Tracing in Isaac Sim 6.0.1** | **Works (NEW)** | Clean-room OpenUSD Hydra Render Delegate (`HdRadeonRendererPlugin` / Vulkan `VK_KHR_ray_query`) with GGX VNDF specular, dielectric glass refraction, soft area shadows, DomeLight Sky IBL, and ACES tone mapping (`./isaac-sim.sh --radeon-pathtracer`) |
+| **Hardware Path Tracing in Isaac Sim 6.0.1** | **Works (v2)** | Clean-room OpenUSD Hydra Render Delegate (`HdRadeonRendererPlugin` / Vulkan `VK_KHR_ray_query`) with UV Albedo/Normal/Roughness/Metallic textures (`HioImage`), equirectangular `.hdr`/`.exr` DomeLight IBL, zero-BLAS-rebuild animated TLAS updates (`61+ FPS` GPU @ 2 SPP), 3-pass A-Trous denoiser, GGX VNDF specular, dielectric glass refraction, and ACES tone mapping (`./isaac-sim.sh --radeon-pathtracer`) |
 | **Isaac Sim GUI Editor & Official Assets** | **Works** | Open official NVIDIA S3 Content Browser, Assets Browser, SimReady Explorer, URDF/MJCF import, and local USDs directly via `./isaac-sim.sh` |
 | **Real-Time Raster & 2048×2048 Soft-PCF Shadows** | **Works** | OpenUSD Hydra Storm + live scene BBox shadow maps (`DistantLight`, `SphereLight`, `SpotLight`, `RectLight`, `DiskLight`) + normal maps |
 | **GPU-PhysX & Newton Physics** | **Works** | **485/485 (100%)** stock NVIDIA PhysX 5 GPU kernels (rigid bodies, articulations, convex hulls, PBD fluid) + Newton 1.2.1 GPU cloth/MPM/CUDA Graph (`1.78M env-steps/s`) |
@@ -88,11 +94,8 @@ cd isaac-radeon-bridge
 # 2. Install distro packages if needed (Ubuntu / Arch / Fedora)
 ./scripts/setup-radeon-env.sh --install-deps --yes
 
-# 3. Download prebuilt binaries (~10 s) or build shims + P17 + patched ZLUDA
-./scripts/setup-radeon-env.sh --bootstrap
-
-# 4. (Optional) Build the Vulkan Ray-Query Hardware Path Tracer Hydra delegate
-./scripts/ensure-hd-radeon-pathtracer.sh
+# 3. Download prebuilt binaries (~10 s, includes HdRadeonPathTracer v2) or build locally
+./scripts/setup-radeon-env.sh --bootstrap --with-pathtracer
 ```
 
 ### Step 2: Launch Isaac Sim (Exact Official Commands)
@@ -165,6 +168,8 @@ git am /path/to/isaac-radeon-bridge/compat/zluda-upstream-patches/000*.patch
 ```
 See [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/README.md) for per-patch technical notes and verification steps.
 
+> **Upstream `vosen/ZLUDA` `master` submission:** PR #1 ([`vosen/ZLUDA#707`](https://github.com/vosen/ZLUDA/pull/707) — `cuMemcpy`, `cuMemHostRegister`, `cuMemHostUnregister` with `#[test_cuda]` tests) is submitted upstream, and the full 5-patch `master`-rebased (`v7-preview.21`) queue is staged and RX 7800 XT GPU-tested under [`compat/zluda-upstream-master-prs/`](compat/zluda-upstream-master-prs/).
+
 ---
 
 ## Top 5 First-Time Issues & 1-Line Fixes
@@ -183,7 +188,7 @@ See [`compat/zluda-upstream-patches/README.md`](compat/zluda-upstream-patches/RE
 
 | Area | Measured RX 7800 XT Result | Details |
 |---|---|---|
-| **Radeon Hardware Path Tracer (`HdRadeonRendererPlugin`)** | Live Isaac Sim 6.0.1 `1280×720` 6-bounce path tracing: **`19.26 ms`** / 8-SPP frame (`51.9 FPS`, `128 SPP` in `0.347 s`) on Robotics Lab, **`30.77 ms`** (`0.554 s`) on Studio Optics, **`1.56 GRays/s`** peak | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
+| **Radeon Hardware Path Tracer v2 (`HdRadeonRendererPlugin`)** | Live Isaac Sim 6.0.1 `1280×720` 6-bounce path tracing: **`15.8 ms`** GPU (`61+ FPS`) animated 2-SPP + 3-pass A-Trous denoiser with **`0` BLAS rebuilds** (`30/30` fast TLAS updates), **`1.12 s`** for 128 SPP with 7 UV/Normal/Roughness/HDRI textures, **`0.347 s`** untextured robotics (`51.9 FPS` @ 8 SPP), **`1.56 GRays/s`** peak | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
 | **Official Workflows & TurtleBot3 Lime (Host + Docker)** | **11/11** official workflows PASS + unmodified `turtlebot3-lime-isaac-sim` Tutorials `00`/`01`/`04`/`07`/`08`/`09` PASS on both host and Ubuntu 24.04 Docker (`640×480 @ 20 Hz` camera, exact `fx=462.3`, LiDAR wall distances `2.50 m / 2.50 m / 2.03 m`, IMU `9.81 m/s²` & `0.49 rad/s`) | [`scripts/probe-official-compat-suite.sh`](scripts/probe-official-compat-suite.sh) |
 | **Stock GPU-PhysX (ZLUDA)** | **61/61** modules, **485/485 (100%)** kernels resolved, live GPU `convexHull` (`0.03 mm` error) & 216-particle `PxPBDParticleSystem` PASS | [`docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md`](docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md) |
 | **Official Isaac Lab v3.0.0 & CUDA Graph RL** | `Isaac-Cartpole-Direct` **228,370 steps/s** @ 4,096 envs; `Isaac-Ant-Direct` **17,579 steps/s**; Newton CUDA Graph **1,781,406 env-steps/s** | [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) |

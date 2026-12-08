@@ -13,7 +13,9 @@ BUILD_DIR="${ISAAC_RADEON_PT_BUILD_DIR:-$ROOT/build/hd-radeon-pathtracer}"
 PLUGIN_DIR="$BUILD_DIR/plugin"
 PLUGIN_SO="$PLUGIN_DIR/libhdRadeonPathTracer.so"
 SHADER_SRC="$ROOT/shaders/radeon-pathtracer.comp"
+DENOISE_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-denoise.comp"
 SPV_OUT="$BUILD_DIR/radeon-pathtracer.comp.spv"
+DENOISE_SPV_OUT="$BUILD_DIR/radeon-pathtracer-denoise.comp.spv"
 USD_DEV_ROOT="${USD_DEV_ROOT:-$ROOT/_deps/usd-release}"
 
 if [[ -z "$ISAAC_ROOT" ]]; then
@@ -47,6 +49,9 @@ mkdir -p "$BUILD_DIR"
 if [[ ! -f "$SPV_OUT" || "$SHADER_SRC" -nt "$SPV_OUT" ]]; then
   "$GLSLANG" -V --target-env vulkan1.2 "$SHADER_SRC" -o "$SPV_OUT" >/dev/null
 fi
+if [[ ! -f "$DENOISE_SPV_OUT" || "$DENOISE_SHADER_SRC" -nt "$DENOISE_SPV_OUT" ]]; then
+  "$GLSLANG" -V --target-env vulkan1.2 "$DENOISE_SHADER_SRC" -o "$DENOISE_SPV_OUT" >/dev/null
+fi
 
 if [[ ! -d "$USD_DEV_ROOT/include/pxr" ]]; then
   "$ROOT/scripts/bootstrap-usd-dev.sh" "$ISAAC_ROOT" "$ROOT" "$USD_DEV_ROOT" >/dev/null
@@ -61,15 +66,19 @@ if [[ ! -f "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/CMakeLists.txt" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/plugInfo.json" -nt "$PLUGIN_SO" \
-   || "$SPV_OUT" -nt "$PLUGIN_DIR/radeon-pathtracer.comp.spv" ]]; then
+   || ! -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" \
+   || ! -f "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" \
+   || "$SPV_OUT" -nt "$PLUGIN_DIR/radeon-pathtracer.comp.spv" \
+   || "$DENOISE_SPV_OUT" -nt "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" ]]; then
   cmake -S "$ROOT/plugins/hdRadeonPathTracer" -B "$BUILD_DIR" \
     -DISAAC_ROOT="$ISAAC_ROOT" \
     -DUSD_DEV_ROOT="$USD_DEV_ROOT" \
-    -DRADEON_PT_SPV_PATH="$SPV_OUT" >/dev/null
+    -DRADEON_PT_SPV_PATH="$SPV_OUT" \
+    -DRADEON_PT_DENOISE_SPV_PATH="$DENOISE_SPV_OUT" >/dev/null
   cmake --build "$BUILD_DIR" -j"$(nproc)" >/dev/null
 fi
 
-[[ -f "$PLUGIN_SO" && -f "$PLUGIN_DIR/plugInfo.json" && -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" ]] || {
+[[ -f "$PLUGIN_SO" && -f "$PLUGIN_DIR/plugInfo.json" && -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" && -f "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" ]] || {
   echo "HdRadeonPathTracer build artifacts incomplete under $PLUGIN_DIR" >&2
   exit 4
 }

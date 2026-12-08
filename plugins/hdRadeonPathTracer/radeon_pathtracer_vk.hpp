@@ -1,8 +1,11 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Vulkan VK_KHR_ray_query progressive Monte Carlo Path Tracer engine
-// for AMD Radeon GPUs (RDNA2 / RDNA3 / RDNA3.5 / RDNA4).
+// Vulkan VK_KHR_ray_query progressive Monte Carlo Path Tracer v2 engine
+// for AMD Radeon GPUs (RDNA2 / RDNA3 / RDNA3.5 / RDNA4):
+//  - BLAS geometry cache + fast incremental TLAS transform updates (zero BLAS rebuild on motion)
+//  - UV 2D texture maps (Albedo, Tangent Normal Map, Roughness, Metallic) + HDRI DomeLight
+//  - Edge-preserving 3-pass A-Trous spatial denoiser (single command buffer, zero host round-trip)
 
 #pragma once
 
@@ -31,21 +34,25 @@ struct alignas(16) GpuInstanceData {
     float normalRow0[4] = {1, 0, 0, 0};
     float normalRow1[4] = {0, 1, 0, 0};
     float normalRow2[4] = {0, 0, 1, 0};
+    float modelRow0[4] = {1, 0, 0, 0};
+    float modelRow1[4] = {0, 1, 0, 0};
+    float modelRow2[4] = {0, 0, 1, 0};
 };
-static_assert(sizeof(GpuInstanceData) == 64);
+static_assert(sizeof(GpuInstanceData) == 112);
 
 struct alignas(16) GpuMaterialData {
     float albedoMetallic[4] = {0.72f, 0.72f, 0.72f, 0.0f};
     float roughnessIorTrans[4] = {0.45f, 1.5f, 0.0f, 0.0f};
     float emissiveStrength[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float glassTintPad[4] = {0.95f, 0.99f, 0.98f, 1.0f};
+    int32_t texIds[4] = {-1, -1, -1, -1}; // albedo, normal, roughness, metallic
 };
-static_assert(sizeof(GpuMaterialData) == 64);
+static_assert(sizeof(GpuMaterialData) == 80);
 
 struct alignas(16) GpuLightData {
     float posDirType[4] = {0.4f, 0.6f, 0.7f, 0.0f}; // w: 0=Distant,1=Sphere,2=Rect,3=Disk,4=Dome
     float colorIntensity[4] = {1.0f, 0.98f, 0.95f, 2.5f};
-    float sizeParams[4] = {0.02f, 1.0f, 0.0f, 1.0f}; // x=radius/sinAngle/w, y=h, w=enabled
+    float sizeParams[4] = {0.02f, 1.0f, 0.0f, 1.0f};
     float rightVec[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     float upVec[4] = {0.0f, 1.0f, 0.0f, 0.0f};
 };
@@ -58,12 +65,32 @@ struct alignas(16) GpuCameraParams {
     uint32_t dims[4]{};     // w, h, frameIndex, sppPerFrame
     uint32_t counts[4]{};   // numLights, maxBounces, flipY, flags (bit0 = zUp)
     float envParams[4]{};   // domeRgb, exposure
+    int32_t hdriParams[4]{}; // envTexId (-1=procedural), numTextures, denoiseMode, unused
 };
-static_assert(sizeof(GpuCameraParams) == 240);
+static_assert(sizeof(GpuCameraParams) == 256);
+
+struct DenoisePushConstants {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t stepSize = 1;
+    uint32_t writeRgba = 0;
+    float exposure = 1.0f;
+    float blendFactor = 1.0f;
+};
+static_assert(sizeof(DenoisePushConstants) == 24);
+
+struct TextureInput {
+    uint32_t width = 1;
+    uint32_t height = 1;
+    bool isSrgb = true;
+    std::vector<float> rgba32f; // 4 * width * height
+};
 
 struct MeshInput {
+    uint64_t geometryKey = 0;
     std::vector<float> positions; // xyz packed (3 * numVerts)
-    std::vector<float> normals;   // xyz packed (optional; auto-computed if empty)
+    std::vector<float> normals;   // xyz packed (optional; crease-aware auto-computed if empty)
+    std::vector<float> uvs;       // uv packed (2 * numVerts, optional)
     std::vector<uint32_t> indices;
     uint32_t materialId = 0;
     float transform[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // row-major 3x4
@@ -75,12 +102,18 @@ struct RenderStats {
     uint32_t accumulatedSamples = 0;
     uint32_t meshCount = 0;
     uint32_t triangleCount = 0;
+    uint64_t blasBuilds = 0;
+    uint64_t tlasOnlyUpdates = 0;
+    uint32_t textureCount = 0;
+    bool hasHdriEnv = false;
     std::string deviceName;
 };
 
 class PathTracerEngine {
 public:
-    explicit PathTracerEngine(const std::string& spirvPath) { init(spirvPath); }
+    explicit PathTracerEngine(const std::string& spirvPath, const std::string& denoiseSpvPath = "") {
+        init(spirvPath, denoiseSpvPath);
+    }
     ~PathTracerEngine() { cleanup(); }
 
     PathTracerEngine(const PathTracerEngine&) = delete;
@@ -89,20 +122,67 @@ public:
     const std::string& deviceName() const { return deviceName_; }
     const RenderStats& stats() const { return stats_; }
 
+    void uploadTextures(const std::vector<TextureInput>& textures, int32_t hdriEnvTexId = -1) {
+        vkDeviceWaitIdle(device_);
+        freeBuffer(texMetaBuf_);
+        freeBuffer(texPixelsBuf_);
+
+        std::vector<uint32_t> meta;
+        std::vector<float> pixels;
+
+        if (textures.empty()) {
+            meta = {0u, 1u, 1u, 0u};
+            pixels = {1.0f, 1.0f, 1.0f, 1.0f};
+            textureCount_ = 0;
+            envTexId_ = -1;
+        } else {
+            meta.reserve(textures.size() * 4);
+            size_t totalTexels = 0;
+            for (const auto& t : textures) {
+                totalTexels += size_t(std::max(t.width, 1u)) * size_t(std::max(t.height, 1u));
+            }
+            pixels.reserve(totalTexels * 4);
+            for (const auto& t : textures) {
+                const uint32_t w = std::max(t.width, 1u);
+                const uint32_t h = std::max(t.height, 1u);
+                const uint32_t offset = static_cast<uint32_t>(pixels.size() / 4);
+                meta.push_back(offset);
+                meta.push_back(w);
+                meta.push_back(h);
+                meta.push_back(t.isSrgb ? 1u : 0u);
+                const size_t expected = size_t(w) * size_t(h) * 4;
+                if (t.rgba32f.size() == expected) {
+                    pixels.insert(pixels.end(), t.rgba32f.begin(), t.rgba32f.end());
+                } else {
+                    for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
+                        pixels.insert(pixels.end(), {1.0f, 1.0f, 1.0f, 1.0f});
+                    }
+                }
+            }
+            textureCount_ = static_cast<int32_t>(textures.size());
+            envTexId_ = (hdriEnvTexId >= 0 && hdriEnvTexId < textureCount_) ? hdriEnvTexId : -1;
+        }
+
+        texMetaBuf_ = makeUploadSsbo(meta.data(), meta.size() * sizeof(uint32_t));
+        texPixelsBuf_ = makeUploadSsbo(pixels.data(), pixels.size() * sizeof(float));
+        stats_.textureCount = static_cast<uint32_t>(textureCount_);
+        stats_.hasHdriEnv = (envTexId_ >= 0);
+
+        if (sceneReady_ && width_ > 0 && height_ > 0) {
+            updateDescriptors();
+        }
+        resetAccumulation();
+    }
+
     void uploadScene(
         const std::vector<MeshInput>& meshes,
         const std::vector<GpuMaterialData>& materials,
         const std::vector<GpuLightData>& lights,
         const std::array<float, 3>& domeTint = {0.85f, 0.90f, 1.0f}) {
-        vkDeviceWaitIdle(device_);
-        clearScene();
-
         domeTint_ = domeTint;
 
         std::vector<GpuMaterialData> mats = materials;
-        if (mats.empty()) {
-            mats.push_back(GpuMaterialData{});
-        }
+        if (mats.empty()) mats.push_back(GpuMaterialData{});
         std::vector<GpuLightData> lts = lights;
         if (lts.empty()) {
             GpuLightData defSun{};
@@ -121,12 +201,40 @@ public:
         if (lts.size() > 64) lts.resize(64);
         lightCount_ = static_cast<uint32_t>(lts.size());
 
-        // Pack all vertices/normals/indices into global SSBOs and build one BLAS per mesh.
+        // Check whether we can take the ZERO-BLAS-REBUILD fast path (same geometry layout, only transforms/materials/lights changed!)
+        if (sceneReady_ && !meshes.empty() && meshes.size() == cachedInstLayout_.size()) {
+            bool geomMatches = true;
+            for (size_t i = 0; i < meshes.size(); ++i) {
+                if (meshes[i].geometryKey == 0 || meshes[i].geometryKey != cachedInstLayout_[i].geometryKey) {
+                    geomMatches = false;
+                    break;
+                }
+            }
+            if (geomMatches) {
+                updateTransformsMaterialsLightsFast(meshes, mats, lts);
+                return;
+            }
+        }
+
+        // Full geometry + BLAS build path
+        vkDeviceWaitIdle(device_);
+        clearScene();
+
         std::vector<float> allVerts4;
         std::vector<float> allNorms4;
         std::vector<uint32_t> allIndices;
         std::vector<GpuInstanceData> instInfos;
         std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
+        cachedInstLayout_.clear();
+
+        // Deduplicate BLASes within the scene when multiple instances share the same non-zero geometryKey!
+        struct BuiltGeom {
+            uint32_t vertexOffset = 0;
+            uint32_t indexOffset = 0;
+            uint32_t triCount = 0;
+            VkDeviceAddress blasAddress = 0;
+        };
+        std::map<uint64_t, BuiltGeom> dedupGeom;
 
         uint32_t totalTris = 0;
         for (const auto& m : meshes) {
@@ -134,132 +242,170 @@ public:
             const uint32_t origICount = static_cast<uint32_t>(m.indices.size());
             if (origVCount < 3 || origICount < 3 || (origICount % 3) != 0) continue;
 
-            // Compute crease-aware normals (41 deg threshold) when authored vertex normals are absent:
-            // curved surfaces (spheres/cylinder sides) stay silky smooth while sharp 90-deg edges
-            // (USD Cubes, walls, cylinder caps, CAD brackets) stay razor-flat with zero reflection warping.
-            std::vector<float> finalPos;
-            std::vector<float> finalNorms;
-            std::vector<uint32_t> finalIdx;
-
-            if (m.normals.size() == m.positions.size()) {
-                finalPos = m.positions;
-                finalNorms = m.normals;
-                finalIdx = m.indices;
+            BuiltGeom bg{};
+            auto dit = (m.geometryKey != 0) ? dedupGeom.find(m.geometryKey) : dedupGeom.end();
+            if (dit != dedupGeom.end()) {
+                bg = dit->second;
             } else {
-                std::vector<float> avgN(origVCount * 3, 0.0f);
-                const uint32_t triCount = origICount / 3;
-                std::vector<std::array<float, 3>> faceN(triCount, {0.0f, 0.0f, 1.0f});
-                for (uint32_t ti = 0; ti < triCount; ++ti) {
-                    const uint32_t a = m.indices[ti * 3 + 0];
-                    const uint32_t b = m.indices[ti * 3 + 1];
-                    const uint32_t c = m.indices[ti * 3 + 2];
-                    if (a >= origVCount || b >= origVCount || c >= origVCount) continue;
-                    const float ax = m.positions[a * 3 + 0], ay = m.positions[a * 3 + 1], az = m.positions[a * 3 + 2];
-                    const float bx = m.positions[b * 3 + 0], by = m.positions[b * 3 + 1], bz = m.positions[b * 3 + 2];
-                    const float cx = m.positions[c * 3 + 0], cy = m.positions[c * 3 + 1], cz = m.positions[c * 3 + 2];
-                    const float e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-                    const float e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
-                    const float nx = e1y * e2z - e1z * e2y;
-                    const float ny = e1z * e2x - e1x * e2z;
-                    const float nz = e1x * e2y - e1y * e2x;
-                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-                    if (len > 1e-9f) {
-                        faceN[ti] = {nx / len, ny / len, nz / len};
-                    }
-                    for (uint32_t vi : {a, b, c}) {
-                        avgN[vi * 3 + 0] += nx;
-                        avgN[vi * 3 + 1] += ny;
-                        avgN[vi * 3 + 2] += nz;
-                    }
-                }
-                for (uint32_t v = 0; v < origVCount; ++v) {
-                    float& nx = avgN[v * 3 + 0];
-                    float& ny = avgN[v * 3 + 1];
-                    float& nz = avgN[v * 3 + 2];
-                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-                    if (len > 1e-8f) { nx /= len; ny /= len; nz /= len; }
-                    else { nx = 0.0f; ny = 0.0f; nz = 1.0f; }
-                }
+                std::vector<float> finalPos;
+                std::vector<float> finalNorms;
+                std::vector<float> finalUvs;
+                std::vector<uint32_t> finalIdx;
 
-                bool hasSharpCrease = false;
-                for (uint32_t ti = 0; ti < triCount && !hasSharpCrease; ++ti) {
-                    const auto& fn = faceN[ti];
-                    for (uint32_t k = 0; k < 3; ++k) {
-                        const uint32_t vi = m.indices[ti * 3 + k];
-                        if (vi >= origVCount) continue;
-                        const float d = fn[0] * avgN[vi * 3 + 0] + fn[1] * avgN[vi * 3 + 1] + fn[2] * avgN[vi * 3 + 2];
-                        if (d < 0.75f) {
-                            hasSharpCrease = true;
-                            break;
+                const bool hasUvs = (m.uvs.size() == size_t(origVCount) * 2);
+                const bool hasNorms = (m.normals.size() == m.positions.size());
+
+                if (hasNorms) {
+                    finalPos = m.positions;
+                    finalNorms = m.normals;
+                    finalIdx = m.indices;
+                    if (hasUvs) {
+                        finalUvs = m.uvs;
+                    } else {
+                        finalUvs.resize(size_t(origVCount) * 2, 0.0f);
+                        for (uint32_t v = 0; v < origVCount; ++v) {
+                            computeAutoUv(
+                                finalPos[v * 3 + 0], finalPos[v * 3 + 1], finalPos[v * 3 + 2],
+                                finalNorms[v * 3 + 0], finalNorms[v * 3 + 1], finalNorms[v * 3 + 2],
+                                finalUvs[v * 2 + 0], finalUvs[v * 2 + 1]);
                         }
                     }
-                }
-
-                if (!hasSharpCrease) {
-                    finalPos = m.positions;
-                    finalNorms = std::move(avgN);
-                    finalIdx = m.indices;
                 } else {
-                    finalPos.reserve(triCount * 9);
-                    finalNorms.reserve(triCount * 9);
-                    finalIdx.reserve(triCount * 3);
+                    std::vector<float> avgN(origVCount * 3, 0.0f);
+                    const uint32_t triCount = origICount / 3;
+                    std::vector<std::array<float, 3>> faceN(triCount, {0.0f, 0.0f, 1.0f});
                     for (uint32_t ti = 0; ti < triCount; ++ti) {
+                        const uint32_t a = m.indices[ti * 3 + 0];
+                        const uint32_t b = m.indices[ti * 3 + 1];
+                        const uint32_t c = m.indices[ti * 3 + 2];
+                        if (a >= origVCount || b >= origVCount || c >= origVCount) continue;
+                        const float ax = m.positions[a * 3 + 0], ay = m.positions[a * 3 + 1], az = m.positions[a * 3 + 2];
+                        const float bx = m.positions[b * 3 + 0], by = m.positions[b * 3 + 1], bz = m.positions[b * 3 + 2];
+                        const float cx = m.positions[c * 3 + 0], cy = m.positions[c * 3 + 1], cz = m.positions[c * 3 + 2];
+                        const float e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+                        const float e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+                        const float nx = e1y * e2z - e1z * e2y;
+                        const float ny = e1z * e2x - e1x * e2z;
+                        const float nz = e1x * e2y - e1y * e2x;
+                        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                        if (len > 1e-9f) faceN[ti] = {nx / len, ny / len, nz / len};
+                        for (uint32_t vi : {a, b, c}) {
+                            avgN[vi * 3 + 0] += nx;
+                            avgN[vi * 3 + 1] += ny;
+                            avgN[vi * 3 + 2] += nz;
+                        }
+                    }
+                    for (uint32_t v = 0; v < origVCount; ++v) {
+                        float& nx = avgN[v * 3 + 0];
+                        float& ny = avgN[v * 3 + 1];
+                        float& nz = avgN[v * 3 + 2];
+                        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                        if (len > 1e-8f) { nx /= len; ny /= len; nz /= len; }
+                        else { nx = 0.0f; ny = 0.0f; nz = 1.0f; }
+                    }
+
+                    bool hasSharpCrease = false;
+                    for (uint32_t ti = 0; ti < triCount && !hasSharpCrease; ++ti) {
                         const auto& fn = faceN[ti];
                         for (uint32_t k = 0; k < 3; ++k) {
                             const uint32_t vi = m.indices[ti * 3 + k];
                             if (vi >= origVCount) continue;
-                            finalPos.push_back(m.positions[vi * 3 + 0]);
-                            finalPos.push_back(m.positions[vi * 3 + 1]);
-                            finalPos.push_back(m.positions[vi * 3 + 2]);
-                            const float ax = avgN[vi * 3 + 0], ay = avgN[vi * 3 + 1], az = avgN[vi * 3 + 2];
-                            const float d = fn[0] * ax + fn[1] * ay + fn[2] * az;
-                            if (d >= 0.75f) {
-                                finalNorms.push_back(ax);
-                                finalNorms.push_back(ay);
-                                finalNorms.push_back(az);
-                            } else {
-                                finalNorms.push_back(fn[0]);
-                                finalNorms.push_back(fn[1]);
-                                finalNorms.push_back(fn[2]);
+                            const float d = fn[0] * avgN[vi * 3 + 0] + fn[1] * avgN[vi * 3 + 1] + fn[2] * avgN[vi * 3 + 2];
+                            if (d < 0.75f) { hasSharpCrease = true; break; }
+                        }
+                    }
+
+                    if (!hasSharpCrease) {
+                        finalPos = m.positions;
+                        finalNorms = std::move(avgN);
+                        finalIdx = m.indices;
+                        if (hasUvs) {
+                            finalUvs = m.uvs;
+                        } else {
+                            finalUvs.resize(size_t(origVCount) * 2, 0.0f);
+                            for (uint32_t v = 0; v < origVCount; ++v) {
+                                computeAutoUv(
+                                    finalPos[v * 3 + 0], finalPos[v * 3 + 1], finalPos[v * 3 + 2],
+                                    finalNorms[v * 3 + 0], finalNorms[v * 3 + 1], finalNorms[v * 3 + 2],
+                                    finalUvs[v * 2 + 0], finalUvs[v * 2 + 1]);
                             }
-                            finalIdx.push_back(static_cast<uint32_t>(finalIdx.size()));
+                        }
+                    } else {
+                        finalPos.reserve(triCount * 9);
+                        finalNorms.reserve(triCount * 9);
+                        finalUvs.reserve(triCount * 6);
+                        finalIdx.reserve(triCount * 3);
+                        for (uint32_t ti = 0; ti < triCount; ++ti) {
+                            const auto& fn = faceN[ti];
+                            for (uint32_t k = 0; k < 3; ++k) {
+                                const uint32_t vi = m.indices[ti * 3 + k];
+                                if (vi >= origVCount) continue;
+                                const float px = m.positions[vi * 3 + 0];
+                                const float py = m.positions[vi * 3 + 1];
+                                const float pz = m.positions[vi * 3 + 2];
+                                finalPos.push_back(px);
+                                finalPos.push_back(py);
+                                finalPos.push_back(pz);
+
+                                const float ax = avgN[vi * 3 + 0], ay = avgN[vi * 3 + 1], az = avgN[vi * 3 + 2];
+                                const float d = fn[0] * ax + fn[1] * ay + fn[2] * az;
+                                const float nx = (d >= 0.75f) ? ax : fn[0];
+                                const float ny = (d >= 0.75f) ? ay : fn[1];
+                                const float nz = (d >= 0.75f) ? az : fn[2];
+                                finalNorms.push_back(nx);
+                                finalNorms.push_back(ny);
+                                finalNorms.push_back(nz);
+
+                                if (hasUvs) {
+                                    finalUvs.push_back(m.uvs[vi * 2 + 0]);
+                                    finalUvs.push_back(m.uvs[vi * 2 + 1]);
+                                } else {
+                                    float u = 0.0f, v = 0.0f;
+                                    computeAutoUv(px, py, pz, nx, ny, nz, u, v);
+                                    finalUvs.push_back(u);
+                                    finalUvs.push_back(v);
+                                }
+                                finalIdx.push_back(static_cast<uint32_t>(finalIdx.size()));
+                            }
                         }
                     }
                 }
+
+                const uint32_t vCount = static_cast<uint32_t>(finalPos.size() / 3);
+                const uint32_t iCount = static_cast<uint32_t>(finalIdx.size());
+                if (vCount < 3 || iCount < 3 || (iCount % 3) != 0) continue;
+
+                bg.vertexOffset = static_cast<uint32_t>(allVerts4.size() / 4);
+                bg.indexOffset = static_cast<uint32_t>(allIndices.size());
+                bg.triCount = iCount / 3;
+
+                allVerts4.reserve(allVerts4.size() + vCount * 4);
+                allNorms4.reserve(allNorms4.size() + vCount * 4);
+                for (uint32_t v = 0; v < vCount; ++v) {
+                    allVerts4.push_back(finalPos[v * 3 + 0]);
+                    allVerts4.push_back(finalPos[v * 3 + 1]);
+                    allVerts4.push_back(finalPos[v * 3 + 2]);
+                    allVerts4.push_back(finalUvs[v * 2 + 0]);
+
+                    allNorms4.push_back(finalNorms[v * 3 + 0]);
+                    allNorms4.push_back(finalNorms[v * 3 + 1]);
+                    allNorms4.push_back(finalNorms[v * 3 + 2]);
+                    allNorms4.push_back(finalUvs[v * 2 + 1]);
+                }
+                allIndices.insert(allIndices.end(), finalIdx.begin(), finalIdx.end());
+
+                BlasEntry blasEntry = buildBlas(finalPos.data(), vCount, finalIdx.data(), iCount);
+                bg.blasAddress = blasEntry.as.address;
+                blases_.push_back(std::move(blasEntry));
+                stats_.blasBuilds += 1;
+
+                if (m.geometryKey != 0) {
+                    dedupGeom[m.geometryKey] = bg;
+                }
             }
 
-            const uint32_t vCount = static_cast<uint32_t>(finalPos.size() / 3);
-            const uint32_t iCount = static_cast<uint32_t>(finalIdx.size());
-            if (vCount < 3 || iCount < 3 || (iCount % 3) != 0) continue;
-
-            const uint32_t vertexOffset = static_cast<uint32_t>(allVerts4.size() / 4);
-            const uint32_t indexOffset = static_cast<uint32_t>(allIndices.size());
-
-            allVerts4.reserve(allVerts4.size() + vCount * 4);
-            allNorms4.reserve(allNorms4.size() + vCount * 4);
-            for (uint32_t v = 0; v < vCount; ++v) {
-                allVerts4.push_back(finalPos[v * 3 + 0]);
-                allVerts4.push_back(finalPos[v * 3 + 1]);
-                allVerts4.push_back(finalPos[v * 3 + 2]);
-                allVerts4.push_back(1.0f);
-
-                allNorms4.push_back(finalNorms[v * 3 + 0]);
-                allNorms4.push_back(finalNorms[v * 3 + 1]);
-                allNorms4.push_back(finalNorms[v * 3 + 2]);
-                allNorms4.push_back(0.0f);
-            }
-            allIndices.insert(allIndices.end(), finalIdx.begin(), finalIdx.end());
-
-            // Build BLAS for this mesh
-            BlasEntry blasEntry = buildBlas(finalPos.data(), vCount, finalIdx.data(), iCount);
             const uint32_t instId = static_cast<uint32_t>(instInfos.size());
-
-            GpuInstanceData info{};
-            info.indexOffset = indexOffset;
-            info.vertexOffset = vertexOffset;
-            info.materialId = std::min<uint32_t>(m.materialId, static_cast<uint32_t>(mats.size() - 1));
-            info.flags = 0;
-            computeNormalMatrix3x3(m.transform, info.normalRow0, info.normalRow1, info.normalRow2);
+            GpuInstanceData info = makeInstanceInfo(bg.indexOffset, bg.vertexOffset, m.materialId, mats.size(), m.transform);
             instInfos.push_back(info);
 
             VkAccelerationStructureInstanceKHR vkInst{};
@@ -268,19 +414,18 @@ public:
             vkInst.mask = 0xFF;
             vkInst.instanceShaderBindingTableRecordOffset = 0;
             vkInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-            vkInst.accelerationStructureReference = blasEntry.as.address;
+            vkInst.accelerationStructureReference = bg.blasAddress;
             vkInstances.push_back(vkInst);
 
-            blases_.push_back(std::move(blasEntry));
-            totalTris += iCount / 3;
+            cachedInstLayout_.push_back({m.geometryKey, bg.vertexOffset, bg.indexOffset, bg.blasAddress});
+            totalTris += bg.triCount;
         }
 
-        // If scene is empty, add a tiny hidden degenerate triangle so TLAS is valid
         if (vkInstances.empty()) {
             const float dummyV[9] = {0, 0, -1e6f, 0.001f, 0, -1e6f, 0, 0.001f, -1e6f};
             const uint32_t dummyI[3] = {0, 1, 2};
             for (int v = 0; v < 3; ++v) {
-                allVerts4.insert(allVerts4.end(), {dummyV[v * 3], dummyV[v * 3 + 1], dummyV[v * 3 + 2], 1.0f});
+                allVerts4.insert(allVerts4.end(), {dummyV[v * 3], dummyV[v * 3 + 1], dummyV[v * 3 + 2], 0.0f});
                 allNorms4.insert(allNorms4.end(), {0.0f, 0.0f, 1.0f, 0.0f});
             }
             allIndices.insert(allIndices.end(), {0, 1, 2});
@@ -301,7 +446,6 @@ public:
 
         buildTlas(vkInstances);
 
-        // Upload SSBOs
         verticesBuf_ = makeUploadSsbo(allVerts4.data(), allVerts4.size() * sizeof(float));
         normalsBuf_ = makeUploadSsbo(allNorms4.data(), allNorms4.size() * sizeof(float));
         indicesBuf_ = makeUploadSsbo(allIndices.data(), allIndices.size() * sizeof(uint32_t));
@@ -325,7 +469,6 @@ public:
         stats_.accumulatedSamples = 0;
     }
 
-    // Render one progressive pass (sppPerFrame samples per pixel) and read back RGBA8 + optional Depth
     void renderPass(
         uint32_t width,
         uint32_t height,
@@ -338,10 +481,14 @@ public:
         bool zUp,
         float exposure,
         uint8_t* outRgba8,
-        float* outDepth = nullptr) {
+        float* outDepth = nullptr,
+        bool enableDenoise = true) {
         if (!sceneReady_ || width == 0 || height == 0) return;
 
         ensureRenderTargets(width, height);
+
+        const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
+        const bool runDenoise = enableDenoise && denoisePipeline_ != VK_NULL_HANDLE && nextAccumSamples < 32u;
 
         GpuCameraParams cam{};
         std::memcpy(cam.invView, invView16, sizeof(cam.invView));
@@ -359,6 +506,10 @@ public:
         cam.envParams[1] = domeTint_[1];
         cam.envParams[2] = domeTint_[2];
         cam.envParams[3] = exposure;
+        cam.hdriParams[0] = envTexId_;
+        cam.hdriParams[1] = textureCount_;
+        cam.hdriParams[2] = runDenoise ? 1 : 0;
+        cam.hdriParams[3] = 0;
 
         std::memcpy(camUbo_.mapped, &cam, sizeof(cam));
         flush(camUbo_);
@@ -375,9 +526,46 @@ public:
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 1, &mb, 0, nullptr, 0, nullptr);
 
+        const uint32_t gx = (width + 7u) / 8u;
+        const uint32_t gy = (height + 7u) / 8u;
+
+        // Pass 1: Hardware Vulkan VK_KHR_ray_query Monte Carlo Path Tracing
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0, nullptr);
-        vkCmdDispatch(cmd_, (width + 7u) / 8u, (height + 7u) / 8u, 1u);
+        vkCmdDispatch(cmd_, gx, gy, 1u);
+
+        // Pass 2..4: Edge-preserving A-Trous Spatial Denoiser (low SPP only, zero extra host sync!)
+        if (runDenoise) {
+            const float blend = (nextAccumSamples <= 4u)
+                ? 1.0f
+                : std::clamp(1.0f - float(nextAccumSamples - 4u) / 28.0f, 0.0f, 1.0f);
+            const uint32_t steps[3] = {1u, 2u, 4u};
+            for (int p = 0; p < 3; ++p) {
+                VkMemoryBarrier dmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                dmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                dmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(
+                    cmd_,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, 1, &dmb, 0, nullptr, 0, nullptr);
+
+                DenoisePushConstants pc{};
+                pc.width = width;
+                pc.height = height;
+                pc.stepSize = steps[p];
+                pc.writeRgba = (p == 2) ? 1u : 0u;
+                pc.exposure = exposure;
+                pc.blendFactor = blend;
+
+                vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, denoisePipeline_);
+                vkCmdBindDescriptorSets(
+                    cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, denoisePipelineLayout_, 0, 1, &denoiseSets_[p], 0, nullptr);
+                vkCmdPushConstants(
+                    cmd_, denoisePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatch(cmd_, gx, gy, 1u);
+            }
+        }
 
         VkMemoryBarrier mbOut{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mbOut.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -402,9 +590,8 @@ public:
         }
 
         frameIndex_ += 1u;
-        stats_.accumulatedSamples += std::max<uint32_t>(sppPerFrame, 1u);
+        stats_.accumulatedSamples = nextAccumSamples;
         stats_.lastRenderMs = ms;
-        // Conservative estimate: primary + ~2.5 bounce + shadow rays per sample
         const double estRays = double(width) * double(height) * double(std::max<uint32_t>(sppPerFrame, 1u)) * 3.5;
         stats_.mraysPerSec = (ms > 1e-4) ? (estRays / (ms * 1000.0)) : 0.0;
     }
@@ -428,6 +615,13 @@ private:
         Buffer verts;
         Buffer inds;
         AS as;
+    };
+
+    struct CachedInstLayout {
+        uint64_t geometryKey = 0;
+        uint32_t vertexOffset = 0;
+        uint32_t indexOffset = 0;
+        VkDeviceAddress blasAddress = 0;
     };
 
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -455,7 +649,16 @@ private:
     VkShaderModule shader_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
 
+    // Optional A-Trous Denoiser pipeline
+    VkDescriptorSetLayout denoiseLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool denoisePool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 3> denoiseSets_{};
+    VkPipelineLayout denoisePipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule denoiseShader_ = VK_NULL_HANDLE;
+    VkPipeline denoisePipeline_ = VK_NULL_HANDLE;
+
     std::vector<BlasEntry> blases_;
+    std::vector<CachedInstLayout> cachedInstLayout_;
     Buffer tlasInstancesBuf_;
     Buffer tlasScratchBuf_;
     AS tlas_;
@@ -467,8 +670,14 @@ private:
     Buffer materialsBuf_;
     Buffer lightsBuf_;
     Buffer camUbo_;
+    Buffer texMetaBuf_;
+    Buffer texPixelsBuf_;
 
     Buffer accumBuf_;
+    Buffer denoisePingBuf_;
+    Buffer denoisePongBuf_;
+    Buffer gbufNormalDepthBuf_;
+    Buffer gbufAlbedoBuf_;
     Buffer outColorBuf_;
     Buffer outDepthBuf_;
 
@@ -476,6 +685,8 @@ private:
     uint32_t height_ = 0;
     uint32_t frameIndex_ = 0;
     uint32_t lightCount_ = 0;
+    int32_t textureCount_ = 0;
+    int32_t envTexId_ = -1;
     bool sceneReady_ = false;
     std::array<float, 3> domeTint_ = {0.85f, 0.90f, 1.0f};
     RenderStats stats_;
@@ -486,6 +697,40 @@ private:
             o << what << " failed with VkResult " << int(r);
             throw std::runtime_error(o.str());
         }
+    }
+
+    static void computeAutoUv(
+        float px, float py, float pz, float nx, float ny, float nz, float& u, float& v) {
+        // Tri-planar box projection fallback when USD mesh lacks explicit `st`/`uv` primvars
+        const float ax = std::abs(nx), ay = std::abs(ny), az = std::abs(nz);
+        if (az >= ax && az >= ay) {
+            u = px * 0.5f + 0.5f;
+            v = py * 0.5f + 0.5f;
+        } else if (ax >= ay) {
+            u = py * 0.5f + 0.5f;
+            v = pz * 0.5f + 0.5f;
+        } else {
+            u = px * 0.5f + 0.5f;
+            v = pz * 0.5f + 0.5f;
+        }
+    }
+
+    static GpuInstanceData makeInstanceInfo(
+        uint32_t indexOffset,
+        uint32_t vertexOffset,
+        uint32_t materialId,
+        size_t matCount,
+        const float transform[12]) {
+        GpuInstanceData info{};
+        info.indexOffset = indexOffset;
+        info.vertexOffset = vertexOffset;
+        info.materialId = std::min<uint32_t>(materialId, static_cast<uint32_t>(matCount - 1));
+        info.flags = 0;
+        computeNormalMatrix3x3(transform, info.normalRow0, info.normalRow1, info.normalRow2);
+        std::memcpy(info.modelRow0, transform + 0, sizeof(float) * 4);
+        std::memcpy(info.modelRow1, transform + 4, sizeof(float) * 4);
+        std::memcpy(info.modelRow2, transform + 8, sizeof(float) * 4);
+        return info;
     }
 
     static void computeNormalMatrix3x3(
@@ -501,7 +746,6 @@ private:
             return;
         }
         const double invDet = 1.0 / det;
-        // Inverse-transpose of upper-left 3x3 (rows of (M^-1)^T = cofactors / det)
         r0[0] = float((e * i - f * h) * invDet);
         r0[1] = float(-(d * i - f * g) * invDet);
         r0[2] = float((d * h - e * g) * invDet);
@@ -518,6 +762,96 @@ private:
         r2[3] = 0.0f;
     }
 
+    // Zero-BLAS-rebuild fast path when dynamic objects move or materials/lights update
+    void updateTransformsMaterialsLightsFast(
+        const std::vector<MeshInput>& meshes,
+        const std::vector<GpuMaterialData>& mats,
+        const std::vector<GpuLightData>& lts) {
+        const uint32_t count = static_cast<uint32_t>(meshes.size());
+        std::vector<GpuInstanceData> instInfos;
+        std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
+        instInfos.reserve(count);
+        vkInstances.reserve(count);
+
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& m = meshes[i];
+            const auto& lay = cachedInstLayout_[i];
+            instInfos.push_back(makeInstanceInfo(lay.indexOffset, lay.vertexOffset, m.materialId, mats.size(), m.transform));
+
+            VkAccelerationStructureInstanceKHR vkInst{};
+            std::memcpy(vkInst.transform.matrix, m.transform, sizeof(float) * 12);
+            vkInst.instanceCustomIndex = i & 0x00FFFFFFu;
+            vkInst.mask = 0xFF;
+            vkInst.instanceShaderBindingTableRecordOffset = 0;
+            vkInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            vkInst.accelerationStructureReference = lay.blasAddress;
+            vkInstances.push_back(vkInst);
+        }
+
+        // Update instance SSBO + TLAS instance buffer in place (no reallocation!)
+        std::memcpy(instancesBuf_.mapped, instInfos.data(), size_t(count) * sizeof(GpuInstanceData));
+        flush(instancesBuf_);
+        std::memcpy(tlasInstancesBuf_.mapped, vkInstances.data(), size_t(count) * sizeof(VkAccelerationStructureInstanceKHR));
+        flush(tlasInstancesBuf_);
+
+        bool descriptorsNeedUpdate = false;
+        const VkDeviceSize matBytes = mats.size() * sizeof(GpuMaterialData);
+        if (matBytes <= materialsBuf_.size) {
+            std::memcpy(materialsBuf_.mapped, mats.data(), matBytes);
+            flush(materialsBuf_);
+        } else {
+            vkDeviceWaitIdle(device_);
+            freeBuffer(materialsBuf_);
+            materialsBuf_ = makeUploadSsbo(mats.data(), matBytes);
+            descriptorsNeedUpdate = true;
+        }
+
+        const VkDeviceSize ltBytes = lts.size() * sizeof(GpuLightData);
+        if (ltBytes <= lightsBuf_.size) {
+            std::memcpy(lightsBuf_.mapped, lts.data(), ltBytes);
+            flush(lightsBuf_);
+        } else {
+            vkDeviceWaitIdle(device_);
+            freeBuffer(lightsBuf_);
+            lightsBuf_ = makeUploadSsbo(lts.data(), ltBytes);
+            descriptorsNeedUpdate = true;
+        }
+
+        // Rebuild TLAS in-place into existing storage (no BLAS rebuild, zero allocations!)
+        VkAccelerationStructureGeometryInstancesDataKHR id{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+        id.data.deviceAddress = addressOf(tlasInstancesBuf_.buffer);
+
+        VkAccelerationStructureGeometryKHR tg{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        tg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        tg.geometry.instances = id;
+
+        VkAccelerationStructureBuildGeometryInfoKHR tb{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        tb.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        tb.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        tb.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        tb.dstAccelerationStructure = tlas_.handle;
+        tb.geometryCount = 1;
+        tb.pGeometries = &tg;
+        tb.scratchData.deviceAddress = addressOf(tlasScratchBuf_.buffer);
+
+        VkAccelerationStructureBuildRangeInfoKHR tr{};
+        tr.primitiveCount = count;
+        const VkAccelerationStructureBuildRangeInfoKHR* trs[] = {&tr};
+
+        beginCmd();
+        cmdBuildAS_(cmd_, 1, &tb, trs);
+        submitCmd();
+
+        if (descriptorsNeedUpdate && width_ > 0 && height_ > 0) {
+            updateDescriptors();
+        }
+        frameIndex_ = 0;
+        stats_.accumulatedSamples = 0;
+        stats_.tlasOnlyUpdates += 1;
+    }
+
     uint32_t memoryType(
         uint32_t bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) const {
         int score = -1;
@@ -527,10 +861,7 @@ private:
             auto f = memProps_.memoryTypes[i].propertyFlags;
             if ((f & required) != required) continue;
             int s = __builtin_popcount(f & preferred);
-            if (s > score) {
-                score = s;
-                best = i;
-            }
+            if (s > score) { score = s; best = i; }
         }
         if (best == UINT32_MAX) throw std::runtime_error("no suitable Vulkan memory type");
         return best;
@@ -811,16 +1142,29 @@ private:
         if (w == width_ && h == height_ && accumBuf_.buffer) return;
         vkDeviceWaitIdle(device_);
         freeBuffer(accumBuf_);
+        freeBuffer(denoisePingBuf_);
+        freeBuffer(denoisePongBuf_);
+        freeBuffer(gbufNormalDepthBuf_);
+        freeBuffer(gbufAlbedoBuf_);
         freeBuffer(outColorBuf_);
         freeBuffer(outDepthBuf_);
 
         const VkDeviceSize pixels = VkDeviceSize(w) * VkDeviceSize(h);
-        accumBuf_ = makeBuffer(
-            pixels * 4 * sizeof(float),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            false, false);
+        const VkDeviceSize vec4Bytes = pixels * 4 * sizeof(float);
+        auto makeDevSsbo = [&](VkDeviceSize bytes) {
+            return makeBuffer(
+                bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false, false);
+        };
+        accumBuf_ = makeDevSsbo(vec4Bytes);
+        denoisePingBuf_ = makeDevSsbo(vec4Bytes);
+        denoisePongBuf_ = makeDevSsbo(vec4Bytes);
+        gbufNormalDepthBuf_ = makeDevSsbo(vec4Bytes);
+        gbufAlbedoBuf_ = makeDevSsbo(vec4Bytes);
+
         outColorBuf_ = makeBuffer(
             pixels * sizeof(uint32_t),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -849,20 +1193,24 @@ private:
         aw.accelerationStructureCount = 1;
         aw.pAccelerationStructures = &tlas_.handle;
 
-        std::array<VkDescriptorBufferInfo, 10> bis{{
-            {verticesBuf_.buffer, 0, verticesBuf_.size},
-            {normalsBuf_.buffer, 0, normalsBuf_.size},
-            {indicesBuf_.buffer, 0, indicesBuf_.size},
-            {instancesBuf_.buffer, 0, instancesBuf_.size},
-            {materialsBuf_.buffer, 0, materialsBuf_.size},
-            {lightsBuf_.buffer, 0, lightsBuf_.size},
-            {accumBuf_.buffer, 0, accumBuf_.size},
-            {outColorBuf_.buffer, 0, outColorBuf_.size},
-            {outDepthBuf_.buffer, 0, outDepthBuf_.size},
-            {camUbo_.buffer, 0, camUbo_.size},
+        std::array<VkDescriptorBufferInfo, 14> bis{{
+            {verticesBuf_.buffer, 0, verticesBuf_.size},          // 1
+            {normalsBuf_.buffer, 0, normalsBuf_.size},            // 2
+            {indicesBuf_.buffer, 0, indicesBuf_.size},            // 3
+            {instancesBuf_.buffer, 0, instancesBuf_.size},        // 4
+            {materialsBuf_.buffer, 0, materialsBuf_.size},        // 5
+            {lightsBuf_.buffer, 0, lightsBuf_.size},              // 6
+            {accumBuf_.buffer, 0, accumBuf_.size},                // 7
+            {outColorBuf_.buffer, 0, outColorBuf_.size},          // 8
+            {outDepthBuf_.buffer, 0, outDepthBuf_.size},          // 9
+            {camUbo_.buffer, 0, camUbo_.size},                    // 10 (UBO)
+            {texMetaBuf_.buffer, 0, texMetaBuf_.size},            // 11
+            {texPixelsBuf_.buffer, 0, texPixelsBuf_.size},        // 12
+            {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size}, // 13
+            {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},      // 14
         }};
 
-        std::array<VkWriteDescriptorSet, 11> w{};
+        std::array<VkWriteDescriptorSet, 15> w{};
         w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[0].pNext = &aw;
         w[0].dstSet = descriptorSet_;
@@ -870,26 +1218,51 @@ private:
         w[0].descriptorCount = 1;
         w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 
-        for (uint32_t i = 0; i < 9; ++i) {
+        for (uint32_t i = 0; i < 14; ++i) {
             w[i + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i + 1].dstSet = descriptorSet_;
             w[i + 1].dstBinding = i + 1;
             w[i + 1].descriptorCount = 1;
-            w[i + 1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i + 1].descriptorType = (i == 9)
+                ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             w[i + 1].pBufferInfo = &bis[i];
         }
-        w[10].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[10].dstSet = descriptorSet_;
-        w[10].dstBinding = 10;
-        w[10].descriptorCount = 1;
-        w[10].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        w[10].pBufferInfo = &bis[9];
-
         vkUpdateDescriptorSets(device_, static_cast<uint32_t>(w.size()), w.data(), 0, nullptr);
+
+        // Update 3 ping-pong descriptor sets for A-Trous denoiser:
+        // pass 0: accum -> ping, pass 1: ping -> pong, pass 2: pong -> ping (+ outColor)
+        if (denoisePipeline_ != VK_NULL_HANDLE) {
+            const std::array<std::pair<const Buffer*, const Buffer*>, 3> pairs{{
+                {&accumBuf_, &denoisePingBuf_},
+                {&denoisePingBuf_, &denoisePongBuf_},
+                {&denoisePongBuf_, &denoisePingBuf_},
+            }};
+            for (int p = 0; p < 3; ++p) {
+                std::array<VkDescriptorBufferInfo, 5> dbis{{
+                    {pairs[p].first->buffer, 0, pairs[p].first->size},
+                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},
+                    {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},
+                    {pairs[p].second->buffer, 0, pairs[p].second->size},
+                    {outColorBuf_.buffer, 0, outColorBuf_.size},
+                }};
+                std::array<VkWriteDescriptorSet, 5> dw{};
+                for (uint32_t b = 0; b < 5; ++b) {
+                    dw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    dw[b].dstSet = denoiseSets_[p];
+                    dw[b].dstBinding = b;
+                    dw[b].descriptorCount = 1;
+                    dw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    dw[b].pBufferInfo = &dbis[b];
+                }
+                vkUpdateDescriptorSets(device_, 5, dw.data(), 0, nullptr);
+            }
+        }
     }
 
     void clearScene() {
         sceneReady_ = false;
+        cachedInstLayout_.clear();
         freeBuffer(tlasScratchBuf_);
         freeBuffer(tlasInstancesBuf_);
         destroyAS(tlas_);
@@ -907,7 +1280,7 @@ private:
         freeBuffer(lightsBuf_);
     }
 
-    void init(const std::string& spirvPath) {
+    void init(const std::string& spirvPath, const std::string& denoiseSpvPath) {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "isaac-radeon-pathtracer";
         app.apiVersion = VK_API_VERSION_1_2;
@@ -920,7 +1293,6 @@ private:
         std::vector<VkPhysicalDevice> ps(n);
         check(vkEnumeratePhysicalDevices(instance_, &n, ps.data()), "vkEnumeratePhysicalDevices(list)");
 
-        // Prefer discrete AMD Radeon GPU with ray-query; fall back to any ray-query GPU
         int bestScore = -1;
         for (auto p : ps) {
             VkPhysicalDeviceProperties pr{};
@@ -948,7 +1320,7 @@ private:
             if (!bq.bufferDeviceAddress || !aq.accelerationStructure || !rq.rayQuery) continue;
 
             int score = 1;
-            if (pr.vendorID == 0x1002) score += 100; // AMD Radeon
+            if (pr.vendorID == 0x1002) score += 100;
             if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 50;
             if (score > bestScore) {
                 bestScore = score;
@@ -1023,13 +1395,18 @@ private:
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         check(vkCreateFence(device_, &fi, nullptr, &fence_), "vkCreateFence");
 
-        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO
-        std::array<VkDescriptorSetLayoutBinding, 11> bindings{};
+        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11..14=SSBO (textures + G-buffers)
+        std::array<VkDescriptorSetLayoutBinding, 15> bindings{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 1; i <= 9; ++i) {
-            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 1; i <= 14; ++i) {
+            bindings[i] = {
+                i,
+                (i == 10) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                1,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                nullptr,
+            };
         }
-        bindings[10] = {10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
 
         VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dl.bindingCount = static_cast<uint32_t>(bindings.size());
@@ -1038,7 +1415,7 @@ private:
 
         std::array<VkDescriptorPoolSize, 3> psizes{{
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 13},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
         }};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1080,6 +1457,73 @@ private:
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             true, false);
+
+        // Initialize default 1x1 white texture buffer so descriptors are always valid
+        const uint32_t defMeta[4] = {0u, 1u, 1u, 0u};
+        const float defPx[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        texMetaBuf_ = makeUploadSsbo(defMeta, sizeof(defMeta));
+        texPixelsBuf_ = makeUploadSsbo(defPx, sizeof(defPx));
+
+        // Optional A-Trous denoiser pipeline
+        if (!denoiseSpvPath.empty()) {
+            std::ifstream checkFile(denoiseSpvPath, std::ios::binary);
+            if (checkFile.good()) {
+                initDenoiser(denoiseSpvPath);
+            }
+        }
+    }
+
+    void initDenoiser(const std::string& denoiseSpvPath) {
+        std::array<VkDescriptorSetLayoutBinding, 5> dbs{};
+        for (uint32_t i = 0; i < 5; ++i) {
+            dbs[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 5;
+        dl.pBindings = dbs.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &denoiseLayout_), "denoise layout");
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 3;
+        dp.poolSizeCount = 1;
+        dp.pPoolSizes = &dps;
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &denoisePool_), "denoise pool");
+
+        std::array<VkDescriptorSetLayout, 3> layouts{denoiseLayout_, denoiseLayout_, denoiseLayout_};
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = denoisePool_;
+        da.descriptorSetCount = 3;
+        da.pSetLayouts = layouts.data();
+        check(vkAllocateDescriptorSets(device_, &da, denoiseSets_.data()), "denoise sets");
+
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(DenoisePushConstants);
+
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &denoiseLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &denoisePipelineLayout_), "denoise pipeline layout");
+
+        auto words = readSpv(denoiseSpvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &denoiseShader_), "denoise shader");
+
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = denoiseShader_;
+        st.pName = "main";
+
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = denoisePipelineLayout_;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &denoisePipeline_), "denoise pipeline");
     }
 
     void cleanup() {
@@ -1090,10 +1534,21 @@ private:
         }
         vkDeviceWaitIdle(device_);
         clearScene();
+        freeBuffer(texPixelsBuf_);
+        freeBuffer(texMetaBuf_);
         freeBuffer(camUbo_);
         freeBuffer(outDepthBuf_);
         freeBuffer(outColorBuf_);
+        freeBuffer(gbufAlbedoBuf_);
+        freeBuffer(gbufNormalDepthBuf_);
+        freeBuffer(denoisePongBuf_);
+        freeBuffer(denoisePingBuf_);
         freeBuffer(accumBuf_);
+        if (denoisePipeline_) vkDestroyPipeline(device_, denoisePipeline_, nullptr);
+        if (denoiseShader_) vkDestroyShaderModule(device_, denoiseShader_, nullptr);
+        if (denoisePipelineLayout_) vkDestroyPipelineLayout(device_, denoisePipelineLayout_, nullptr);
+        if (denoisePool_) vkDestroyDescriptorPool(device_, denoisePool_, nullptr);
+        if (denoiseLayout_) vkDestroyDescriptorSetLayout(device_, denoiseLayout_, nullptr);
         if (pipeline_) vkDestroyPipeline(device_, pipeline_, nullptr);
         if (shader_) vkDestroyShaderModule(device_, shader_, nullptr);
         if (pipelineLayout_) vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);

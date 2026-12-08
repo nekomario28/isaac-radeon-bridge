@@ -9,10 +9,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(ISAAC_RADEON_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 include("${ISAAC_RADEON_REPO_ROOT}/cmake/IsaacUsdRuntime.cmake")
-isaac_require_usd_libs(usd_hd usd_hf usd_plug usd_sdf usd_tf usd_vt usd_gf usd_python usd_boost)
+isaac_require_usd_libs(usd_hd usd_hf usd_hio usd_plug usd_sdf usd_tf usd_vt usd_gf usd_python usd_boost)
 
 if(NOT DEFINED RADEON_PT_SPV_PATH)
     set(RADEON_PT_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_DENOISE_SPV_PATH)
+    set(RADEON_PT_DENOISE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-denoise.comp.spv")
 endif()
 
 add_library(
@@ -59,6 +62,7 @@ target_link_libraries(
         "-Wl,--no-as-needed"
         usd_hd
         usd_hf
+        usd_hio
         usd_tf
         usd_sdf
         usd_plug
@@ -90,4 +94,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy
         "${RADEON_PT_SPV_PATH}"
         "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${RADEON_PT_DENOISE_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-denoise.comp.spv"
 )

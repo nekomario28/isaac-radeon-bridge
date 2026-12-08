@@ -148,8 +148,10 @@ COPY --from=zluda-builder /src/_deps/zluda-v7-preview.3 /opt/isaac-radeon-bridge
 RUN cd /opt/isaac-radeon-bridge && \
     ./scripts/ensure-zluda-radv-uuid-shim.sh && \
     ./scripts/ensure-pxr-storm-shadow-shim.sh && \
-    mkdir -p build/p17/shaders && \
+    mkdir -p build/p17/shaders build/hd-radeon-pathtracer && \
     glslangValidator -V --target-env vulkan1.2 shaders/p17-ray-query.comp -o build/p17/shaders/ray-query.comp.spv && \
+    glslangValidator -V --target-env vulkan1.2 shaders/radeon-pathtracer.comp -o build/hd-radeon-pathtracer/radeon-pathtracer.comp.spv && \
+    glslangValidator -V --target-env vulkan1.2 shaders/radeon-pathtracer-denoise.comp -o build/hd-radeon-pathtracer/radeon-pathtracer-denoise.comp.spv && \
     g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared -Wall -Wextra -Wpedantic \
       tools/p17-vulkan-ray-backend-entry.cpp -Wl,-l:libvulkan.so.1 -o build/p17/libisaac_radeon_vulkan_ray.so && \
     ./scripts/install-official-compat.sh --install-user-bin && \

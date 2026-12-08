@@ -1,11 +1,16 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// OpenUSD Hydra Render Delegate ("Radeon Path Tracer") backed by Vulkan
+// OpenUSD Hydra Render Delegate ("Radeon Path Tracer v2") backed by Vulkan
 // VK_KHR_ray_query progressive Monte Carlo Path Tracing on AMD Radeon GPUs.
 //
-// Integrates directly with Isaac Sim 6.0.1's `omni.hydra.pxr` engine via
-// PXR_PLUGINPATH_NAME (`--/pxr/rendermode=HdRadeonRendererPlugin`).
+// Features:
+//  - BLAS geometry caching & zero-BLAS-rebuild incremental TLAS updates on motion
+//  - UV 2D textures (Albedo, Tangent-Space Normal Map, Roughness, Metallic) via HioImage
+//  - Equirectangular HDRI DomeLight IBL (.hdr/.exr/.png/.jpg) via HioImage
+//  - Edge-preserving 3-pass A-Trous spatial denoiser for clean low-SPP interactive frames
+//  - Integrates directly with Isaac Sim 6.0.1's `omni.hydra.pxr` engine via
+//    PXR_PLUGINPATH_NAME (`--/pxr/rendermode=HdRadeonRendererPlugin`).
 
 #include "radeon_pathtracer_vk.hpp"
 
@@ -42,12 +47,16 @@
 #include "pxr/imaging/hd/resourceRegistry.h"
 #include "pxr/imaging/hd/sceneDelegate.h"
 #include "pxr/imaging/hd/tokens.h"
+#include "pxr/imaging/hio/image.h"
+#include "pxr/imaging/hio/types.h"
+#include "pxr/usd/sdf/assetPath.h"
 
 #include <dlfcn.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -69,27 +78,30 @@ TF_DEFINE_PRIVATE_TOKENS(
     (maxSamples)
     (maxBounces)
     (exposure)
+    (denoise)
 );
 
-std::string resolveSpirvPath() {
-    if (const char* env = std::getenv("ISAAC_RADEON_PATHTRACER_SPV")) {
-        if (*env && std::filesystem::exists(env)) {
-            return std::string(env);
+std::string resolveSpirvFile(const char* envVar, const char* filename) {
+    if (envVar) {
+        if (const char* env = std::getenv(envVar)) {
+            if (*env && std::filesystem::exists(env)) {
+                return std::string(env);
+            }
         }
     }
     Dl_info info{};
-    if (dladdr(reinterpret_cast<const void*>(&resolveSpirvPath), &info) && info.dli_fname) {
+    if (dladdr(reinterpret_cast<const void*>(&resolveSpirvFile), &info) && info.dli_fname) {
         std::filesystem::path soPath(info.dli_fname);
-        std::filesystem::path beside = soPath.parent_path() / "radeon-pathtracer.comp.spv";
+        std::filesystem::path beside = soPath.parent_path() / filename;
         if (std::filesystem::exists(beside)) {
             return beside.string();
         }
-        std::filesystem::path shadersDir = soPath.parent_path().parent_path() / "shaders" / "radeon-pathtracer.comp.spv";
+        std::filesystem::path shadersDir = soPath.parent_path().parent_path() / "shaders" / filename;
         if (std::filesystem::exists(shadersDir)) {
             return shadersDir.string();
         }
     }
-    return "radeon-pathtracer.comp.spv";
+    return std::filesystem::exists(filename) ? std::string(filename) : std::string();
 }
 
 inline void gfMatrix4dToRowMajor3x4(const GfMatrix4d& m, float out[12]) {
@@ -103,8 +115,6 @@ inline void gfMatrix4dToRowMajor3x4(const GfMatrix4d& m, float out[12]) {
 }
 
 inline void gfMatrix4dToGlslMat4(const GfMatrix4d& m, float out[16]) {
-    // Copy raw row-major USD matrix directly to GLSL column-major mat4:
-    // GLSL column j gets USD row j, so M_glsl * col == row * M_usd.
     const double* src = m.GetArray();
     for (int i = 0; i < 16; ++i) {
         out[i] = static_cast<float>(src[i]);
@@ -116,9 +126,220 @@ inline float srgbByteToLinear(uint8_t b) {
     return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
 }
 
+inline uint64_t fnv1aUpdate(uint64_t h, const void* data, size_t bytes) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= uint64_t(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+inline uint64_t computeGeometryHash(
+    const std::string& primId,
+    const std::vector<float>& positions,
+    const std::vector<float>& normals,
+    const std::vector<float>& uvs,
+    const std::vector<uint32_t>& indices) {
+    uint64_t h = 14695981039346656037ull;
+    h = fnv1aUpdate(h, primId.data(), primId.size());
+    const uint64_t counts[4] = {
+        positions.size(), normals.size(), uvs.size(), indices.size()
+    };
+    h = fnv1aUpdate(h, counts, sizeof(counts));
+    if (!positions.empty()) h = fnv1aUpdate(h, positions.data(), positions.size() * sizeof(float));
+    if (!normals.empty()) h = fnv1aUpdate(h, normals.data(), normals.size() * sizeof(float));
+    if (!uvs.empty()) h = fnv1aUpdate(h, uvs.data(), uvs.size() * sizeof(float));
+    if (!indices.empty()) h = fnv1aUpdate(h, indices.data(), indices.size() * sizeof(uint32_t));
+    return (h == 0ull) ? 1ull : h;
+}
+
+inline std::string toLowerCopy(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+inline bool isLinearHdrExtension(const std::string& path) {
+    const std::string ext = toLowerCopy(std::filesystem::path(path).extension().string());
+    return ext == ".hdr" || ext == ".exr" || ext == ".pic" || ext == ".pfm";
+}
+
+inline std::string extractAssetPathString(const VtValue& v) {
+    if (v.IsHolding<SdfAssetPath>()) {
+        const auto& ap = v.UncheckedGet<SdfAssetPath>();
+        if (!ap.GetResolvedPath().empty()) return ap.GetResolvedPath();
+        return ap.GetAssetPath();
+    }
+    if (v.IsHolding<std::string>()) {
+        return v.UncheckedGet<std::string>();
+    }
+    return {};
+}
+
+bool loadTextureHio(
+    const std::string& path,
+    bool isSrgb,
+    bool flipVertical,
+    radeon_pt::TextureInput& outTex) {
+    if (path.empty() || !std::filesystem::exists(path)) {
+        return false;
+    }
+
+    HioImageSharedPtr img = HioImage::OpenForReading(
+        path,
+        /*subimage=*/0,
+        /*mip=*/0,
+        HioImage::SourceColorSpace::Raw,
+        /*suppressErrors=*/true);
+    if (!img) {
+        return false;
+    }
+
+    const int w = img->GetWidth();
+    const int h = img->GetHeight();
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+
+    const size_t pixelCount = size_t(w) * size_t(h);
+    std::vector<float> rgba(pixelCount * 4, 1.0f);
+
+    // Try direct RGBA32F read first
+    HioImage::StorageSpec spec{};
+    spec.width = w;
+    spec.height = h;
+    spec.depth = 1;
+    spec.format = HioFormatFloat32Vec4;
+    spec.flipped = flipVertical;
+    spec.data = rgba.data();
+
+    bool ok = img->Read(spec);
+    if (!ok) {
+        // Fallback: read in native HioFormat and unpack cleanly to RGBA32F
+        const HioFormat nativeFmt = img->GetFormat();
+        const int bpp = img->GetBytesPerPixel();
+        if (nativeFmt == HioFormatInvalid || bpp <= 0) {
+            return false;
+        }
+        std::vector<uint8_t> raw(pixelCount * size_t(bpp), 0);
+        spec.format = nativeFmt;
+        spec.data = raw.data();
+        if (!img->Read(spec)) {
+            return false;
+        }
+
+        auto fillFromUnorm8 = [&](int comps) {
+            for (size_t i = 0; i < pixelCount; ++i) {
+                const uint8_t* p = raw.data() + i * size_t(comps);
+                const float r = float(p[0]) / 255.0f;
+                const float g = (comps >= 2) ? (float(p[1]) / 255.0f) : r;
+                const float b = (comps >= 3) ? (float(p[2]) / 255.0f) : r;
+                const float a = (comps >= 4) ? (float(p[3]) / 255.0f) : 1.0f;
+                rgba[i * 4 + 0] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = a;
+            }
+            return true;
+        };
+        auto fillFromFloat32 = [&](int comps) {
+            const auto* fp = reinterpret_cast<const float*>(raw.data());
+            for (size_t i = 0; i < pixelCount; ++i) {
+                const float* p = fp + i * size_t(comps);
+                const float r = p[0];
+                const float g = (comps >= 2) ? p[1] : r;
+                const float b = (comps >= 3) ? p[2] : r;
+                const float a = (comps >= 4) ? p[3] : 1.0f;
+                rgba[i * 4 + 0] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = a;
+            }
+            return true;
+        };
+        auto fillFromFloat16 = [&](int comps) {
+            const auto* hp = reinterpret_cast<const GfHalf*>(raw.data());
+            for (size_t i = 0; i < pixelCount; ++i) {
+                const GfHalf* p = hp + i * size_t(comps);
+                const float r = float(p[0]);
+                const float g = (comps >= 2) ? float(p[1]) : r;
+                const float b = (comps >= 3) ? float(p[2]) : r;
+                const float a = (comps >= 4) ? float(p[3]) : 1.0f;
+                rgba[i * 4 + 0] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = a;
+            }
+            return true;
+        };
+
+        switch (nativeFmt) {
+            case HioFormatUNorm8:
+            case HioFormatUNorm8srgb: ok = fillFromUnorm8(1); break;
+            case HioFormatUNorm8Vec2:
+            case HioFormatUNorm8Vec2srgb: ok = fillFromUnorm8(2); break;
+            case HioFormatUNorm8Vec3:
+            case HioFormatUNorm8Vec3srgb: ok = fillFromUnorm8(3); break;
+            case HioFormatUNorm8Vec4:
+            case HioFormatUNorm8Vec4srgb: ok = fillFromUnorm8(4); break;
+            case HioFormatFloat32: ok = fillFromFloat32(1); break;
+            case HioFormatFloat32Vec2: ok = fillFromFloat32(2); break;
+            case HioFormatFloat32Vec3: ok = fillFromFloat32(3); break;
+            case HioFormatFloat32Vec4: ok = fillFromFloat32(4); break;
+            case HioFormatFloat16: ok = fillFromFloat16(1); break;
+            case HioFormatFloat16Vec2: ok = fillFromFloat16(2); break;
+            case HioFormatFloat16Vec3: ok = fillFromFloat16(3); break;
+            case HioFormatFloat16Vec4: ok = fillFromFloat16(4); break;
+            default: ok = false; break;
+        }
+    }
+
+    if (!ok) {
+        return false;
+    }
+
+    // Box-downsample very large textures (> 2048px) to keep SSBO footprint brisk
+    uint32_t curW = static_cast<uint32_t>(w);
+    uint32_t curH = static_cast<uint32_t>(h);
+    while (curW > 2048u || curH > 2048u) {
+        const uint32_t nextW = std::max(curW / 2u, 1u);
+        const uint32_t nextH = std::max(curH / 2u, 1u);
+        std::vector<float> down(size_t(nextW) * size_t(nextH) * 4, 0.0f);
+        for (uint32_t y = 0; y < nextH; ++y) {
+            const uint32_t y0 = std::min(y * 2u, curH - 1u);
+            const uint32_t y1 = std::min(y * 2u + 1u, curH - 1u);
+            for (uint32_t x = 0; x < nextW; ++x) {
+                const uint32_t x0 = std::min(x * 2u, curW - 1u);
+                const uint32_t x1 = std::min(x * 2u + 1u, curW - 1u);
+                const size_t i00 = (size_t(y0) * curW + x0) * 4;
+                const size_t i10 = (size_t(y0) * curW + x1) * 4;
+                const size_t i01 = (size_t(y1) * curW + x0) * 4;
+                const size_t i11 = (size_t(y1) * curW + x1) * 4;
+                const size_t dst = (size_t(y) * nextW + x) * 4;
+                for (int c = 0; c < 4; ++c) {
+                    down[dst + c] = 0.25f * (rgba[i00 + c] + rgba[i10 + c] + rgba[i01 + c] + rgba[i11 + c]);
+                }
+            }
+        }
+        rgba = std::move(down);
+        curW = nextW;
+        curH = nextH;
+    }
+
+    outTex.width = curW;
+    outTex.height = curH;
+    outTex.isSrgb = isSrgb;
+    outTex.rgba32f = std::move(rgba);
+    return true;
+}
+
 struct MeshRecord {
+    uint64_t geometryKey = 0;
     std::vector<float> positions;
     std::vector<float> normals;
+    std::vector<float> uvs;
     std::vector<uint32_t> indices;
     std::vector<GfMatrix4d> transforms;
     SdfPath materialId;
@@ -137,6 +358,7 @@ struct LightRecord {
     float radius = 0.25f;
     float width = 1.0f;
     float height = 1.0f;
+    int32_t hdriTexId = -1;
     bool visible = true;
 };
 
@@ -150,6 +372,12 @@ public:
     std::map<SdfPath, MeshRecord> meshes;
     std::map<SdfPath, radeon_pt::GpuMaterialData> materials;
     std::map<SdfPath, LightRecord> lights;
+
+    std::vector<radeon_pt::TextureInput> textures;
+    std::map<std::string, int32_t> textureCache;
+    bool texturesDirty = false;
+    int32_t uploadedHdriTexId = -1;
+
     std::atomic<uint64_t> sceneVersion{1};
     uint64_t uploadedVersion = 0;
 
@@ -161,15 +389,42 @@ public:
     std::atomic<int> maxSamples{128};
     std::atomic<int> maxBounces{6};
     std::atomic<float> exposure{1.0f};
+    std::atomic<bool> denoiseEnabled{true};
+    std::atomic<bool> logStats{false};
+
+    int32_t registerTextureLocked(const std::string& rawPath, bool isSrgb, bool flipVertical) {
+        if (rawPath.empty()) return -1;
+        const std::string key = rawPath + "|" + (isSrgb ? "1" : "0") + "|" + (flipVertical ? "1" : "0");
+        auto it = textureCache.find(key);
+        if (it != textureCache.end()) {
+            return it->second;
+        }
+        radeon_pt::TextureInput tex;
+        if (!loadTextureHio(rawPath, isSrgb, flipVertical, tex)) {
+            textureCache[key] = -1;
+            return -1;
+        }
+        const int32_t id = static_cast<int32_t>(textures.size());
+        std::cerr << "[HdRadeonPathTracer] Loaded texture #" << id << ": " << rawPath
+                  << " (" << tex.width << "x" << tex.height
+                  << (isSrgb ? ", sRGB" : ", Linear") << ")\n";
+        textures.push_back(std::move(tex));
+        textureCache[key] = id;
+        texturesDirty = true;
+        return id;
+    }
 
     radeon_pt::PathTracerEngine* getOrCreateEngineLocked() {
         if (!initAttempted) {
             initAttempted = true;
             try {
-                const std::string spv = resolveSpirvPath();
-                engine = std::make_unique<radeon_pt::PathTracerEngine>(spv);
-                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query initialized on: "
-                          << engine->deviceName() << " (SPV: " << spv << ")\n";
+                const std::string spv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_SPV", "radeon-pathtracer.comp.spv");
+                const std::string denoiseSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_DENOISE_SPV", "radeon-pathtracer-denoise.comp.spv");
+                engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv);
+                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v2 initialized on: "
+                          << engine->deviceName()
+                          << " (SPV: " << spv
+                          << ", Denoise: " << (denoiseSpv.empty() ? "off" : denoiseSpv) << ")\n";
             } catch (const std::exception& e) {
                 initError = e.what();
                 std::cerr << "[HdRadeonPathTracer] Vulkan init failed: " << initError << "\n";
@@ -180,7 +435,26 @@ public:
 
     void syncSceneToGpuLocked() {
         const uint64_t curVer = sceneVersion.load();
-        if (curVer == uploadedVersion || !engine) return;
+        if (curVer == uploadedVersion && !texturesDirty) return;
+        if (!engine) return;
+
+        // Resolve active HDRI DomeLight texture ID
+        int32_t activeHdriTexId = -1;
+        for (const auto& [path, lr] : lights) {
+            if (!lr.visible) continue;
+            if (lr.typeId == HdPrimTypeTokens->domeLight && lr.hdriTexId >= 0) {
+                activeHdriTexId = lr.hdriTexId;
+                break;
+            }
+        }
+
+        if (texturesDirty || activeHdriTexId != uploadedHdriTexId) {
+            engine->uploadTextures(textures, activeHdriTexId);
+            texturesDirty = false;
+            uploadedHdriTexId = activeHdriTexId;
+        }
+
+        if (curVer == uploadedVersion) return;
 
         std::vector<radeon_pt::GpuMaterialData> gpuMats;
         std::map<SdfPath, uint32_t> matIndex;
@@ -215,8 +489,10 @@ public:
                 : rec.transforms;
             for (const GfMatrix4d& xf : xforms) {
                 radeon_pt::MeshInput mi;
+                mi.geometryKey = rec.geometryKey;
                 mi.positions = rec.positions;
                 mi.normals = rec.normals;
+                mi.uvs = rec.uvs;
                 mi.indices = rec.indices;
                 mi.materialId = mId;
                 gfMatrix4dToRowMajor3x4(xf, mi.transform);
@@ -226,20 +502,24 @@ public:
 
         std::vector<radeon_pt::GpuLightData> gpuLights;
         std::array<float, 3> domeTint = {0.75f, 0.82f, 0.92f};
-        bool hasDome = false;
 
         for (const auto& [path, lr] : lights) {
             if (!lr.visible) continue;
             const float expScale = std::pow(2.0f, std::clamp(lr.exposure, -10.0f, 12.0f));
             const float power = lr.intensity * expScale;
             if (lr.typeId == HdPrimTypeTokens->domeLight) {
-                const float domeScale = std::clamp(power * 0.002f + (power < 20.0f ? power * 0.55f : 0.0f), 0.1f, 3.0f);
+                float domeScale = 1.0f;
+                if (lr.hdriTexId >= 0) {
+                    domeScale = (power > 50.0f) ? std::clamp(power / 1000.0f, 0.1f, 6.0f)
+                                                : std::clamp(power, 0.1f, 6.0f);
+                } else {
+                    domeScale = std::clamp(power * 0.002f + (power < 20.0f ? power * 0.55f : 0.0f), 0.1f, 3.0f);
+                }
                 domeTint = {
                     lr.color[0] * domeScale,
                     lr.color[1] * domeScale,
                     lr.color[2] * domeScale,
                 };
-                hasDome = true;
                 continue;
             }
 
@@ -250,7 +530,6 @@ public:
             gl.sizeParams[3] = 1.0f;
 
             const GfVec3d pos = lr.transform.ExtractTranslation();
-            // USD lights emit along local -Z; direction TO light is +Z transformed
             GfVec3d dirZ = lr.transform.TransformDir(GfVec3d(0.0, 0.0, 1.0));
             if (dirZ.GetLengthSq() > 1e-12) dirZ.Normalize();
             GfVec3d rightX = lr.transform.TransformDir(GfVec3d(1.0, 0.0, 0.0));
@@ -263,7 +542,6 @@ public:
                 gl.posDirType[1] = float(dirZ[1]);
                 gl.posDirType[2] = float(dirZ[2]);
                 gl.posDirType[3] = 0.0f;
-                // Isaac Sim distant lights often use 500..3000 lux; normalize gently for path tracing
                 const float normI = (power > 50.0f) ? (power / 800.0f) : power;
                 gl.colorIntensity[3] = std::clamp(normI, 0.2f, 12.0f);
                 const float halfRad = std::clamp(lr.angleDeg, 0.25f, 15.0f) * 0.5f * (3.14159265f / 180.0f);
@@ -302,7 +580,6 @@ public:
             }
             gpuLights.push_back(gl);
         }
-        (void)hasDome;
 
         engine->uploadScene(gpuMeshes, gpuMats, gpuLights, domeTint);
         uploadedVersion = curVer;
@@ -428,50 +705,48 @@ public:
         if (*dirtyBits & HdChangeTracker::DirtyTransform) {
             _localTransform = sceneDelegate->GetTransform(id);
         }
+
+        bool geomDirty = false;
         if (*dirtyBits & HdChangeTracker::DirtyTopology) {
             _topology = GetMeshTopology(sceneDelegate);
             HdMeshUtil util(&_topology, id);
             VtVec3iArray triIndices;
             VtIntArray primParams;
             util.ComputeTriangleIndices(&triIndices, &primParams);
-            _record.indices.clear();
-            _record.indices.reserve(triIndices.size() * 3);
-            for (const GfVec3i& tri : triIndices) {
-                _record.indices.push_back(static_cast<uint32_t>(tri[0]));
-                _record.indices.push_back(static_cast<uint32_t>(tri[1]));
-                _record.indices.push_back(static_cast<uint32_t>(tri[2]));
-            }
+            _rawTriIndices = triIndices;
+            geomDirty = true;
         }
         if (*dirtyBits & HdChangeTracker::DirtyPoints) {
             VtValue val = GetPoints(sceneDelegate);
             if (val.IsHolding<VtVec3fArray>()) {
-                const auto& pts = val.UncheckedGet<VtVec3fArray>();
-                _record.positions.clear();
-                _record.positions.reserve(pts.size() * 3);
-                for (const GfVec3f& p : pts) {
-                    _record.positions.push_back(p[0]);
-                    _record.positions.push_back(p[1]);
-                    _record.positions.push_back(p[2]);
-                }
+                _rawPoints = val.UncheckedGet<VtVec3fArray>();
+                geomDirty = true;
             }
         }
         if (*dirtyBits & HdChangeTracker::DirtyPrimvar) {
-            // Optional vertex normals
+            // Normals (vertex or face-varying)
             VtValue nVal = GetNormals(sceneDelegate);
             if (nVal.IsHolding<VtVec3fArray>()) {
-                const auto& ns = nVal.UncheckedGet<VtVec3fArray>();
-                if (ns.size() * 3 == _record.positions.size()) {
-                    _record.normals.clear();
-                    _record.normals.reserve(ns.size() * 3);
-                    for (const GfVec3f& n : ns) {
-                        _record.normals.push_back(n[0]);
-                        _record.normals.push_back(n[1]);
-                        _record.normals.push_back(n[2]);
+                _rawNormals = nVal.UncheckedGet<VtVec3fArray>();
+                geomDirty = true;
+            }
+
+            // UV coordinates: check st, uv, primvars:st, map1
+            static const std::array<TfToken, 4> uvCandidates = {
+                TfToken("st"), TfToken("uv"), TfToken("primvars:st"), TfToken("map1")
+            };
+            for (const TfToken& uvTok : uvCandidates) {
+                VtValue uvVal = GetPrimvar(sceneDelegate, uvTok);
+                if (uvVal.IsHolding<VtVec2fArray>()) {
+                    const auto& arr = uvVal.UncheckedGet<VtVec2fArray>();
+                    if (!arr.empty()) {
+                        _rawUvs = arr;
+                        geomDirty = true;
+                        break;
                     }
-                } else {
-                    _record.normals.clear();
                 }
             }
+
             // displayColor primvar fallback
             VtValue cVal = GetPrimvar(sceneDelegate, HdTokens->displayColor);
             if (cVal.IsHolding<VtVec3fArray>()) {
@@ -484,6 +759,12 @@ public:
                 _record.displayColor = cVal.UncheckedGet<GfVec3f>();
                 _record.hasDisplayColor = true;
             }
+        }
+
+        // Rebuild resolved mesh buffers & geometryKey ONLY when geometry actually changed!
+        // Transform-only / animation frames leave geometryKey untouched -> zero BLAS rebuild!
+        if (geomDirty || _record.geometryKey == 0) {
+            _rebuildResolvedGeometry(id);
         }
 
         // Compute world transforms (handles single mesh OR PointInstancer!)
@@ -526,7 +807,132 @@ protected:
     void _InitRepr(TfToken const& /*reprToken*/, HdDirtyBits* /*dirtyBits*/) override {}
 
 private:
+    void _rebuildResolvedGeometry(const SdfPath& id) {
+        _record.positions.clear();
+        _record.normals.clear();
+        _record.uvs.clear();
+        _record.indices.clear();
+
+        const size_t numPts = _rawPoints.size();
+        const size_t numTris = _rawTriIndices.size();
+        if (numPts < 3 || numTris == 0) {
+            _record.geometryKey = 0;
+            return;
+        }
+
+        const size_t fviCount = _topology.GetFaceVertexIndices().size();
+        const bool uvIsVertex = (!_rawUvs.empty() && _rawUvs.size() == numPts);
+        const bool uvIsFaceVarying = (!_rawUvs.empty() && !uvIsVertex && fviCount > 0 && _rawUvs.size() == fviCount);
+        const bool normIsVertex = (!_rawNormals.empty() && _rawNormals.size() == numPts);
+        const bool normIsFaceVarying = (!_rawNormals.empty() && !normIsVertex && fviCount > 0 && _rawNormals.size() == fviCount);
+
+        VtVec2fArray triUvs;
+        bool hasTriUvs = false;
+        if (uvIsFaceVarying) {
+            HdMeshUtil util(&_topology, id);
+            VtValue triVal;
+            if (util.ComputeTriangulatedFaceVaryingPrimvar(
+                    _rawUvs.data(), static_cast<int>(_rawUvs.size()), HdTypeFloatVec2, &triVal) == HdMeshComputationResult::Success &&
+                triVal.IsHolding<VtVec2fArray>()) {
+                triUvs = triVal.UncheckedGet<VtVec2fArray>();
+                hasTriUvs = (triUvs.size() == numTris * 3);
+            }
+        }
+
+        VtVec3fArray triNorms;
+        bool hasTriNorms = false;
+        if (normIsFaceVarying) {
+            HdMeshUtil util(&_topology, id);
+            VtValue triVal;
+            if (util.ComputeTriangulatedFaceVaryingPrimvar(
+                    _rawNormals.data(), static_cast<int>(_rawNormals.size()), HdTypeFloatVec3, &triVal) == HdMeshComputationResult::Success &&
+                triVal.IsHolding<VtVec3fArray>()) {
+                triNorms = triVal.UncheckedGet<VtVec3fArray>();
+                hasTriNorms = (triNorms.size() == numTris * 3);
+            }
+        }
+
+        if (hasTriUvs || hasTriNorms) {
+            // Unroll triangles to preserve exact face-varying UVs and/or normals (e.g. USD Cubes)
+            _record.positions.reserve(numTris * 9);
+            _record.indices.reserve(numTris * 3);
+            if (hasTriUvs || uvIsVertex) _record.uvs.reserve(numTris * 6);
+            if (hasTriNorms || normIsVertex) _record.normals.reserve(numTris * 9);
+
+            for (size_t t = 0; t < numTris; ++t) {
+                const GfVec3i& tri = _rawTriIndices[t];
+                for (int k = 0; k < 3; ++k) {
+                    const uint32_t vi = static_cast<uint32_t>(std::clamp(tri[k], 0, int(numPts) - 1));
+                    const GfVec3f& p = _rawPoints[vi];
+                    _record.positions.push_back(p[0]);
+                    _record.positions.push_back(p[1]);
+                    _record.positions.push_back(p[2]);
+
+                    if (hasTriUvs) {
+                        const GfVec2f& uv = triUvs[t * 3 + k];
+                        _record.uvs.push_back(uv[0]);
+                        _record.uvs.push_back(uv[1]);
+                    } else if (uvIsVertex) {
+                        const GfVec2f& uv = _rawUvs[vi];
+                        _record.uvs.push_back(uv[0]);
+                        _record.uvs.push_back(uv[1]);
+                    }
+
+                    if (hasTriNorms) {
+                        const GfVec3f& n = triNorms[t * 3 + k];
+                        _record.normals.push_back(n[0]);
+                        _record.normals.push_back(n[1]);
+                        _record.normals.push_back(n[2]);
+                    } else if (normIsVertex) {
+                        const GfVec3f& n = _rawNormals[vi];
+                        _record.normals.push_back(n[0]);
+                        _record.normals.push_back(n[1]);
+                        _record.normals.push_back(n[2]);
+                    }
+
+                    _record.indices.push_back(static_cast<uint32_t>(_record.indices.size()));
+                }
+            }
+        } else {
+            // Indexed geometry path
+            _record.positions.reserve(numPts * 3);
+            for (const GfVec3f& p : _rawPoints) {
+                _record.positions.push_back(p[0]);
+                _record.positions.push_back(p[1]);
+                _record.positions.push_back(p[2]);
+            }
+            if (normIsVertex) {
+                _record.normals.reserve(numPts * 3);
+                for (const GfVec3f& n : _rawNormals) {
+                    _record.normals.push_back(n[0]);
+                    _record.normals.push_back(n[1]);
+                    _record.normals.push_back(n[2]);
+                }
+            }
+            if (uvIsVertex) {
+                _record.uvs.reserve(numPts * 2);
+                for (const GfVec2f& uv : _rawUvs) {
+                    _record.uvs.push_back(uv[0]);
+                    _record.uvs.push_back(uv[1]);
+                }
+            }
+            _record.indices.reserve(numTris * 3);
+            for (const GfVec3i& tri : _rawTriIndices) {
+                _record.indices.push_back(static_cast<uint32_t>(tri[0]));
+                _record.indices.push_back(static_cast<uint32_t>(tri[1]));
+                _record.indices.push_back(static_cast<uint32_t>(tri[2]));
+            }
+        }
+
+        _record.geometryKey = computeGeometryHash(
+            id.GetString(), _record.positions, _record.normals, _record.uvs, _record.indices);
+    }
+
     HdMeshTopology _topology;
+    VtVec3fArray _rawPoints;
+    VtVec3fArray _rawNormals;
+    VtVec2fArray _rawUvs;
+    VtVec3iArray _rawTriIndices;
     GfMatrix4d _localTransform{1.0};
     MeshRecord _record;
 };
@@ -548,6 +954,12 @@ public:
 
         if (*dirtyBits & (DirtyResource | DirtyParams | DirtySurface)) {
             radeon_pt::GpuMaterialData mat{};
+            bool authoredDiffuse = false;
+            std::string albedoTexPath;
+            std::string normalTexPath;
+            std::string roughnessTexPath;
+            std::string metallicTexPath;
+
             VtValue val = sceneDelegate->GetMaterialResource(id);
             if (val.IsHolding<HdMaterialNetworkMap>()) {
                 const auto& netMap = val.UncheckedGet<HdMaterialNetworkMap>();
@@ -573,8 +985,42 @@ public:
 
                 for (const auto& [term, net] : netMap.map) {
                     (void)term;
+                    // Build lookup of UsdUVTexture / file-backed nodes by SdfPath
+                    std::map<SdfPath, std::string> nodeFilePaths;
+                    for (const HdMaterialNode& node : net.nodes) {
+                        for (const auto& [pName, pVal] : node.parameters) {
+                            const std::string k = pName.GetString();
+                            if (k == "file" || k == "filename") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) {
+                                    nodeFilePaths[node.path] = p;
+                                }
+                            }
+                        }
+                    }
+
+                    // Follow UsdUVTexture -> UsdPreviewSurface relationships
+                    for (const HdMaterialRelationship& rel : net.relationships) {
+                        auto fit = nodeFilePaths.find(rel.inputId);
+                        if (fit == nodeFilePaths.end()) continue;
+                        const std::string outName = rel.outputName.GetString();
+                        if (outName == "diffuseColor" || outName == "base_color" || outName == "albedo") {
+                            albedoTexPath = fit->second;
+                        } else if (outName == "normal" || outName == "normalmap") {
+                            normalTexPath = fit->second;
+                        } else if (outName == "roughness" || outName == "reflection_roughness") {
+                            roughnessTexPath = fit->second;
+                        } else if (outName == "metallic") {
+                            metallicTexPath = fit->second;
+                        }
+                    }
+
+                    // Parse scalar/vector params and direct OmniPBR SdfAssetPath textures
                     for (const HdMaterialNode& node : net.nodes) {
                         const std::string ident = node.identifier.GetString();
+                        if (ident.find("UsdUVTexture") != std::string::npos) {
+                            continue;
+                        }
                         if (ident.find("OmniGlass") != std::string::npos ||
                             ident.find("Glass") != std::string::npos) {
                             mat.roughnessIorTrans[0] = 0.02f;
@@ -583,9 +1029,23 @@ public:
                         }
                         for (const auto& [pName, pVal] : node.parameters) {
                             const std::string k = pName.GetString();
-                            if (k == "diffuseColor" || k == "diffuse_color_constant" ||
-                                k == "base_color" || k == "albedo" || k == "color") {
-                                extractVec3(pVal, mat.albedoMetallic);
+                            if (k == "diffuse_texture" || k == "albedo_texture" || k == "base_color_texture") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) albedoTexPath = p;
+                            } else if (k == "normalmap_texture" || k == "normal_texture" || k == "bump_texture") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) normalTexPath = p;
+                            } else if (k == "reflectionroughness_texture" || k == "roughness_texture") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) roughnessTexPath = p;
+                            } else if (k == "metallic_texture") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) metallicTexPath = p;
+                            } else if (k == "diffuseColor" || k == "diffuse_color_constant" ||
+                                       k == "base_color" || k == "albedo" || k == "color") {
+                                if (extractVec3(pVal, mat.albedoMetallic)) {
+                                    authoredDiffuse = true;
+                                }
                             } else if (k == "glass_color" || k == "absorption_color") {
                                 extractVec3(pVal, mat.glassTintPad);
                                 mat.roughnessIorTrans[2] = 1.0f;
@@ -622,8 +1082,30 @@ public:
                     }
                 }
             }
+
             {
                 std::lock_guard<std::mutex> lock(param->mutex);
+                if (!albedoTexPath.empty()) {
+                    mat.texIds[0] = param->registerTextureLocked(
+                        albedoTexPath, /*isSrgb=*/!isLinearHdrExtension(albedoTexPath), /*flipVertical=*/true);
+                    if (mat.texIds[0] >= 0 && !authoredDiffuse) {
+                        mat.albedoMetallic[0] = 1.0f;
+                        mat.albedoMetallic[1] = 1.0f;
+                        mat.albedoMetallic[2] = 1.0f;
+                    }
+                }
+                if (!normalTexPath.empty()) {
+                    mat.texIds[1] = param->registerTextureLocked(
+                        normalTexPath, /*isSrgb=*/false, /*flipVertical=*/true);
+                }
+                if (!roughnessTexPath.empty()) {
+                    mat.texIds[2] = param->registerTextureLocked(
+                        roughnessTexPath, /*isSrgb=*/false, /*flipVertical=*/true);
+                }
+                if (!metallicTexPath.empty()) {
+                    mat.texIds[3] = param->registerTextureLocked(
+                        metallicTexPath, /*isSrgb=*/false, /*flipVertical=*/true);
+                }
                 param->materials[id] = mat;
                 param->sceneVersion.fetch_add(1);
             }
@@ -679,8 +1161,19 @@ public:
         lr.width = readFloat(HdLightTokens->width, 1.0f);
         lr.height = readFloat(HdLightTokens->height, 1.0f);
 
+        std::string hdriPath;
+        if (_typeId == HdPrimTypeTokens->domeLight) {
+            VtValue texVal = sceneDelegate->GetLightParamValue(id, HdLightTokens->textureFile);
+            hdriPath = extractAssetPathString(texVal);
+        }
+
         {
             std::lock_guard<std::mutex> lock(param->mutex);
+            if (!hdriPath.empty()) {
+                // Equirectangular HDRI: row 0 = zenith (v=0), so flipVertical = false
+                lr.hdriTexId = param->registerTextureLocked(
+                    hdriPath, /*isSrgb=*/!isLinearHdrExtension(hdriPath), /*flipVertical=*/false);
+            }
             param->lights[id] = lr;
             param->sceneVersion.fetch_add(1);
         }
@@ -878,6 +1371,7 @@ protected:
         const uint32_t spp = static_cast<uint32_t>(std::max(_param->samplesPerFrame.load(), 1));
         const uint32_t bounces = static_cast<uint32_t>(std::clamp(_param->maxBounces.load(), 1, 10));
         const float exposure = _param->exposure.load();
+        const bool enableDenoise = _param->denoiseEnabled.load();
 
         // Hydra HdRenderBuffer uses bottom-left (OpenGL) origin -> flipY = true
         engine->renderPass(
@@ -888,11 +1382,27 @@ protected:
             /*zUp=*/true,
             exposure,
             _rgbaScratch.data(),
-            depthBuf ? _depthScratch.data() : nullptr);
+            depthBuf ? _depthScratch.data() : nullptr,
+            enableDenoise);
 
         colorBuf->WriteRgba8(_rgbaScratch.data(), width, height);
         if (depthBuf) {
             depthBuf->WriteDepth(_depthScratch.data(), width, height);
+        }
+
+        if (_param->logStats.load()) {
+            const auto& st = engine->stats();
+            std::cerr << "[HdRadeonPathTracer][STATS] "
+                      << width << "x" << height
+                      << " spp=" << st.accumulatedSamples
+                      << " ms=" << st.lastRenderMs
+                      << " mrays=" << st.mraysPerSec
+                      << " blasBuilds=" << st.blasBuilds
+                      << " tlasOnlyUpdates=" << st.tlasOnlyUpdates
+                      << " textures=" << st.textureCount
+                      << " hdri=" << (st.hasHdriEnv ? 1 : 0)
+                      << " denoise=" << (enableDenoise ? 1 : 0)
+                      << "\n";
         }
 
         _converged = static_cast<int>(engine->stats().accumulatedSamples) >= maxSamples;
@@ -957,6 +1467,7 @@ public:
             {"Max Samples", _settingTokens->maxSamples, VtValue(128)},
             {"Max Bounces", _settingTokens->maxBounces, VtValue(6)},
             {"Exposure", _settingTokens->exposure, VtValue(1.0f)},
+            {"A-Trous Denoiser", _settingTokens->denoise, VtValue(true)},
         };
     }
 
@@ -971,6 +1482,9 @@ public:
         } else if (key == _settingTokens->exposure) {
             if (value.IsHolding<float>()) _renderParam->exposure.store(value.UncheckedGet<float>());
             else if (value.IsHolding<double>()) _renderParam->exposure.store(float(value.UncheckedGet<double>()));
+        } else if (key == _settingTokens->denoise) {
+            if (value.IsHolding<bool>()) _renderParam->denoiseEnabled.store(value.UncheckedGet<bool>());
+            else if (value.IsHolding<int>()) _renderParam->denoiseEnabled.store(value.UncheckedGet<int>() != 0);
         }
     }
 
@@ -979,12 +1493,16 @@ public:
         std::lock_guard<std::mutex> lock(_renderParam->mutex);
         if (_renderParam->engine) {
             const auto& st = _renderParam->engine->stats();
-            stats["renderer"] = VtValue(std::string("Radeon Path Tracer (Vulkan VK_KHR_ray_query)"));
+            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v2 (Vulkan VK_KHR_ray_query)"));
             stats["device"] = VtValue(st.deviceName);
             stats["accumulatedSamples"] = VtValue(static_cast<int>(st.accumulatedSamples));
             stats["lastRenderMs"] = VtValue(st.lastRenderMs);
             stats["mraysPerSec"] = VtValue(st.mraysPerSec);
             stats["triangleCount"] = VtValue(static_cast<int>(st.triangleCount));
+            stats["blasBuilds"] = VtValue(static_cast<int>(st.blasBuilds));
+            stats["tlasOnlyUpdates"] = VtValue(static_cast<int>(st.tlasOnlyUpdates));
+            stats["textureCount"] = VtValue(static_cast<int>(st.textureCount));
+            stats["hasHdriEnv"] = VtValue(st.hasHdriEnv);
         }
         return stats;
     }
@@ -1061,6 +1579,12 @@ private:
         }
         if (const char* envBounces = std::getenv("ISAAC_RADEON_PT_MAX_BOUNCES")) {
             _renderParam->maxBounces.store(std::clamp(std::atoi(envBounces), 1, 10));
+        }
+        if (const char* envDenoise = std::getenv("ISAAC_RADEON_PT_DENOISE")) {
+            _renderParam->denoiseEnabled.store(std::atoi(envDenoise) != 0);
+        }
+        if (const char* envLog = std::getenv("ISAAC_RADEON_PT_LOG_STATS")) {
+            _renderParam->logStats.store(std::atoi(envLog) != 0);
         }
     }
 

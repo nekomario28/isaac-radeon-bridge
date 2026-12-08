@@ -5,25 +5,28 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="doctor"
 APPLY_INSTALL=0
 JSON_OUT=0
+WITH_PATHTRACER=0
 ISAAC_OVERRIDE="${ISAAC_ROOT:-}"
 
 usage() {
   cat <<'EOF'
-Usage: setup-radeon-env.sh [--doctor] [--install-deps [--yes]] [--bootstrap] [--isaac-root PATH] [--json]
+Usage: setup-radeon-env.sh [--doctor] [--install-deps [--yes]] [--bootstrap [--with-pathtracer]] [--isaac-root PATH] [--json]
 
 Cross-distro environment doctor and one-command setup helper for isaac-radeon-bridge
 on AMD Radeon Linux (Ubuntu/Debian, Fedora, Arch/CachyOS; RDNA2 / RDNA3 / RDNA3.5 / RDNA4).
 
 Modes:
-  --doctor        Inspect GPU architecture, Vulkan RADV, ROCm/HIP, /dev/kfd permissions,
-                  Isaac Sim path, and shim readiness (default, read-only).
-  --install-deps  Show (or with --yes, run) distro package installation commands for
-                  build tools, Vulkan/RADV, LZ4, and CMake/Ninja/Rust prerequisites.
-  --bootstrap     Build the native Hydra Storm shadow shim and ZLUDA RADV UUID shim,
-                  and verify ZLUDA readiness if present.
-  --isaac-root P  Explicit Isaac Sim 6.0.1 root directory.
-  --json          Emit structured JSON doctor summary (in --doctor mode).
-  -h, --help      Show this help.
+  --doctor           Inspect GPU architecture, Vulkan RADV, ROCm/HIP, /dev/kfd permissions,
+                     Isaac Sim path, and shim readiness (default, read-only).
+  --install-deps     Show (or with --yes, run) distro package installation commands for
+                     build tools, Vulkan/RADV, LZ4, and CMake/Ninja/Rust prerequisites.
+  --bootstrap        Build the native Hydra Storm shadow shim, ZLUDA RADV UUID shim,
+                     P17 ray backend, and verify ZLUDA readiness if present.
+  --with-pathtracer  Also build the HdRadeonPathTracer v2 Vulkan Ray-Query Hydra plugin
+                     during --bootstrap (requires Isaac Sim root).
+  --isaac-root P     Explicit Isaac Sim 6.0.1 root directory.
+  --json             Emit structured JSON doctor summary (in --doctor mode).
+  -h, --help         Show this help.
 EOF
 }
 
@@ -39,6 +42,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --bootstrap)
       MODE="bootstrap"
+      shift
+      ;;
+    --with-pathtracer)
+      WITH_PATHTRACER=1
       shift
       ;;
     --yes|-y)
@@ -278,6 +285,18 @@ if [[ "$MODE" == "bootstrap" ]]; then
     echo "ZLUDA_PRESENT=missing (install ROCm HIP runtime for GPU-PhysX / Warp / Isaac Lab)"
   fi
 
+  if (( WITH_PATHTRACER == 1 )) || [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" ]]; then
+    boot_isaac_root="$(find_isaac_root || true)"
+    if [[ -n "$boot_isaac_root" && -x "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" ]]; then
+      echo "=== Building HdRadeonPathTracer v2 Hydra Render Delegate ==="
+      if pt_dir="$("$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" "$boot_isaac_root")"; then
+        echo "HD_RADEON_PATHTRACER=$pt_dir"
+      else
+        echo "HD_RADEON_PATHTRACER=failed" >&2
+      fi
+    fi
+  fi
+
   echo "BOOTSTRAP_READY=1"
   exit 0
 fi
@@ -308,14 +327,19 @@ has_shadow_shim=0
 [[ -f "$ROOT/build/pxr-storm-shadow-shim/libisaac-pxr-storm-shadow-shim.so" ]] && has_shadow_shim=1
 has_p17_ray=0
 [[ -f "$ROOT/build/p17/libisaac_radeon_vulkan_ray.so" && -f "$ROOT/build/p17/shaders/ray-query.comp.spv" ]] && has_p17_ray=1
+has_pathtracer=0
+[[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" \
+   && -f "$ROOT/build/hd-radeon-pathtracer/plugin/plugInfo.json" \
+   && -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer.comp.spv" \
+   && -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-denoise.comp.spv" ]] && has_pathtracer=1
 has_cxx=0
 command -v g++ >/dev/null 2>&1 && has_cxx=1
 
 if (( JSON_OUT == 1 )); then
-  python3 - "$family" "$distro_id" "$pretty" "$isaac_root" "$has_kfd" "$kfd_rw" "$has_rocm" "$has_vulkaninfo" "$radv_detected" "$ray_query_detected" "$has_zluda" "$has_shadow_shim" "$has_p17_ray" "$has_cxx" "$gpu_lines" <<'PY'
+  python3 - "$family" "$distro_id" "$pretty" "$isaac_root" "$has_kfd" "$kfd_rw" "$has_rocm" "$has_vulkaninfo" "$radv_detected" "$ray_query_detected" "$has_zluda" "$has_shadow_shim" "$has_p17_ray" "$has_pathtracer" "$has_cxx" "$gpu_lines" <<'PY'
 import json, sys
 (family, distro_id, pretty, isaac_root, has_kfd, kfd_rw, has_rocm,
- has_vk, radv, ray_q, zluda, shadow, p17_ray, cxx, gpu_lines) = sys.argv[1:]
+ has_vk, radv, ray_q, zluda, shadow, p17_ray, pathtracer, cxx, gpu_lines) = sys.argv[1:]
 gpus = []
 for line in gpu_lines.splitlines():
     parts = line.split("|")
@@ -341,6 +365,7 @@ print(json.dumps({
     "zluda_present": zluda == "1",
     "storm_shadow_shim_built": shadow == "1",
     "p17_ray_backend_built": p17_ray == "1",
+    "hd_radeon_pathtracer_built": pathtracer == "1",
     "cxx_compiler_found": cxx == "1",
 }, indent=2, sort_keys=True))
 PY
@@ -362,6 +387,7 @@ echo "Isaac Sim root  : ${isaac_root:-NOT FOUND (set ISAAC_ROOT=/path/to/isaacsi
 echo "ZLUDA runtime   : $([[ $has_zluda -eq 1 ]] && echo OK || echo 'NOT INSTALLED (run ./scripts/setup-radeon-env.sh --bootstrap)')"
 echo "Storm shadow so : $([[ $has_shadow_shim -eq 1 ]] && echo OK || echo 'NOT BUILT YET (auto-built on first run or --bootstrap)')"
 echo "P17 ray backend : $([[ $has_p17_ray -eq 1 ]] && echo OK || echo 'NOT BUILT YET (run ./scripts/setup-radeon-env.sh --bootstrap)')"
+echo "Radeon PathTracer: $([[ $has_pathtracer -eq 1 ]] && echo OK || echo 'NOT BUILT YET (run ./scripts/ensure-hd-radeon-pathtracer.sh)')"
 echo ""
 echo "Recommended next steps:"
 if (( has_cxx == 0 || radv_detected == 0 )); then

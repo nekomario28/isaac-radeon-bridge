@@ -1,0 +1,123 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Edge-preserving A-Trous Wavelet Spatial Denoiser for low-SPP interactive
+// frames in HdRadeonPathTracer (guided by primary Normal, Linear Depth, and
+// Albedo/Roughness G-Buffers so textures & silhouettes stay razor sharp).
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0, set = 0) readonly buffer InRadianceBuf {
+    vec4 inRadiance[];
+};
+
+layout(std430, binding = 1, set = 0) readonly buffer GbufNormalDepthBuf {
+    vec4 gbufNormalDepth[];
+};
+
+layout(std430, binding = 2, set = 0) readonly buffer GbufAlbedoBuf {
+    vec4 gbufAlbedo[];
+};
+
+layout(std430, binding = 3, set = 0) writeonly buffer OutRadianceBuf {
+    vec4 outRadiance[];
+};
+
+layout(std430, binding = 4, set = 0) writeonly buffer OutColorBuf {
+    uint outRgba8[];
+};
+
+layout(push_constant) uniform DenoisePush {
+    uint width;
+    uint height;
+    uint stepSize;
+    uint writeRgba;
+    float exposure;
+    float blendFactor; // 1.0 = full denoise (1 SPP), smoothly fades to 0.0 at high SPP
+} uPush;
+
+const float kKernel[3] = float[3](0.375, 0.25, 0.0625);
+
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uPush.width || gid.y >= uPush.height) return;
+
+    uint idx = gid.y * uPush.width + gid.x;
+    vec4 cRad = inRadiance[idx];
+    vec4 cND = gbufNormalDepth[idx];
+    vec4 cAR = gbufAlbedo[idx];
+
+    vec3 outCol = cRad.rgb;
+    // Skip denoising on background sky or razor-smooth mirrors/glass (roughness < 0.06)
+    bool isSky = cND.w > 5e4;
+    bool isMirror = cAR.a < 0.06;
+
+    if (!isSky && !isMirror && uPush.blendFactor > 0.01) {
+        vec3 n0 = cND.xyz;
+        float z0 = cND.w;
+        vec3 a0 = cAR.rgb;
+        float l0 = dot(cRad.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float sigmaZ = max(0.035 * z0, 0.01);
+        float sigmaL = max(0.45 + 0.35 * l0, 0.15);
+
+        vec3 sum = vec3(0.0);
+        float wSum = 0.0;
+        int stepI = int(uPush.stepSize);
+
+        for (int dy = -2; dy <= 2; ++dy) {
+            int sy = clamp(int(gid.y) + dy * stepI, 0, int(uPush.height) - 1);
+            float ky = kKernel[abs(dy)];
+            for (int dx = -2; dx <= 2; ++dx) {
+                int sx = clamp(int(gid.x) + dx * stepI, 0, int(uPush.width) - 1);
+                float kx = kKernel[abs(dx)];
+                uint sIdx = uint(sy) * uPush.width + uint(sx);
+
+                vec4 sRad = inRadiance[sIdx];
+                vec4 sND = gbufNormalDepth[sIdx];
+                vec4 sAR = gbufAlbedo[sIdx];
+                if (sND.w > 5e4) continue;
+
+                float wN = pow(max(dot(n0, sND.xyz), 0.0), 32.0);
+                float dz = abs(z0 - sND.w) / sigmaZ;
+                float wZ = exp(-dz * dz);
+                vec3 da = a0 - sAR.rgb;
+                float wA = exp(-dot(da, da) * 20.0);
+                float sL = dot(sRad.rgb, vec3(0.2126, 0.7152, 0.0722));
+                float dL = abs(l0 - sL) / sigmaL;
+                float wL = exp(-dL);
+
+                float w = kx * ky * wN * wZ * wA * wL;
+                sum += sRad.rgb * w;
+                wSum += w;
+            }
+        }
+        vec3 filtered = (wSum > 1e-5) ? (sum / wSum) : cRad.rgb;
+        outCol = mix(cRad.rgb, filtered, clamp(uPush.blendFactor, 0.0, 1.0));
+    }
+
+    outRadiance[idx] = vec4(outCol, cRad.a);
+
+    if (uPush.writeRgba != 0u) {
+        vec3 exposed = outCol * max(uPush.exposure, 0.01);
+        vec3 mapped = linearToSrgb(acesToneMap(exposed));
+        uvec4 rgba = uvec4(clamp(mapped * 255.0 + 0.5, 0.0, 255.0), 255u);
+        outRgba8[idx] = rgba.r | (rgba.g << 8u) | (rgba.b << 16u) | (rgba.a << 24u);
+    }
+}

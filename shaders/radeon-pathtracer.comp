@@ -1,17 +1,18 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Hardware-accelerated progressive Monte Carlo Path Tracer using Vulkan
-// VK_KHR_ray_query (GL_EXT_ray_query) for AMD Radeon (RDNA2/RDNA3/RDNA4).
+// Hardware-accelerated progressive Monte Carlo Path Tracer v2 using Vulkan
+// VK_KHR_ray_query (GL_EXT_ray_query) for AMD Radeon (RDNA2/RDNA3/RDNA3.5/RDNA4).
 //
 // Features:
 //  - Multi-bounce Global Illumination (diffuse + specular + refraction)
-//  - GGX Microfacet Cook-Torrance BRDF (metallic / roughness / clearcoat)
+//  - Heitz GGX VNDF Microfacet Cook-Torrance BRDF (metallic / roughness / clearcoat)
 //  - Dielectric Fresnel Glass Refraction (Snell's law + TIR + Beer-Lambert tint)
+//  - UV Texture Sampling (Albedo, Tangent-Space Normal Map, Roughness, Metallic)
+//  - HDRI Equirectangular DomeLight Environment Map + procedural sky fallback
 //  - Next Event Estimation (NEE) soft shadows for Distant, Sphere, Rect, Disk lights
-//  - Procedural / DomeLight Sky IBL with sun disc & horizon scattering
+//  - Primary G-Buffer (Normal, Linear Depth, Albedo, Roughness) for A-Trous Denoiser
 //  - Progressive float32 temporal accumulation + ACES filmic tone mapping
-//  - Linear & NDC depth AOV output for OpenUSD Hydra Render Delegate integration
 
 #version 460
 #extension GL_EXT_ray_query : require
@@ -23,9 +24,12 @@ struct InstanceData {
     uint vertexOffset;
     uint materialId;
     uint flags;
-    vec4 normalRow0;
-    vec4 normalRow1;
-    vec4 normalRow2;
+    vec4 normalRow0;   // inverse-transpose 3x3 row 0
+    vec4 normalRow1;   // inverse-transpose 3x3 row 1
+    vec4 normalRow2;   // inverse-transpose 3x3 row 2
+    vec4 modelRow0;    // object-to-world 3x4 row 0 (for world-space tangent basis)
+    vec4 modelRow1;    // object-to-world 3x4 row 1
+    vec4 modelRow2;    // object-to-world 3x4 row 2
 };
 
 struct MaterialData {
@@ -33,6 +37,7 @@ struct MaterialData {
     vec4 roughnessIorTrans;   // x = roughness [0.02..1], y = ior, z = transmission [0..1], w = clearcoat [0..1]
     vec4 emissiveStrength;    // rgb = linear emissive, a = strength
     vec4 glassTintPad;        // rgb = glass absorption tint, a = specularWeight
+    ivec4 texIds;             // x = albedoTex, y = normalTex, z = roughnessTex, w = metallicTex (-1 = none)
 };
 
 struct LightData {
@@ -45,10 +50,12 @@ struct LightData {
 
 layout(binding = 0, set = 0) uniform accelerationStructureEXT uTlas;
 
+// vertices[i].xyz = local position, vertices[i].w = UV.x
 layout(std430, binding = 1, set = 0) readonly buffer VerticesBuf {
     vec4 vertices[];
 };
 
+// normals[i].xyz = local normal, normals[i].w = UV.y
 layout(std430, binding = 2, set = 0) readonly buffer NormalsBuf {
     vec4 normals[];
 };
@@ -86,9 +93,28 @@ layout(std140, binding = 10, set = 0) uniform CameraParams {
     mat4 invProj;
     mat4 viewProj;
     uvec4 dims;          // x = width, y = height, z = frameIndex, w = sppPerFrame
-    uvec4 counts;        // x = numLights, y = maxBounces, z = flipY, w = flags
+    uvec4 counts;        // x = numLights, y = maxBounces, z = flipY, w = flags (bit0 = zUp)
     vec4 envParams;      // rgb = domeTint * intensity, a = exposure
+    ivec4 hdriParams;    // x = envTexId (-1=procedural), y = numTextures, z = denoiseMode, w = unused
 } uCam;
+
+// texMeta[id] = (pixelOffset, width, height, flags: bit0=srgbToLinear)
+layout(std430, binding = 11, set = 0) readonly buffer TexMetaBuf {
+    uvec4 texMeta[];
+};
+
+layout(std430, binding = 12, set = 0) readonly buffer TexPixelsBuf {
+    vec4 texPixels[];
+};
+
+// G-Buffer for edge-preserving A-Trous spatial denoiser
+layout(std430, binding = 13, set = 0) writeonly buffer GbufNormalDepthBuf {
+    vec4 gbufNormalDepth[];
+};
+
+layout(std430, binding = 14, set = 0) writeonly buffer GbufAlbedoBuf {
+    vec4 gbufAlbedo[];
+};
 
 const float PI = 3.14159265359;
 const float INV_PI = 0.31830988618;
@@ -103,6 +129,45 @@ uint pcgNext(inout uint state) {
 
 float rand01(inout uint rng) {
     return float(pcgNext(rng)) * (1.0 / 4294967296.0);
+}
+
+// ── Bilinear SSBO Texture Sampling (PNG/JPG/HDR/EXR via HioImage) ────────────
+vec3 srgbToLinear3(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+    return mix(lo, hi, greaterThan(c, vec3(0.04045)));
+}
+
+vec4 sampleTex2D(int texId, vec2 uv, bool clampV) {
+    if (texId < 0 || texId >= uCam.hdriParams.y) return vec4(1.0);
+    uvec4 meta = texMeta[texId];
+    uint offset = meta.x;
+    uint tw = max(meta.y, 1u);
+    uint th = max(meta.z, 1u);
+
+    float fu = fract(uv.x) * float(tw) - 0.5;
+    float fv = (clampV ? clamp(uv.y, 0.0, 1.0) : fract(uv.y)) * float(th) - 0.5;
+
+    int x0 = int(floor(fu));
+    int y0 = int(floor(fv));
+    float tx = fu - float(x0);
+    float ty = fv - float(y0);
+
+    uint ix0 = uint(((x0 % int(tw)) + int(tw)) % int(tw));
+    uint ix1 = (ix0 + 1u) % tw;
+    uint iy0 = clampV ? uint(clamp(y0, 0, int(th) - 1)) : uint(((y0 % int(th)) + int(th)) % int(th));
+    uint iy1 = clampV ? uint(clamp(y0 + 1, 0, int(th) - 1)) : ((iy0 + 1u) % th);
+
+    vec4 c00 = texPixels[offset + iy0 * tw + ix0];
+    vec4 c10 = texPixels[offset + iy0 * tw + ix1];
+    vec4 c01 = texPixels[offset + iy1 * tw + ix0];
+    vec4 c11 = texPixels[offset + iy1 * tw + ix1];
+
+    vec4 res = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+    if ((meta.w & 1u) != 0u) {
+        res.rgb = srgbToLinear3(clamp(res.rgb, 0.0, 1.0));
+    }
+    return res;
 }
 
 // ── Orthonormal Basis (Duff et al. 2017) ─────────────────────────────────────
@@ -148,15 +213,14 @@ vec3 F_Schlick(float cosTheta, vec3 F0) {
 
 float F_Dielectric(float cosThetaI, float etaI, float etaT) {
     float sinThetaT2 = (etaI / etaT) * (etaI / etaT) * max(0.0, 1.0 - cosThetaI * cosThetaI);
-    if (sinThetaT2 >= 1.0) return 1.0; // Total internal reflection
+    if (sinThetaT2 >= 1.0) return 1.0;
     float cosThetaT = sqrt(max(0.0, 1.0 - sinThetaT2));
     float rPar = ((etaT * cosThetaI) - (etaI * cosThetaT)) / max((etaT * cosThetaI) + (etaI * cosThetaT), 1e-6);
     float rPer = ((etaI * cosThetaI) - (etaT * cosThetaT)) / max((etaI * cosThetaI) + (etaT * cosThetaT), 1e-6);
     return clamp(0.5 * (rPar * rPar + rPer * rPer), 0.0, 1.0);
 }
 
-// Heitz (2018) Sampling the GGX Distribution of Visible Normals (VNDF):
-// Cancels D * G1(V) * VdotH / NdotV identically -> weight = F * G1(L) <= 1 (zero fireflies!)
+// Heitz (2018) GGX Visible Normal Distribution Function (VNDF) sampling
 vec3 sampleGGX_VNDF(vec3 N, vec3 V, float alpha, inout uint rng) {
     vec3 t, b;
     buildBasis(N, t, b);
@@ -198,25 +262,30 @@ vec3 evalCookTorranceBRDF(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic, f
     return diff + spec;
 }
 
-// ── Sky / DomeLight Environment Evaluation ───────────────────────────────────
+// ── Sky / HDRI DomeLight Environment Evaluation ──────────────────────────────
 vec3 evalEnvironment(vec3 dir, bool isPrimary) {
-    // Support both Z-up (Isaac Sim / Robotics) and Y-up gracefully via env flag
     bool zUp = (uCam.counts.w & 1u) != 0u;
-    float up = zUp ? dir.z : dir.y;
-    float t = clamp(up * 0.5 + 0.5, 0.0, 1.0);
+    vec3 env = vec3(0.0);
 
-    // Rich studio/outdoor gradient: warm horizon, deep azure zenith, subtle ground bounce
-    vec3 groundCol = vec3(0.08, 0.085, 0.095);
-    vec3 horizonCol = vec3(0.62, 0.72, 0.86);
-    vec3 zenithCol = vec3(0.14, 0.30, 0.62);
-    vec3 sky = (up >= 0.0)
-        ? mix(horizonCol, zenithCol, pow(clamp(up, 0.0, 1.0), 0.55))
-        : mix(horizonCol * 0.45, groundCol, pow(clamp(-up, 0.0, 1.0), 0.4));
+    if (uCam.hdriParams.x >= 0) {
+        // Equirectangular HDRI DomeLight lookup
+        float phi = zUp ? atan(dir.y, dir.x) : atan(dir.z, dir.x);
+        float up = clamp(zUp ? dir.z : dir.y, -1.0, 1.0);
+        float u = fract(phi * (0.5 * INV_PI) + 0.5);
+        float v = acos(up) * INV_PI;
+        vec3 hdri = sampleTex2D(uCam.hdriParams.x, vec2(u, v), true).rgb;
+        env = hdri * uCam.envParams.rgb;
+    } else {
+        float up = zUp ? dir.z : dir.y;
+        vec3 groundCol = vec3(0.08, 0.085, 0.095);
+        vec3 horizonCol = vec3(0.62, 0.72, 0.86);
+        vec3 zenithCol = vec3(0.14, 0.30, 0.62);
+        vec3 sky = (up >= 0.0)
+            ? mix(horizonCol, zenithCol, pow(clamp(up, 0.0, 1.0), 0.55))
+            : mix(horizonCol * 0.45, groundCol, pow(clamp(-up, 0.0, 1.0), 0.4));
+        env = sky * uCam.envParams.rgb;
+    }
 
-    // Apply DomeLight tint & intensity from USD scene (defaults to (1,1,1) if none)
-    vec3 env = sky * uCam.envParams.rgb;
-
-    // Add visible sun disc & halo from any DistantLight
     uint numLights = min(uCam.counts.x, 64u);
     for (uint i = 0u; i < numLights; ++i) {
         LightData L = lights[i];
@@ -262,10 +331,9 @@ vec3 traceShadowTransmittance(vec3 origin, vec3 dir, float maxDist) {
         MaterialData mat = materials[inst.materialId];
         float trans = mat.roughnessIorTrans.z;
         if (trans <= 0.05) {
-            return vec3(0.0); // Opaque blocker
+            return vec3(0.0);
         }
 
-        // Glass transmits attenuated shadow light (creates realistic luminous glass shadows)
         vec3 tint = mix(vec3(0.95), mat.glassTintPad.rgb, 0.55);
         transmittance *= tint * (0.35 + 0.55 * trans);
         float tHit = rayQueryGetIntersectionTEXT(rq, true);
@@ -285,14 +353,13 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
         LightData L = lights[i];
         if (L.sizeParams.w < 0.5) continue;
         int ltype = int(L.posDirType.w + 0.5);
-        if (ltype == 4) continue; // DomeLight handled via environment / indirect
+        if (ltype == 4) continue;
 
         vec3 lDir = vec3(0.0);
         float lDist = 1e6;
         vec3 li = vec3(0.0);
 
         if (ltype == 0) {
-            // DistantLight with soft angular sun disc
             vec3 sunDir = normalize(L.posDirType.xyz);
             float sinHalf = max(L.sizeParams.x, 0.005);
             vec3 t, b;
@@ -303,7 +370,6 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
             lDist = 1e5;
             li = L.colorIntensity.rgb * L.colorIntensity.a;
         } else if (ltype == 1) {
-            // SphereLight with area soft shadow sampling
             vec3 toCenter = L.posDirType.xyz - P;
             float dist2 = dot(toCenter, toCenter);
             float dist = sqrt(max(dist2, 1e-6));
@@ -321,7 +387,6 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
             float area = PI * radius * radius;
             li = (L.colorIntensity.rgb * L.colorIntensity.a * area) / max(sDist2, 0.04);
         } else if (ltype == 2) {
-            // RectLight
             float w = max(L.sizeParams.x, 0.05);
             float h = max(L.sizeParams.y, 0.05);
             float sx = (rand01(rng) - 0.5) * w;
@@ -336,7 +401,6 @@ vec3 evalDirectLighting(vec3 P, vec3 N, vec3 V, vec3 albedo, float metallic, flo
             float area = w * h;
             li = (L.colorIntensity.rgb * L.colorIntensity.a * area * cosLight) / max(sDist2, 0.04);
         } else if (ltype == 3) {
-            // DiskLight
             float radius = max(L.sizeParams.x, 0.05);
             float r = sqrt(rand01(rng)) * radius;
             float phi = 2.0 * PI * rand01(rng);
@@ -395,9 +459,10 @@ void main() {
 
     vec3 frameRadiance = vec3(0.0);
     float primaryDepth = 1.0;
+    vec4 primaryNormalDist = vec4(0.0, 0.0, 0.0, 1e5);
+    vec4 primaryAlbedoRough = vec4(0.0, 0.0, 0.0, 1.0);
 
     for (uint s = 0u; s < spp; ++s) {
-        // Sub-pixel jitter for crisp anti-aliasing
         float jx = rand01(rng);
         float jy = rand01(rng);
         float u = (float(gid.x) + jx) / float(width);
@@ -407,7 +472,6 @@ void main() {
         }
         vec2 ndc = vec2(u * 2.0 - 1.0, 1.0 - v * 2.0);
 
-        // Unproject two frustum planes (works for perspective, ortho & infinite-far)
         vec4 pNear = uCam.invProj * vec4(ndc, -1.0, 1.0);
         vec4 pMid  = uCam.invProj * vec4(ndc,  0.0, 1.0);
         vec3 vNear = pNear.xyz / (abs(pNear.w) > 1e-7 ? pNear.w : 1.0);
@@ -435,11 +499,6 @@ void main() {
             float tHit = rayQueryGetIntersectionTEXT(rq, true);
             vec3 hitPos = rayOrig + rayDir * tHit;
 
-            if (bounce == 0u && s == 0u) {
-                vec4 clipP = uCam.viewProj * vec4(hitPos, 1.0);
-                primaryDepth = clamp((clipP.z / max(abs(clipP.w), 1e-6)) * 0.5 + 0.5, 0.0, 1.0);
-            }
-
             uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
             uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
             vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
@@ -450,24 +509,31 @@ void main() {
             uint i1 = indices[inst.indexOffset + primIdx * 3u + 1u] + inst.vertexOffset;
             uint i2 = indices[inst.indexOffset + primIdx * 3u + 2u] + inst.vertexOffset;
 
-            vec3 nLocal = normalize(
-                normals[i0].xyz * w0 +
-                normals[i1].xyz * bary.x +
-                normals[i2].xyz * bary.y
-            );
-            mat3 normalMat = mat3(
+            vec4 v0 = vertices[i0];
+            vec4 v1 = vertices[i1];
+            vec4 v2 = vertices[i2];
+            vec4 n0 = normals[i0];
+            vec4 n1 = normals[i1];
+            vec4 n2 = normals[i2];
+
+            vec2 uv0 = vec2(v0.w, n0.w);
+            vec2 uv1 = vec2(v1.w, n1.w);
+            vec2 uv2 = vec2(v2.w, n2.w);
+            vec2 uv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
+
+            vec3 nLocal = normalize(n0.xyz * w0 + n1.xyz * bary.x + n2.xyz * bary.y);
+            mat3 normalMat = transpose(mat3(
                 inst.normalRow0.xyz,
                 inst.normalRow1.xyz,
                 inst.normalRow2.xyz
-            );
-            vec3 N = normalize(transpose(normalMat) * nLocal);
-            // Also compute geometric normal for safe offset
-            vec3 p0 = vertices[i0].xyz;
-            vec3 p1 = vertices[i1].xyz;
-            vec3 p2 = vertices[i2].xyz;
-            vec3 ngLocal = cross(p1 - p0, p2 - p0);
+            ));
+            vec3 N = normalize(normalMat * nLocal);
+
+            vec3 e1 = v1.xyz - v0.xyz;
+            vec3 e2 = v2.xyz - v0.xyz;
+            vec3 ngLocal = cross(e1, e2);
             float ngLen = length(ngLocal);
-            vec3 Ng = (ngLen > 1e-8) ? normalize(transpose(normalMat) * (ngLocal / ngLen)) : N;
+            vec3 Ng = (ngLen > 1e-8) ? normalize(normalMat * (ngLocal / ngLen)) : N;
 
             bool entering = dot(Ng, rayDir) < 0.0;
             vec3 Nface = entering ? N : -N;
@@ -482,6 +548,56 @@ void main() {
             float transmission = clamp(mat.roughnessIorTrans.z, 0.0, 1.0);
             float clearcoat = clamp(mat.roughnessIorTrans.w, 0.0, 1.0);
 
+            // Sample bound 2D UV textures (Albedo, Roughness, Metallic, Tangent-Space Normal Map)
+            if (mat.texIds.x >= 0) {
+                albedo *= sampleTex2D(mat.texIds.x, uv, false).rgb;
+            }
+            if (mat.texIds.z >= 0) {
+                roughness = clamp(sampleTex2D(mat.texIds.z, uv, false).g, 0.02, 1.0);
+            }
+            if (mat.texIds.w >= 0) {
+                metallic = clamp(sampleTex2D(mat.texIds.w, uv, false).b, 0.0, 1.0);
+            }
+            if (mat.texIds.y >= 0) {
+                // Build triangle tangent-bitangent frame from UV derivatives
+                vec2 duv1 = uv1 - uv0;
+                vec2 duv2 = uv2 - uv0;
+                float det = duv1.x * duv2.y - duv1.y * duv2.x;
+                vec3 T, B;
+                if (abs(det) > 1e-7) {
+                    float invDet = 1.0 / det;
+                    vec3 tLocal = (e1 * duv2.y - e2 * duv1.y) * invDet;
+                    mat3 modelMat = transpose(mat3(
+                        inst.modelRow0.xyz,
+                        inst.modelRow1.xyz,
+                        inst.modelRow2.xyz
+                    ));
+                    T = modelMat * tLocal;
+                    T = T - Nface * dot(T, Nface);
+                    float tLen = length(T);
+                    if (tLen > 1e-6) {
+                        T /= tLen;
+                        B = cross(Nface, T);
+                    } else {
+                        buildBasis(Nface, T, B);
+                    }
+                } else {
+                    buildBasis(Nface, T, B);
+                }
+                vec3 mapN = sampleTex2D(mat.texIds.y, uv, false).xyz * 2.0 - 1.0;
+                vec3 perturbed = normalize(T * mapN.x + B * mapN.y + Nface * max(mapN.z, 0.15));
+                if (dot(perturbed, NgFace) > 0.05) {
+                    Nface = perturbed;
+                }
+            }
+
+            if (bounce == 0u && s == 0u) {
+                vec4 clipP = uCam.viewProj * vec4(hitPos, 1.0);
+                primaryDepth = clamp((clipP.z / max(abs(clipP.w), 1e-6)) * 0.5 + 0.5, 0.0, 1.0);
+                primaryNormalDist = vec4(Nface, tHit);
+                primaryAlbedoRough = vec4(albedo, roughness);
+            }
+
             // Emissive contribution
             if (mat.emissiveStrength.a > 0.0) {
                 sampleRad += throughput * mat.emissiveStrength.rgb * mat.emissiveStrength.a;
@@ -491,7 +607,6 @@ void main() {
 
             // ── Dielectric Glass / Refractive Surface ────────────────────────
             if (transmission > 0.05) {
-                // Beer-Lambert absorption when exiting glass medium
                 if (!entering) {
                     vec3 sigmaA = -log(max(mat.glassTintPad.rgb, vec3(0.05))) * 1.2;
                     throughput *= exp(-sigmaA * tHit);
@@ -537,7 +652,6 @@ void main() {
             float specProb = clamp(mix(max(fMax, 0.15), 1.0, metallic) + clearcoat * 0.25, 0.15, 1.0);
 
             if (rand01(rng) < specProb) {
-                // GGX VNDF Specular reflection: weight = F(VdotH) * G1(NdotL) / specProb
                 float effRough = (clearcoat > 0.5 && rand01(rng) < 0.35) ? 0.04 : roughness;
                 float alpha = max(effRough * effRough, 0.0016);
                 vec3 H = sampleGGX_VNDF(Nface, V, alpha, rng);
@@ -551,7 +665,6 @@ void main() {
                 rayOrig = hitPos + NgFace * EPS * 2.0;
                 rayDir = normalize(L);
             } else {
-                // Diffuse Lambertian bounce (carries color bleeding / Global Illumination!)
                 vec3 L = sampleCosineHemisphere(Nface, rng);
                 vec3 kd = (vec3(1.0) - F_view) * (1.0 - metallic);
                 throughput *= (kd * albedo) / max(1.0 - specProb, 1e-4);
@@ -559,7 +672,6 @@ void main() {
                 rayDir = L;
             }
 
-            // Russian Roulette termination after bounce 2
             if (bounce >= 2u) {
                 float p = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
                 if (rand01(rng) > p) break;
@@ -567,7 +679,6 @@ void main() {
             }
         }
 
-        // Firefly suppression on individual samples (keeps highlights crisp without hot pixels)
         float lum = dot(sampleRad, vec3(0.2126, 0.7152, 0.0722));
         if (lum > 18.0) {
             sampleRad *= (18.0 / lum);
@@ -580,13 +691,14 @@ void main() {
 
     frameRadiance /= float(spp);
 
-    // Progressive temporal accumulation
     vec4 prev = (frameIdx == 0u) ? vec4(0.0) : accumPixels[pixelIdx];
     float totalFrames = prev.a + 1.0;
     vec3 avgLin = mix(prev.rgb, frameRadiance, 1.0 / totalFrames);
     accumPixels[pixelIdx] = vec4(avgLin, totalFrames);
 
-    // Exposure + ACES Filmic Tone Mapping + sRGB
+    gbufNormalDepth[pixelIdx] = primaryNormalDist;
+    gbufAlbedo[pixelIdx] = primaryAlbedoRough;
+
     vec3 exposed = avgLin * max(uCam.envParams.a, 0.01);
     vec3 mapped = linearToSrgb(acesToneMap(exposed));
     uvec4 rgba = uvec4(clamp(mapped * 255.0 + 0.5, 0.0, 255.0), 255u);

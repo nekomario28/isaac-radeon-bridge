@@ -63,9 +63,9 @@
 
   <!-- KPI 4: Hardware Path Tracer -->
   <rect x="838" y="88" width="254" height="106" rx="12" fill="#162033" stroke="#06b6d4" stroke-width="1.5"/>
-  <text x="856" y="114" class="kpiLbl">RADEON PATH TRACER (HD)</text>
-  <text x="856" y="152" class="kpiNum">1.56 GRays/s</text>
-  <text x="856" y="176" class="kpiSub">128 SPP (720p) in 0.35 s</text>
+  <text x="856" y="114" class="kpiLbl">RADEON PATH TRACER v2</text>
+  <text x="856" y="152" class="kpiNum">61+ FPS GPU</text>
+  <text x="856" y="176" class="kpiSub">2 SPP Denoised • 1.56 GRays/s</text>
 
   <!-- Bottom Left Panel: GPU Acceleration Speedups -->
   <rect x="28" y="214" width="522" height="304" rx="12" fill="#141e30" stroke="#25344f" stroke-width="1.5"/>
@@ -92,31 +92,31 @@
   <rect x="48" y="442" width="214" height="18" rx="5" fill="url(#barPurple)"/>
   <text x="48" y="476" class="barDim">dma-buf Zero-Copy: 0.053 ms (147 B wire)  vs  CPU DDS: 0.113 ms (1.05 MB — 7,133× less)</text>
 
-  <!-- Bottom Right Panel: Radeon Path Tracer Frame Timings -->
+  <!-- Bottom Right Panel: Radeon Path Tracer v2 Frame Timings -->
   <rect x="570" y="214" width="522" height="304" rx="12" fill="#141e30" stroke="#25344f" stroke-width="1.5"/>
-  <text x="590" y="244" class="sec">RADEON HARDWARE PATH TRACER (LIVE ISAAC SIM 6.0.1)</text>
+  <text x="590" y="244" class="sec">RADEON HARDWARE PATH TRACER v2 (LIVE ISAAC SIM 6.0.1)</text>
 
-  <!-- Scene 1: Robotics Lab -->
-  <text x="590" y="276" class="barLbl">Robotics Lab Scene (1280×720, 6 bounces, 8 SPP/frame)</text>
-  <text x="1072" y="276" text-anchor="end" class="barVal">19.26 ms / frame</text>
+  <!-- Scene 1: Animated Robot (Zero BLAS Rebuild) -->
+  <text x="590" y="276" class="barLbl">Animated Robot + 7 Textures/HDRI + A-Trous Denoiser (720p, 2 SPP)</text>
+  <text x="1072" y="276" text-anchor="end" class="barVal">15.8 ms GPU</text>
   <rect x="590" y="286" width="482" height="18" rx="5" fill="#1e293b"/>
-  <rect x="590" y="286" width="380" height="18" rx="5" fill="url(#barCyan)"/>
-  <text x="590" y="320" class="barDim">51.9 FPS @ 8 SPP/frame (~415 SPP/s) • Full 128 SPP converged in 0.347 s</text>
+  <rect x="590" y="286" width="445" height="18" rx="5" fill="url(#barGreen)"/>
+  <text x="590" y="320" class="barDim">61–63 FPS GPU • 30/30 fast TLAS updates • 0 BLAS rebuilds • ~1.2 ms denoise</text>
 
-  <!-- Scene 2: Studio Optics -->
-  <text x="590" y="354" class="barLbl">Studio Optics Scene (Chrome + Glass + Gold, 1280×720)</text>
-  <text x="1072" y="354" text-anchor="end" class="barVal">30.77 ms / frame</text>
+  <!-- Scene 2: Robotics Lab -->
+  <text x="590" y="354" class="barLbl">Robotics Lab Scene (1280×720, 6 bounces, 8 SPP/frame)</text>
+  <text x="1072" y="354" text-anchor="end" class="barVal">19.26 ms / frame</text>
   <rect x="590" y="364" width="482" height="18" rx="5" fill="#1e293b"/>
-  <rect x="590" y="364" width="300" height="18" rx="5" fill="url(#barRed)"/>
-  <text x="590" y="398" class="barDim">32.5 FPS @ 8 SPP/frame (~260 SPP/s) • Full 128 SPP converged in 0.554 s</text>
+  <rect x="590" y="364" width="380" height="18" rx="5" fill="url(#barCyan)"/>
+  <text x="590" y="398" class="barDim">51.9 FPS @ 8 SPP/frame (~415 SPP/s) • Full 128 SPP converged in 0.347 s</text>
 
-  <!-- Scene 3: Standalone Ray Throughput -->
-  <text x="590" y="432" class="barLbl">Vulkan VK_KHR_ray_query Peak Throughput (960×540, 128 SPP)</text>
-  <text x="1072" y="432" text-anchor="end" class="barVal">10.74 ms / 8 SPP</text>
+  <!-- Scene 3: Textured + Normal-Mapped + Radiance HDRI -->
+  <text x="590" y="432" class="barLbl">Textured + Normal-Mapped + .hdr DomeLight (1280×720, 128 SPP)</text>
+  <text x="1072" y="432" text-anchor="end" class="barVal">1.12 s total</text>
   <rect x="590" y="442" width="482" height="18" rx="5" fill="#1e293b"/>
-  <rect x="590" y="442" width="445" height="18" rx="5" fill="url(#barGreen)"/>
-  <text x="590" y="476" class="barDim">~1.56 GRays/s on RDNA3 RT cores • 1.34 ms / 1-SPP interactive frame</text>
+  <rect x="590" y="442" width="310" height="18" rx="5" fill="url(#barRed)"/>
+  <text x="590" y="476" class="barDim">59.2 ms / 8-SPP pass • Peak untextured throughput: 1.56 GRays/s (960×540)</text>
 
-  <text x="28" y="544" class="foot">Reproducible via ./python.sh scripts/showcase-radeon-pathtracer.py, scripts/verify-isaaclab-e2e.sh &amp; ros2/packages/</text>
-  <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.5.0</text>
+  <text x="28" y="544" class="foot">Reproducible via ./python.sh scripts/verify-radeon-pathtracer-v2.py, scripts/verify-isaaclab-e2e.sh &amp; ros2/packages/</text>
+  <text x="1092" y="544" text-anchor="end" class="foot">isaac-radeon-bridge v0.6.0</text>
 </svg>

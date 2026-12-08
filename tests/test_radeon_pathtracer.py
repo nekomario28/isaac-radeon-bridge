@@ -1,8 +1,9 @@
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Offline & static verification tests for the v0.5.0 AMD Radeon Hardware Path
-Tracer (HdRadeonPathTracer), SVG architecture/benchmark visuals, and upstream
-ZLUDA 6-patch series."""
+"""Offline & static verification tests for the AMD Radeon Hardware Path Tracer v2
+(HdRadeonPathTracer: UV textures, tangent-space normal maps, HDRI DomeLight,
+zero-BLAS-rebuild incremental TLAS, A-Trous spatial denoiser), SVG architecture
+and benchmark visuals, prebuilt bundle integration, and upstream ZLUDA patches."""
 
 from __future__ import annotations
 
@@ -40,28 +41,57 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "F_Dielectric" in text
     assert "traceShadowTransmittance" in text
     assert "acesToneMap" in text
+    assert "sampleTex2D" in text
+    assert "hdriParams" in text
+    assert "gbufNormalDepth" in text
+
+    denoise_shader = ROOT / "shaders" / "radeon-pathtracer-denoise.comp"
+    denoise_text = denoise_shader.read_text(encoding="utf-8")
+    assert "stepSize" in denoise_text
+    assert "gbufNormalDepth" in denoise_text
+    assert "gbufAlbedo" in denoise_text
+    assert "acesToneMap" in denoise_text
 
     glslang = shutil.which("glslangValidator")
     if glslang is None:
         pytest.skip("glslangValidator not installed on test runner")
     with tempfile.TemporaryDirectory() as tmp:
-        out_spv = Path(tmp) / "radeon-pathtracer.comp.spv"
-        proc = subprocess.run(
-            [glslang, "-V", "--target-env", "vulkan1.2", str(shader), "-o", str(out_spv)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert out_spv.stat().st_size > 4096
+        for src, min_sz in ((shader, 4096), (denoise_shader, 2048)):
+            out_spv = Path(tmp) / f"{src.name}.spv"
+            proc = subprocess.run(
+                [glslang, "-V", "--target-env", "vulkan1.2", str(src), "-o", str(out_spv)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert out_spv.stat().st_size > min_sz
 
 
-def test_pathtracer_vulkan_engine_has_no_single_gpu_hardcode() -> None:
+def test_pathtracer_v2_engine_and_delegate_features() -> None:
     hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
     assert "0x1002" in hdr  # AMD vendor preference
     assert "0x747e" not in hdr.lower()  # Must support all RDNA2/3/3.5/4 GPUs, not hardcode RX 7800 XT
     assert "VK_KHR_RAY_QUERY_EXTENSION_NAME" in hdr
     assert "VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME" in hdr
+    assert "updateTransformsMaterialsLightsFast" in hdr
+    assert "uploadTextures" in hdr
+    assert "tlasOnlyUpdates" in hdr
+    assert "blasBuilds" in hdr
+
+    cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    assert "HioImage::OpenForReading" in cpp
+    assert "ComputeTriangulatedFaceVaryingPrimvar" in cpp
+    assert "computeGeometryHash" in cpp
+    assert "radeon-pathtracer-denoise.comp.spv" in cpp
+
+    pkg_sh = (ROOT / "scripts" / "package-prebuilt-bundle.sh").read_text(encoding="utf-8")
+    assert "libhdRadeonPathTracer.so" in pkg_sh
+    assert "radeon-pathtracer-denoise.comp.spv" in pkg_sh
+
+    setup_sh = (ROOT / "scripts" / "setup-radeon-env.sh").read_text(encoding="utf-8")
+    assert "--with-pathtracer" in setup_sh
+    assert "hd_radeon_pathtracer_built" in setup_sh
 
 
 def test_launcher_and_env_wire_pathtracer_plugin() -> None:
@@ -91,6 +121,8 @@ def test_svg_charts_and_showcase_assets_valid() -> None:
     for png_name in (
         "radeon-pathtracer-studio-rx7800xt.png",
         "radeon-pathtracer-robot-rx7800xt.png",
+        "radeon-pathtracer-v2-textured-hdri-rx7800xt.png",
+        "radeon-pathtracer-v2-denoised-2spp.png",
     ):
         png_path = ROOT / "docs" / "assets" / png_name
         assert png_path.exists(), f"Missing {png_path}"
@@ -107,3 +139,8 @@ def test_zluda_upstream_six_patch_series_complete() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for name in patches:
         assert name in readme
+
+    master_dir = ROOT / "compat" / "zluda-upstream-master-prs"
+    master_patches = sorted(p.name for p in master_dir.glob("000*.patch"))
+    assert len(master_patches) == 5
+    assert (master_dir / "README.md").exists()
