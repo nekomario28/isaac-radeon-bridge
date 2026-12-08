@@ -11,7 +11,6 @@ import json
 import shutil
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -200,14 +199,11 @@ def test_launcher_and_env_wire_pathtracer_plugin() -> None:
     assert build_sh.stat().st_mode & 0o111
 
 
-def test_svg_charts_and_showcase_assets_valid() -> None:
-    for svg_name in ("api-coverage-map.svg", "benchmarks-rx7800xt.svg"):
-        svg_path = ROOT / "docs" / "assets" / svg_name
-        assert svg_path.exists(), f"Missing {svg_path}"
-        tree = ET.parse(svg_path)
-        root_el = tree.getroot()
-        assert root_el.tag.endswith("svg")
-        assert "viewBox" in root_el.attrib
+def test_showcase_assets_and_readme_links_valid() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "docs/ZLUDA_UPSTREAM_PATCHES.md" in readme
+    assert "api-coverage-map.svg" not in readme
+    assert "benchmarks-rx7800xt.svg" not in readme
 
     for png_name in (
         "radeon-pathtracer-studio-rx7800xt.png",
@@ -229,9 +225,9 @@ def test_zluda_upstream_nine_patch_series_complete() -> None:
     patches = sorted(p.name for p in patch_dir.glob("000*.patch"))
     assert len(patches) == 9
     assert (patch_dir / "README.md").exists()
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    zluda_doc = (ROOT / "docs" / "ZLUDA_UPSTREAM_PATCHES.md").read_text(encoding="utf-8")
     for name in patches:
-        assert name in readme
+        assert name in zluda_doc
     assert (ROOT / "tools" / "zluda-vulkan-external-interop-probe.c").exists()
     probe_sh = ROOT / "scripts" / "probe-zluda-vulkan-external-interop.sh"
     assert probe_sh.exists()
