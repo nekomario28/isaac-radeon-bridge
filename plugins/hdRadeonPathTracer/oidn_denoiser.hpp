@@ -153,7 +153,9 @@ public:
             return false;
         }
         pSetFilterBool_(filter_, "hdr", true);
-        pSetFilterBool_(filter_, "cleanAux", true);
+        // Monte Carlo path-traced G-buffers contain subpixel AA & multi-SPP variance;
+        // cleanAux=false prevents OIDN from snapping smooth AA silhouettes to discrete aux edges.
+        pSetFilterBool_(filter_, "cleanAux", false);
 
         ready_ = true;
         std::cerr << "[HdRadeonPathTracer] Intel OIDN 2.x AI Denoiser initialized on: "

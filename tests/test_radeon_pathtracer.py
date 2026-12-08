@@ -56,6 +56,7 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "coneAttenuation" in text
     assert "envToWorldMat" in text
     assert "domeEnvX" in text
+    assert "tentFilter" in text
 
     denoise_shader = ROOT / "shaders" / "radeon-pathtracer-denoise.comp"
     denoise_text = denoise_shader.read_text(encoding="utf-8")
@@ -114,6 +115,7 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     oidn_hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
     assert "libOpenImageDenoise.so.2" in oidn_hdr
     assert "selfTestDevice" in oidn_hdr
+    assert '"cleanAux", false' in oidn_hdr
 
     pkg_sh = (ROOT / "scripts" / "package-prebuilt-bundle.sh").read_text(encoding="utf-8")
     assert "libhdRadeonPathTracer.so" in pkg_sh

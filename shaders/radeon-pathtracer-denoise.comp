@@ -109,7 +109,8 @@ void main() {
     vec3 outCol = centerCol;
 
     if (!isSky && uPush.blendFactor > 0.01) {
-        vec3 n0 = cND.xyz;
+        float n0Len = length(cND.xyz);
+        vec3 n0 = (n0Len > 1e-4) ? (cND.xyz / n0Len) : vec3(0.0, 0.0, 1.0);
         float z0 = cND.w;
         vec3 a0 = cAR.rgb;
         float r0 = cAR.a;
@@ -143,7 +144,9 @@ void main() {
                     vec4 sAR = gbufAlbedo[sIdx];
                     vec3 sCol = (dx == 0 && dy == 0) ? centerCol : inRadiance[sIdx].rgb;
 
-                    float wN = pow(max(dot(n0, sND.xyz), 0.0), normalPow);
+                    float snLen = length(sND.xyz);
+                    vec3 sn = (snLen > 1e-4) ? (sND.xyz / snLen) : n0;
+                    float wN = pow(max(dot(n0, sn), 0.0), normalPow);
                     float dz = abs(z0 - sND.w) / sigmaZ;
                     float wZ = exp(-dz * dz);
                     vec3 da = a0 - sAR.rgb;

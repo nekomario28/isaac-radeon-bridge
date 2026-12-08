@@ -115,12 +115,13 @@ layout(std430, binding = 12, set = 0) readonly buffer TexPixelsBuf {
     vec4 texPixels[];
 };
 
-// G-Buffer for edge-preserving A-Trous spatial denoiser
-layout(std430, binding = 13, set = 0) writeonly buffer GbufNormalDepthBuf {
+// G-Buffer for edge-preserving A-Trous spatial denoiser & Intel OIDN AI denoiser
+// Temporally accumulated across all SPP/frames for clean subpixel-antialiased edges!
+layout(std430, binding = 13, set = 0) buffer GbufNormalDepthBuf {
     vec4 gbufNormalDepth[];
 };
 
-layout(std430, binding = 14, set = 0) writeonly buffer GbufAlbedoBuf {
+layout(std430, binding = 14, set = 0) buffer GbufAlbedoBuf {
     vec4 gbufAlbedo[];
 };
 
@@ -761,6 +762,12 @@ vec3 linearToSrgb(vec3 c) {
     return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
 }
 
+// Exact inverse CDF of symmetric Tent pixel filter on [-1, 1] for crisp anti-aliased silhouettes
+float tentFilter(float u) {
+    float t = u * 2.0;
+    return (t < 1.0) ? (sqrt(max(t, 0.0)) - 1.0) : (1.0 - sqrt(max(2.0 - t, 0.0)));
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     uint width = uCam.dims.x;
@@ -777,8 +784,8 @@ void main() {
 
     vec3 frameRadiance = vec3(0.0);
     float primaryDepth = 1.0;
-    vec4 primaryNormalDist = vec4(0.0, 0.0, 0.0, 1e5);
-    vec4 primaryAlbedoRough = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 frameNormalDist = vec4(0.0);
+    vec4 frameAlbedoRough = vec4(0.0);
 
     // Per-pixel Cranley-Patterson hash shift for Martin Roberts R2 QMC sequence
     uint shiftSeed = (gid.x * 374761393u) ^ (gid.y * 668265263u) | 1u;
@@ -789,8 +796,11 @@ void main() {
         uint sampleIdx = frameIdx * spp + s + 1u;
         float jx = fract(shiftX + float(sampleIdx) * 0.7548776662466927);
         float jy = fract(shiftY + float(sampleIdx) * 0.5698402909980532);
-        float u = (float(gid.x) + jx) / float(width);
-        float v = (float(gid.y) + jy) / float(height);
+        // 1.5px-wide Tent filter importance sampling eliminates stair-step jaggies while keeping fine CAD edges sharp
+        float fx = 0.5 + tentFilter(jx) * 0.75;
+        float fy = 0.5 + tentFilter(jy) * 0.75;
+        float u = (float(gid.x) + fx) / float(width);
+        float v = (float(gid.y) + fy) / float(height);
         if (uCam.counts.z != 0u) {
             v = 1.0 - v;
         }
@@ -846,6 +856,11 @@ void main() {
 
             if (!hitGeom) {
                 vec3 envRad = evalEnvironment(rayDir, bounce == 0u);
+                if (bounce == 0u) {
+                    vec3 envAlb = clamp(envRad / (envRad + vec3(1.0)), 0.0, 1.0);
+                    frameNormalDist += vec4(0.0, 0.0, 0.0, 1e5);
+                    frameAlbedoRough += vec4(envAlb, 1.0);
+                }
                 if (bounce > 0u) {
                     if (uCam.hdriParams.x >= 0 && uCam.hdriParams.w != 0 && !prevWasDelta) {
                         float pdfHdri = evalHdriPdf(rayDir);
@@ -971,11 +986,13 @@ void main() {
                 }
             }
 
-            if (bounce == 0u && s == 0u) {
-                vec4 clipP = uCam.viewProj * vec4(hitPos, 1.0);
-                primaryDepth = clamp((clipP.z / max(abs(clipP.w), 1e-6)) * 0.5 + 0.5, 0.0, 1.0);
-                primaryNormalDist = vec4(Nface, tHit);
-                primaryAlbedoRough = vec4(albedo, roughness);
+            if (bounce == 0u) {
+                if (s == 0u) {
+                    vec4 clipP = uCam.viewProj * vec4(hitPos, 1.0);
+                    primaryDepth = clamp((clipP.z / max(abs(clipP.w), 1e-6)) * 0.5 + 0.5, 0.0, 1.0);
+                }
+                frameNormalDist += vec4(Nface, tHit);
+                frameAlbedoRough += vec4(albedo, roughness);
             }
 
             // Emissive contribution (clamped on indirect bounces to prevent small-emitter fireflies)
@@ -1092,14 +1109,19 @@ void main() {
     }
 
     frameRadiance /= float(spp);
+    frameNormalDist /= float(spp);
+    frameAlbedoRough /= float(spp);
 
     vec4 prev = (frameIdx == 0u) ? vec4(0.0) : accumPixels[pixelIdx];
     float totalFrames = prev.a + 1.0;
-    vec3 avgLin = mix(prev.rgb, frameRadiance, 1.0 / totalFrames);
+    float alphaBlend = 1.0 / totalFrames;
+    vec3 avgLin = mix(prev.rgb, frameRadiance, alphaBlend);
     accumPixels[pixelIdx] = vec4(avgLin, totalFrames);
 
-    gbufNormalDepth[pixelIdx] = primaryNormalDist;
-    gbufAlbedo[pixelIdx] = primaryAlbedoRough;
+    vec4 prevND = (frameIdx == 0u) ? frameNormalDist : gbufNormalDepth[pixelIdx];
+    vec4 prevAR = (frameIdx == 0u) ? frameAlbedoRough : gbufAlbedo[pixelIdx];
+    gbufNormalDepth[pixelIdx] = mix(prevND, frameNormalDist, alphaBlend);
+    gbufAlbedo[pixelIdx] = mix(prevAR, frameAlbedoRough, alphaBlend);
 
     vec3 exposed = avgLin * max(uCam.envParams.a, 0.01);
     vec3 mapped = linearToSrgb(acesToneMap(exposed));
