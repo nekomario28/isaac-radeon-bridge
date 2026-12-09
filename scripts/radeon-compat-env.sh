@@ -195,6 +195,13 @@ isaac_radeon_configure_runtime_env() {
     fi
   fi
 
+  # Default SimulationApp to single-GPU on dGPU+iGPU hosts so an unmapped secondary
+  # Ryzen iGPU does not emit `No CUDA device found for graphics device 1` / `CUDA error 101`
+  # noise (users can opt out via ISAAC_RADEON_ALLOW_MULTI_GPU=1 or SimulationApp({"multi_gpu": True})).
+  if [[ "${ISAAC_RADEON_ALLOW_MULTI_GPU:-0}" != "1" ]]; then
+    export ISAAC_RADEON_SINGLE_GPU_DEFAULT="${ISAAC_RADEON_SINGLE_GPU_DEFAULT:-1}"
+  fi
+
   # Register AMD Radeon Vulkan Ray-Query Hardware Path Tracer Hydra delegate when built.
   local pt_plugin_dir="${ISAAC_RADEON_PT_BUILD_DIR:-$root/build/hd-radeon-pathtracer}/plugin"
   if [[ -f "$pt_plugin_dir/libhdRadeonPathTracer.so" && -f "$pt_plugin_dir/plugInfo.json" ]]; then

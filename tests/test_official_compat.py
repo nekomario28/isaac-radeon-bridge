@@ -279,6 +279,50 @@ def test_sitecustomize_opt_in_sensor_compat_hook() -> None:
     assert "HOOK_OK" in res.stdout
 
 
+def test_sitecustomize_single_gpu_default_hook(tmp_path: Path) -> None:
+    import sys
+
+    pkg_dir = tmp_path / "isaacsim" / "simulation_app"
+    pkg_dir.mkdir(parents=True)
+    (tmp_path / "isaacsim" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "simulation_app.py").write_text(
+        "class SimulationApp:\n    DEFAULT_LAUNCHER_CONFIG = {'multi_gpu': True, 'headless': True}\n",
+        encoding="utf-8",
+    )
+
+    base_env = os.environ.copy()
+    base_env["PYTHONPATH"] = f"{REPO / 'compat/python'}:{tmp_path}"
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    base_env.pop("ISAAC_RADEON_ALLOW_MULTI_GPU", None)
+    base_env.pop("ISAAC_RADEON_SINGLE_GPU_DEFAULT", None)
+
+    check_code = (
+        "from isaacsim.simulation_app.simulation_app import SimulationApp; "
+        "print(SimulationApp.DEFAULT_LAUNCHER_CONFIG['multi_gpu'])"
+    )
+
+    # 1. With ISAAC_RADEON_SINGLE_GPU_DEFAULT=1 -> False
+    env_on = base_env.copy()
+    env_on["ISAAC_RADEON_SINGLE_GPU_DEFAULT"] = "1"
+    res_on = subprocess.run([sys.executable, "-c", check_code], env=env_on, capture_output=True, text=True, check=True)
+    assert res_on.stdout.strip() == "False"
+
+    # 2. With ISAAC_RADEON_ALLOW_MULTI_GPU=1 -> stays True
+    env_optout = env_on.copy()
+    env_optout["ISAAC_RADEON_ALLOW_MULTI_GPU"] = "1"
+    res_optout = subprocess.run(
+        [sys.executable, "-c", check_code], env=env_optout, capture_output=True, text=True, check=True
+    )
+    assert res_optout.stdout.strip() == "True"
+
+    # 3. Without opt-in -> untouched (stays True)
+    res_off = subprocess.run(
+        [sys.executable, "-c", check_code], env=base_env, capture_output=True, text=True, check=True
+    )
+    assert res_off.stdout.strip() == "True"
+
+
 def test_zluda_upstream_patch_series_verifier() -> None:
     res = subprocess.run(
         ["bash", str(REPO / "scripts/verify-zluda-upstream-patch-series.sh")],
