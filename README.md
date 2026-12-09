@@ -1,5 +1,10 @@
 # isaac-radeon-bridge
 
+[![CI](https://github.com/nekomario28/isaac-radeon-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/nekomario28/isaac-radeon-bridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/nekomario28/isaac-radeon-bridge)](https://github.com/nekomario28/isaac-radeon-bridge/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+![Platform: Linux x86_64 · AMD Radeon](https://img.shields.io/badge/Platform-Linux%20x86__64%20%C2%B7%20AMD%20Radeon-ED1C24)
+
 Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **485/485 GPU PhysX**, Newton, ROS 2, and **Isaac Lab v3.0.0**) natively on **AMD Radeon Linux** using Mesa RADV Vulkan (`VK_KHR_ray_query`), ROCm/HIP, and patched ZLUDA — without an NVIDIA GPU and without spoofing unsupported RTX/DLSS/TensorRT capabilities.
 
 | Real CAD USD + HDRI (`HdRadeonRendererPlugin`, RX 7800 XT) | Advanced MDL / MaterialX BSDFs (Aniso Metal · SSS · Clearcoat · Sheen) |
@@ -35,7 +40,7 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 `isaac-radeon-bridge` does not redistribute NVIDIA binaries. Install Isaac Sim 6.0.1 via any official method:
 - **Standalone archive (recommended):** extract NVIDIA's Linux archive to `~/isaacsim` (or pass `--isaac-root /path/to/isaacsim` below),
 - **Python pip (Python 3.12 venv):** `pip install "isaacsim[all,extscache]==6.0.1.*" --extra-index-url https://pypi.nvidia.com`, or
-- **[Docker](#docker)** (no host ROCm or Vulkan user-space needed).
+- **[Docker](#docker)** (no host ROCm or Vulkan user-space libraries needed).
 
 ### 2. One-Command Setup
 ```bash
@@ -43,7 +48,7 @@ git clone https://github.com/nekomario28/isaac-radeon-bridge.git
 cd isaac-radeon-bridge
 ./install.sh
 ```
-`./install.sh` checks your AMD GPU/drivers, installs any missing host packages, fetches the verified prebuilt Radeon bundle (~10 s on Arch/CachyOS ROCm 7 and Ubuntu 24.04 ROCm 6.4; falls back to local build otherwise), installs `isaacsim` / `isaac-sim` / `isaac-python` into `~/.local/bin`, and wires reversible drop-in scripts inside `~/isaacsim` (every original script is backed up as `*.nvidia-orig` and restored cleanly by `./install.sh --uninstall`).
+`./install.sh` checks your AMD GPU/drivers, installs missing host build/Vulkan packages, fetches the verified prebuilt Radeon bundle (~10 s on Arch/CachyOS ROCm 7 and Ubuntu 24.04 ROCm 6.4; falls back to local build otherwise), exposes `isaacsim` / `isaac-sim` / `isaac-python` in `~/.local/bin`, and wires reversible drop-in scripts inside `~/isaacsim` (originals are backed up as `*.nvidia-orig` and restored cleanly with `./install.sh --uninstall`).
 
 ### 3. Launch (Identical to Official NVIDIA Isaac Sim)
 ```bash
@@ -55,8 +60,10 @@ source setup_python_env.sh                                       # Enable plain 
 
 # Or launch from any directory:
 isaacsim                                                         # Launch GUI Editor
-isaac-python path/to/your_script.py                              # Run unmodified standalone scripts (--newton / --storm supported)
+isaac-python path/to/your_script.py                              # Run unmodified scripts (--newton / --storm supported)
 ```
+
+For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap` (see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)).
 
 ---
 
@@ -64,7 +71,7 @@ isaac-python path/to/your_script.py                              # Run unmodifie
 
 - **OS:** Linux x86_64 (Ubuntu 22.04/24.04, Arch/CachyOS, Fedora 40+). Windows and macOS are not supported.
 - **GPU:** AMD Radeon RX 6000 (RDNA2), RX 7000 (RDNA3), RX 9000 / AI PRO R9700 (RDNA4), Ryzen 7000/8000/AI APUs (hardware-verified on RX 7800 XT; see [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md)).
-- **Drivers:** Mesa RADV (kernel/Mesa built-in) + ROCm HIP (optional; required for GPU-PhysX, Warp, and Isaac Lab).
+- **Drivers:** Mesa RADV (kernel/Mesa built-in) + ROCm HIP (optional; required for GPU-PhysX, Warp, Newton, and Isaac Lab).
 
 | Subsystem | Status | Implementation |
 |---|---|---|
@@ -131,18 +138,19 @@ All figures below were measured directly on an AMD Radeon RX 7800 XT (RADV NAVI3
 | Symptom | Cause | Fix |
 |---|---|---|
 | `/dev/kfd` permission denied | User not in `video`/`render` groups | `sudo usermod -aG video,render "$USER"` and re-login |
-| `Isaac Sim installation not found` | Custom path or inactive venv | `export ISAAC_ROOT=/path/to/isaacsim` or `source .venv/bin/activate` |
-| iGPU picked instead of dGPU | Multiple AMD GPUs present | Override with `ISAAC_RADEON_VK_DEVICE=1002:XXXX` |
+| `Isaac Sim installation not found` | Custom path or inactive venv | `./install.sh --isaac-root /path/to/isaacsim` or `source .venv/bin/activate` |
+| iGPU picked instead of dGPU | Multiple AMD GPUs present | Override with `ISAAC_RADEON_VK_DEVICE=1002:XXXX` (single-GPU is default; `ISAAC_RADEON_ALLOW_MULTI_GPU=1` to opt out) |
 | RDNA2 skipped by ROCm | ISA target mismatch | Auto-set by `common-env.sh`; manually `export HSA_OVERRIDE_GFX_VERSION=10.3.0` |
 | Run without ROCm / ZLUDA | CPU-only physics desired | `ISAAC_RADEON_DISABLE_ZLUDA=1 ./isaac-sim.sh` |
+| Restore untouched NVIDIA scripts | Reverting in-place drop-in wrappers | `./install.sh --uninstall` |
 
 ---
 
 ## Documentation & Verification
 
 - [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Distro setup (Ubuntu, Fedora, Arch/CachyOS) & troubleshooting
-- [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 matrix
-- [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Isaac Lab v3.0.0 training guide
+- [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware verification matrix
+- [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 training guide
 - [`docs/ZLUDA_UPSTREAM_PATCHES.md`](docs/ZLUDA_UPSTREAM_PATCHES.md) — 9 atomic upstream-ready ZLUDA patches & `vosen/ZLUDA` PR queue
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Full hardware receipts & capability boundaries
 - [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)
@@ -156,4 +164,4 @@ PYTHONDONTWRITEBYTECODE=1 bash scripts/static-audit.sh
 
 ## License
 
-Original source code and documentation are licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
+Original source code and documentation are licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)). NVIDIA Isaac Sim, OpenUSD, Newton, and Warp remain subject to their respective upstream licenses and are not redistributed here.

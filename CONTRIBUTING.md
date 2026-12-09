@@ -24,10 +24,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider tests/
 # 2. Static & C++ contract audit (no GPU required)
 PYTHONDONTWRITEBYTECODE=1 bash scripts/static-audit.sh
 
-# 3. ROS 2 Rolling Colcon + pluginlib check (if Docker is available)
+# 3. Upstream ZLUDA patch series consistency check (no GPU required)
+./scripts/verify-zluda-upstream-patch-series.sh
+
+# 4. ROS 2 Rolling Colcon + pluginlib check (if Docker is available)
 bash scripts/verify-ros2-rolling-colcon-docker.sh
 
-# 4. Live Radeon GPU verification (if on AMD Radeon Linux with Isaac Sim 6.0.1)
+# 5. Live Radeon GPU verification (if on AMD Radeon Linux with Isaac Sim 6.0.1)
 ./scripts/probe-official-compat-suite.sh
 ./scripts/run-radeon-visual-fidelity.sh
 ./scripts/run-p22-two-process-ipc.sh
@@ -35,7 +38,7 @@ bash scripts/verify-ros2-rolling-colcon-docker.sh
 
 ## Hardware Compatibility Reports
 
-Have an **RDNA2 (RX 6000)**, **RDNA3 (RX 7000)**, **RDNA3.5 (Ryzen AI / Strix)**, or **RDNA4 (RX 9070)** system?
+Have an **RDNA2 (RX 6000)**, **RDNA3 (RX 7000)**, **RDNA3.5 (Ryzen AI / Strix)**, or **RDNA4 (RX 9060/9070 / AI PRO R9700)** system?
 Run `./isaac-sim.compatibility_check.sh` and open a **Hardware Compatibility Report** issue so we can expand [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md)!
 
 ## Versioning Policy
