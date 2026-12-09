@@ -5,7 +5,7 @@
 #
 # 1) All-in-one Docker-only Isaac Sim overlay (Mesa RADV + container-native ROCm HIP + isaac-radeon-bridge):
 #      docker compose -f docker/compose.yml build isaac-radeon-overlay
-#      ISAAC_ROOT=/home/yuu/isaacsim docker compose -f docker/compose.yml run --rm isaac-radeon-overlay \
+#      ISAAC_ROOT="$HOME/isaacsim" docker compose -f docker/compose.yml run --rm isaac-radeon-overlay \
 #        /opt/isaac-radeon-bridge/python.sh -c "from isaacsim import SimulationApp; app = SimulationApp({'headless': True}); app.close()"
 #
 #    Or overlay an official NVIDIA container image directly:

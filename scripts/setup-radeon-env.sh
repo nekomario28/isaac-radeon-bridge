@@ -22,7 +22,7 @@ Modes:
                      build tools, Vulkan/RADV, LZ4, and CMake/Ninja/Rust prerequisites.
   --bootstrap        Build the native Hydra Storm shadow shim, ZLUDA RADV UUID shim,
                      P17 ray backend, and verify ZLUDA readiness if present.
-  --with-pathtracer  Also build the HdRadeonPathTracer v2 Vulkan Ray-Query Hydra plugin
+  --with-pathtracer  Also build the HdRadeonPathTracer Vulkan Ray-Query Hydra plugin
                      during --bootstrap (requires Isaac Sim root).
   --isaac-root P     Explicit Isaac Sim 6.0.1 root directory.
   --json             Emit structured JSON doctor summary (in --doctor mode).
@@ -169,8 +169,13 @@ detect_amd_gpus() {
 }
 
 find_isaac_root() {
-  local candidates=()
+  local candidates=() saved_cfg saved_root=""
   [[ -n "$ISAAC_OVERRIDE" ]] && candidates+=("$ISAAC_OVERRIDE")
+  saved_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/isaac-radeon-bridge/isaac_root"
+  if [[ -r "$saved_cfg" ]]; then
+    saved_root="$(head -n 1 "$saved_cfg" | tr -d '\r\n')"
+    [[ -n "$saved_root" ]] && candidates+=("$saved_root")
+  fi
   candidates+=("$HOME/isaacsim" "/data/isaacsim" "/opt/isaacsim" "/isaac-sim")
   local dir
   for dir in "${candidates[@]}"; do
@@ -211,7 +216,7 @@ EOF
       cat <<'EOF'
 sudo pacman -S --needed \
   base-devel cmake ninja pkgconf git git-lfs curl \
-  python glslang vulkan-radeon vulkan-tools vulkan-headers lz4
+  python glslang vulkan-radeon vulkan-tools vulkan-headers lz4 openimagedenoise
 EOF
       ;;
     suse)
@@ -237,6 +242,15 @@ if [[ "$MODE" == "install-deps" ]]; then
   echo ""
   echo "Required system packages:"
   echo "$cmd"
+  if [[ ! -f /opt/rocm/lib/libamdhip64.so && ! -f /usr/lib/libamdhip64.so && ! -f /usr/lib64/libamdhip64.so ]]; then
+    echo ""
+    echo "Optional (recommended for GPU-PhysX / Warp / Isaac Lab): ROCm HIP runtime not detected."
+    case "$family" in
+      arch)   echo "  Arch/CachyOS : sudo pacman -S --needed rocm-hip-runtime" ;;
+      debian) echo "  Ubuntu/Debian: https://rocm.docs.amd.com/projects/install-on-linux/en/latest/ (install hip-runtime-amd)" ;;
+      fedora) echo "  Fedora       : sudo dnf install -y rocm-hip" ;;
+    esac
+  fi
   if (( APPLY_INSTALL == 1 )); then
     [[ "$family" != "unknown" ]] || { echo "Cannot auto-install on unknown distro." >&2; exit 2; }
     echo ""
@@ -275,11 +289,15 @@ if [[ "$MODE" == "bootstrap" ]]; then
   if [[ -f "$ROOT/_deps/zluda-v7-preview.3/zluda/libcuda.so.1" ]]; then
     echo "ZLUDA_PRESENT=$ROOT/_deps/zluda-v7-preview.3/zluda"
   elif [[ -f /opt/rocm/lib/libamdhip64.so || -f /usr/lib/libamdhip64.so || -f /usr/lib64/libamdhip64.so ]]; then
-    echo "=== Bootstrapping patched ZLUDA runtime ==="
-    if zluda_dir="$("$ROOT/scripts/bootstrap-zluda.sh")"; then
-      echo "ZLUDA_PRESENT=$zluda_dir"
+    if ! command -v cargo >/dev/null 2>&1; then
+      echo "ZLUDA_PRESENT=needs-cargo (no prebuilt bundle matched this distro/ROCm ABI; install Rust via 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y' and re-run, or set ISAAC_RADEON_DISABLE_ZLUDA=1)" >&2
     else
-      echo "ZLUDA_PRESENT=failed (install rustc/cargo + git-lfs or set ISAAC_RADEON_DISABLE_ZLUDA=1)" >&2
+      echo "=== Bootstrapping patched ZLUDA runtime ==="
+      if zluda_dir="$("$ROOT/scripts/bootstrap-zluda.sh")"; then
+        echo "ZLUDA_PRESENT=$zluda_dir"
+      else
+        echo "ZLUDA_PRESENT=failed (install rustc/cargo + git-lfs or set ISAAC_RADEON_DISABLE_ZLUDA=1)" >&2
+      fi
     fi
   else
     echo "ZLUDA_PRESENT=missing (install ROCm HIP runtime for GPU-PhysX / Warp / Isaac Lab)"
@@ -288,12 +306,14 @@ if [[ "$MODE" == "bootstrap" ]]; then
   if (( WITH_PATHTRACER == 1 )) || [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" ]]; then
     boot_isaac_root="$(find_isaac_root || true)"
     if [[ -n "$boot_isaac_root" && -x "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" ]]; then
-      echo "=== Building HdRadeonPathTracer v2 Hydra Render Delegate ==="
+      echo "=== Building HdRadeonPathTracer Hydra Render Delegate ==="
       if pt_dir="$("$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" "$boot_isaac_root")"; then
         echo "HD_RADEON_PATHTRACER=$pt_dir"
       else
         echo "HD_RADEON_PATHTRACER=failed" >&2
       fi
+    elif (( WITH_PATHTRACER == 1 )); then
+      echo "HD_RADEON_PATHTRACER=skipped (Isaac Sim root not found yet; install Isaac Sim at ~/isaacsim or re-run with --isaac-root /path/to/isaacsim)" >&2
     fi
   fi
 

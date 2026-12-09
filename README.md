@@ -32,31 +32,30 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 ## Quick Start
 
 ### 1. Prerequisite: NVIDIA Isaac Sim 6.0.1
-`isaac-radeon-bridge` does not redistribute NVIDIA binaries. Install Isaac Sim 6.0.1 via any of:
-- Standalone directory at `~/isaacsim` (or `export ISAAC_ROOT=/path/to/isaacsim`),
-- `pip install isaacsim` inside an active Python venv (auto-detected), or
-- [Docker](#docker).
+`isaac-radeon-bridge` does not redistribute NVIDIA binaries. Install Isaac Sim 6.0.1 via any official method:
+- **Standalone archive (recommended):** extract NVIDIA's Linux archive to `~/isaacsim` (or pass `--isaac-root /path/to/isaacsim` below),
+- **Python pip (Python 3.12 venv):** `pip install "isaacsim[all,extscache]==6.0.1.*" --extra-index-url https://pypi.nvidia.com`, or
+- **[Docker](#docker)** (no host ROCm or Vulkan user-space needed).
 
-### 2. Setup
+### 2. One-Command Setup
 ```bash
 git clone https://github.com/nekomario28/isaac-radeon-bridge.git
 cd isaac-radeon-bridge
-
-./scripts/setup-radeon-env.sh --doctor               # Check GPU, Mesa RADV, ROCm, /dev/kfd, Isaac Sim
-./scripts/setup-radeon-env.sh --install-deps --yes   # Install distro deps (Ubuntu / Arch / Fedora)
-./scripts/setup-radeon-env.sh --bootstrap --with-pathtracer  # Fetch prebuilt bundle (~10 s) or build locally
+./install.sh
 ```
+`./install.sh` checks your AMD GPU/drivers, installs any missing host packages, fetches the verified prebuilt Radeon bundle (~10 s on Arch/CachyOS ROCm 7 and Ubuntu 24.04 ROCm 6.4; falls back to local build otherwise), installs `isaacsim` / `isaac-sim` / `isaac-python` into `~/.local/bin`, and wires reversible drop-in scripts inside `~/isaacsim` (every original script is backed up as `*.nvidia-orig` and restored cleanly by `./install.sh --uninstall`).
 
-### 3. Launch
+### 3. Launch (Identical to Official NVIDIA Isaac Sim)
 ```bash
-./isaac-sim.sh                      # Full GUI Editor (auto-enables HdRadeonPathTracer when built; --storm to opt out)
-./isaac-sim.newton.sh               # Full GUI Editor with Newton GPU Physics
-./python.sh path/to/script.py       # Run unmodified Isaac Sim standalone Python scripts (Camera/LiDAR compat ON)
-./python.sh --storm script.py       # Force OpenUSD Hydra Storm rasterizer
-./python.sh --newton script.py      # Run with Newton GPU Physics
+cd ~/isaacsim
+./isaac-sim.sh                                                   # Full GUI Editor (Radeon Path Tracer ON; --storm for raster)
+./python.sh standalone_examples/api/isaacsim.core.experimental.api/add_cubes.py
+./isaac-sim.newton.sh                                            # Full GUI Editor with Newton GPU Physics
+source setup_python_env.sh                                       # Enable plain `python my_script.py` in this shell
 
-# Optional: install `isaac-sim` and `isaac-python` into ~/.local/bin (reversible via --uninstall)
-./scripts/install-official-compat.sh --install-user-bin
+# Or launch from any directory:
+isaacsim                                                         # Launch GUI Editor
+isaac-python path/to/your_script.py                              # Run unmodified standalone scripts (--newton / --storm supported)
 ```
 
 ---
@@ -98,21 +97,16 @@ flowchart LR
 Run headless or GUI Isaac Sim inside Ubuntu 24.04 without host ROCm or Vulkan user-space libraries (only standard Linux `/dev/dri` and `/dev/kfd` passthrough):
 
 ```bash
-# Pull prebuilt overlay image or build locally
+# Pull prebuilt overlay image (or build locally with docker/Dockerfile.isaac-radeon-overlay)
 docker pull ghcr.io/nekomario28/isaac-radeon-bridge:latest
-# docker build -f docker/Dockerfile.isaac-radeon-overlay -t isaac-radeon-overlay:latest .
 
-docker run --rm --network host --ipc host \
-  --device=/dev/dri --device=/dev/kfd \
-  --group-add=video --group-add=render \
-  -v "${ISAAC_ROOT:-$HOME/isaacsim}:/isaac-sim:ro" \
-  --tmpfs /isaac-sim/kit/data:rw,exec \
-  --tmpfs /isaac-sim/kit/cache:rw,exec \
-  ghcr.io/nekomario28/isaac-radeon-bridge:latest \
-  isaac-python /isaac-sim/standalone_examples/api/isaacsim.ros2.bridge/clock.py --headless
+# One-line wrapper (auto-passes /dev/dri, /dev/kfd, caches, $PWD -> /workspace, and X11 GUI)
+./scripts/docker-isaac.sh isaac-sim.sh
+./scripts/docker-isaac.sh isaac-python /isaac-sim/standalone_examples/api/isaacsim.ros2.bridge/clock.py --headless
+./scripts/docker-isaac.sh                                        # Interactive container shell
 ```
 
-See [`docker/compose.yml`](docker/compose.yml) for persistent Kit and ZLUDA shader caches.
+See [`docker/compose.yml`](docker/compose.yml) for `docker compose` workflows and persistent Kit/ZLUDA cache volumes.
 
 ---
 

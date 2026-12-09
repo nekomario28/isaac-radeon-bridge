@@ -14,6 +14,8 @@ MODE="status"
 TARGET_ISAAC=""
 USER_BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 XDG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+XDG_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+ISAAC_ROOT_CONFIG="$XDG_CONFIG_DIR/isaac-radeon-bridge/isaac_root"
 DESKTOP_FILE="$XDG_DATA_DIR/applications/isaac-sim-radeon.desktop"
 
 MANAGED_SCRIPTS=(
@@ -31,6 +33,7 @@ MANAGED_SCRIPTS=(
 )
 
 USER_BIN_LINKS=(
+  "isaacsim:isaac-sim.sh"
   "isaac-sim:isaac-sim.sh"
   "isaac-sim.sh:isaac-sim.sh"
   "isaac-sim.newton.sh:isaac-sim.newton.sh"
@@ -113,8 +116,12 @@ do_install_user_bin() {
     local rel="${pair#*:}"
     ln -sfn "$ROOT/$rel" "$USER_BIN_DIR/$name"
   done
+  if [[ -n "$TARGET_ISAAC" && -d "$TARGET_ISAAC" ]]; then
+    mkdir -p "$(dirname "$ISAAC_ROOT_CONFIG")"
+    printf '%s\n' "$(cd "$TARGET_ISAAC" && pwd)" > "$ISAAC_ROOT_CONFIG"
+  fi
   echo "Installed official Isaac Sim commands into $USER_BIN_DIR"
-  echo "Usage: isaac-sim | isaac-sim.newton.sh | isaac-python <script.py>"
+  echo "Usage: isaacsim | isaac-sim | isaac-sim.newton.sh | isaac-python <script.py>"
 }
 
 do_install_desktop() {
@@ -151,6 +158,8 @@ do_install_in_isaac() {
     fi
     ln -sfn "$ROOT/$name" "$dst"
   done
+  mkdir -p "$(dirname "$ISAAC_ROOT_CONFIG")"
+  printf '%s\n' "$(cd "$TARGET_ISAAC" && pwd)" > "$ISAAC_ROOT_CONFIG"
   echo "Installed reversible Radeon drop-in wrappers inside $TARGET_ISAAC"
   echo "Originals backed up as *.nvidia-orig (restore anytime with --uninstall)."
 }
@@ -180,6 +189,10 @@ do_uninstall() {
         fi
       fi
     done
+  fi
+  if [[ -f "$ISAAC_ROOT_CONFIG" ]]; then
+    rm -f "$ISAAC_ROOT_CONFIG"
+    rmdir "$(dirname "$ISAAC_ROOT_CONFIG")" 2>/dev/null || true
   fi
   echo "Uninstalled isaac-radeon-bridge official-compat wrappers cleanly."
 }

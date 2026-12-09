@@ -37,16 +37,32 @@ if spec and spec.submodule_search_locations:
 }
 
 isaac_radeon_detect_isaac_root() {
-  local cand
-  for cand in \
-    "${ISAAC_ROOT:-}" \
-    "${ISAAC:-}" \
-    "${ISAAC_PATH:-}" \
-    "$HOME/isaacsim" \
-    "/data/isaacsim" \
-    "/opt/isaacsim" \
+  local cand src src_dir saved_cfg saved_root=""
+  local -a cands=(
+    "${ISAAC_ROOT:-}"
+    "${ISAAC:-}"
+    "${ISAAC_PATH:-}"
+  )
+  # If invoked via a symlink installed inside a custom Isaac Sim directory
+  # (./install.sh / --install-in-isaac), prefer that enclosing directory before
+  # falling back to default paths.
+  for src in "${BASH_SOURCE[@]}"; do
+    [[ -n "$src" ]] || continue
+    src_dir="$(cd "$(dirname "$src")" 2>/dev/null && pwd || true)"
+    [[ -n "$src_dir" ]] && cands+=("$src_dir")
+  done
+  saved_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/isaac-radeon-bridge/isaac_root"
+  if [[ -r "$saved_cfg" ]]; then
+    saved_root="$(head -n 1 "$saved_cfg" | tr -d '\r\n')"
+    [[ -n "$saved_root" ]] && cands+=("$saved_root")
+  fi
+  cands+=(
+    "$HOME/isaacsim"
+    "/data/isaacsim"
+    "/opt/isaacsim"
     "/isaac-sim"
-  do
+  )
+  for cand in "${cands[@]}"; do
     if [[ -n "$cand" && ( -x "$cand/kit/kit" || ( -d "$cand/exts" && -d "$cand/extscache" ) ) ]]; then
       printf '%s\n' "$(cd "$cand" && pwd)"
       return 0

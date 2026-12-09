@@ -74,10 +74,14 @@ detect_prebuilt_profile() {
 
 PROFILE="$(detect_prebuilt_profile 2>/dev/null || true)"
 if [[ -z "$OVERRIDE_URL" ]]; then
-  [[ -n "$PROFILE" ]] || {
-    echo "PREBUILT_UNAVAILABLE=no-matching-profile" >&2
+  if [[ -z "$PROFILE" ]]; then
+    _id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-unknown}" || echo unknown)"
+    _hip="none"
+    [[ -f /opt/rocm/lib/libamdhip64.so.7 || -f /usr/lib/libamdhip64.so.7 || -f /usr/lib64/libamdhip64.so.7 ]] && _hip="rocm7"
+    [[ "$_hip" == "none" ]] && [[ -f /opt/rocm/lib/libamdhip64.so.6 || -f /usr/lib/libamdhip64.so.6 || -f /usr/lib64/libamdhip64.so.6 ]] && _hip="rocm6.4"
+    echo "PREBUILT_UNAVAILABLE=no-matching-profile (detected ${_id}:${_hip}; prebuilt bundles target arch-rocm7 and ubuntu24.04-rocm6.4)" >&2
     exit 1
-  }
+  fi
   ASSET="isaac-radeon-prebuilt-${RELEASE_TAG}-${PROFILE}-x86_64.tar.gz"
   URL="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/${ASSET}"
   SHA_URL="${URL}.sha256"

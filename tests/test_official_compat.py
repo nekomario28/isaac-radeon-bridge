@@ -332,3 +332,104 @@ def test_zluda_upstream_patch_series_verifier() -> None:
     )
     assert "ZLUDA_PATCH_SERIES_" in res.stdout and "=PASS" in res.stdout
 
+
+def test_one_command_install_sh_dry_run_and_custom_isaac_root_autodetect(tmp_path: Path) -> None:
+    fake_isaac = tmp_path / "custom-isaac-601"
+    (fake_isaac / "kit").mkdir(parents=True)
+    kit_bin = fake_isaac / "kit" / "kit"
+    kit_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    kit_bin.chmod(0o755)
+    (fake_isaac / "isaac-sim.sh").write_text("#!/usr/bin/env bash\necho orig\n", encoding="utf-8")
+    (fake_isaac / "isaac-sim.sh").chmod(0o755)
+
+    user_bin = tmp_path / "user-bin"
+    xdg_cfg = tmp_path / "xdg-cfg"
+    env = os.environ.copy()
+    env["XDG_BIN_HOME"] = str(user_bin)
+    env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+    env.pop("ISAAC_ROOT", None)
+    env.pop("ISAAC", None)
+    env.pop("ISAAC_PATH", None)
+
+    # 1. ./install.sh --dry-run plans bootstrap, user-bin, and in-isaac drop-in wiring
+    dry = subprocess.run(
+        ["bash", str(REPO / "install.sh"), "--dry-run", "--skip-deps", "--isaac-root", str(fake_isaac)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--bootstrap --with-pathtracer" in dry.stdout
+    assert "--install-user-bin" in dry.stdout
+    assert f"--install-in-isaac --isaac-root {fake_isaac}" in dry.stdout
+
+    # 2. --install-in-isaac + --install-user-bin installs official `isaacsim` CLI, saves config,
+    #    and allows calling `fake_isaac/isaac-sim.compatibility_check.sh` WITHOUT ISAAC_ROOT set!
+    subprocess.run(
+        ["bash", str(REPO / "scripts/install-official-compat.sh"), "--install-user-bin", "--isaac-root", str(fake_isaac)],
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        ["bash", str(REPO / "scripts/install-official-compat.sh"), "--install-in-isaac", "--isaac-root", str(fake_isaac)],
+        env=env,
+        check=True,
+    )
+    assert (user_bin / "isaacsim").is_symlink()
+    assert (fake_isaac / "isaac-sim.sh.nvidia-orig").exists()
+    assert (xdg_cfg / "isaac-radeon-bridge" / "isaac_root").read_text(encoding="utf-8").strip() == str(fake_isaac)
+
+    # Verify symlinked script inside custom dir auto-detects custom ISAAC_ROOT even with cleared config
+    env_no_cfg = env.copy()
+    env_no_cfg["XDG_CONFIG_HOME"] = str(tmp_path / "empty-cfg")
+    probe = subprocess.run(
+        ["bash", str(fake_isaac / "isaac-sim.compatibility_check.sh"), "--json"],
+        env=env_no_cfg,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f'"isaac_root": "{fake_isaac}"' in probe.stdout
+
+    # 3. ./install.sh --uninstall cleanly restores *.nvidia-orig and removes user-bin & config
+    subprocess.run(
+        ["bash", str(REPO / "install.sh"), "--uninstall", "--isaac-root", str(fake_isaac)],
+        env=env,
+        check=True,
+    )
+    assert not (user_bin / "isaacsim").exists()
+    assert not (fake_isaac / "isaac-sim.sh").is_symlink()
+    assert not (fake_isaac / "isaac-sim.sh.nvidia-orig").exists()
+    assert not (xdg_cfg / "isaac-radeon-bridge" / "isaac_root").exists()
+
+
+def test_docker_isaac_wrapper_dry_run(tmp_path: Path) -> None:
+    fake_isaac = tmp_path / "isaacsim"
+    fake_isaac.mkdir()
+    env = os.environ.copy()
+    env["DISPLAY"] = ":0"
+    res = subprocess.run(
+        [
+            "bash",
+            str(REPO / "scripts/docker-isaac.sh"),
+            "--dry-run",
+            "--image",
+            "ghcr.io/nekomario28/isaac-radeon-bridge:latest",
+            "--isaac-root",
+            str(fake_isaac),
+            "isaac-sim.sh",
+            "--headless",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = res.stdout
+    assert "--device=/dev/dri" in out
+    assert f"{fake_isaac}:/isaac-sim:ro" in out
+    assert "ISAAC_ROOT=/isaac-sim" in out
+    assert "DISPLAY=:0" in out
+    assert "ghcr.io/nekomario28/isaac-radeon-bridge:latest isaac-sim.sh --headless" in out
+
+
