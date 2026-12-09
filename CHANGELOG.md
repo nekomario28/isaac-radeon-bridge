@@ -10,6 +10,16 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.3] - 2026-12-09
+
+Patch release eliminating secondary Ryzen iGPU (`device 1`) multi-GPU error noise in unmodified `SimulationApp` Python scripts on dGPU+iGPU Linux hosts.
+
+### Fixed
+- **Single-GPU Default for Unmodified `SimulationApp` Scripts (`compat/python/sitecustomize.py`, `scripts/radeon-compat-env.sh`, `tests/test_official_compat.py`)**:
+  - Added an opt-in post-import loader wrapper (`ISAAC_RADEON_SINGLE_GPU_DEFAULT=1`, auto-exported by `radeon-compat-env.sh`) that defaults `SimulationApp.DEFAULT_LAUNCHER_CONFIG["multi_gpu"] = False` across `simulation_app.simulation_app`, `isaacsim.simulation_app.simulation_app`, and `omni.isaac.kit.simulation_app`.
+  - Preserves explicit user `SimulationApp({"multi_gpu": True})` and `ISAAC_RADEON_ALLOW_MULTI_GPU=1` opt-out while leaving default Python outside project launchers untouched.
+  - Live RX 7800 XT + Ryzen 7 9800X3D iGPU verification: unmodified `./python.sh` and `./isaac-sim.sh --headless` both run with **0** `No CUDA device found for graphics device 1`, **0** `CUDA error 101`, **0** `Peer Memory Copies`, and **0** `CommandList::~CommandList()` assertions.
+
 ## [0.7.2] - 2026-12-08
 
 Patch release adding ZLUDA Patch `0009` (`cuStreamGetId` / `cuStreamGetCtx` / `cuStreamGetDevice` / `cuStreamGetFlags`), physical advanced MDL & MaterialX BSDF lobes in `HdRadeonPathTracer` (Anisotropic GGX metal, backlit Subsurface Scattering, dual-lobe tinted Clearcoat, Charlie Sheen velvet), remote NVIDIA S3 / `ArResolver` texture & 4K HDRI loading, `UsdLux` photometric light scale / `normalize` / `colorTemperature`, Storm photometric normalization, and unified default launcher renderer selection.
