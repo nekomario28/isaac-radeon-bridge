@@ -139,6 +139,7 @@ All figures below were measured directly on an AMD Radeon RX 7800 XT (RADV NAVI3
 |---|---|---|
 | `/dev/kfd` permission denied | User not in `video`/`render` groups | `sudo usermod -aG video,render "$USER"` and re-login |
 | `Isaac Sim installation not found` | Custom path or inactive venv | `./install.sh --isaac-root /path/to/isaacsim` or `source .venv/bin/activate` |
+| `cudaErrorSymbolNotFound` in `isaac-python` `torch` | Bundled `torch+cu128` is SASS-only (0 PTX) | Run `./scripts/setup-radeon-env.sh --install-rocm-torch` (auto-loaded in-process by `isaac-python` / `./python.sh`; opt out with `ISAAC_RADEON_DISABLE_ROCM_TORCH=1`) |
 | iGPU picked instead of dGPU | Multiple AMD GPUs present | Override with `ISAAC_RADEON_VK_DEVICE=1002:XXXX` (single-GPU is default; `ISAAC_RADEON_ALLOW_MULTI_GPU=1` to opt out) |
 | RDNA2 skipped by ROCm | ISA target mismatch | Auto-set by `common-env.sh`; manually `export HSA_OVERRIDE_GFX_VERSION=10.3.0` |
 | Run without ROCm / ZLUDA | CPU-only physics desired | `ISAAC_RADEON_DISABLE_ZLUDA=1 ./isaac-sim.sh` |

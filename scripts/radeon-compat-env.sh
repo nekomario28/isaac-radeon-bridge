@@ -216,6 +216,24 @@ isaac_radeon_configure_runtime_env() {
   # noise (users can opt out via ISAAC_RADEON_ALLOW_MULTI_GPU=1 or SimulationApp({"multi_gpu": True})).
   if [[ "${ISAAC_RADEON_ALLOW_MULTI_GPU:-0}" != "1" ]]; then
     export ISAAC_RADEON_SINGLE_GPU_DEFAULT="${ISAAC_RADEON_SINGLE_GPU_DEFAULT:-1}"
+    export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${HIP_VISIBLE_DEVICES:-0}}"
+  fi
+
+  # Auto-discover native ROCm PyTorch (Python 3.12) overlay so unmodified
+  # `isaac-python` / `./python.sh` scripts run PyTorch GPU kernels natively on
+  # AMD Radeon instead of hitting `cudaErrorSymbolNotFound` on Isaac Sim 6.0.1's
+  # SASS-only `torch+cu128` bundle (opt out via ISAAC_RADEON_DISABLE_ROCM_TORCH=1).
+  if [[ "${ISAAC_RADEON_DISABLE_ROCM_TORCH:-0}" != "1" && -z "${ISAAC_RADEON_ROCM_TORCH_DIR:-}" ]]; then
+    local _rt_cand=""
+    for _rt_cand in \
+      "$root/_deps/rocm-torch" \
+      "$root/_deps/isaaclab-venv/lib/python3.12/site-packages" \
+      "${VIRTUAL_ENV:+$VIRTUAL_ENV/lib/python3.12/site-packages}"; do
+      if [[ -n "$_rt_cand" && -f "$_rt_cand/torch/lib/libtorch_hip.so" && -f "$_rt_cand/torch/_C.cpython-312-x86_64-linux-gnu.so" ]]; then
+        export ISAAC_RADEON_ROCM_TORCH_DIR="$_rt_cand"
+        break
+      fi
+    done
   fi
 
   # Register AMD Radeon Vulkan Ray-Query Hardware Path Tracer Hydra delegate when built.

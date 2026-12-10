@@ -17,6 +17,7 @@
 #   --skip-deps         Skip distro package installation check
 #   --no-in-isaac       Do not symlink official scripts inside ISAAC_ROOT
 #   --no-pathtracer     Skip building/enabling HdRadeonPathTracer
+#   --with-rocm-torch   Also install native ROCm PyTorch into _deps/rocm-torch for GPU torch in isaac-python
 #   --install-desktop   Also install XDG desktop launcher icon
 #   --uninstall         Cleanly restore *.nvidia-orig backups and remove symlinks
 #   --dry-run           Print planned steps without modifying the system
@@ -33,6 +34,7 @@ ISAAC_OVERRIDE="${ISAAC_ROOT:-}"
 SKIP_DEPS=0
 IN_ISAAC=1
 WITH_PATHTRACER=1
+WITH_ROCM_TORCH=0
 INSTALL_DESKTOP=0
 UNINSTALL=0
 DRY_RUN=0
@@ -48,6 +50,7 @@ while [[ $# -gt 0 ]]; do
     --skip-deps) SKIP_DEPS=1; shift ;;
     --no-in-isaac) IN_ISAAC=0; shift ;;
     --no-pathtracer) WITH_PATHTRACER=0; shift ;;
+    --with-rocm-torch) WITH_ROCM_TORCH=1; shift ;;
     --install-desktop) INSTALL_DESKTOP=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -120,6 +123,17 @@ if (( DRY_RUN == 1 )); then
   echo "[dry-run] $ROOT/scripts/setup-radeon-env.sh ${boot_args[*]}"
 else
   "$ROOT/scripts/setup-radeon-env.sh" "${boot_args[@]}"
+fi
+
+if (( WITH_ROCM_TORCH == 1 )); then
+  rt_args=(--install-rocm-torch)
+  [[ -n "$DETECTED_ISAAC" ]] && rt_args+=(--isaac-root "$DETECTED_ISAAC")
+  echo "[2b/4] Installing native ROCm PyTorch overlay for isaac-python..."
+  if (( DRY_RUN == 1 )); then
+    echo "[dry-run] $ROOT/scripts/setup-radeon-env.sh ${rt_args[*]}"
+  else
+    "$ROOT/scripts/setup-radeon-env.sh" "${rt_args[@]}"
+  fi
 fi
 
 # 3. Install user-bin commands (`isaacsim`, `isaac-sim`, `isaac-python`).

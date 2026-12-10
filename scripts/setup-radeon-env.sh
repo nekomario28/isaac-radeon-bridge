@@ -10,23 +10,26 @@ ISAAC_OVERRIDE="${ISAAC_ROOT:-}"
 
 usage() {
   cat <<'EOF'
-Usage: setup-radeon-env.sh [--doctor] [--install-deps [--yes]] [--bootstrap [--with-pathtracer]] [--isaac-root PATH] [--json]
+Usage: setup-radeon-env.sh [--doctor] [--install-deps [--yes]] [--bootstrap [--with-pathtracer]] [--install-rocm-torch] [--isaac-root PATH] [--json]
 
 Cross-distro environment doctor and one-command setup helper for isaac-radeon-bridge
 on AMD Radeon Linux (Ubuntu/Debian, Fedora, Arch/CachyOS; RDNA2 / RDNA3 / RDNA3.5 / RDNA4).
 
 Modes:
-  --doctor           Inspect GPU architecture, Vulkan RADV, ROCm/HIP, /dev/kfd permissions,
-                     Isaac Sim path, and shim readiness (default, read-only).
-  --install-deps     Show (or with --yes, run) distro package installation commands for
-                     build tools, Vulkan/RADV, LZ4, and CMake/Ninja/Rust prerequisites.
-  --bootstrap        Build the native Hydra Storm shadow shim, ZLUDA RADV UUID shim,
-                     P17 ray backend, and verify ZLUDA readiness if present.
-  --with-pathtracer  Also build the HdRadeonPathTracer Vulkan Ray-Query Hydra plugin
-                     during --bootstrap (requires Isaac Sim root).
-  --isaac-root P     Explicit Isaac Sim 6.0.1 root directory.
-  --json             Emit structured JSON doctor summary (in --doctor mode).
-  -h, --help         Show this help.
+  --doctor              Inspect GPU architecture, Vulkan RADV, ROCm/HIP, /dev/kfd permissions,
+                        Isaac Sim path, and shim readiness (default, read-only).
+  --install-deps        Show (or with --yes, run) distro package installation commands for
+                        build tools, Vulkan/RADV, LZ4, and CMake/Ninja/Rust prerequisites.
+  --bootstrap           Build the native Hydra Storm shadow shim, ZLUDA RADV UUID shim,
+                        P17 ray backend, and verify ZLUDA readiness if present.
+  --with-pathtracer     Also build the HdRadeonPathTracer Vulkan Ray-Query Hydra plugin
+                        during --bootstrap (requires Isaac Sim root).
+  --install-rocm-torch  Install native ROCm PyTorch (Python 3.12) into _deps/rocm-torch so
+                        unmodified `isaac-python` / `./python.sh` scripts run PyTorch GPU
+                        ops natively on AMD Radeon (replacing Isaac Sim's SASS-only torch+cu128).
+  --isaac-root P        Explicit Isaac Sim 6.0.1 root directory.
+  --json                Emit structured JSON doctor summary (in --doctor mode).
+  -h, --help            Show this help.
 EOF
 }
 
@@ -46,6 +49,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-pathtracer)
       WITH_PATHTRACER=1
+      shift
+      ;;
+    --install-rocm-torch)
+      MODE="install-rocm-torch"
       shift
       ;;
     --yes|-y)
@@ -321,6 +328,41 @@ if [[ "$MODE" == "bootstrap" ]]; then
   exit 0
 fi
 
+if [[ "$MODE" == "install-rocm-torch" ]]; then
+  rocm_torch_dir="${ISAAC_RADEON_ROCM_TORCH_DIR:-$ROOT/_deps/rocm-torch}"
+  rocm_idx="${PYTORCH_ROCM_INDEX:-}"
+  rocm_spec="${PYTORCH_ROCM_SPEC:-}"
+  if [[ -z "$rocm_idx" ]]; then
+    if [[ -f /opt/rocm/lib/libamdhip64.so.7 || -f /usr/lib/libamdhip64.so.7 || -f /usr/lib64/libamdhip64.so.7 ]]; then
+      rocm_idx="https://download.pytorch.org/whl/rocm7.1"
+      rocm_spec="${rocm_spec:-torch==2.11.0+rocm7.1}"
+    else
+      rocm_idx="https://download.pytorch.org/whl/rocm6.4"
+      rocm_spec="${rocm_spec:-torch==2.11.0+rocm6.4}"
+    fi
+  else
+    rocm_spec="${rocm_spec:-torch}"
+  fi
+  isaac_root="$(find_isaac_root || true)"
+  py312="${ISAAC_RADEON_ROCM_TORCH_PYTHON:-}"
+  if [[ -z "$py312" && -n "$isaac_root" && -x "$isaac_root/kit/python/bin/python3" ]]; then
+    py312="$isaac_root/kit/python/bin/python3"
+  fi
+  [[ -n "$py312" ]] || py312="$(command -v python3.12 || command -v python3 || true)"
+  mkdir -p "$rocm_torch_dir"
+  echo "=== Installing native ROCm PyTorch overlay ($rocm_spec -> $rocm_torch_dir) ==="
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python "${py312:-3.12}" --target "$rocm_torch_dir" --index-url "$rocm_idx" "$rocm_spec"
+  elif [[ -n "$py312" && -x "$py312" ]]; then
+    "$py312" -m pip install --target "$rocm_torch_dir" --index-url "$rocm_idx" "$rocm_spec"
+  else
+    echo "Neither uv nor Python 3.12 with pip was found." >&2
+    exit 2
+  fi
+  echo "ROCM_TORCH_OVERLAY=$rocm_torch_dir"
+  exit 0
+fi
+
 # Default: --doctor
 IFS='|' read -r family distro_id pretty <<<"$(detect_distro)"
 gpu_lines="$(detect_amd_gpus)"
@@ -354,12 +396,19 @@ has_pathtracer=0
    && -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-denoise.comp.spv" ]] && has_pathtracer=1
 has_cxx=0
 command -v g++ >/dev/null 2>&1 && has_cxx=1
+rocm_torch_dir=""
+for _rt in "${ISAAC_RADEON_ROCM_TORCH_DIR:-}" "$ROOT/_deps/rocm-torch" "$ROOT/_deps/isaaclab-venv/lib/python3.12/site-packages"; do
+  if [[ -n "$_rt" && -f "$_rt/torch/lib/libtorch_hip.so" && -f "$_rt/torch/_C.cpython-312-x86_64-linux-gnu.so" ]]; then
+    rocm_torch_dir="$_rt"
+    break
+  fi
+done
 
 if (( JSON_OUT == 1 )); then
-  python3 - "$family" "$distro_id" "$pretty" "$isaac_root" "$has_kfd" "$kfd_rw" "$has_rocm" "$has_vulkaninfo" "$radv_detected" "$ray_query_detected" "$has_zluda" "$has_shadow_shim" "$has_p17_ray" "$has_pathtracer" "$has_cxx" "$gpu_lines" <<'PY'
+  python3 - "$family" "$distro_id" "$pretty" "$isaac_root" "$has_kfd" "$kfd_rw" "$has_rocm" "$has_vulkaninfo" "$radv_detected" "$ray_query_detected" "$has_zluda" "$has_shadow_shim" "$has_p17_ray" "$has_pathtracer" "$has_cxx" "$rocm_torch_dir" "$gpu_lines" <<'PY'
 import json, sys
 (family, distro_id, pretty, isaac_root, has_kfd, kfd_rw, has_rocm,
- has_vk, radv, ray_q, zluda, shadow, p17_ray, pathtracer, cxx, gpu_lines) = sys.argv[1:]
+ has_vk, radv, ray_q, zluda, shadow, p17_ray, pathtracer, cxx, rocm_torch_dir, gpu_lines) = sys.argv[1:]
 gpus = []
 for line in gpu_lines.splitlines():
     parts = line.split("|")
@@ -379,6 +428,7 @@ print(json.dumps({
     "kfd_present": has_kfd == "1",
     "kfd_accessible": kfd_rw == "1",
     "rocm_hip_found": has_rocm == "1",
+    "rocm_torch_overlay": rocm_torch_dir or None,
     "vulkaninfo_found": has_vk == "1",
     "mesa_radv_detected": radv == "1",
     "vk_khr_ray_query": ray_q == "1",
@@ -405,6 +455,7 @@ echo "/dev/kfd access : $([[ $kfd_rw -eq 1 ]] && echo OK || ([[ $has_kfd -eq 1 ]
 echo "C++ compiler    : $([[ $has_cxx -eq 1 ]] && echo OK || echo 'MISSING (install g++)')"
 echo "Isaac Sim root  : ${isaac_root:-NOT FOUND (set ISAAC_ROOT=/path/to/isaacsim or activate your pip venv)}"
 echo "ZLUDA runtime   : $([[ $has_zluda -eq 1 ]] && echo OK || echo 'NOT INSTALLED (run ./scripts/setup-radeon-env.sh --bootstrap)')"
+echo "ROCm PyTorch    : ${rocm_torch_dir:-NOT INSTALLED (optional; run ./scripts/setup-radeon-env.sh --install-rocm-torch for GPU torch in isaac-python)}"
 echo "Storm shadow so : $([[ $has_shadow_shim -eq 1 ]] && echo OK || echo 'NOT BUILT YET (auto-built on first run or --bootstrap)')"
 echo "P17 ray backend : $([[ $has_p17_ray -eq 1 ]] && echo OK || echo 'NOT BUILT YET (run ./scripts/setup-radeon-env.sh --bootstrap)')"
 echo "Radeon PathTracer: $([[ $has_pathtracer -eq 1 ]] && echo OK || echo 'NOT BUILT YET (run ./scripts/ensure-hd-radeon-pathtracer.sh)')"

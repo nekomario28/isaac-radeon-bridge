@@ -323,6 +323,85 @@ def test_sitecustomize_single_gpu_default_hook(tmp_path: Path) -> None:
     assert res_off.stdout.strip() == "True"
 
 
+def test_sitecustomize_rocm_torch_overlay_hook(tmp_path: Path) -> None:
+    import sys
+
+    # Competing bundled CUDA-only torch stub on sys.path
+    cuda_bundle = tmp_path / "ml_archive"
+    (cuda_bundle / "torch").mkdir(parents=True)
+    (cuda_bundle / "torch" / "__init__.py").write_text("FLAVOR = 'cuda_sass_only'\n", encoding="utf-8")
+
+    # Native ROCm torch overlay
+    rocm_overlay = tmp_path / "rocm_torch"
+    (rocm_overlay / "torch").mkdir(parents=True)
+    (rocm_overlay / "torch" / "__init__.py").write_text("FLAVOR = 'native_rocm'\n", encoding="utf-8")
+
+    # Fake SimulationApp that checks whether torch is already preloaded before Kit startup
+    pkg_dir = tmp_path / "isaacsim" / "simulation_app"
+    pkg_dir.mkdir(parents=True)
+    (tmp_path / "isaacsim" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "simulation_app.py").write_text(
+        "import sys\n"
+        "class SimulationApp:\n"
+        "    DEFAULT_LAUNCHER_CONFIG = {'multi_gpu': True}\n"
+        "    def __init__(self, cfg=None):\n"
+        "        t = sys.modules.get('torch')\n"
+        "        self.preloaded_flavor = getattr(t, 'FLAVOR', None)\n",
+        encoding="utf-8",
+    )
+
+    base_env = os.environ.copy()
+    base_env["PYTHONPATH"] = f"{REPO / 'compat/python'}:{cuda_bundle}:{tmp_path}"
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    base_env["ISAAC_RADEON_ROCM_TORCH_DIR"] = str(rocm_overlay)
+    base_env.pop("ISAAC_RADEON_DISABLE_ROCM_TORCH", None)
+
+    # 1. Direct `import torch` resolves native ROCm overlay ahead of ml_archive
+    res_direct = subprocess.run(
+        [sys.executable, "-c", "import torch; print(torch.FLAVOR)"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_direct.stdout.strip() == "native_rocm"
+
+    # 2. `SimulationApp()` first preloads native ROCm torch before Kit startup
+    res_simapp = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from isaacsim.simulation_app.simulation_app import SimulationApp; "
+            "app = SimulationApp({}); import torch; "
+            "print(app.preloaded_flavor, torch.FLAVOR)",
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_simapp.stdout.strip() == "native_rocm native_rocm"
+
+    # 3. Opt-out via ISAAC_RADEON_DISABLE_ROCM_TORCH=1 leaves default sys.path untouched
+    env_off = base_env.copy()
+    env_off["ISAAC_RADEON_DISABLE_ROCM_TORCH"] = "1"
+    res_off = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from isaacsim.simulation_app.simulation_app import SimulationApp; "
+            "app = SimulationApp({}); import torch; "
+            "print(app.preloaded_flavor, torch.FLAVOR)",
+        ],
+        env=env_off,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_off.stdout.strip() == "None cuda_sass_only"
+
+
 def test_zluda_upstream_patch_series_verifier() -> None:
     res = subprocess.run(
         ["bash", str(REPO / "scripts/verify-zluda-upstream-patch-series.sh")],
