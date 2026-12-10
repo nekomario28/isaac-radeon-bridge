@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>vulkan_buffer_backend_msgs</name>
-  <version>0.7.3</version>
+  <version>0.7.4</version>
   <description>Serializable descriptor messages for the vulkan-radeon rosidl::BufferBackend.</description>
   <maintainer email="maintainers@isaac-radeon-bridge.local">isaac-radeon-bridge contributors</maintainer>
   <license>Apache-2.0</license>

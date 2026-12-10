@@ -10,6 +10,24 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.4] - 2026-12-11
+
+Patch release adding in-process native ROCm PyTorch GPU support for unmodified `isaac-python` / `./python.sh` scripts (eliminating `cudaErrorSymbolNotFound` from Isaac Sim 6.0.1's SASS-only `torch 2.11.0+cu128` bundle), one-command `./install.sh` + `./scripts/docker-isaac.sh` onboarding, and synced upstream `vosen/ZLUDA` PR receipts (`#707` merged; `#711`–`#713` submitted).
+
+### Added
+- **In-Process Native ROCm PyTorch Overlay for `isaac-python` (`compat/python/sitecustomize.py`, `scripts/radeon-compat-env.sh`, `scripts/setup-radeon-env.sh`, `install.sh`)**:
+  - Automatically detects a Python 3.12 native ROCm PyTorch overlay (`_deps/rocm-torch`, `_deps/isaaclab-venv/lib/python3.12/site-packages`, or active `$VIRTUAL_ENV`) and exports `ISAAC_RADEON_ROCM_TORCH_DIR` plus `CUDA_VISIBLE_DEVICES` alongside `HIP_VISIBLE_DEVICES` (opt out via `ISAAC_RADEON_DISABLE_ROCM_TORCH=1`).
+  - Preloads system `libdrm.so.2` / `libdrm_amdgpu.so.1` with `RTLD_GLOBAL` before importing ROCm PyTorch (preventing PyTorch's bundled `libdrm_amdgpu.so` from shadowing Mesa RADV Vulkan) and pre-imports ROCm `torch` before `SimulationApp.__init__` starts Kit (`omni.isaac.ml_archive`).
+  - Live RX 7800 XT verification: unmodified `./python.sh` runs bare `torch.randn(..., device="cuda")`, `SimulationApp`-first + `nn.Sequential` + `backward()` + `Adam.step()` + `wp.from_torch()` zero-copy + PhysX 5 GPU `World(backend="torch", device="cuda:0")` + `HdRadeonPathTracer`, and `torch`-first + `SimulationApp` all in one process with zero errors.
+  - Added `./scripts/setup-radeon-env.sh --install-rocm-torch`, `./install.sh --with-rocm-torch`, and `--doctor` `rocm_torch_overlay` reporting.
+- **One-Command Installer & Docker Wrapper (`install.sh`, `scripts/docker-isaac.sh`, `docker/compose.yml`)**:
+  - Added `./install.sh` to check missing host deps, bootstrap prebuilt/native runtimes, install `~/.local/bin` official CLI shims, and wire reversible in-place `~/isaacsim` drop-in wrappers (`*.nvidia-orig` backup, `--uninstall` restoration) with custom `ISAAC_ROOT` auto-detection.
+  - Added `./scripts/docker-isaac.sh` thin wrapper auto-forwarding `/dev/dri`, `/dev/kfd`, caches, X11 display, and `$PWD -> /workspace`.
+
+### Updated
+- **Upstream `vosen/ZLUDA` PR Queue (`compat/zluda-upstream-master-prs/`, `docs/ZLUDA_UPSTREAM_PATCHES.md`)**: recorded [`vosen/ZLUDA#707`](https://github.com/vosen/ZLUDA/pull/707) merged (`f483e62` / `v7-preview.23`), rebased remaining patches onto `f483e62`, and submitted [`#711`](https://github.com/vosen/ZLUDA/pull/711) (CUDA Graph APIs with explicit `CUgraphNodeType` mapping), [`#712`](https://github.com/vosen/ZLUDA/pull/712) (`FatbinFileHeader::sm_version` sorting), and [`#713`](https://github.com/vosen/ZLUDA/pull/713) (PTX `red` atomic reduction).
+- **Documentation & Guides (`README.md`, `docs/INSTALL_AND_TROUBLESHOOTING.md`, `docs/HARDWARE_COMPATIBILITY_MATRIX.md`, `CONTRIBUTING.md`)**: synchronized Quick Start, badges, Isaac Sim 6.0.1 install options, ROCm PyTorch troubleshooting, and hardware matrix receipts.
+
 ## [0.7.3] - 2026-12-09
 
 Patch release eliminating secondary Ryzen iGPU (`device 1`) multi-GPU error noise in unmodified `SimulationApp` Python scripts on dGPU+iGPU Linux hosts.
