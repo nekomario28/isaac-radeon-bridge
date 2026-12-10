@@ -1,14 +1,14 @@
-From 5f7df757752cfb1ebfe5fdd1e745cd8dacd8af11 Mon Sep 17 00:00:00 2001
+From 8ba788f932c6cc2aeb846a0f3eec94a3d55f5b92 Mon Sep 17 00:00:00 2001
 From: nekomario28 <206304251+nekomario28@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 17:41:58 +0900
 Subject: [PATCH] zluda: implement stream-ordered memory pool driver APIs
 
 ---
- zluda/src/impl/device.rs |  26 +++++++-
- zluda/src/impl/memory.rs | 124 +++++++++++++++++++++++++++++++++++++++
+ zluda/src/impl/device.rs |  26 ++++++++-
+ zluda/src/impl/memory.rs | 116 +++++++++++++++++++++++++++++++++++++++
  zluda/src/lib.rs         |  12 ++++
  zluda_common/src/lib.rs  |   2 +
- 4 files changed, 163 insertions(+), 1 deletion(-)
+ 4 files changed, 155 insertions(+), 1 deletion(-)
 
 diff --git a/zluda/src/impl/device.rs b/zluda/src/impl/device.rs
 index 1df0472..c51ff6c 100644
@@ -56,14 +56,13 @@ index 1df0472..c51ff6c 100644
  mod tests {
      use crate::tests::CudaApi;
 diff --git a/zluda/src/impl/memory.rs b/zluda/src/impl/memory.rs
-index f003ce0..0d29ac8 100644
+index 80d80f1..c7a4ef2 100644
 --- a/zluda/src/impl/memory.rs
 +++ b/zluda/src/impl/memory.rs
-@@ -346,3 +346,127 @@ pub(crate) unsafe fn alloc_host_v2(
- ) -> hipError_t {
+@@ -380,6 +380,76 @@ pub(crate) unsafe fn alloc_host_v2(
      hipHostMalloc(pp, bytesize, 0)
  }
-+
+ 
 +pub(crate) unsafe fn alloc_async(
 +    dptr: &mut hipDeviceptr_t,
 +    bytesize: usize,
@@ -134,12 +133,13 @@ index f003ce0..0d29ac8 100644
 +    hipMemPoolGetAttribute(pool, attr, value)
 +}
 +
-+#[cfg(test)]
-+mod tests {
-+    use crate::tests::CudaApi;
-+    use cuda_macros::test_cuda;
-+    use cuda_types::cuda::*;
-+    use std::{mem, ptr};
+ #[cfg(test)]
+ mod tests {
+     use crate::tests::CudaApi;
+@@ -444,4 +514,50 @@ mod tests {
+         api.cuMemHostUnregister(host_ptr);
+         api.cuCtxDestroy_v2(ctx);
+     }
 +
 +    #[test_cuda]
 +    pub unsafe fn mempool_alloc_and_free_async(api: impl CudaApi) {
@@ -186,9 +186,9 @@ index f003ce0..0d29ac8 100644
 +        api.cuStreamDestroy_v2(stream);
 +        api.cuCtxDestroy_v2(ctx);
 +    }
-+}
+ }
 diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
-index 666f926..a50dfd2 100644
+index 3b539ef..de81b87 100644
 --- a/zluda/src/lib.rs
 +++ b/zluda/src/lib.rs
 @@ -111,7 +111,9 @@ cuda_macros::cuda_function_declarations!(
@@ -219,8 +219,8 @@ index 666f926..a50dfd2 100644
 +            cuMemAllocFromPoolAsync_ptsz,
              cuMemAllocHost_v2,
              cuMemAllocPitch_v2,
-             cuMemcpy2D_v2,
-@@ -177,12 +184,17 @@ cuda_macros::cuda_function_declarations!(
+             cuMemcpy,
+@@ -178,6 +185,8 @@ cuda_macros::cuda_function_declarations!(
              cuMemcpyHtoD_v2,
              cuMemcpyHtoDAsync_v2,
              cuMemFree_v2,
@@ -229,9 +229,10 @@ index 666f926..a50dfd2 100644
              cuMemFreeHost,
              cuMemGetAddressRange_v2,
              cuMemGetAllocationGranularity,
-             cuMemGetInfo_v2,
-             cuMemHostAlloc,
-             cuMemHostGetDevicePointer_v2,
+@@ -187,6 +196,9 @@ cuda_macros::cuda_function_declarations!(
+             cuMemHostRegister,
+             cuMemHostRegister_v2,
+             cuMemHostUnregister,
 +            cuMemPoolGetAttribute,
 +            cuMemPoolSetAttribute,
 +            cuMemPoolTrimTo,

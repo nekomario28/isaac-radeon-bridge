@@ -1,4 +1,4 @@
-From 634d94facf428946ddd6f2241e1d53dc4f9792a5 Mon Sep 17 00:00:00 2001
+From 5559d378af3a94a958adc438af0a1bf97f68bb85 Mon Sep 17 00:00:00 2001
 From: nekomario28 <206304251+nekomario28@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 17:51:52 +0900
 Subject: [PATCH] ptx: implement red atomic reduction instruction

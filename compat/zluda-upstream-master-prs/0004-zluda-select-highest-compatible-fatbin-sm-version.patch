@@ -1,25 +1,49 @@
-From dedf2044350d3d3fc128b5188a698455715db5b9 Mon Sep 17 00:00:00 2001
+From e97bf0dcd600c0bea79014e7363fff2f3ec436f9 Mon Sep 17 00:00:00 2001
 From: nekomario28 <206304251+nekomario28@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 17:42:24 +0900
 Subject: [PATCH] zluda: select highest compatible SM version from fatbin PTX
 
 ---
- zluda/src/impl/module.rs | 69 +++++++++++++++++++---------------------
- 1 file changed, 32 insertions(+), 37 deletions(-)
+ zluda/src/impl/module.rs | 102 +++++++++++++++++++++++++++------------
+ 1 file changed, 71 insertions(+), 31 deletions(-)
 
 diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
-index d3a895b..e2d31a6 100644
+index d3a895b..43b8f5f 100644
 --- a/zluda/src/impl/module.rs
 +++ b/zluda/src/impl/module.rs
-@@ -11,7 +11,6 @@ use std::{
-     borrow::Cow,
-     ffi::{CStr, CString},
-     fs, mem,
--    ops::ControlFlow,
- };
- use zluda_common::{CodeLibraryRef, CodeModuleRef, ZludaObject};
+@@ -164,6 +164,14 @@ impl Module {
+     }
+ }
  
-@@ -187,43 +186,39 @@ fn get_best_ptx_and_compile(
++fn sort_ptx_modules_by_sm<T>(modules: &mut [(Option<u32>, T)], max_sm: u32) {
++    modules.sort_by_key(|(sm, _)| match *sm {
++        Some(sm) if sm <= max_sm => (0u8, u32::MAX - sm),
++        None => (1u8, 0),
++        Some(sm) => (2u8, sm),
++    });
++}
++
+ fn get_best_ptx_and_compile(
+     global_state: &GlobalState,
+     image: CodeLibraryRef<'_>,
+@@ -172,7 +180,7 @@ fn get_best_ptx_and_compile(
+     unsafe {
+         CodeLibraryRef::iterate_modules(image, |_, module| match module {
+             Ok(CodeModuleRef::Text(ptx)) => {
+-                ptx_modules.push(Cow::Borrowed(ptx));
++                ptx_modules.push((None, Cow::Borrowed(ptx)));
+             }
+             Ok(CodeModuleRef::File(file)) => {
+                 if file.header.kind != FatbinFileHeader::HEADER_KIND_PTX {
+@@ -180,45 +188,45 @@ fn get_best_ptx_and_compile(
+                 }
+                 if let Ok(text) = file.get_or_decompress_content(true) {
+                     if let Some(text) = cow_bytes_to_str(text) {
+-                        ptx_modules.push(text);
++                        ptx_modules.push((Some(file.header.sm_version), text));
+                     }
+                 }
+             }
              _ => {}
          })
      };
@@ -47,54 +71,82 @@ index d3a895b..e2d31a6 100644
 -                                    } else {
 -                                        best_known
 -                                    }
--                                }
++    let (cc_major, cc_minor) = global_state.compute_capability;
++    let max_sm = (cc_major * 10 + cc_minor) as u32;
++    sort_ptx_modules_by_sm(&mut ptx_modules, max_sm);
++    let maybe_module = ptx_modules.iter().try_fold(
++        None,
++        |acc: Option<(&Cow<'_, str>, ptx_parser::Module<'_>)>, (_, src)| {
++            let maybe_ast = if cfg!(debug_assertions) {
++                ptx_parser::parse_module_checked(src)
++            } else {
++                Ok(ptx_parser::parse_module_unchecked(src))
++            };
++            match maybe_ast {
++                Err(_) => ControlFlow::Continue(acc),
++                Ok(ast) => {
++                    if ast.invalid_directives == 0 {
++                        return ControlFlow::Break((src, ast));
++                    } else {
++                        ControlFlow::Continue(Some(match acc {
++                            Some(best_known) => {
++                                if ast.invalid_directives < best_known.1.invalid_directives {
++                                    (src, ast)
++                                } else {
++                                    best_known
+                                 }
 -                                None => (src, ast),
 -                            }))
 -                        }
--                    }
--                }
++                            }
++                            None => (src, ast),
++                        }))
+                     }
+                 }
 -            },
 -        );
--    let (text, module) = match maybe_module {
--        ControlFlow::Break((ast, module)) | ControlFlow::Continue(Some((ast, module))) => {
--            (Some(ast), module)
-+    let (cc_major, cc_minor) = global_state.compute_capability;
-+    let max_sm = (cc_major * 10 + cc_minor) as u32;
-+    let mut best_compatible: Option<(&Cow<'_, str>, ptx_parser::Module<'_>)> = None;
-+    let mut best_fallback: Option<(&Cow<'_, str>, ptx_parser::Module<'_>)> = None;
-+    for src in &ptx_modules {
-+        let maybe_ast = if cfg!(debug_assertions) {
-+            ptx_parser::parse_module_checked(src)
-+        } else {
-+            Ok(ptx_parser::parse_module_unchecked(src))
-+        };
-+        let Ok(ast) = maybe_ast else {
-+            continue;
-+        };
-+        let slot = if ast.sm_version <= max_sm {
-+            &mut best_compatible
-+        } else {
-+            &mut best_fallback
-+        };
-+        let is_better = match slot {
-+            None => true,
-+            Some((_, prev)) => {
-+                (ast.invalid_directives, std::cmp::Reverse(ast.sm_version))
-+                    < (prev.invalid_directives, std::cmp::Reverse(prev.sm_version))
 +            }
-+        };
-+        if is_better {
-+            *slot = Some((src, ast));
-         }
--        ControlFlow::Continue(None) => {
++        },
++    );
+     let (text, module) = match maybe_module {
+         ControlFlow::Break((ast, module)) | ControlFlow::Continue(Some((ast, module))) => {
+             (Some(ast), module)
+@@ -463,3 +471,35 @@ pub(crate) unsafe fn get_surf_ref(
+     *surfref = &*result;
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::sort_ptx_modules_by_sm;
++
++    #[test]
++    fn sort_prefers_highest_compatible_sm_then_nearest_fallback() {
++        let mut modules = [
++            (Some(52), "sm_52"),
++            (Some(90), "sm_90"),
++            (Some(75), "sm_75"),
++            (Some(100), "sm_100"),
++            (Some(86), "sm_86"),
++        ];
++        sort_ptx_modules_by_sm(&mut modules, 88);
++        let order: Vec<&str> = modules.iter().map(|(_, name)| *name).collect();
++        assert_eq!(order, ["sm_86", "sm_75", "sm_52", "sm_90", "sm_100"]);
 +    }
-+    let maybe_module = best_compatible.or(best_fallback);
-+    let (text, module) = match maybe_module {
-+        Some((ast, module)) => (Some(ast), module),
-+        None => {
-             if cfg!(debug_assertions) {
-                 return Err(CUerror::NO_BINARY_FOR_GPU);
-             }
++
++    #[test]
++    fn sort_handles_exact_match_and_text_entries() {
++        let mut modules = [
++            (None, "text"),
++            (Some(89), "sm_89"),
++            (Some(88), "sm_88"),
++            (Some(75), "sm_75"),
++        ];
++        sort_ptx_modules_by_sm(&mut modules, 88);
++        let order: Vec<&str> = modules.iter().map(|(_, name)| *name).collect();
++        assert_eq!(order, ["sm_88", "sm_75", "text", "sm_89"]);
++    }
++}
 -- 
 2.56.1
 

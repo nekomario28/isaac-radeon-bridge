@@ -1,20 +1,20 @@
-From 8d362762e2b1a56461d6415a36259a71c7304d14 Mon Sep 17 00:00:00 2001
+From eee59163fb00e42bf07ab4bd459a83e574a8dc34 Mon Sep 17 00:00:00 2001
 From: nekomario28 <206304251+nekomario28@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 17:40:41 +0900
 Subject: [PATCH] zluda: implement CUDA Graph inspection, instantiation, and
  upload APIs
 
 ---
- zluda/src/impl/graph.rs | 217 ++++++++++++++++++++++++++++++++++++++++
+ zluda/src/impl/graph.rs | 285 ++++++++++++++++++++++++++++++++++++++++
  zluda/src/lib.rs        |  15 +++
  zluda_common/src/lib.rs |   3 +
- 3 files changed, 235 insertions(+)
+ 3 files changed, 303 insertions(+)
 
 diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
-index 9776c16..846f57c 100644
+index 9776c16..f41d51e 100644
 --- a/zluda/src/impl/graph.rs
 +++ b/zluda/src/impl/graph.rs
-@@ -68,6 +68,103 @@ pub(crate) unsafe fn get_nodes(
+@@ -68,6 +68,149 @@ pub(crate) unsafe fn get_nodes(
      hipGraphGetNodes(graph, nodes, num_nodes)
  }
  
@@ -90,9 +90,55 @@ index 9776c16..846f57c 100644
 +
 +pub(crate) unsafe fn node_get_type(
 +    node: hipGraphNode_t,
-+    node_type: *mut hipGraphNodeType,
-+) -> hipError_t {
-+    hipGraphNodeGetType(node, node_type)
++    node_type: &mut cuda_types::cuda::CUgraphNodeType,
++) -> CUresult {
++    let mut hip_type = hipGraphNodeType(0);
++    hipGraphNodeGetType(node, &mut hip_type)?;
++    *node_type = match hip_type {
++        hipGraphNodeType::hipGraphNodeTypeKernel => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL
++        }
++        hipGraphNodeType::hipGraphNodeTypeMemcpy
++        | hipGraphNodeType::hipGraphNodeTypeMemcpyFromSymbol
++        | hipGraphNodeType::hipGraphNodeTypeMemcpyToSymbol => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMCPY
++        }
++        hipGraphNodeType::hipGraphNodeTypeMemset => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMSET
++        }
++        hipGraphNodeType::hipGraphNodeTypeHost => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_HOST
++        }
++        hipGraphNodeType::hipGraphNodeTypeGraph => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_GRAPH
++        }
++        hipGraphNodeType::hipGraphNodeTypeEmpty => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY
++        }
++        hipGraphNodeType::hipGraphNodeTypeWaitEvent => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_WAIT_EVENT
++        }
++        hipGraphNodeType::hipGraphNodeTypeEventRecord => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EVENT_RECORD
++        }
++        hipGraphNodeType::hipGraphNodeTypeExtSemaphoreSignal => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL
++        }
++        hipGraphNodeType::hipGraphNodeTypeExtSemaphoreWait => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT
++        }
++        hipGraphNodeType::hipGraphNodeTypeMemAlloc => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEM_ALLOC
++        }
++        hipGraphNodeType::hipGraphNodeTypeMemFree => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEM_FREE
++        }
++        hipGraphNodeType::hipGraphNodeTypeBatchMemOp => {
++            cuda_types::cuda::CUgraphNodeType::CU_GRAPH_NODE_TYPE_BATCH_MEM_OP
++        }
++        _ => return CUresult::ERROR_NOT_SUPPORTED,
++    };
++    Ok(())
 +}
 +
 +pub(crate) unsafe fn instantiate(
@@ -118,7 +164,7 @@ index 9776c16..846f57c 100644
  pub(crate) unsafe fn instantiate_with_flags(
      graph_exec: *mut hipGraphExec_t,
      graph: hipGraph_t,
-@@ -76,6 +173,126 @@ pub(crate) unsafe fn instantiate_with_flags(
+@@ -76,6 +219,148 @@ pub(crate) unsafe fn instantiate_with_flags(
      hipGraphInstantiateWithFlags(graph_exec, graph, flags)
  }
  
@@ -138,7 +184,7 @@ index 9776c16..846f57c 100644
 +        result_out: hipGraphInstantiateResult::hipGraphInstantiateSuccess,
 +        uploadStream: upload_stream,
 +    };
-+    hipGraphInstantiateWithParams(graph_exec, graph, &mut hip_params)?;
++    let result = hipGraphInstantiateWithParams(graph_exec, graph, &mut hip_params);
 +    let err_ptr: *mut hipGraphNode_t =
 +        FromCuda::<_, CUerror>::from_cuda(&std::ptr::from_mut(&mut cu_params.hErrNode_out))?;
 +    *err_ptr = hip_params.errNode_out;
@@ -155,8 +201,12 @@ index 9776c16..846f57c 100644
 +        hipGraphInstantiateResult::hipGraphInstantiateNodeOperationNotSupported => {
 +            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_NODE_OPERATION_NOT_SUPPORTED
 +        }
++        hipGraphInstantiateResult::hipGraphInstantiateMultipleDevicesNotSupported => {
++            cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_MULTIPLE_CTXS_NOT_SUPPORTED
++        }
 +        _ => cuda_types::cuda::CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_ERROR,
 +    };
++    result?;
 +    Ok(())
 +}
 +
@@ -228,8 +278,26 @@ index 9776c16..846f57c 100644
 +        api.cuGraphGetEdges(graph, ptr::null_mut(), ptr::null_mut(), &mut num_edges);
 +        assert_eq!(num_edges, 0);
 +
++        let mut num_deps = 1usize;
++        api.cuGraphNodeGetDependencies(roots[0], ptr::null_mut(), &mut num_deps);
++        assert_eq!(num_deps, 0);
++
++        let mut num_dependents = 1usize;
++        api.cuGraphNodeGetDependentNodes(roots[0], ptr::null_mut(), &mut num_dependents);
++        assert_eq!(num_dependents, 0);
++
 +        let mut graph_exec = mem::zeroed();
-+        api.cuGraphInstantiate_v2(&mut graph_exec, graph, ptr::null_mut(), ptr::null_mut(), 0);
++        let mut params = CUDA_GRAPH_INSTANTIATE_PARAMS {
++            flags: 0,
++            hUploadStream: mem::zeroed(),
++            hErrNode_out: mem::zeroed(),
++            result_out: CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_ERROR,
++        };
++        api.cuGraphInstantiateWithParams(&mut graph_exec, graph, &mut params);
++        assert_eq!(
++            params.result_out,
++            CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_SUCCESS
++        );
 +        api.cuGraphUpload(graph_exec, stream);
 +        api.cuGraphLaunch(graph_exec, stream);
 +        api.cuStreamSynchronize(stream);
@@ -246,7 +314,7 @@ index 9776c16..846f57c 100644
 +    }
 +}
 diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
-index 666f926..292d9a3 100644
+index 3b539ef..655a5d3 100644
 --- a/zluda/src/lib.rs
 +++ b/zluda/src/lib.rs
 @@ -145,9 +145,24 @@ cuda_macros::cuda_function_declarations!(
@@ -275,26 +343,19 @@ index 666f926..292d9a3 100644
              cuKernelGetAttribute,
              cuKernelGetFunction,
 diff --git a/zluda_common/src/lib.rs b/zluda_common/src/lib.rs
-index 4332757..5716a7e 100644
+index 4332757..c1013d3 100644
 --- a/zluda_common/src/lib.rs
 +++ b/zluda_common/src/lib.rs
-@@ -249,6 +249,8 @@ from_cuda_nop!(
+@@ -249,6 +249,9 @@ from_cuda_nop!(
      cublasHandle_t,
      cublasStatus_t,
      CUlaunchConfig,
 +    CUgraphEdgeData,
++    CUgraphNodeType,
 +    CUDA_GRAPH_INSTANTIATE_PARAMS,
      cublasMath_t,
      nvmlDevice_t,
      nvmlProcessInfo_v1_t,
-@@ -296,6 +298,7 @@ from_cuda_transmute!(
-     CUgraph => hipGraph_t,
-     CUstreamCaptureMode => hipStreamCaptureMode,
-     CUgraphNode => hipGraphNode_t,
-+    CUgraphNodeType => hipGraphNodeType,
-     CUgraphExec => hipGraphExec_t,
-     cublasLtMatmulDesc_t => hipblasLtMatmulDesc_t,
-     cublasLtMatmulPreference_t => hipblasLtMatmulPreference_t,
 -- 
 2.56.1
 
