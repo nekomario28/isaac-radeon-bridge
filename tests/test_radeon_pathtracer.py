@@ -238,7 +238,7 @@ def test_zluda_upstream_nine_patch_series_complete() -> None:
 
     master_dir = ROOT / "compat" / "zluda-upstream-master-prs"
     master_patches = sorted(p.name for p in master_dir.glob("000*.patch"))
-    assert len(master_patches) == 5
+    assert len(master_patches) >= 6
     assert (master_dir / "README.md").exists()
 
 

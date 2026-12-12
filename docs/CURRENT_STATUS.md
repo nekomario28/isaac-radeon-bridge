@@ -101,9 +101,9 @@ Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
      docs/research/PHYSX_GPU_ZLUDA_485_KERNEL_AUDIT_2026-12-08.md.
    - Unmodified turtlebot3-lime-isaac-sim Tutorials 00/01/04/07/08/09 PASS on host AND inside Ubuntu 24.04
      Docker overlay (docker/Dockerfile.isaac-radeon-overlay).
-   - Upstream vosen/ZLUDA master PR #1 MERGED (https://github.com/vosen/ZLUDA/pull/707, f483e62 / v7-preview.23);
-     PRs #711 (CUDA Graph APIs), #712 (fatbin SM selection), and #713 (PTX red instruction) submitted,
-     and PR #3 (stream-ordered mempools) rebased onto f483e62 in compat/zluda-upstream-master-prs/.
+   - Upstream vosen/ZLUDA master PRs MERGED: #707 (cuMemcpy/cuMemHostRegister, f483e62 / v7-preview.23) and
+     #713 (PTX red atomic reduction, ddfd719 / v7-preview.24); OPEN: #711 (CUDA Graph APIs), #712 (fatbin SM
+     selection), and #716 (stream info/query APIs); PR #3 (stream-ordered mempools) queued in compat/zluda-upstream-master-prs/.
    - ZLUDA Patch 0007 Vulkan <-> CUDA/HIP zero-copy external interop (scripts/probe-zluda-vulkan-external-interop.sh):
      ZLUDA_ATTRS posix_fd=1 timeline_semaphore=1, VkBuffer <-> CUdeviceptr zero-copy + cuPointerGetAttribute,
      VkImage -> CUmipmappedArray -> Level 0 (dynamic dlsym for PyTorch ROCm 7.1 ABI compatibility),

@@ -33,7 +33,8 @@ See [`compat/zluda-upstream-patches/README.md`](../compat/zluda-upstream-patches
 ## Upstream `vosen/ZLUDA` `master` PR Queue
 
 - **PR #1 (merged in `v7-preview.23` / `f483e62`):** [`vosen/ZLUDA#707`](https://github.com/vosen/ZLUDA/pull/707) — `cuMemcpy`, `cuMemHostRegister`, `cuMemHostUnregister` with `#[test_cuda]` tests.
+- **PR #5 (merged in `v7-preview.24` / `ddfd719`):** [`vosen/ZLUDA#713`](https://github.com/vosen/ZLUDA/pull/713) — PTX `red` atomic reduction instruction in `ptx_parser` + LLVM `atomicrmw` (`test_ptx!`).
 - **PR #2 (submitted):** [`vosen/ZLUDA#711`](https://github.com/vosen/ZLUDA/pull/711) — CUDA Graph inspection, instantiation, and upload driver APIs (`cuGraph*`) with explicit `hipGraphNodeType` → `CUgraphNodeType` mapping and `#[test_cuda]` test.
 - **PR #4 (submitted):** [`vosen/ZLUDA#712`](https://github.com/vosen/ZLUDA/pull/712) — Select highest compatible SM version from fatbin PTX via `FatbinFileHeader::sm_version` (resolves `// TODO: actually sort by SM`).
-- **PR #5 (submitted):** [`vosen/ZLUDA#713`](https://github.com/vosen/ZLUDA/pull/713) — Implement PTX `red` atomic reduction instruction in `ptx_parser` + LLVM `atomicrmw` (`test_ptx!`).
-- **Rebased queue (`v7-preview.23` / `f483e62`):** Staged and RX 7800 XT GPU-tested under [`compat/zluda-upstream-master-prs/`](../compat/zluda-upstream-master-prs/) (`0003` stream-ordered memory pools is rebased onto `f483e62` and queued after `#711` merges to avoid `zluda_common/src/lib.rs` overlap).
+- **PR #6 (submitted):** [`vosen/ZLUDA#716`](https://github.com/vosen/ZLUDA/pull/716) — `cuStreamGetFlags/Priority/Device/Id/Ctx` and `cuStreamQuery_ptsz` with creation-time context tracking and `#[test_cuda]` test.
+- **Rebased queue (`v7-preview.24` / `ddfd719`):** Staged and RX 7800 XT GPU-tested under [`compat/zluda-upstream-master-prs/`](../compat/zluda-upstream-master-prs/) (`0003` stream-ordered memory pools is queued after `#711` merges to avoid `zluda_common/src/lib.rs` overlap).

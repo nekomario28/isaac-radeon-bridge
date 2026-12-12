@@ -2,7 +2,7 @@
 
 This directory decomposes [`../zluda-v7-preview.3-physx-sm-selection.patch`](../zluda-v7-preview.3-physx-sm-selection.patch) into **9 atomic `git format-patch` commits** targeting ZLUDA `v7-preview.3` (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`).
 
-> **For upstream PR submission against latest `vosen/ZLUDA` `master` (`f483e62` / `v7-preview.23`)**: see [`../zluda-upstream-master-prs/`](../zluda-upstream-master-prs/), which tracks merged PR [vosen/ZLUDA#707](https://github.com/vosen/ZLUDA/pull/707) and submitted PRs [vosen/ZLUDA#711](https://github.com/vosen/ZLUDA/pull/711), [vosen/ZLUDA#712](https://github.com/vosen/ZLUDA/pull/712), and [vosen/ZLUDA#713](https://github.com/vosen/ZLUDA/pull/713), drops the already-upstreamed `shfl.sync` fix, adds `#[test_cuda]` / `test_ptx!` tests, and replaces the `red.global.add.f32` string rewrite with a proper `ptx_parser` + LLVM `atomicrmw` implementation.
+> **For upstream PR submission against latest `vosen/ZLUDA` `master` (`ddfd719` / `v7-preview.24`)**: see [`../zluda-upstream-master-prs/`](../zluda-upstream-master-prs/), which tracks merged PRs [vosen/ZLUDA#707](https://github.com/vosen/ZLUDA/pull/707) and [vosen/ZLUDA#713](https://github.com/vosen/ZLUDA/pull/713) plus open PRs [vosen/ZLUDA#711](https://github.com/vosen/ZLUDA/pull/711), [vosen/ZLUDA#712](https://github.com/vosen/ZLUDA/pull/712), and [vosen/ZLUDA#716](https://github.com/vosen/ZLUDA/pull/716), drops the already-upstreamed `shfl.sync` fix, adds `#[test_cuda]` / `test_ptx!` tests, and replaces the `red.global.add.f32` string rewrite with a proper `ptx_parser` + LLVM `atomicrmw` implementation.
 
 Applying patches `0001`–`0009` in order produces a **byte-for-byte identical** source tree to `compat/zluda-v7-preview.3-physx-sm-selection.patch`.
 
