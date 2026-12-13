@@ -4,9 +4,13 @@
 
 ## Stable milestone & daily-use entry points
 
-For interactive Radeon daily use on `main`:
+For interactive Radeon daily use on `main`, prefer the top-level official-parity entry points (`./install.sh`, `./isaac-sim.sh`, `./python.sh`, `./isaac-sim.newton.sh`) or the Docker wrapper (`./scripts/docker-isaac.sh`). The legacy Kit launcher helper is also preserved:
 
 ```text
+../install.sh [--with-rocm-torch] [--isaac-root DIR]
+docker-isaac.sh [isaac-sim.sh | isaac-python ...]
+setup-radeon-env.sh [--doctor | --install-deps | --bootstrap | --install-rocm-torch]
+run-isaaclab-radeon.sh [--bootstrap | --verify | train ...]
 run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]
 ```
 
@@ -97,7 +101,7 @@ Important shared helpers include:
 - P19 — GPU LiDAR hit compaction into GPU point-cloud frames + same-device consumer.
 - P20 — external-memory/timeline export for same-device zero-copy consumers with explicit ownership handoff.
 - P21 — timeline-driven deferred retirement and canonical reacquire/reuse authority.
-- P22 local primitives — Linux/Vulkan external-memory capability gates, DMA-BUF/DRM timeline loan contract, and same-allocation OPAQUE_FD↔DMA_BUF parity (two-process ROS `rosidl::BufferBackend` remains an unmerged frontier).
+- P22 — Linux/Vulkan external-memory capability gates, DMA-BUF/DRM timeline loan contract, same-allocation OPAQUE_FD↔DMA_BUF parity, and two-process ROS 2 Rolling `rosidl::BufferBackend` zero-copy `PointCloud2` IPC (`benchmark-ros2-rolling-zerocopy-e2e.sh`).
 
 The reusable native backends live under `tools/` and the Kit-side adapters under `experiments/sensory_lite/`; these gates are not merely subprocess benchmarks.
 

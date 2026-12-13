@@ -170,7 +170,7 @@ Major Milestone: **Native AMD Radeon Hardware Path Tracer inside Isaac Sim 6.0.1
     - Standalone Vulkan `VK_KHR_ray_query` peak throughput: **`1.56 GRays/s`** (`10.74 ms` / 8-SPP pass at `960×540`).
 - **Presentation, Credibility & Upstream Contribution Assets**:
   - Live Isaac Sim 6.0.1 path-traced showcase renders: [`docs/assets/radeon-pathtracer-studio-rx7800xt.png`](docs/assets/radeon-pathtracer-studio-rx7800xt.png) and [`docs/assets/radeon-pathtracer-robot-rx7800xt.png`](docs/assets/radeon-pathtracer-robot-rx7800xt.png).
-  - Crisp vector Architecture & API Coverage Map ([`docs/assets/api-coverage-map.svg`](docs/assets/api-coverage-map.svg)) and Measured RX 7800 XT Benchmarks chart ([`docs/assets/benchmarks-rx7800xt.svg`](docs/assets/benchmarks-rx7800xt.svg)) embedded in `README.md`.
+  - Crisp vector Architecture & API Coverage Map (`docs/assets/api-coverage-map.svg`) and Measured RX 7800 XT Benchmarks chart (`docs/assets/benchmarks-rx7800xt.svg`) embedded in `README.md` (later replaced by Mermaid + Markdown tables in `v0.7.2`).
   - Highlighted the 6 atomic upstream-ready ZLUDA PR patches (`compat/zluda-upstream-patches/0001..0006`) directly in `README.md` with one-line `git am` upstream instructions.
 - **Verification**: Added `tests/test_radeon_pathtracer.py` covering GLSL SPIR-V compilation, `plugInfo.json` schema, multi-GPU vendor selection hygiene, launcher wiring, SVG XML well-formedness, showcase PNGs, and upstream ZLUDA patch series completeness.
 
@@ -232,7 +232,7 @@ Seamless external NVIDIA Isaac Sim asset auto-routing, one-command URDF/USD laun
 - **One-Command ROS 2 Sidecar (`scripts/run-ros2-sidecar.sh`)**:
   - Launches Ubuntu/ROS 2 (`humble`, `jazzy`, `kilted`, `rolling`) Docker containers with `--network host`, `--ipc host`, X11 + `/dev/dri` GPU forwarding, auto-generated FastDDS UDPv4 profile, and optional `--ws <dir> --build` workspace mounting so Arch/CachyOS/Fedora users can run external Nav2 / MoveIt 2 / RViz2 stacks directly against host `./isaac-sim.sh`.
 - **Unified `isaac-radeon` CLI, Desktop Launcher & Fish Shell Completions**:
-  - Added [`scripts/isaac-radeon-cli.sh`](scripts/isaac-radeon-cli.sh) (`sim`, `newton`, `open`, `urdf`, `python`, `inspect-usd`, `route-usd`, `ros2-sidecar`, `lab`, `doctor`, `version`).
+  - Added `scripts/isaac-radeon-cli.sh` (`sim`, `newton`, `open`, `urdf`, `python`, `inspect-usd`, `route-usd`, `ros2-sidecar`, `lab`, `doctor`, `version`; later removed in `v0.4.2` in favor of standard `./isaac-sim.sh` and `./python.sh`).
   - Expanded [`scripts/install-official-compat.sh`](scripts/install-official-compat.sh) with `--install-desktop`, `--install-fish`, and `--install-all-user` (installing `isaac-radeon`, `isaac-sim`, `isaac-python` in `~/.local/bin`, an XDG `.desktop` launcher with Newton quick-action, and Fish completions, all cleanly removable via `--uninstall`).
 - **Offline CI Test Suite (`tests/test_seamless_compat.py`)**:
   - Added unit tests covering USD RTX classification/routing, YAML config generation, `./isaac-sim.sh --open/--urdf/--sensor-compat` forwarding, `run-ros2-sidecar.sh --dry-run`, `isaac-radeon` CLI, and full `--install-all-user` / `--uninstall` roundtrip.

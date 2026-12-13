@@ -121,7 +121,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--turtlebot-usd",
         type=Path,
-        default=Path("/home/yuu/Documents/turtlebot3-lime-isaac-sim/assets/usd/turtlebot3_lime_tuned.usda"),
+        default=Path(
+            os.environ.get(
+                "TURTLEBOT3_LIME_USD",
+                str(Path.home() / "Documents/turtlebot3-lime-isaac-sim/assets/usd/turtlebot3_lime_tuned.usda"),
+            )
+        ),
     )
     return parser.parse_args()
 

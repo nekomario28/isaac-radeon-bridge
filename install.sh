@@ -56,7 +56,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --yes|-y) AUTO_YES=1; shift ;;
     -h|--help)
-      sed -n '4,23p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
