@@ -43,9 +43,6 @@ def test_setup_radeon_env_doctor_json_schema() -> None:
 
 
 def test_amd_pci_id_classification_covers_rdna2_rdna3_rdna4() -> None:
-    probe = r"""
-    source "$1" >/dev/null 2>&1 || true
-    """
     # Extract and invoke classify_amd_pci_id directly via bash function loading.
     code = f"""
     set -euo pipefail

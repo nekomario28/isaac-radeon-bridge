@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import asyncio
+import importlib
 import json
 import math
 
@@ -80,11 +81,11 @@ async def main():
         UsdPhysics.CollisionAPI.Apply(target.GetPrim())
         out["scene_authored"] = True
 
-        import omni.physx
+        omni_physx = importlib.import_module("omni.physx")
         timeline.play()
         await frames(app, 24)
 
-        query = omni.physx.get_physx_scene_query_interface()
+        query = omni_physx.get_physx_scene_query_interface()
         out["scene_query"] = query is not None
         if query is None:
             raise RuntimeError("PhysX scene-query interface unavailable")

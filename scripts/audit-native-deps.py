@@ -80,7 +80,7 @@ rows = []
 all_needed = Counter()
 readelf_failures = 0
 with ThreadPoolExecutor(max_workers=min(16, max(1, len(candidates)))) as pool:
-    for path, needed, error in pool.map(inspect, candidates):
+    for path, needed, _error in pool.map(inspect, candidates):
         if needed is None:
             readelf_failures += 1
             continue

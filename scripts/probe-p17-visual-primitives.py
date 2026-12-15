@@ -123,7 +123,7 @@ async def main():
             "CapsuleZ": 5.5,
         }
         hits = {}
-        for name, prim, lane_y in fixtures:
+        for name, _prim, lane_y in fixtures:
             hit = backend.cast((0.0, lane_y, 0.0), (1.0, 0.0, 0.0), max_distance=12.0)
             hits[name] = hit
         out["hits"] = hits

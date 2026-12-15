@@ -35,12 +35,17 @@ PROJECT="$ROOT/usd-dev.packman.xml"
 }
 
 mkdir -p "$ROOT/_deps"
+# Stage Packman extraction on disk under _deps/ instead of /tmp, which is often
+# a small RAM-backed tmpfs (< 3.1 GiB free) on Linux desktops.
+PACKMAN_TMP="$ROOT/_deps/.packman-tmp.$$"
+mkdir -p "$PACKMAN_TMP"
+trap 'rm -rf "$PACKMAN_TMP"' EXIT
 
 python3 "$GENERATOR" "$MANIFEST" "$PROJECT"
 
 (
   cd "$ROOT"
-  "$PACKMAN" pull "$PROJECT" --platform linux-x86_64
+  TMPDIR="$PACKMAN_TMP" "$PACKMAN" pull "$PROJECT" --platform linux-x86_64
 )
 
 [[ -d "$DEST/include/pxr" ]] || {

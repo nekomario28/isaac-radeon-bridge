@@ -14,7 +14,6 @@ import argparse
 import ctypes
 import math
 import os
-import struct
 import sys
 import time
 from pathlib import Path
@@ -33,7 +32,6 @@ def write_radiance_hdr(path: Path, width: int, height: int) -> None:
     phi = (uu - 0.5) * (2.0 * math.pi)
     dz = np.cos(theta)
     dx = np.sin(theta) * np.cos(phi)
-    dy = np.sin(theta) * np.sin(phi)
 
     # Studio environment gradient: moody workshop walls + rich indigo-blue zenith + dark floor
     r = np.where(dz >= 0.0, 0.05 + 0.14 * (1.0 - dz) ** 1.8, 0.03)

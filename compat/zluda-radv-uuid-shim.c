@@ -129,12 +129,13 @@ static void resolve_real_hip(void)
     {
         if (!g_real_get_uuid)
         {
-            g_real_get_uuid = (hip_device_get_uuid_fn)dlsym(g_hip_handle, "hipDeviceGetUuid");
+            void* sym = dlsym(g_hip_handle, "hipDeviceGetUuid");
+            memcpy(&g_real_get_uuid, &sym, sizeof(g_real_get_uuid));
         }
         if (!g_real_get_pci_bus_id)
         {
-            g_real_get_pci_bus_id =
-                (hip_device_get_pci_bus_id_fn)dlsym(g_hip_handle, "hipDeviceGetPCIBusId");
+            void* sym = dlsym(g_hip_handle, "hipDeviceGetPCIBusId");
+            memcpy(&g_real_get_pci_bus_id, &sym, sizeof(g_real_get_pci_bus_id));
         }
     }
 }

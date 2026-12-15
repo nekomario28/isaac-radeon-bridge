@@ -11,11 +11,10 @@ Ray-Query P17 backend (`VulkanSceneBackendP17`).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
-import struct
 import sys
 from typing import Any
 
@@ -133,8 +132,6 @@ def discover_og_sensor_specs(stage: Any) -> tuple[list[_CameraGroup], list[_Lida
         return [], [], []
 
     # Traverse ALL prims (including inactive ones in case session-layer autoroute ran on OPENED).
-    from pxr import Usd
-
     for prim in stage.TraverseAll():
         if not prim.IsValid():
             continue

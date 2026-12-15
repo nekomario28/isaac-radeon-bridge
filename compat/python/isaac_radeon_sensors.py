@@ -718,8 +718,7 @@ class RadeonCamera:
             )
             normals_hw = normals_flat.reshape(h, w, 3).astype(np.float32)
             prim_id_hw = hit_pids_flat.reshape(h, w).astype(np.int32)
-            for idx, ppath in enumerate(prim_paths, start=1):
-                id_to_path[idx] = ppath
+            id_to_path.update({idx: ppath for idx, ppath in enumerate(prim_paths, start=1)})
 
         depth_plane = (dists_euclid * z_scale).reshape(h, w).astype(np.float32)
         depth_cam = dists_euclid.reshape(h, w).astype(np.float32)
@@ -1125,7 +1124,7 @@ class RadeonExperimentalLidar:
         orientations: Any = None,
         attributes: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> "RadeonExperimentalLidar":
+    ) -> RadeonExperimentalLidar:
         del config, kwargs
         path_list = [paths] if isinstance(paths, str) else list(paths)
         try:

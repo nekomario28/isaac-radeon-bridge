@@ -18,8 +18,13 @@ SPV_OUT="$BUILD_DIR/radeon-pathtracer.comp.spv"
 DENOISE_SPV_OUT="$BUILD_DIR/radeon-pathtracer-denoise.comp.spv"
 USD_DEV_ROOT="${USD_DEV_ROOT:-$ROOT/_deps/usd-release}"
 
+if [[ -z "$ISAAC_ROOT" && -r "$ROOT/scripts/radeon-compat-env.sh" ]]; then
+  # shellcheck source=scripts/radeon-compat-env.sh
+  source "$ROOT/scripts/radeon-compat-env.sh"
+  ISAAC_ROOT="$(isaac_radeon_detect_isaac_root 2>/dev/null || true)"
+fi
 if [[ -z "$ISAAC_ROOT" ]]; then
-  for candidate in "$HOME/isaacsim" "/data/isaacsim" "/isaac-sim"; do
+  for candidate in "$HOME/isaacsim" "/data/isaacsim" "/opt/isaacsim" "/isaac-sim"; do
     if [[ -x "$candidate/kit/kit" ]]; then
       ISAAC_ROOT="$candidate"
       break
@@ -53,24 +58,24 @@ if [[ ! -f "$DENOISE_SPV_OUT" || "$DENOISE_SHADER_SRC" -nt "$DENOISE_SPV_OUT" ]]
   "$GLSLANG" -V --target-env vulkan1.2 "$DENOISE_SHADER_SRC" -o "$DENOISE_SPV_OUT" >/dev/null
 fi
 
-if [[ ! -d "$USD_DEV_ROOT/include/pxr" ]]; then
-  "$ROOT/scripts/bootstrap-usd-dev.sh" "$ISAAC_ROOT" "$ROOT" "$USD_DEV_ROOT" >/dev/null
-  # Keep tracked usd-dev.packman.xml clean if bootstrap regenerated it
-  if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git -C "$ROOT" checkout -- usd-dev.packman.xml >/dev/null 2>&1 || true
-  fi
-fi
-
+need_cpp_build=0
 if [[ ! -f "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/oidn_denoiser.hpp" -nt "$PLUGIN_SO" \
-   || "$ROOT/plugins/hdRadeonPathTracer/CMakeLists.txt" -nt "$PLUGIN_SO" \
-   || "$ROOT/plugins/hdRadeonPathTracer/plugInfo.json" -nt "$PLUGIN_SO" \
-   || ! -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" \
-   || ! -f "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" \
-   || "$SPV_OUT" -nt "$PLUGIN_DIR/radeon-pathtracer.comp.spv" \
-   || "$DENOISE_SPV_OUT" -nt "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" ]]; then
+   || "$ROOT/plugins/hdRadeonPathTracer/CMakeLists.txt" -nt "$PLUGIN_SO" ]]; then
+  need_cpp_build=1
+fi
+
+if (( need_cpp_build == 1 )); then
+  if [[ ! -d "$USD_DEV_ROOT/include/pxr" ]]; then
+    "$ROOT/scripts/bootstrap-usd-dev.sh" "$ISAAC_ROOT" "$ROOT" "$USD_DEV_ROOT" >/dev/null
+    # Keep tracked usd-dev.packman.xml clean if bootstrap regenerated it
+    if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      git -C "$ROOT" checkout -- usd-dev.packman.xml >/dev/null 2>&1 || true
+    fi
+  fi
+
   cmake -S "$ROOT/plugins/hdRadeonPathTracer" -B "$BUILD_DIR" \
     -DISAAC_ROOT="$ISAAC_ROOT" \
     -DUSD_DEV_ROOT="$USD_DEV_ROOT" \

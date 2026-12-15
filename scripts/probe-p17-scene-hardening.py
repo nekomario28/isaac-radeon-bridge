@@ -99,7 +99,7 @@ async def main():
             semantic(obj.GetPrim(), sid, label)
             return obj, op
 
-        source_root = UsdGeom.Xform.Define(stage, "/Library/Crate")
+        UsdGeom.Xform.Define(stage, "/Library/Crate")
         source_geom = UsdGeom.Cube.Define(stage, "/Library/Crate/Geom")
         source_geom.CreateSizeAttr(2.0)
         UsdPhysics.CollisionAPI.Apply(source_geom.GetPrim()).CreateCollisionEnabledAttr(True)
@@ -170,7 +170,7 @@ async def main():
             and initial["unique_geometry_count"] < initial["instance_count"]
         )
 
-        before_proto = backend.stats()
+        backend.stats()
         source_geom.GetSizeAttr().Set(4.0)
         await frames(app, 2)
         proto_sync = backend.sync()

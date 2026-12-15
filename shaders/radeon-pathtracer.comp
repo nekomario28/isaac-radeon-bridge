@@ -433,7 +433,10 @@ vec3 evalCookTorranceBRDF(vec3 N, vec3 V, vec3 L, SurfaceBSDF bsdf) {
     float NdotL = max(dot(N, L), 0.0);
     float NdotV = max(dot(N, V), 1e-5);
     if (NdotL <= 0.0) return vec3(0.0);
-    vec3 H = normalize(V + L);
+    vec3 hv = V + L;
+    float hvLen = length(hv);
+    if (hvLen < 1e-6) return vec3(0.0);
+    vec3 H = hv / hvLen;
     float NdotH = max(dot(N, H), 0.0);
     float VdotH = max(dot(V, H), 0.0);
 
@@ -1176,8 +1179,14 @@ void main() {
                     vec3 perturbed = normalize(surfT * mapN.x + surfB * mapN.y + Nface * max(mapN.z, 0.15));
                     if (dot(perturbed, NgFace) > 0.05) {
                         Nface = perturbed;
-                        surfT = normalize(surfT - Nface * dot(surfT, Nface));
-                        surfB = normalize(cross(Nface, surfT));
+                        vec3 orthoT = surfT - Nface * dot(surfT, Nface);
+                        float otLen = length(orthoT);
+                        if (otLen > 1e-6) {
+                            surfT = orthoT / otLen;
+                            surfB = normalize(cross(Nface, surfT));
+                        } else {
+                            buildBasis(Nface, surfT, surfB);
+                        }
                     }
                 }
             } else {

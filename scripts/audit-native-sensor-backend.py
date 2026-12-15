@@ -79,7 +79,7 @@ for root in roots:
         ):
             backends.append(p)
 
-    def records(paths):
+    def records(paths, base_root=root):
         out = []
         seen = set()
         for p in sorted(paths):
@@ -97,7 +97,7 @@ for root in roots:
             ]
             out.append({
                 "path": str(p),
-                "relative_path": str(p.relative_to(root)),
+                "relative_path": str(p.relative_to(base_root)),
                 "readelf_ok": dep["ok"],
                 "readelf_error": dep["error"],
                 "needed": dep["needed"],

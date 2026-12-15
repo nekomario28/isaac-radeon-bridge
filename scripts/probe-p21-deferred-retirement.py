@@ -303,7 +303,7 @@ async def main():
         # P18/P19 pool allocation growth are allowed.
         warm18 = backend.stats18()
         warm19 = backend.stats19()
-        warm21 = backend.stats21()
+        backend.stats21()
         steady = []
         steady_count = int(os.environ.get("P21_STEADY_IMPORTS", "24"))
         for i in range(steady_count):

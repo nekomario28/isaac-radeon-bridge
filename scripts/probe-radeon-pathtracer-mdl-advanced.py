@@ -14,7 +14,6 @@ import argparse
 import json
 import math
 import os
-import sys
 from pathlib import Path
 
 from isaacsim import SimulationApp
@@ -64,7 +63,7 @@ def _create_sphere_mesh(stage, path: str, radius: float, center, rings: int = 32
 
 
 def _bind_material(stage, prim_path: str, mat_path: str, shader_id: str, params: dict):
-    from pxr import Gf, Sdf, UsdShade
+    from pxr import UsdShade
 
     mat = UsdShade.Material.Define(stage, mat_path)
     sh = UsdShade.Shader.Define(stage, f"{mat_path}/Shader")
@@ -110,7 +109,6 @@ def main() -> int:
         import numpy as np
         import omni.usd
         from omni.kit.viewport.utility import get_active_viewport
-        from PIL import Image
         from pxr import Gf, Sdf, UsdGeom, UsdLux
 
         settings = carb.settings.get_settings()
