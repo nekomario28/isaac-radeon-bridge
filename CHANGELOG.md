@@ -10,6 +10,29 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.5] - 2026-12-15
+
+Patch release focused on build reliability, shader/C/Python correctness, cross-ROCm compatibility, and upstream `vosen/ZLUDA` PR synchronization.
+
+### Fixed
+- **Disk-Staged OpenUSD Dev Extraction & Fast Shader Rebuilds (`scripts/bootstrap-usd-dev.sh`, `scripts/ensure-hd-radeon-pathtracer.sh`)**:
+  - Staged Packman's ~3.1 GiB OpenUSD dev package extraction under `_deps/.packman-tmp.*` instead of RAM-backed `/tmp` (preventing tmpfs out-of-space failures on hosts with small `/tmp`).
+  - Decoupled SPIR-V shader compilation from C++ CMake rebuilds and Packman downloads in `ensure-hd-radeon-pathtracer.sh` (shader-only rebuilds now finish in <1 s) and wired shared `isaac_radeon_detect_isaac_root` auto-detection.
+- **Path Tracer Shader NaN Guards & Pedantic C Hygiene (`shaders/radeon-pathtracer.comp`, `compat/zluda-radv-uuid-shim.c`)**:
+  - Added degenerate half-vector (`length(V + L) < 1e-6`) and tangent-projection (`length(orthoT) < 1e-6`) NaN guards in `evalCookTorranceBRDF` and normal-map orthonormalization; verified live on RX 7800 XT (`probe-radeon-pathtracer-aovs.py`: 8/8 AOVs PASS).
+  - Replaced non-ISO `(fn_ptr)dlsym(...)` casts in `compat/zluda-radv-uuid-shim.c` with `memcpy` (`gcc -Wall -Wextra -Wpedantic` builds with zero warnings).
+- **Prebuilt Packaging & Cross-ROCm Isaac Lab Bootstrap (`scripts/package-prebuilt-bundle.sh`, `scripts/run-isaaclab-radeon.sh`, `install.sh`)**:
+  - Fixed missing `mkdir -p "$STAGE/build/hd-radeon-pathtracer"` in `scripts/package-prebuilt-bundle.sh --from-docker` so Docker-extracted prebuilt bundles reliably include `HdRadeonPathTracer` SPIR-V shaders (`hd_radeon_pathtracer=spirv-only`).
+  - Auto-detected host ROCm ABI (`libamdhip64.so.7` → `rocm7.1` vs `libamdhip64.so.6` → `rocm6.4`) in `scripts/run-isaaclab-radeon.sh` instead of hardcoding `rocm7.1` (while preserving `PYTORCH_ROCM_INDEX` / `PYTORCH_ROCM_SPEC` overrides).
+  - Fixed truncated `./install.sh --help` output (`sed -n '4,25p'`).
+- **Python Static-Analysis & Portability Fixes (`scripts/`, `compat/python/`, `extensions/`, `experiments/`, `tests/`)**:
+  - Fixed `UnboundLocalError` (`F823`) in `scripts/probe-cpu-provider-physx-coexist.py` (local `import omni.physx` shadowing global `omni`) and loop-variable closure binding (`B023`) in `scripts/audit-native-sensor-backend.py`.
+  - Removed the last hardcoded home path in `scripts/verify-radeon-pathtracer-v3-features.py` (now `TURTLEBOT3_LIME_USD` + `Path.home()`), repaired broken historical links in `CHANGELOG.md`, fixed `0644` permissions on `docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png`, and resolved all `ruff` bug-rule and unused-import findings across core modules and tests.
+
+### Updated
+- **Upstream `vosen/ZLUDA` PR Queue (`docs/ZLUDA_UPSTREAM_PATCHES.md`)**: recorded [`vosen/ZLUDA#713`](https://github.com/vosen/ZLUDA/pull/713) (PTX `red`) merged upstream and [`vosen/ZLUDA#716`](https://github.com/vosen/ZLUDA/pull/716) (`cuStreamGetId` / `cuStreamGetCtx` / `cuStreamGetDevice` / `cuStreamGetFlags`) submitted.
+- **Documentation Indexes (`docs/README.md`, `scripts/README.md`, `docs/HARDWARE_COMPATIBILITY_MATRIX.md`)**: added missing documentation/script entries and synchronized `v0.7.5` validation receipts.
+
 ## [0.7.4] - 2026-12-11
 
 Patch release adding in-process native ROCm PyTorch GPU support for unmodified `isaac-python` / `./python.sh` scripts (eliminating `cudaErrorSymbolNotFound` from Isaac Sim 6.0.1's SASS-only `torch 2.11.0+cu128` bundle), one-command `./install.sh` + `./scripts/docker-isaac.sh` onboarding, and synced upstream `vosen/ZLUDA` PR receipts (`#707` merged; `#711`–`#713` submitted).

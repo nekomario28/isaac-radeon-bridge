@@ -16,8 +16,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ISAACLAB_DIR="${ISAACLAB_DIR:-$ROOT/_deps/IsaacLab}"
 ISAACLAB_VENV="${ISAACLAB_VENV:-$ROOT/_deps/isaaclab-venv}"
 ISAACLAB_TAG="${ISAACLAB_TAG:-v3.0.0}"
-PYTORCH_ROCM_INDEX="${PYTORCH_ROCM_INDEX:-https://download.pytorch.org/whl/rocm7.1}"
-PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch==2.11.0+rocm7.1}"
+if [[ -z "${PYTORCH_ROCM_INDEX:-}" ]]; then
+  if [[ -f /opt/rocm/lib/libamdhip64.so.7 || -f /usr/lib/libamdhip64.so.7 || -f /usr/lib64/libamdhip64.so.7 ]]; then
+    PYTORCH_ROCM_INDEX="https://download.pytorch.org/whl/rocm7.1"
+    PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch==2.11.0+rocm7.1}"
+  else
+    PYTORCH_ROCM_INDEX="https://download.pytorch.org/whl/rocm6.4"
+    PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch==2.11.0+rocm6.4}"
+  fi
+else
+  PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch}"
+fi
 
 usage() {
   cat <<'EOF'

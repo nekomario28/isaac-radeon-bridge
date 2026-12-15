@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Package locally built & verified Radeon compatibility binaries (patched ZLUDA,
 # RADV UUID shim, Hydra Storm shadow shim, P17 Vulkan Ray-Query backend, and
-# HdRadeonPathTracer v2 plugin + SPIR-V shaders when built) into a versioned
+# HdRadeonPathTracer plugin + SPIR-V shaders when built) into a versioned
 # release tarball + SHA-256 checksum for 10-second first-time installs.
 #
 # Usage:
@@ -70,11 +70,14 @@ if [[ -n "$FROM_DOCKER" ]]; then
   docker cp "$cid:/opt/isaac-radeon-bridge/build/pxr-storm-shadow-shim/libisaac-pxr-storm-shadow-shim.so" "$STAGE/build/pxr-storm-shadow-shim/"
   docker cp "$cid:/opt/isaac-radeon-bridge/build/p17/libisaac_radeon_vulkan_ray.so" "$STAGE/build/p17/"
   docker cp "$cid:/opt/isaac-radeon-bridge/build/p17/shaders/ray-query.comp.spv" "$STAGE/build/p17/shaders/"
+  mkdir -p "$STAGE/build/hd-radeon-pathtracer"
   if docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/plugin" "$STAGE/build/hd-radeon-pathtracer/plugin" >/dev/null 2>&1; then
     PT_STATUS="plugin"
   elif docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/radeon-pathtracer.comp.spv" "$STAGE/build/hd-radeon-pathtracer/" >/dev/null 2>&1; then
     docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/radeon-pathtracer-denoise.comp.spv" "$STAGE/build/hd-radeon-pathtracer/" >/dev/null 2>&1 || true
     PT_STATUS="spirv-only"
+  else
+    rmdir "$STAGE/build/hd-radeon-pathtracer" 2>/dev/null || true
   fi
 else
   cp -a "$ROOT/_deps/zluda-v7-preview.3/zluda/." "$STAGE/_deps/zluda-v7-preview.3/zluda/"

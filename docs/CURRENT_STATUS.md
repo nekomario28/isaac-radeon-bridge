@@ -7,7 +7,7 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
-### Fresh RX 7800 XT receipts on `main` (2026-12-11, `v0.7.4` + In-Process ROCm PyTorch + Path Tracer v3 + ZLUDA Patch 0009)
+### Fresh RX 7800 XT receipts on `main` (2026-12-15, `v0.7.5` + In-Process ROCm PyTorch + Path Tracer v3 + ZLUDA Patch 0009)
 
 - **In-Process Native ROCm PyTorch Overlay in `isaac-python` (`compat/python/sitecustomize.py`, `scripts/radeon-compat-env.sh`)**: eliminates `cudaErrorSymbolNotFound` from Isaac Sim 6.0.1's SASS-only `torch 2.11.0+cu128` (`0/444` PTX modules) and `device=1, num_gpus=1` NVML mismatch (`CUDA_VISIBLE_DEVICES`). Preloads system `libdrm` (`RTLD_GLOBAL`) + native `torch 2.11.0+rocm7.1` before `SimulationApp.__init__` Kit startup; verified live on RX 7800 XT across bare `torch.randn`, `SimulationApp`-first (`nn.Sequential` + `backward()` + `Adam` + `wp.from_torch()` + PhysX 5 GPU `World(backend="torch", device="cuda:0")` + `HdRadeonPathTracer`), and `torch`-first orders.
 

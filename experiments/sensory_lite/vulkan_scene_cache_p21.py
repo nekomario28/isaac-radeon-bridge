@@ -8,7 +8,6 @@ ledger keyed by Vulkan timeline values.
 from __future__ import annotations
 
 import ctypes
-import math
 import os
 import struct
 import uuid

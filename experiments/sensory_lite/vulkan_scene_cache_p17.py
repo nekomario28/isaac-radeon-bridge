@@ -197,7 +197,7 @@ def _surface_of_revolution(profile, axis, segments=_PRIMITIVE_SEGMENTS):
 
 
 def _sphere_geometry(prim):
-    from pxr import Usd, UsdGeom
+    from pxr import UsdGeom
     sphere = UsdGeom.Sphere(prim)
     radius = _primitive_scalar(sphere.GetRadiusAttr(), 1.0, "sphere radius")
     profile = []
@@ -208,7 +208,7 @@ def _sphere_geometry(prim):
 
 
 def _cylinder_geometry(prim):
-    from pxr import Usd, UsdGeom
+    from pxr import UsdGeom
     cylinder = UsdGeom.Cylinder(prim)
     radius = _primitive_scalar(cylinder.GetRadiusAttr(), 1.0, "cylinder radius")
     height = _primitive_scalar(cylinder.GetHeightAttr(), 2.0, "cylinder height")
@@ -221,7 +221,7 @@ def _cylinder_geometry(prim):
 
 
 def _cone_geometry(prim):
-    from pxr import Usd, UsdGeom
+    from pxr import UsdGeom
     cone = UsdGeom.Cone(prim)
     radius = _primitive_scalar(cone.GetRadiusAttr(), 1.0, "cone radius")
     height = _primitive_scalar(cone.GetHeightAttr(), 2.0, "cone height")
@@ -232,7 +232,7 @@ def _cone_geometry(prim):
 
 
 def _capsule_geometry(prim):
-    from pxr import Usd, UsdGeom
+    from pxr import UsdGeom
     capsule = UsdGeom.Capsule(prim)
     radius = _primitive_scalar(capsule.GetRadiusAttr(), 0.5, "capsule radius")
     height = _primitive_scalar(
