@@ -32,6 +32,8 @@
 #include "pxr/base/vt/array.h"
 #include "pxr/base/vt/value.h"
 #include "pxr/imaging/hd/aov.h"
+#include "pxr/imaging/hd/basisCurves.h"
+#include "pxr/imaging/hd/basisCurvesTopology.h"
 #include "pxr/imaging/hd/camera.h"
 #include "pxr/imaging/hd/extComputation.h"
 #include "pxr/imaging/hd/extComputationUtils.h"
@@ -41,6 +43,7 @@
 #include "pxr/imaging/hd/material.h"
 #include "pxr/imaging/hd/mesh.h"
 #include "pxr/imaging/hd/meshUtil.h"
+#include "pxr/imaging/hd/points.h"
 #include "pxr/imaging/hd/renderBuffer.h"
 #include "pxr/imaging/hd/renderDelegate.h"
 #include "pxr/imaging/hd/renderIndex.h"
@@ -1297,6 +1300,441 @@ private:
     MeshRecord _record;
 };
 
+// ── HdRadeonBasisCurves (cables, wires, trajectories, fibers -> tube meshes) ─
+class HdRadeonBasisCurves final : public HdBasisCurves {
+public:
+    explicit HdRadeonBasisCurves(SdfPath const& id) : HdBasisCurves(id) {}
+    ~HdRadeonBasisCurves() override = default;
+
+    HdDirtyBits GetInitialDirtyBitsMask() const override {
+        return HdChangeTracker::Clean
+            | HdChangeTracker::DirtyPoints
+            | HdChangeTracker::DirtyTopology
+            | HdChangeTracker::DirtyTransform
+            | HdChangeTracker::DirtyVisibility
+            | HdChangeTracker::DirtyMaterialId
+            | HdChangeTracker::DirtyPrimvar
+            | HdChangeTracker::DirtyWidths
+            | HdChangeTracker::DirtyInstancer;
+    }
+
+    void Sync(
+        HdSceneDelegate* sceneDelegate,
+        HdRenderParam* renderParam,
+        HdDirtyBits* dirtyBits,
+        TfToken const& /*reprToken*/) override {
+        auto* param = static_cast<HdRadeonRenderParam*>(renderParam);
+        const SdfPath& id = GetId();
+        HdDirtyBits bits = *dirtyBits;
+
+        if (bits & HdChangeTracker::DirtyInstancer) {
+            _UpdateInstancer(sceneDelegate, dirtyBits);
+        }
+        HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), GetInstancerId());
+
+        if (bits & HdChangeTracker::DirtyVisibility) {
+            _UpdateVisibility(sceneDelegate, dirtyBits);
+            _record.visible = IsVisible();
+        }
+        if (bits & HdChangeTracker::DirtyTransform) {
+            _localTransform = sceneDelegate->GetTransform(id);
+        }
+        if (bits & HdChangeTracker::DirtyMaterialId) {
+            _record.materialId = sceneDelegate->GetMaterialId(id);
+        }
+
+        bool geomChanged = false;
+        if (bits & HdChangeTracker::DirtyTopology) {
+            _topology = GetBasisCurvesTopology(sceneDelegate);
+            geomChanged = true;
+        }
+        if (bits & HdChangeTracker::DirtyPoints) {
+            VtValue val = sceneDelegate->Get(id, HdTokens->points);
+            if (val.IsHolding<VtVec3fArray>()) {
+                _rawPoints = val.UncheckedGet<VtVec3fArray>();
+                geomChanged = true;
+            }
+        }
+        if (bits & (HdChangeTracker::DirtyWidths | HdChangeTracker::DirtyPrimvar)) {
+            VtValue wv = sceneDelegate->Get(id, HdTokens->widths);
+            if (wv.IsHolding<VtFloatArray>()) {
+                _rawWidths = wv.UncheckedGet<VtFloatArray>();
+                geomChanged = true;
+            }
+            VtValue dcv = sceneDelegate->Get(id, HdTokens->displayColor);
+            if (dcv.IsHolding<VtVec3fArray>()) {
+                _rawDisplayColors = dcv.UncheckedGet<VtVec3fArray>();
+                geomChanged = true;
+            }
+        }
+
+        if (geomChanged) {
+            _rebuildTubeGeometry(id);
+        }
+
+        _record.transforms.clear();
+        if (!GetInstancerId().IsEmpty()) {
+            if (auto* inst = dynamic_cast<HdRadeonInstancer*>(
+                    sceneDelegate->GetRenderIndex().GetInstancer(GetInstancerId()))) {
+                const VtMatrix4dArray instXforms = inst->ComputeInstanceTransforms(id);
+                _record.transforms.reserve(instXforms.size());
+                for (const GfMatrix4d& ix : instXforms) {
+                    _record.transforms.push_back(_localTransform * ix);
+                }
+            }
+        }
+        if (_record.transforms.empty()) {
+            _record.transforms.push_back(_localTransform);
+        }
+        _record.primId = GetPrimId();
+
+        if (param) {
+            std::lock_guard<std::mutex> lock(param->mutex);
+            param->meshes[id] = _record;
+            param->sceneVersion.fetch_add(1);
+        }
+        *dirtyBits = HdChangeTracker::Clean;
+    }
+
+    void Finalize(HdRenderParam* renderParam) override {
+        auto* param = static_cast<HdRadeonRenderParam*>(renderParam);
+        if (param) {
+            std::lock_guard<std::mutex> lock(param->mutex);
+            param->meshes.erase(GetId());
+            param->sceneVersion.fetch_add(1);
+        }
+    }
+
+protected:
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
+    void _InitRepr(TfToken const& /*reprToken*/, HdDirtyBits* /*dirtyBits*/) override {}
+
+private:
+    void _rebuildTubeGeometry(const SdfPath& id) {
+        _record.positions.clear();
+        _record.normals.clear();
+        _record.uvs.clear();
+        _record.displayColors.clear();
+        _record.indices.clear();
+
+        const VtIntArray& counts = _topology.GetCurveVertexCounts();
+        if (_rawPoints.size() < 2 || counts.empty()) {
+            _record.geometryKey = 0;
+            return;
+        }
+
+        const bool isCubic = (_topology.GetCurveType() == HdTokens->cubic);
+        const bool dcPerVert = (_rawDisplayColors.size() == _rawPoints.size());
+        const bool dcPerCurve = (!dcPerVert && _rawDisplayColors.size() == counts.size());
+        const bool dcConst = (!_rawDisplayColors.empty() && !dcPerVert && !dcPerCurve);
+        const bool wPerVert = (_rawWidths.size() == _rawPoints.size());
+        const bool wPerCurve = (!wPerVert && _rawWidths.size() == counts.size());
+        const bool wConst = (!_rawWidths.empty() && !wPerVert && !wPerCurve);
+
+        constexpr int kSides = 6;
+        constexpr float kTwoPi = 6.28318530718f;
+        const bool emitColor = !_rawDisplayColors.empty();
+
+        size_t ptCursor = 0;
+        for (size_t cIdx = 0; cIdx < counts.size(); ++cIdx) {
+            const int cnt = counts[cIdx];
+            if (cnt < 2 || ptCursor + size_t(cnt) > _rawPoints.size()) {
+                ptCursor += static_cast<size_t>(std::max(cnt, 0));
+                continue;
+            }
+
+            // Sample polyline (linear directly, or Catmull-Rom / cubic 3x subdivision)
+            std::vector<GfVec3f> spine;
+            std::vector<float> radii;
+            std::vector<GfVec3f> colors;
+            auto widthAt = [&](int localIdx) -> float {
+                if (wPerVert) return std::max(_rawWidths[ptCursor + size_t(localIdx)] * 0.5f, 0.0005f);
+                if (wPerCurve) return std::max(_rawWidths[cIdx] * 0.5f, 0.0005f);
+                if (wConst) return std::max(_rawWidths[0] * 0.5f, 0.0005f);
+                return 0.005f;
+            };
+            auto colorAt = [&](int localIdx) -> GfVec3f {
+                if (dcPerVert) return _rawDisplayColors[ptCursor + size_t(localIdx)];
+                if (dcPerCurve) return _rawDisplayColors[cIdx];
+                if (dcConst) return _rawDisplayColors[0];
+                return GfVec3f(0.8f, 0.8f, 0.8f);
+            };
+
+            if (isCubic && cnt >= 4) {
+                constexpr int kSub = 3;
+                for (int i = 0; i < cnt - 1; ++i) {
+                    const GfVec3f p0 = _rawPoints[ptCursor + size_t(std::max(i - 1, 0))];
+                    const GfVec3f p1 = _rawPoints[ptCursor + size_t(i)];
+                    const GfVec3f p2 = _rawPoints[ptCursor + size_t(i + 1)];
+                    const GfVec3f p3 = _rawPoints[ptCursor + size_t(std::min(i + 2, cnt - 1))];
+                    const float r1 = widthAt(i), r2 = widthAt(i + 1);
+                    const GfVec3f c1 = colorAt(i), c2 = colorAt(i + 1);
+                    const int sEnd = (i == cnt - 2) ? kSub : (kSub - 1);
+                    for (int s = 0; s <= sEnd; ++s) {
+                        const float t = float(s) / float(kSub);
+                        const float t2 = t * t, t3 = t2 * t;
+                        GfVec3f pos = 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
+                                              (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                                              (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+                        spine.push_back(pos);
+                        radii.push_back(r1 + (r2 - r1) * t);
+                        colors.push_back(c1 + (c2 - c1) * t);
+                    }
+                }
+            } else {
+                spine.reserve(size_t(cnt));
+                radii.reserve(size_t(cnt));
+                colors.reserve(size_t(cnt));
+                for (int i = 0; i < cnt; ++i) {
+                    spine.push_back(_rawPoints[ptCursor + size_t(i)]);
+                    radii.push_back(widthAt(i));
+                    colors.push_back(colorAt(i));
+                }
+            }
+            ptCursor += size_t(cnt);
+
+            const size_t nS = spine.size();
+            if (nS < 2) continue;
+
+            // Parallel-transport frame along the curve spine for twist-free circular tubes
+            GfVec3f prevT(0.0f, 0.0f, 1.0f);
+            GfVec3f frameU(1.0f, 0.0f, 0.0f);
+            const uint32_t ringBase = static_cast<uint32_t>(_record.positions.size() / 3);
+            for (size_t i = 0; i < nS; ++i) {
+                GfVec3f tan = (i == 0) ? (spine[1] - spine[0])
+                    : ((i + 1 == nS) ? (spine[nS - 1] - spine[nS - 2]) : (spine[i + 1] - spine[i - 1]));
+                if (tan.GetLengthSq() < 1e-12f) tan = prevT;
+                else tan.Normalize();
+
+                if (i == 0) {
+                    GfVec3f up = (std::abs(tan[2]) < 0.9f) ? GfVec3f(0.0f, 0.0f, 1.0f) : GfVec3f(1.0f, 0.0f, 0.0f);
+                    frameU = GfCross(up, tan);
+                    if (frameU.GetLengthSq() > 1e-12f) frameU.Normalize();
+                    else frameU = GfVec3f(1.0f, 0.0f, 0.0f);
+                } else {
+                    frameU = frameU - tan * GfDot(frameU, tan);
+                    if (frameU.GetLengthSq() > 1e-12f) frameU.Normalize();
+                    else {
+                        GfVec3f up = (std::abs(tan[2]) < 0.9f) ? GfVec3f(0.0f, 0.0f, 1.0f) : GfVec3f(1.0f, 0.0f, 0.0f);
+                        frameU = GfCross(up, tan).GetNormalized();
+                    }
+                }
+                const GfVec3f frameV = GfCross(tan, frameU);
+                prevT = tan;
+
+                const float vCoord = float(i) / float(nS - 1);
+                for (int k = 0; k < kSides; ++k) {
+                    const float ang = kTwoPi * float(k) / float(kSides);
+                    const GfVec3f radial = frameU * std::cos(ang) + frameV * std::sin(ang);
+                    const GfVec3f pos = spine[i] + radial * radii[i];
+                    _record.positions.insert(_record.positions.end(), {pos[0], pos[1], pos[2]});
+                    _record.normals.insert(_record.normals.end(), {radial[0], radial[1], radial[2]});
+                    _record.uvs.insert(_record.uvs.end(), {float(k) / float(kSides), vCoord});
+                    if (emitColor) {
+                        _record.displayColors.insert(_record.displayColors.end(), {colors[i][0], colors[i][1], colors[i][2]});
+                    }
+                }
+            }
+
+            for (size_t i = 0; i + 1 < nS; ++i) {
+                const uint32_t r0 = ringBase + static_cast<uint32_t>(i) * kSides;
+                const uint32_t r1 = r0 + kSides;
+                for (int k = 0; k < kSides; ++k) {
+                    const uint32_t kn = static_cast<uint32_t>((k + 1) % kSides);
+                    _record.indices.insert(_record.indices.end(), {r0 + uint32_t(k), r1 + uint32_t(k), r1 + kn});
+                    _record.indices.insert(_record.indices.end(), {r0 + uint32_t(k), r1 + kn, r0 + kn});
+                }
+            }
+        }
+
+        _record.geometryKey = computeGeometryHash(
+            id.GetString(), _record.positions, _record.normals, _record.uvs, _record.indices, !_record.displayColors.empty());
+    }
+
+    HdBasisCurvesTopology _topology;
+    VtVec3fArray _rawPoints;
+    VtFloatArray _rawWidths;
+    VtVec3fArray _rawDisplayColors;
+    GfMatrix4d _localTransform{1.0};
+    MeshRecord _record;
+};
+
+// ── HdRadeonPoints (point clouds, LiDAR / MPM / PBD particles -> octahedra) ──
+class HdRadeonPoints final : public HdPoints {
+public:
+    explicit HdRadeonPoints(SdfPath const& id) : HdPoints(id) {}
+    ~HdRadeonPoints() override = default;
+
+    HdDirtyBits GetInitialDirtyBitsMask() const override {
+        return HdChangeTracker::Clean
+            | HdChangeTracker::DirtyPoints
+            | HdChangeTracker::DirtyTransform
+            | HdChangeTracker::DirtyVisibility
+            | HdChangeTracker::DirtyMaterialId
+            | HdChangeTracker::DirtyPrimvar
+            | HdChangeTracker::DirtyWidths
+            | HdChangeTracker::DirtyInstancer;
+    }
+
+    void Sync(
+        HdSceneDelegate* sceneDelegate,
+        HdRenderParam* renderParam,
+        HdDirtyBits* dirtyBits,
+        TfToken const& /*reprToken*/) override {
+        auto* param = static_cast<HdRadeonRenderParam*>(renderParam);
+        const SdfPath& id = GetId();
+        HdDirtyBits bits = *dirtyBits;
+
+        if (bits & HdChangeTracker::DirtyInstancer) {
+            _UpdateInstancer(sceneDelegate, dirtyBits);
+        }
+        HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), GetInstancerId());
+
+        if (bits & HdChangeTracker::DirtyVisibility) {
+            _UpdateVisibility(sceneDelegate, dirtyBits);
+            _record.visible = IsVisible();
+        }
+        if (bits & HdChangeTracker::DirtyTransform) {
+            _localTransform = sceneDelegate->GetTransform(id);
+        }
+        if (bits & HdChangeTracker::DirtyMaterialId) {
+            _record.materialId = sceneDelegate->GetMaterialId(id);
+        }
+
+        bool geomChanged = false;
+        if (bits & HdChangeTracker::DirtyPoints) {
+            VtValue val = sceneDelegate->Get(id, HdTokens->points);
+            if (val.IsHolding<VtVec3fArray>()) {
+                _rawPoints = val.UncheckedGet<VtVec3fArray>();
+                geomChanged = true;
+            }
+        }
+        if (bits & (HdChangeTracker::DirtyWidths | HdChangeTracker::DirtyPrimvar)) {
+            VtValue wv = sceneDelegate->Get(id, HdTokens->widths);
+            if (wv.IsHolding<VtFloatArray>()) {
+                _rawWidths = wv.UncheckedGet<VtFloatArray>();
+                geomChanged = true;
+            }
+            VtValue dcv = sceneDelegate->Get(id, HdTokens->displayColor);
+            if (dcv.IsHolding<VtVec3fArray>()) {
+                _rawDisplayColors = dcv.UncheckedGet<VtVec3fArray>();
+                geomChanged = true;
+            }
+        }
+
+        if (geomChanged) {
+            _rebuildPointGeometry(id);
+        }
+
+        _record.transforms.clear();
+        if (!GetInstancerId().IsEmpty()) {
+            if (auto* inst = dynamic_cast<HdRadeonInstancer*>(
+                    sceneDelegate->GetRenderIndex().GetInstancer(GetInstancerId()))) {
+                const VtMatrix4dArray instXforms = inst->ComputeInstanceTransforms(id);
+                _record.transforms.reserve(instXforms.size());
+                for (const GfMatrix4d& ix : instXforms) {
+                    _record.transforms.push_back(_localTransform * ix);
+                }
+            }
+        }
+        if (_record.transforms.empty()) {
+            _record.transforms.push_back(_localTransform);
+        }
+        _record.primId = GetPrimId();
+
+        if (param) {
+            std::lock_guard<std::mutex> lock(param->mutex);
+            param->meshes[id] = _record;
+            param->sceneVersion.fetch_add(1);
+        }
+        *dirtyBits = HdChangeTracker::Clean;
+    }
+
+    void Finalize(HdRenderParam* renderParam) override {
+        auto* param = static_cast<HdRadeonRenderParam*>(renderParam);
+        if (param) {
+            std::lock_guard<std::mutex> lock(param->mutex);
+            param->meshes.erase(GetId());
+            param->sceneVersion.fetch_add(1);
+        }
+    }
+
+protected:
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
+    void _InitRepr(TfToken const& /*reprToken*/, HdDirtyBits* /*dirtyBits*/) override {}
+
+private:
+    void _rebuildPointGeometry(const SdfPath& id) {
+        _record.positions.clear();
+        _record.normals.clear();
+        _record.uvs.clear();
+        _record.displayColors.clear();
+        _record.indices.clear();
+
+        constexpr size_t kMaxPoints = 250000u;
+        const size_t nPts = std::min(_rawPoints.size(), kMaxPoints);
+        if (nPts == 0) {
+            _record.geometryKey = 0;
+            return;
+        }
+
+        static constexpr float kOctPos[6][3] = {
+            { 1.0f,  0.0f,  0.0f}, {-1.0f,  0.0f,  0.0f},
+            { 0.0f,  1.0f,  0.0f}, { 0.0f, -1.0f,  0.0f},
+            { 0.0f,  0.0f,  1.0f}, { 0.0f,  0.0f, -1.0f},
+        };
+        static constexpr uint32_t kOctIdx[24] = {
+            4, 0, 2,  4, 2, 1,  4, 1, 3,  4, 3, 0,
+            5, 2, 0,  5, 1, 2,  5, 3, 1,  5, 0, 3,
+        };
+
+        const bool wPerPt = (_rawWidths.size() >= nPts);
+        const bool wConst = (!_rawWidths.empty() && !wPerPt);
+        const bool dcPerPt = (_rawDisplayColors.size() >= nPts);
+        const bool dcConst = (!_rawDisplayColors.empty() && !dcPerPt);
+        const bool emitColor = !_rawDisplayColors.empty();
+
+        _record.positions.reserve(nPts * 18u);
+        _record.normals.reserve(nPts * 18u);
+        _record.uvs.reserve(nPts * 12u);
+        _record.indices.reserve(nPts * 24u);
+        if (emitColor) _record.displayColors.reserve(nPts * 18u);
+
+        for (size_t i = 0; i < nPts; ++i) {
+            const GfVec3f& c = _rawPoints[i];
+            const float rad = wPerPt ? std::max(_rawWidths[i] * 0.5f, 0.001f)
+                : (wConst ? std::max(_rawWidths[0] * 0.5f, 0.001f) : 0.01f);
+            const GfVec3f col = dcPerPt ? _rawDisplayColors[i]
+                : (dcConst ? _rawDisplayColors[0] : GfVec3f(0.8f, 0.8f, 0.8f));
+            const uint32_t vBase = static_cast<uint32_t>(i * 6u);
+            for (int v = 0; v < 6; ++v) {
+                _record.positions.insert(_record.positions.end(), {
+                    c[0] + kOctPos[v][0] * rad,
+                    c[1] + kOctPos[v][1] * rad,
+                    c[2] + kOctPos[v][2] * rad,
+                });
+                _record.normals.insert(_record.normals.end(), {kOctPos[v][0], kOctPos[v][1], kOctPos[v][2]});
+                _record.uvs.insert(_record.uvs.end(), {0.5f, 0.5f});
+                if (emitColor) {
+                    _record.displayColors.insert(_record.displayColors.end(), {col[0], col[1], col[2]});
+                }
+            }
+            for (int k = 0; k < 24; ++k) {
+                _record.indices.push_back(vBase + kOctIdx[k]);
+            }
+        }
+
+        _record.geometryKey = computeGeometryHash(
+            id.GetString(), _record.positions, _record.normals, _record.uvs, _record.indices, !_record.displayColors.empty());
+    }
+
+    VtVec3fArray _rawPoints;
+    VtFloatArray _rawWidths;
+    VtVec3fArray _rawDisplayColors;
+    GfMatrix4d _localTransform{1.0};
+    MeshRecord _record;
+};
+
 // ── HdRadeonMaterial ─────────────────────────────────────────────────────────
 class HdRadeonMaterial final : public HdMaterial {
 public:
@@ -2037,6 +2475,11 @@ public:
 
     void SetConverged(bool c) { _converged.store(c); }
 
+    void* RawDataForFormat(HdFormat expectedFmt, uint32_t w, uint32_t h) {
+        if (w != _width || h != _height || _format != expectedFmt || _buffer.empty()) return nullptr;
+        return _buffer.data();
+    }
+
     void WriteHalfRgba4(const uint16_t* halfRgba4, uint32_t w, uint32_t h) {
         std::lock_guard<std::mutex> lock(_mutex);
         if (w != _width || h != _height || _buffer.empty() || !halfRgba4) return;
@@ -2238,13 +2681,38 @@ protected:
         const GfMatrix4d invProj = proj.GetInverse();
         const GfMatrix4d viewProj = worldToView * proj;
 
+        const HdCamera* hdCam = renderPassState->GetCamera();
+        const bool isOrtho = (hdCam && hdCam->GetProjection() == HdCamera::Orthographic) ||
+                             (std::abs(proj[3][3] - 1.0) < 1e-4 && std::abs(proj[2][3]) < 1e-4);
+        float apertureRadius = 0.0f;
+        float focusDistance = 1.0f;
+        float orthoPixelWidth = 0.0f;
+        if (isOrtho) {
+            orthoPixelWidth = static_cast<float>(2.0 / (std::max(std::abs(proj[0][0]), 1e-6) * double(width)));
+        } else if (hdCam) {
+            const float fStop = hdCam->GetFStop();
+            const float focalLen = hdCam->GetFocalLength();
+            const float fDist = hdCam->GetFocusDistance();
+            if (fStop > 1e-4f && focalLen > 1e-5f && fDist > 1e-3f) {
+                focusDistance = fDist;
+                apertureRadius = std::clamp(0.5f * focalLen / fStop, 0.0f, 0.5f * fDist);
+            }
+        }
+
         if (worldToView != _lastWorldToView || proj != _lastProj ||
-            width != _lastWidth || height != _lastHeight) {
-            engine->resetAccumulation();
+            width != _lastWidth || height != _lastHeight ||
+            isOrtho != _lastIsOrtho ||
+            std::abs(apertureRadius - _lastApertureRadius) > 1e-6f ||
+            std::abs(focusDistance - _lastFocusDistance) > 1e-4f) {
+            const bool invalidateHist = (isOrtho != _lastIsOrtho) || (apertureRadius > 1e-6f);
+            engine->resetAccumulation(invalidateHist);
             _lastWorldToView = worldToView;
             _lastProj = proj;
             _lastWidth = width;
             _lastHeight = height;
+            _lastIsOrtho = isOrtho;
+            _lastApertureRadius = apertureRadius;
+            _lastFocusDistance = focusDistance;
             _converged = false;
         }
 
@@ -2262,19 +2730,42 @@ protected:
 
         const size_t nPix = size_t(width) * size_t(height);
         const bool directHalf = (colorBuf != nullptr) && (colorBuf->GetFormat() == HdFormatFloat16Vec4);
+        // Zero-intermediate-scratch direct write when render buffer format matches GPU readback format!
+        uint16_t* directHalfPtr = (colorBuf && directHalf)
+            ? static_cast<uint16_t*>(colorBuf->RawDataForFormat(HdFormatFloat16Vec4, width, height))
+            : nullptr;
+        float* directLinearPtr = (colorBuf && !directHalf)
+            ? static_cast<float*>(colorBuf->RawDataForFormat(HdFormatFloat32Vec4, width, height))
+            : nullptr;
+        float* directDepthPtr = depthBuf
+            ? static_cast<float*>(depthBuf->RawDataForFormat(HdFormatFloat32, width, height))
+            : nullptr;
+        float* directCamDepthPtr = cameraDepthBuf
+            ? static_cast<float*>(cameraDepthBuf->RawDataForFormat(HdFormatFloat32, width, height))
+            : nullptr;
+        float* directNormalPtr = normalBuf
+            ? static_cast<float*>(normalBuf->RawDataForFormat(HdFormatFloat32Vec4, width, height))
+            : nullptr;
+        float* directAlbedoPtr = albedoBuf
+            ? static_cast<float*>(albedoBuf->RawDataForFormat(HdFormatFloat32Vec4, width, height))
+            : nullptr;
+        int32_t* directPrimIdPtr = primIdBuf
+            ? static_cast<int32_t*>(primIdBuf->RawDataForFormat(HdFormatInt32, width, height))
+            : nullptr;
+        int32_t* directInstIdPtr = instanceIdBuf
+            ? static_cast<int32_t*>(instanceIdBuf->RawDataForFormat(HdFormatInt32, width, height))
+            : nullptr;
+
         if (colorBuf) {
-            if (directHalf) {
-                _halfRgbaScratch.resize(nPix * 4u);
-            } else {
-                _linearRgbaScratch.resize(nPix * 4u);
-            }
+            if (directHalf && !directHalfPtr) _halfRgbaScratch.resize(nPix * 4u);
+            else if (!directHalf && !directLinearPtr) _linearRgbaScratch.resize(nPix * 4u);
         }
-        if (depthBuf) _depthScratch.resize(nPix);
-        if (cameraDepthBuf) _linearDepthScratch.resize(nPix);
-        if (normalBuf) _normalScratch.resize(nPix * 4u);
-        if (albedoBuf) _albedoScratch.resize(nPix * 4u);
-        if (primIdBuf) _primIdScratch.resize(nPix);
-        if (instanceIdBuf) _instanceIdScratch.resize(nPix);
+        if (depthBuf && !directDepthPtr) _depthScratch.resize(nPix);
+        if (cameraDepthBuf && !directCamDepthPtr) _linearDepthScratch.resize(nPix);
+        if (normalBuf && !directNormalPtr) _normalScratch.resize(nPix * 4u);
+        if (albedoBuf && !directAlbedoPtr) _albedoScratch.resize(nPix * 4u);
+        if (primIdBuf && !directPrimIdPtr) _primIdScratch.resize(nPix);
+        if (instanceIdBuf && !directInstIdPtr) _instanceIdScratch.resize(nPix);
 
         const uint32_t spp = static_cast<uint32_t>(std::max(_param->samplesPerFrame.load(), 1));
         const uint32_t bounces = static_cast<uint32_t>(std::clamp(_param->maxBounces.load(), 1, 10));
@@ -2298,7 +2789,7 @@ protected:
         }
 
         // Hydra HdRenderBuffer uses bottom-left (OpenGL) origin -> flipY = true.
-        // GPU-side ACES + packHalf2x16 eliminates ~14 ms/frame of single-threaded CPU post-processing!
+        // GPU-side ACES + packHalf2x16 + direct buffer write eliminates extra CPU memcpy passes!
         engine->renderPass(
             width, height,
             invView16, invProj16, viewProj16,
@@ -2307,30 +2798,34 @@ protected:
             zUp,
             exposure,
             /*outRgba8=*/nullptr,
-            depthBuf ? _depthScratch.data() : nullptr,
+            depthBuf ? (directDepthPtr ? directDepthPtr : _depthScratch.data()) : nullptr,
             enableDenoise,
-            (colorBuf && !directHalf) ? _linearRgbaScratch.data() : nullptr,
+            (colorBuf && !directHalf) ? (directLinearPtr ? directLinearPtr : _linearRgbaScratch.data()) : nullptr,
             static_cast<uint32_t>(maxSamples),
-            (colorBuf && directHalf) ? _halfRgbaScratch.data() : nullptr,
-            normalBuf ? _normalScratch.data() : nullptr,
-            albedoBuf ? _albedoScratch.data() : nullptr,
-            primIdBuf ? _primIdScratch.data() : nullptr,
-            instanceIdBuf ? _instanceIdScratch.data() : nullptr,
-            cameraDepthBuf ? _linearDepthScratch.data() : nullptr);
+            (colorBuf && directHalf) ? (directHalfPtr ? directHalfPtr : _halfRgbaScratch.data()) : nullptr,
+            normalBuf ? (directNormalPtr ? directNormalPtr : _normalScratch.data()) : nullptr,
+            albedoBuf ? (directAlbedoPtr ? directAlbedoPtr : _albedoScratch.data()) : nullptr,
+            primIdBuf ? (directPrimIdPtr ? directPrimIdPtr : _primIdScratch.data()) : nullptr,
+            instanceIdBuf ? (directInstIdPtr ? directInstIdPtr : _instanceIdScratch.data()) : nullptr,
+            cameraDepthBuf ? (directCamDepthPtr ? directCamDepthPtr : _linearDepthScratch.data()) : nullptr,
+            isOrtho,
+            apertureRadius,
+            focusDistance,
+            orthoPixelWidth);
 
         if (colorBuf) {
-            if (directHalf) {
+            if (directHalf && !directHalfPtr) {
                 colorBuf->WriteHalfRgba4(_halfRgbaScratch.data(), width, height);
-            } else {
+            } else if (!directHalf && !directLinearPtr) {
                 colorBuf->WriteLinearRgba4(_linearRgbaScratch.data(), width, height);
             }
         }
-        if (depthBuf) depthBuf->WriteDepth(_depthScratch.data(), width, height);
-        if (cameraDepthBuf) cameraDepthBuf->WriteDepth(_linearDepthScratch.data(), width, height);
-        if (normalBuf) normalBuf->WriteVec4(_normalScratch.data(), width, height);
-        if (albedoBuf) albedoBuf->WriteVec4(_albedoScratch.data(), width, height);
-        if (primIdBuf) primIdBuf->WriteInt32(_primIdScratch.data(), width, height);
-        if (instanceIdBuf) instanceIdBuf->WriteInt32(_instanceIdScratch.data(), width, height);
+        if (depthBuf && !directDepthPtr) depthBuf->WriteDepth(_depthScratch.data(), width, height);
+        if (cameraDepthBuf && !directCamDepthPtr) cameraDepthBuf->WriteDepth(_linearDepthScratch.data(), width, height);
+        if (normalBuf && !directNormalPtr) normalBuf->WriteVec4(_normalScratch.data(), width, height);
+        if (albedoBuf && !directAlbedoPtr) albedoBuf->WriteVec4(_albedoScratch.data(), width, height);
+        if (primIdBuf && !directPrimIdPtr) primIdBuf->WriteInt32(_primIdScratch.data(), width, height);
+        if (instanceIdBuf && !directInstIdPtr) instanceIdBuf->WriteInt32(_instanceIdScratch.data(), width, height);
 
         if (_param->logStats.load()) {
             const auto& st = engine->stats();
@@ -2357,6 +2852,9 @@ private:
     GfMatrix4d _lastProj{0.0};
     uint32_t _lastWidth = 0;
     uint32_t _lastHeight = 0;
+    bool _lastIsOrtho = false;
+    float _lastApertureRadius = 0.0f;
+    float _lastFocusDistance = 1.0f;
     bool _converged = false;
     std::vector<uint16_t> _halfRgbaScratch;
     std::vector<float> _linearRgbaScratch;
@@ -2382,7 +2880,11 @@ public:
     ~HdRadeonRenderDelegate() override = default;
 
     const TfTokenVector& GetSupportedRprimTypes() const override {
-        static const TfTokenVector types{HdPrimTypeTokens->mesh};
+        static const TfTokenVector types{
+            HdPrimTypeTokens->mesh,
+            HdPrimTypeTokens->basisCurves,
+            HdPrimTypeTokens->points,
+        };
         return types;
     }
 
@@ -2497,6 +2999,12 @@ public:
     HdRprim* CreateRprim(TfToken const& typeId, SdfPath const& rprimId) override {
         if (typeId == HdPrimTypeTokens->mesh) {
             return new HdRadeonMesh(rprimId);
+        }
+        if (typeId == HdPrimTypeTokens->basisCurves) {
+            return new HdRadeonBasisCurves(rprimId);
+        }
+        if (typeId == HdPrimTypeTokens->points) {
+            return new HdRadeonPoints(rprimId);
         }
         return nullptr;
     }

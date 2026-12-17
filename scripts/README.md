@@ -91,6 +91,8 @@ Important shared helpers include:
 - `probe-zluda-warp-standalone.py` — standalone (no Kit required) Warp + ZLUDA robotics/physics execution suite (scalar, 3D rigid transform, GPU atomics, 10-step ground-contact physics integrator) validated against CPU oracles.
 - `run-vulkan-timeline-submit-bench.sh` / `classify-vulkan-timeline-submit-bench.py` — same-process A/B/C Vulkan timeline-semaphore submission benchmark (`sync` vs `chained` vs `ring2`) with mandatory CPU-oracle parity gating.
 - `run-p19-chained-ab-bench.sh` / `probe-p19-chained-ab.py` — real-device P18+P19 Vulkan Ray Query + PointCloud Compaction A/B/C benchmark (`separate` vs `chained` vs `chained_ring3`) with bit-exact point/summary parity verification.
+- `build-ubuntu-pathtracer-docker.sh` — compiles a portable zero-RPATH Ubuntu 24.04 (`glibc 2.39`) `libhdRadeonPathTracer.so` + SPIR-V bundle inside Docker for `--pathtracer-plugin-dir` prebuilt packaging.
+- `probe-radeon-pathtracer-v4-features.py` — live hardware probe verifying `HdRadeonPathTracer v4` bindless `VkImage` `sampler2D`, SVGF-lite temporal reprojection, 16-light power-weighted CDF NEE, `UsdGeom.BasisCurves`, `UsdGeom.Points`, thin-lens DoF, and Orthographic cameras.
 
 ## Current ray/LiDAR & transport progression
 

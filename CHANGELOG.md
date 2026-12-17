@@ -10,6 +10,28 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.6] - 2026-12-17
+
+Patch release delivering `HdRadeonPathTracer v4` rendering & VRAM upgrades (SVGF-lite temporal reprojection + variance-guided A-Trous denoising, hardware bindless `VkImage` `sampler2D` textures with 4× VRAM reduction, power-weighted 512-light CDF NEE, Orthographic camera & physical thin-lens DoF, `HdBasisCurves` & `HdPoints` primitives, zero-scratch direct render-buffer readback), portable zero-RPATH `libhdRadeonPathTracer.so` bundled in **both** Arch ROCm 7 and Ubuntu 24.04 ROCm 6.4 prebuilts, and expanded transparent sensor / `omni.replicator.core` hooks.
+
+### Added
+- **`HdRadeonPathTracer v4` Engine & Shader Upgrades (`plugins/hdRadeonPathTracer/`, `shaders/radeon-pathtracer*.comp`)**:
+  - **SVGF-lite Temporal Reprojection & Variance-Guided A-Trous Denoiser**: added 2×2 geometric-consistent temporal reprojection (`prevViewProj`, `prevAccum`, `prevGbufNormalDepth`, `prevIds`, `moments`) with responsive anti-ghosting luma clamping and 3×3 Gaussian-filtered temporal variance guiding edge-stopping `sigmaL` (`ISAAC_RADEON_PT_TEMPORAL=0` opt-out). Automatically preserves history across camera orbits and transform-only animations while invalidating on material/light/topology edits.
+  - **Hardware Compressed Bindless `VkImage` `sampler2D[512]` (`GL_EXT_nonuniform_qualifier`)**: replaced uncompressed `vec4` float32 SSBO texture storage with hardware `VkImage` textures (`VK_FORMAT_R8G8B8A8_SRGB` / `VK_FORMAT_R8G8B8A8_UNORM` = **4× lower VRAM**, `VK_FORMAT_R16G16B16A16_SFLOAT` for HDRI = **2× lower VRAM**) and single-instruction hardware TMU `textureLod(...)` trilinear mipmap sampling.
+  - **Power-Weighted Multi-Light CDF NEE**: raised light limit from `64` to **`512`** and added O(4) stratified binary-search power-weighted importance sampling (`LightCdfBuf`) with exact MIS when scenes contain >8 lights (retaining zero-variance all-lights evaluation for ≤8 lights).
+  - **Orthographic Camera & Physical Thin-Lens Depth of Field (DoF)**: reads OpenUSD `HdCamera` `GetProjection()`, `GetFStop()`, `GetFocalLength()`, and `GetFocusDistance()` for exact orthographic ray footprints and Shirley-Chiu concentric-disk thin-lens bokeh.
+  - **`HdBasisCurves` & `HdPoints` Hydra Rprims**: added `HdRadeonBasisCurves` (linear & cubic Catmull-Rom parallel-transport circular tubes for cables/wires/trajectories) and `HdRadeonPoints` (smooth-normal octahedra for LiDAR/MPM/PBD point clouds).
+  - **Readback & VRAM Path Optimization**: moved `outDepthBuf_` to `DEVICE_LOCAL` + staging copy (eliminating PCIe write-combining stalls) and added direct `HdRadeonRenderBuffer::RawDataForFormat()` writes (eliminating redundant per-frame scratch `memcpy` passes).
+  - **Live RX 7800 XT Verification (`scripts/probe-radeon-pathtracer-v4-features.py`)**: `RADEON_PATHTRACER_V4_PROBE`: `v4_features_pass=true` (all 7 features live in 5.67 s; `orbit_svgf` `red_curve_px=28,485`, `green_points_px=8,120`, `dof_mean_abs_delta=47.899`, `ortho_mean_abs_delta=54.782`); `probe-radeon-pathtracer-aovs.py`: 8/8 AOVs PASS with zero-RPATH `.so`.
+- **Portable Ubuntu 24.04 `libhdRadeonPathTracer.so` Prebuilt Bundling (`scripts/build-ubuntu-pathtracer-docker.sh`, `scripts/package-prebuilt-bundle.sh`, `plugins/hdRadeonPathTracer/CMakeLists.txt`)**:
+  - Added `ISAAC_RADEON_PORTABLE_RPATH` option in `CMakeLists.txt` (zero machine-specific `RUNPATH` in release `.so` binaries) and `scripts/build-ubuntu-pathtracer-docker.sh` + `--pathtracer-plugin-dir` packaging so **both** `arch-rocm7` and `ubuntu24.04-rocm6.4` prebuilts now include `hd_radeon_pathtracer=plugin` out of the box (no 3.1 GiB OpenUSD dev download needed on Ubuntu 24.04).
+- **Expanded Transparent Sensor & Replicator Hooks (`compat/python/isaac_radeon_sensors.py`, `compat/python/sitecustomize.py`, `tests/test_radeon_pathtracer_v4_and_sensors.py`)**:
+  - Added submodule & legacy import interception for `isaacsim.sensors.camera.camera`, `isaacsim.sensors.rtx.lidar_rtx`, and `omni.isaac.sensor` (`Camera`, `LidarRtx`).
+  - Added `RadeonRenderProduct`, `RadeonAnnotatorRegistry`, and opt-in `ISAAC_RADEON_REPLICATOR_COMPAT=1` interception for `omni.replicator.core` (`AnnotatorRegistry`, `create.render_product`, `orchestrator.step`) without shadowing real installed `omni.*` packages.
+
+### Updated
+- **Isaac Lab CUDA Graph Root Cause (`docs/ISAACLAB_ON_RADEON.md`)**: documented live RX 7800 XT verification confirming `newton_mjwarp` (`mujoco_warp`) calls `wp.capture_while()` → CUDA 12.4 Conditional Graph Nodes (`wp_cuda_graph_insert_while`, unsupported by ROCm HIP), explaining why standalone Newton runs CUDA Graphs at 1.78M env-steps/s while `newton_mjwarp` uses `use_cuda_graph=false`.
+
 ## [0.7.5] - 2026-12-15
 
 Patch release focused on build reliability, shader/C/Python correctness, cross-ROCm compatibility, and upstream `vosen/ZLUDA` PR synchronization.

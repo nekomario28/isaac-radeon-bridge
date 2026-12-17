@@ -28,7 +28,7 @@ import os
 import sys
 from typing import Any
 
-if os.environ.get("ISAAC_RADEON_SENSOR_COMPAT", "0") == "1":
+if os.environ.get("ISAAC_RADEON_SENSOR_COMPAT", "0") == "1" or os.environ.get("ISAAC_RADEON_REPLICATOR_COMPAT", "0") == "1":
     try:
         from isaac_radeon_sensors import _META_FINDER
 

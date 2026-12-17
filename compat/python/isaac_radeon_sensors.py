@@ -43,8 +43,14 @@ import numpy as np
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SENSOR_TARGET_MODULES = {
     "isaacsim.sensors.camera",
+    "isaacsim.sensors.camera.camera",
     "isaacsim.sensors.rtx",
+    "isaacsim.sensors.rtx.lidar_rtx",
     "isaacsim.sensors.experimental.rtx",
+    "omni.isaac.sensor",
+}
+_REPLICATOR_TARGET_MODULES = {
+    "omni.replicator.core",
 }
 
 
@@ -876,6 +882,71 @@ class RadeonCamera:
         return frame
 
 
+class RadeonRenderProduct:
+    """Drop-in render product descriptor matching `omni.replicator.core.create.render_product`."""
+
+    def __init__(
+        self,
+        camera: str | RadeonCamera,
+        resolution: tuple[int, int] = (640, 480),
+        *,
+        name: str = "",
+    ) -> None:
+        self.resolution = (max(1, int(resolution[0])), max(1, int(resolution[1])))
+        if isinstance(camera, RadeonCamera):
+            self.camera = camera
+            self.camera_prim_path = camera.prim_path
+        else:
+            self.camera_prim_path = str(camera)
+            self.camera = RadeonCamera(prim_path=self.camera_prim_path, resolution=self.resolution)
+            self.camera.initialize()
+        self.path = name or f"/Render/RadeonRenderProduct_{abs(hash((self.camera_prim_path, self.resolution))) & 0xFFFF:04x}"
+        self.hydra_texture = None
+
+    def destroy(self) -> None:
+        self.camera.close()
+
+
+class RadeonAnnotatorRegistry:
+    """Drop-in registry matching `omni.replicator.core.AnnotatorRegistry`."""
+
+    @staticmethod
+    def get_annotator(annotator_name: str, **kwargs: Any) -> RadeonReplicatorAnnotator:
+        del kwargs
+        return RadeonReplicatorAnnotator(annotator_name)
+
+    @staticmethod
+    def get_registered_annotators() -> list[str]:
+        return sorted(RadeonReplicatorAnnotator.SUPPORTED_TYPES)
+
+
+class _RadeonReplicatorCreateNamespace:
+    @staticmethod
+    def render_product(
+        camera: str | RadeonCamera,
+        resolution: tuple[int, int] = (640, 480),
+        *,
+        name: str = "",
+        **kwargs: Any,
+    ) -> RadeonRenderProduct:
+        del kwargs
+        return RadeonRenderProduct(camera=camera, resolution=resolution, name=name)
+
+
+class _RadeonReplicatorOrchestratorNamespace:
+    @staticmethod
+    def step(rt_subframes: int = 1, delta_time: float | None = None, pause_timeline: bool = False) -> None:
+        del rt_subframes, delta_time, pause_timeline
+        try:
+            import omni.kit.app  # type: ignore
+
+            app = omni.kit.app.get_app()
+            if app is not None:
+                app.update()
+        except Exception:
+            pass
+
+
 class RadeonReplicatorAnnotator:
     """Replicator-compatible AOV annotator backed by RadeonCamera (Vulkan P17 / Hydra)."""
 
@@ -906,14 +977,18 @@ class RadeonReplicatorAnnotator:
 
     def attach(self, render_products: Any) -> None:
         target = render_products[0] if isinstance(render_products, (list, tuple)) and render_products else render_products
-        if isinstance(target, RadeonCamera):
+        if isinstance(target, RadeonRenderProduct):
+            self._camera = target.camera
+        elif isinstance(target, RadeonCamera):
             self._camera = target
         elif isinstance(target, str):
             cam = RadeonCamera(prim_path=target)
             cam.initialize()
             self._camera = cam
         else:
-            raise TypeError(f"Expected RadeonCamera or USD camera prim path, got {type(target).__name__}")
+            raise TypeError(
+                f"Expected RadeonRenderProduct, RadeonCamera, or USD camera prim path, got {type(target).__name__}"
+            )
 
     def detach(self) -> None:
         self._camera = None
@@ -1163,10 +1238,32 @@ class RadeonExperimentalLidar:
 class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Non-invasive import hook intercepting only NVIDIA-RTX-dependent sensor modules."""
 
+    _PARENT_NAMESPACES = frozenset({"omni", "omni.isaac", "omni.replicator"})
+
+    def __init__(self) -> None:
+        self._probing_parent = False
+
+    def _other_finder_has(self, fullname: str, path: Any, target: Any) -> bool:
+        self._probing_parent = True
+        try:
+            for finder in sys.meta_path:
+                if finder is self:
+                    continue
+                fn = getattr(finder, "find_spec", None)
+                if callable(fn) and fn(fullname, path, target) is not None:
+                    return True
+            return False
+        finally:
+            self._probing_parent = False
+
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        del path, target
         if fullname in _SENSOR_TARGET_MODULES:
             return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
+        if fullname in _REPLICATOR_TARGET_MODULES and os.environ.get("ISAAC_RADEON_REPLICATOR_COMPAT", "0") == "1":
+            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
+        if not self._probing_parent and fullname in self._PARENT_NAMESPACES:
+            if not self._other_finder_has(fullname, path, target):
+                return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
         return None
 
     def create_module(self, spec: Any) -> types.ModuleType:
@@ -1175,16 +1272,27 @@ class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader
         return mod
 
     def exec_module(self, module: types.ModuleType) -> None:
-        if module.__name__ == "isaacsim.sensors.camera":
+        if module.__name__ in ("isaacsim.sensors.camera", "isaacsim.sensors.camera.camera"):
             setattr(module, "Camera", RadeonCamera)
+            setattr(module, "RadeonRenderProduct", RadeonRenderProduct)
             setattr(module, "RadeonReplicatorAnnotator", RadeonReplicatorAnnotator)
             setattr(module, "create_radeon_annotator", create_radeon_annotator)
-        elif module.__name__ == "isaacsim.sensors.rtx":
+        elif module.__name__ in ("isaacsim.sensors.rtx", "isaacsim.sensors.rtx.lidar_rtx"):
             setattr(module, "LidarRtx", RadeonLidar)
         elif module.__name__ == "isaacsim.sensors.experimental.rtx":
             setattr(module, "Lidar", RadeonExperimentalLidar)
             setattr(module, "LidarRtx", RadeonLidar)
             setattr(module, "Camera", RadeonCamera)
+        elif module.__name__ == "omni.isaac.sensor":
+            setattr(module, "Camera", RadeonCamera)
+            setattr(module, "LidarRtx", RadeonLidar)
+        elif module.__name__ == "omni.replicator.core":
+            setattr(module, "AnnotatorRegistry", RadeonAnnotatorRegistry)
+            setattr(module, "create", _RadeonReplicatorCreateNamespace)
+            setattr(module, "orchestrator", _RadeonReplicatorOrchestratorNamespace)
+            setattr(module, "RadeonRenderProduct", RadeonRenderProduct)
+            setattr(module, "RadeonReplicatorAnnotator", RadeonReplicatorAnnotator)
+            setattr(module, "RADEON_REPLICATOR_BACKEND", "vulkan-ray-query-p17")
 
 
 _META_FINDER = _RadeonSensorMetaFinder()
@@ -1226,11 +1334,19 @@ def install_official_sensor_aliases() -> None:
 
     cam_mod = _ensure_pkg("isaacsim.sensors.camera")
     setattr(cam_mod, "Camera", RadeonCamera)
+    setattr(cam_mod, "RadeonRenderProduct", RadeonRenderProduct)
     setattr(cam_mod, "RadeonReplicatorAnnotator", RadeonReplicatorAnnotator)
     setattr(cam_mod, "create_radeon_annotator", create_radeon_annotator)
+    cam_sub = _ensure_pkg("isaacsim.sensors.camera.camera")
+    setattr(cam_sub, "Camera", RadeonCamera)
     rtx_mod = _ensure_pkg("isaacsim.sensors.rtx")
     setattr(rtx_mod, "LidarRtx", RadeonLidar)
+    rtx_sub = _ensure_pkg("isaacsim.sensors.rtx.lidar_rtx")
+    setattr(rtx_sub, "LidarRtx", RadeonLidar)
     exp_rtx_mod = _ensure_pkg("isaacsim.sensors.experimental.rtx")
     setattr(exp_rtx_mod, "Lidar", RadeonExperimentalLidar)
     setattr(exp_rtx_mod, "LidarRtx", RadeonLidar)
     setattr(exp_rtx_mod, "Camera", RadeonCamera)
+    legacy_mod = _ensure_pkg("omni.isaac.sensor")
+    setattr(legacy_mod, "Camera", RadeonCamera)
+    setattr(legacy_mod, "LidarRtx", RadeonLidar)

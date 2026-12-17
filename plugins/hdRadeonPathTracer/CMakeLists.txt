@@ -78,12 +78,26 @@ target_link_libraries(
         "-Wl,-z,defs"
 )
 
+option(ISAAC_RADEON_PORTABLE_RPATH "Omit host-specific BUILD_RPATH for portable prebuilt bundles" OFF)
+
 set_target_properties(
     hdRadeonPathTracer
     PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugin"
-        BUILD_RPATH "${USD_RUNTIME_LIB_DIR};${ISAAC_PYTHON_LIB_DIR}"
 )
+if(NOT ISAAC_RADEON_PORTABLE_RPATH)
+    set_target_properties(
+        hdRadeonPathTracer
+        PROPERTIES
+            BUILD_RPATH "${USD_RUNTIME_LIB_DIR};${ISAAC_PYTHON_LIB_DIR}"
+    )
+else()
+    set_target_properties(
+        hdRadeonPathTracer
+        PROPERTIES
+            SKIP_BUILD_RPATH TRUE
+    )
+endif()
 
 add_custom_command(
     TARGET hdRadeonPathTracer

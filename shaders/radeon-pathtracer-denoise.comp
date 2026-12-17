@@ -1,11 +1,12 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Edge-preserving A-Trous Wavelet Spatial Denoiser (v2.1) with:
+// Edge-preserving SVGF-lite Variance-Guided A-Trous Wavelet Denoiser (v3.1) with:
 //  - Pass-0 3x3 outlier/firefly suppression (clamps isolated spikes to local mean + 2.5*sigma)
+//  - 3x3 Gaussian-filtered temporal luminance variance (momentsBuf) guiding edge-stopping sigmaL
 //  - Primary Normal, Linear Depth, Albedo, Roughness, and Luminance edge-stopping
 //  - Dedicated reflection-preserving narrow kernel for smooth mirrors/glass (roughness < 0.06)
-//    so 2-SPP reflections are clean without blurring sharp reflections or silhouettes.
+//    so 1-2 SPP interactive frames are clean without blurring sharp reflections or silhouettes.
 
 #version 460
 
@@ -29,6 +30,11 @@ layout(std430, binding = 3, set = 0) writeonly buffer OutRadianceBuf {
 
 layout(std430, binding = 4, set = 0) writeonly buffer OutColorBuf {
     uvec2 outHalfRgba4[];
+};
+
+// SVGF-lite temporal moments: x = m1, y = m2, z = historyLen, w = variance
+layout(std430, binding = 5, set = 0) readonly buffer MomentsBuf {
+    vec4 moments[];
 };
 
 layout(push_constant) uniform DenoisePush {
@@ -119,10 +125,29 @@ void main() {
         // Mirrors/glass get a tighter color/normal filter (only on fine steps <= 2)
         // so noisy reflections clean up without smearing crisp reflections!
         if (!isMirror || uPush.stepSize <= 2u) {
+            // 3x3 Gaussian-filtered temporal luminance variance (SVGF eq. 5)
+            float varSum = 0.0;
+            float varW = 0.0;
+            const float g3[3] = float[3](0.25, 0.5, 0.25);
+            for (int vy = -1; vy <= 1; ++vy) {
+                int sy = clamp(int(gid.y) + vy, 0, int(uPush.height) - 1);
+                for (int vx = -1; vx <= 1; ++vx) {
+                    int sx = clamp(int(gid.x) + vx, 0, int(uPush.width) - 1);
+                    uint vIdx = uint(sy) * uPush.width + uint(sx);
+                    float kw = g3[vx + 1] * g3[vy + 1];
+                    varSum += max(moments[vIdx].w, 0.0) * kw;
+                    varW += kw;
+                }
+            }
+            float filteredStd = sqrt(max(varSum / max(varW, 1e-4), 0.0));
+            float histLen = max(moments[idx].z, 1.0);
+            // Boost spatial filter tolerance on newly disoccluded / low-history pixels,
+            // tighten it on well-converged temporal/static pixels to keep details crisp.
+            float histBoost = mix(1.45, 0.85, clamp((histLen - 1.0) / 10.0, 0.0, 1.0));
             float sigmaZ = max(0.035 * z0, 0.01);
             float sigmaL = isMirror
-                ? max(0.32 + 0.28 * l0, 0.14)
-                : max(0.65 + 0.50 * l0, 0.22);
+                ? max(0.24 + 1.15 * filteredStd + 0.18 * l0, 0.12)
+                : max((0.28 + 2.40 * filteredStd + 0.28 * l0) * histBoost, 0.18);
             float normalPow = isMirror ? 64.0 : 40.0;
             float albedoScale = isMirror ? 40.0 : 28.0;
 

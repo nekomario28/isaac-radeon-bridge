@@ -103,7 +103,7 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "anisoParams[4]" in hdr
     assert "sssColorWeight[4]" in hdr
     assert "sheenColorRough[4]" in hdr
-    assert "static_assert(sizeof(GpuCameraParams) == 304)" in hdr
+    assert "static_assert(sizeof(GpuCameraParams) == 384)" in hdr
     assert "VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR" in hdr
     assert "triMaterialsBuf_" in hdr
     assert "displayColorsBuf_" in hdr

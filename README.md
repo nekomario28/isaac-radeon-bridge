@@ -75,7 +75,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 
 | Subsystem | Status | Implementation |
 |---|---|---|
-| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query`): ReBAR + Float16 HDR, OIDN 2.x + A-Trous denoiser, trilinear mipmaps, remote S3/`ArResolver` HDRI & textures, `UsdSkel` skinning, 8 Robotics AOVs, OmniPBR/OmniGlass/OmniSurface & MaterialX BSDFs (Anisotropic GGX, backlit SSS, dual-lobe Clearcoat, Charlie Sheen) |
+| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query`): SVGF-lite temporal + OIDN 2.x denoiser, bindless `VkImage` `sampler2D` (4× VRAM cut), 512-light CDF NEE, Ortho/DoF cameras, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, remote S3/`ArResolver` HDRI, OmniPBR/OmniSurface/MaterialX BSDFs (Aniso GGX, SSS, Clearcoat, Sheen) |
 | **Rasterizer & Shadows** | Supported | OpenUSD Hydra Storm + 2048×2048 Soft-PCF shadow maps + Session-Layer photometric normalization (`--storm`) |
 | **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Newton 1.2.1 GPU cloth/MPM/CUDA Graph |
 | **Sensors, Replicator & ROS 2** | Supported | Official C++ `isaacsim.ros2.bridge`, Vulkan Ray-Query Camera/LiDAR routing, `RadeonCamera` & `RadeonReplicatorAnnotator` AOVs, ROS 2 Rolling `dma-buf` zero-copy IPC, Nav2 & MoveIt 2 |

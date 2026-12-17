@@ -17,6 +17,7 @@ VER="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 PROFILE=""
 OUT_DIR="$ROOT/dist"
 FROM_DOCKER=""
+PT_PLUGIN_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,6 +32,10 @@ while [[ $# -gt 0 ]]; do
     --from-docker)
       shift
       FROM_DOCKER="${1:?--from-docker requires an image tag}"
+      ;;
+    --pathtracer-plugin-dir)
+      shift
+      PT_PLUGIN_DIR="${1:?--pathtracer-plugin-dir requires a directory}"
       ;;
     -h|--help)
       sed -n '2,12p' "$0"
@@ -71,7 +76,19 @@ if [[ -n "$FROM_DOCKER" ]]; then
   docker cp "$cid:/opt/isaac-radeon-bridge/build/p17/libisaac_radeon_vulkan_ray.so" "$STAGE/build/p17/"
   docker cp "$cid:/opt/isaac-radeon-bridge/build/p17/shaders/ray-query.comp.spv" "$STAGE/build/p17/shaders/"
   mkdir -p "$STAGE/build/hd-radeon-pathtracer"
-  if docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/plugin" "$STAGE/build/hd-radeon-pathtracer/plugin" >/dev/null 2>&1; then
+  if [[ -n "$PT_PLUGIN_DIR" \
+     && -f "$PT_PLUGIN_DIR/libhdRadeonPathTracer.so" \
+     && -f "$PT_PLUGIN_DIR/plugInfo.json" \
+     && -f "$PT_PLUGIN_DIR/radeon-pathtracer.comp.spv" \
+     && -f "$PT_PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" ]]; then
+    mkdir -p "$STAGE/build/hd-radeon-pathtracer/plugin"
+    cp -a "$PT_PLUGIN_DIR/libhdRadeonPathTracer.so" \
+          "$PT_PLUGIN_DIR/plugInfo.json" \
+          "$PT_PLUGIN_DIR/radeon-pathtracer.comp.spv" \
+          "$PT_PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" \
+          "$STAGE/build/hd-radeon-pathtracer/plugin/"
+    PT_STATUS="plugin"
+  elif docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/plugin" "$STAGE/build/hd-radeon-pathtracer/plugin" >/dev/null 2>&1; then
     PT_STATUS="plugin"
   elif docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/radeon-pathtracer.comp.spv" "$STAGE/build/hd-radeon-pathtracer/" >/dev/null 2>&1; then
     docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/radeon-pathtracer-denoise.comp.spv" "$STAGE/build/hd-radeon-pathtracer/" >/dev/null 2>&1 || true
