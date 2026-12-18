@@ -697,11 +697,13 @@ public:
             try {
                 const std::string spv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_SPV", "radeon-pathtracer.comp.spv");
                 const std::string denoiseSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_DENOISE_SPV", "radeon-pathtracer-denoise.comp.spv");
-                engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv);
-                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v3 initialized on: "
+                const std::string aaSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_AA_SPV", "radeon-pathtracer-aa.comp.spv");
+                engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv);
+                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v5 initialized on: "
                           << engine->deviceName()
                           << " (SPV: " << spv
-                          << ", Denoise: " << (denoiseSpv.empty() ? "off" : denoiseSpv) << ")\n";
+                          << ", Denoise: " << (denoiseSpv.empty() ? "off" : denoiseSpv)
+                          << ", FXAA: " << (aaSpv.empty() ? "off" : aaSpv) << ")\n";
             } catch (const std::exception& e) {
                 initError = e.what();
                 std::cerr << "[HdRadeonPathTracer] Vulkan init failed: " << initError << "\n";

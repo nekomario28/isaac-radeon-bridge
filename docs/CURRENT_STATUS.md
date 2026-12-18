@@ -7,9 +7,12 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
-### Fresh RX 7800 XT receipts on `main` (2026-12-18, `v0.7.7` + Path Tracer v5 Zero-Copy + Object Motion Vectors + Spatiotemporal ReSTIR-DI)
+### Fresh RX 7800 XT receipts on `main` (2026-12-18, `v0.7.8` + Path Tracer v5.1 FXAA 3.11 + Zero-Copy + Object Motion Vectors + Spatiotemporal ReSTIR-DI)
 
-- **`HdRadeonPathTracer v5` Vulkan ↔ OpenGL Zero-Copy `GetResource()` & VRAM Diet**:
+- **`HdRadeonPathTracer v5.1` FXAA 3.11 Edge AA, Exact Glass Optics, & Vulkan ↔ OpenGL Zero-Copy `GetResource()`**:
+  - Added post-tonemap 12-step FXAA 3.11 compute AA (`shaders/radeon-pathtracer-aa.comp`), silhouette hit-only G-buffer averaging (`primaryHitCount`), exact Split-Fresnel + stratified multi-bounce glass, path-space SDS firefly clamping, and adaptive specular/glass temporal reprojection:
+    - 720p animated 2-SPP textured robotics showcase (`verify-radeon-pathtracer-v2.py --mode animate`): **`47.87 FPS` (`20.89 ms/frame`)**, crisp anti-aliased edges and natural glass refractions (`0` OpenGL errors).
+    - 720p 24-light animated warehouse (`probe-radeon-pathtracer-v5-restir.py`): **`40.67 FPS` (`24.59 ms/frame`)**, denoised `floor_hf_noise` reduced to **`0.253`**, converged viewport **`554.6–588.1 FPS` (`1.70–1.80 ms/frame`)**.
   - `VK_KHR_external_memory_fd` + `GL_EXT_memory_object_fd` PBO → `HgiGL` GPU texture (`plugins/hdRadeonPathTracer/`) + lazy on-demand staging buffers + zero-copy transform-only Hydra scene sync:
     - 720p converged viewport: **`1.70–1.74 ms/frame` (`575–588 FPS`)** vs `11.99 ms` (`83.4 FPS`) CPU fallback (**7.1× faster**, `0` OpenGL errors).
     - 720p animated 2-SPP path tracing (with unfrozen `totalFrameCounter_` RNG/TAA + albedo-demodulated 5-pass tangent-plane SVGF + Split-Fresnel glass): **`12.94 ms` (`77.3 FPS`)** on dynamic cube; **`44.00 FPS` (`22.73 ms`, 2 SPP) / `47.74 FPS` (1 SPP, `4.16–4.48 ms` GPU render)** on 7-texture + HDRI animated robotics showcase (`verify-radeon-pathtracer-v2.py --mode animate`) even under 77–98% concurrent GPU load.

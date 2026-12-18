@@ -17,6 +17,9 @@ endif()
 if(NOT DEFINED RADEON_PT_DENOISE_SPV_PATH)
     set(RADEON_PT_DENOISE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-denoise.comp.spv")
 endif()
+if(NOT DEFINED RADEON_PT_AA_SPV_PATH)
+    set(RADEON_PT_AA_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-aa.comp.spv")
+endif()
 
 add_library(
     hdRadeonPathTracer
@@ -112,4 +115,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy
         "${RADEON_PT_DENOISE_SPV_PATH}"
         "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-denoise.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${RADEON_PT_AA_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-aa.comp.spv"
 )

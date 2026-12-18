@@ -72,11 +72,16 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "acesToneMap" in denoise_text
     assert "packHalf2x16" in denoise_text
 
+    aa_shader = ROOT / "shaders" / "radeon-pathtracer-aa.comp"
+    aa_text = aa_shader.read_text(encoding="utf-8")
+    assert "sampleSrgbBilinear" in aa_text
+    assert "edgeBlend" in aa_text
+
     glslang = shutil.which("glslangValidator")
     if glslang is None:
         pytest.skip("glslangValidator not installed on test runner")
     with tempfile.TemporaryDirectory() as tmp:
-        for src, min_sz in ((shader, 4096), (denoise_shader, 2048)):
+        for src, min_sz in ((shader, 4096), (denoise_shader, 2048), (aa_shader, 2048)):
             out_spv = Path(tmp) / f"{src.name}.spv"
             proc = subprocess.run(
                 [glslang, "-V", "--target-env", "vulkan1.2", str(src), "-o", str(out_spv)],
@@ -107,6 +112,8 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "prevReservoirsBuf_" in hdr
     assert "hasMatchingLayout" in hdr
     assert "ISAAC_RADEON_PT_RESTIR" in hdr
+    assert "ISAAC_RADEON_PT_FXAA" in hdr
+    assert "initFxaa" in hdr
     assert "coatParams[4]" in hdr
     assert "anisoParams[4]" in hdr
     assert "sssColorWeight[4]" in hdr

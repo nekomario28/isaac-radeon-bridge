@@ -10,6 +10,22 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.8] - 2026-12-18
+
+Patch release delivering `HdRadeonPathTracer v5.1` visual polish: dedicated post-tonemap FXAA 3.11 Quality compute anti-aliasing (`radeon-pathtracer-aa.comp`), silhouette G-buffer sky-depth averaging fix, physically accurate glass reflection & path-space SDS firefly regularization, and responsive specular/glass temporal reprojection.
+
+### Added
+- **Post-Tonemap FXAA 3.11 Quality Edge Anti-Aliasing (`shaders/radeon-pathtracer-aa.comp`, `plugins/hdRadeonPathTracer/`)**:
+  - Added a dedicated ~0.15 ms Vulkan compute FXAA 3.11 pass (perceptual sRGB contrast detection + 12-step bidirectional edge-span search → linear `Float16Vec4` output, `ISAAC_RADEON_PT_FXAA=0` opt-out) active on interactive frames (`< 64 SPP`), eliminating jagged staircase artifacts on cube corners, warehouse racks, robot silhouettes, and thin geometry.
+  - Bundled `radeon-pathtracer-aa.comp.spv` across `CMakeLists.txt`, `scripts/ensure-hd-radeon-pathtracer.sh`, `scripts/build-ubuntu-pathtracer-docker.sh`, and `scripts/package-prebuilt-bundle.sh` for both Arch ROCm 7 and Ubuntu 24.04 ROCm 6.4 prebuilt bundles.
+
+### Fixed
+- **Glass Reflections, Chrome Indirect Fireflies, & Silhouette G-Buffer Depth (`shaders/radeon-pathtracer.comp`, `shaders/radeon-pathtracer-denoise.comp`)**:
+  - Removed the coarse geometry-hit grey approximation in Split-Fresnel glass reflection: sky/HDRI reflections remain exact Split-Fresnel while geometry reflections fall through to stratified full multi-bounce Fresnel shading.
+  - Enabled adaptive temporal reprojection with strict anti-ghosting on smooth mirrors/glass (`roughness < 0.15`, `maxHist = 4.5–8.0`), added path-space roughness regularization + post-rough-surface indirect SDS firefly clamping, and lifted destructive `kClip = 1.5` mirror clipping (`kClip = 3.2`, step-1-only tight polish).
+  - Fixed silhouette G-buffer averaging so object-against-sky edge pixels average normals/depth strictly over geometry-hit samples (`primaryHitCount`) instead of blending valid depth with the `1e5` sky sentinel.
+  - **Live RX 7800 XT 720p Verification**: 2-SPP animated robotics lab hit **`47.87 FPS` (`20.89 ms/frame`)**; 24-light animated warehouse hit **`40.67 FPS` (`24.59 ms/frame`, `floor_hf_noise = 0.253`, `conv_fps = 554.6 FPS`)** with crisp anti-aliased edges and natural glass optics (`0` OpenGL errors).
+
 ## [0.7.7] - 2026-12-18
 
 Patch release delivering `HdRadeonPathTracer v5`: Vulkan ↔ OpenGL zero-copy `HdRenderBuffer::GetResource()` (`VK_KHR_external_memory_fd` + `GL_EXT_memory_object_fd` PBO → `HgiGL` GPU texture), lazy on-demand AOV staging allocation (`0.61 GB` idle 720p VRAM), zero-copy transform-only Hydra scene sync, exact per-instance object motion vectors (`prevModelRow0..2`), and unbiased spatiotemporal ReSTIR-DI for multi-light scenes.

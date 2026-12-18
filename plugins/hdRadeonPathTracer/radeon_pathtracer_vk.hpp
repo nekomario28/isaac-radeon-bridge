@@ -119,6 +119,14 @@ struct DenoisePushConstants {
 };
 static_assert(sizeof(DenoisePushConstants) == 24);
 
+struct FxaaPushConstants {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float exposure = 1.0f;
+    uint32_t enableAa = 1;
+};
+static_assert(sizeof(FxaaPushConstants) == 16);
+
 struct TextureInput {
     uint32_t width = 1;
     uint32_t height = 1;
@@ -157,8 +165,11 @@ struct RenderStats {
 
 class PathTracerEngine {
 public:
-    explicit PathTracerEngine(const std::string& spirvPath, const std::string& denoiseSpvPath = "") {
-        init(spirvPath, denoiseSpvPath);
+    explicit PathTracerEngine(
+        const std::string& spirvPath,
+        const std::string& denoiseSpvPath = "",
+        const std::string& aaSpvPath = "") {
+        init(spirvPath, denoiseSpvPath, aaSpvPath);
     }
     ~PathTracerEngine() { cleanup(); }
 
@@ -721,6 +732,7 @@ public:
         const bool isOidnCheckpoint = isConvergedFrame || (nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
         const bool useOidn = allowOidn && (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
         const bool useAtrous = enableDenoise && !useOidn && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
+        const bool useFxaa = fxaaEnabled_ && !useOidn && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u);
         const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ && (apertureRadius <= 1e-6f);
         const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
         const bool restirActive = restirEnabled_ && (lightCount_ > 1u) && lightCdfReady_;
@@ -751,7 +763,7 @@ public:
         cam.envParams[3] = exposure;
         cam.hdriParams[0] = envTexId_;
         cam.hdriParams[1] = textureCount_;
-        cam.hdriParams[2] = useAtrous ? 1 : (useOidn ? 2 : 0);
+        cam.hdriParams[2] = useAtrous ? 1 : (useOidn ? 2 : (useFxaa ? 3 : 0));
         cam.hdriParams[3] = envHasCdf_ ? 1 : 0;
         std::memcpy(cam.domeEnvX, domeEnvToWorld_.data() + 0, sizeof(float) * 4);
         std::memcpy(cam.domeEnvY, domeEnvToWorld_.data() + 4, sizeof(float) * 4);
@@ -813,7 +825,8 @@ public:
                 pc.stepSize = steps[p];
                 // bit0 = last pass (remodulate albedo + ACES tonemap + write outHalfRgba4)
                 // bit1 = first pass (demodulate albedo + 3x3 firefly suppression)
-                pc.writeRgba = ((p == atrousPasses - 1) ? 1u : 0u) | ((p == 0) ? 2u : 0u);
+                // bit2 = skipOutHalf (FXAA pass will write outHalfRgba4 from remodulated outRadiance)
+                pc.writeRgba = ((p == atrousPasses - 1) ? (1u | (useFxaa ? 4u : 0u)) : 0u) | ((p == 0) ? 2u : 0u);
                 pc.exposure = exposure;
                 pc.blendFactor = blend;
 
@@ -825,6 +838,32 @@ public:
                     cmd_, denoisePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 vkCmdDispatch(cmd_, gx, gy, 1u);
             }
+        }
+
+        // Optional Post-Tonemap FXAA 3.11 Quality Edge Anti-Aliasing (~0.15 ms @ 720p)
+        if (useFxaa) {
+            VkMemoryBarrier amb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            amb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            amb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &amb, 0, nullptr, 0, nullptr);
+
+            const int aaSetIdx = !useAtrous ? 0 : (((atrousPasses & 1) == 0) ? 2 : 1);
+            FxaaPushConstants fpc{};
+            fpc.width = width;
+            fpc.height = height;
+            fpc.exposure = exposure;
+            fpc.enableAa = 1u;
+
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipeline_);
+            vkCmdBindDescriptorSets(
+                cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipelineLayout_, 0, 1, &aaSets_[aaSetIdx], 0, nullptr);
+            vkCmdPushConstants(
+                cmd_, aaPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+            vkCmdDispatch(cmd_, gx, gy, 1u);
         }
 
         // Fast GPU-packed Float16Vec4 readback ONLY when CPU readback is requested
@@ -1166,6 +1205,14 @@ private:
     VkShaderModule denoiseShader_ = VK_NULL_HANDLE;
     VkPipeline denoisePipeline_ = VK_NULL_HANDLE;
 
+    // Optional Post-Tonemap FXAA 3.11 Edge Anti-Aliasing pipeline
+    VkDescriptorSetLayout aaLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool aaPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 3> aaSets_{};
+    VkPipelineLayout aaPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule aaShader_ = VK_NULL_HANDLE;
+    VkPipeline aaPipeline_ = VK_NULL_HANDLE;
+
     std::vector<BlasEntry> blases_;
     std::vector<CachedInstLayout> cachedInstLayout_;
     Buffer tlasInstancesBuf_;
@@ -1241,6 +1288,7 @@ private:
     bool hasMotionPrevTransforms_ = false;
     bool temporalEnabled_ = true;
     bool restirEnabled_ = true;
+    bool fxaaEnabled_ = true;
     bool sceneReady_ = false;
     bool sceneHasCutout_ = false;
     bool domeHasExplicitOffset_ = false;
@@ -2355,6 +2403,27 @@ private:
                 vkUpdateDescriptorSets(device_, 6, dw.data(), 0, nullptr);
             }
         }
+
+        // Update 3 input-source descriptor sets for FXAA 3.11 edge AA (0=accum, 1=ping, 2=pong -> outColor)
+        if (aaPipeline_ != VK_NULL_HANDLE) {
+            const std::array<const Buffer*, 3> srcs{{&accumBuf_, &denoisePingBuf_, &denoisePongBuf_}};
+            for (int s = 0; s < 3; ++s) {
+                std::array<VkDescriptorBufferInfo, 2> abis{{
+                    {srcs[s]->buffer, 0, srcs[s]->size},
+                    {outColorBuf_.buffer, 0, outColorBuf_.size},
+                }};
+                std::array<VkWriteDescriptorSet, 2> aw2{};
+                for (uint32_t b = 0; b < 2; ++b) {
+                    aw2[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    aw2[b].dstSet = aaSets_[s];
+                    aw2[b].dstBinding = b;
+                    aw2[b].descriptorCount = 1;
+                    aw2[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    aw2[b].pBufferInfo = &abis[b];
+                }
+                vkUpdateDescriptorSets(device_, 2, aw2.data(), 0, nullptr);
+            }
+        }
     }
 
     void clearScene() {
@@ -2381,7 +2450,7 @@ private:
         hasPrevFrame_ = false;
     }
 
-    void init(const std::string& spirvPath, const std::string& denoiseSpvPath) {
+    void init(const std::string& spirvPath, const std::string& denoiseSpvPath, const std::string& aaSpvPath) {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "isaac-radeon-pathtracer";
         app.apiVersion = VK_API_VERSION_1_2;
@@ -2628,6 +2697,14 @@ private:
             }
         }
 
+        // Optional FXAA 3.11 Quality edge anti-aliasing pipeline
+        if (!aaSpvPath.empty()) {
+            std::ifstream checkAa(aaSpvPath, std::ios::binary);
+            if (checkAa.good()) {
+                initFxaa(aaSpvPath);
+            }
+        }
+
         // Optional Intel OIDN 2.x AI Denoiser (dlopen -> native AMD HIP GPU or CPU)
         if (const char* dm = std::getenv("ISAAC_RADEON_PT_DENOISER")) {
             if (*dm) denoiserMode_ = dm;
@@ -2637,6 +2714,9 @@ private:
         }
         if (const char* rs = std::getenv("ISAAC_RADEON_PT_RESTIR")) {
             restirEnabled_ = (std::atoi(rs) != 0);
+        }
+        if (const char* fx = std::getenv("ISAAC_RADEON_PT_FXAA")) {
+            fxaaEnabled_ = (std::atoi(fx) != 0);
         }
         if (denoiserMode_ != "atrous" && denoiserMode_ != "off") {
             const bool preferHip = (denoiserMode_ != "oidn-cpu");
@@ -2697,6 +2777,59 @@ private:
         check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &denoisePipeline_), "denoise pipeline");
     }
 
+    void initFxaa(const std::string& aaSpvPath) {
+        std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 2;
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &aaLayout_), "aa layout");
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 3;
+        dp.poolSizeCount = 1;
+        dp.pPoolSizes = &dps;
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &aaPool_), "aa pool");
+
+        std::array<VkDescriptorSetLayout, 3> layouts{aaLayout_, aaLayout_, aaLayout_};
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = aaPool_;
+        da.descriptorSetCount = 3;
+        da.pSetLayouts = layouts.data();
+        check(vkAllocateDescriptorSets(device_, &da, aaSets_.data()), "aa sets");
+
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(FxaaPushConstants);
+
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &aaLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &aaPipelineLayout_), "aa pipeline layout");
+
+        auto words = readSpv(aaSpvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &aaShader_), "aa shader");
+
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = aaShader_;
+        st.pName = "main";
+
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = aaPipelineLayout_;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &aaPipeline_), "aa pipeline");
+    }
+
     void cleanup() {
         if (!device_) {
             if (instance_) vkDestroyInstance(instance_, nullptr);
@@ -2733,6 +2866,11 @@ private:
         freeBuffer(denoisePingBuf_);
         freeBuffer(prevAccumBuf_);
         freeBuffer(accumBuf_);
+        if (aaPipeline_) vkDestroyPipeline(device_, aaPipeline_, nullptr);
+        if (aaShader_) vkDestroyShaderModule(device_, aaShader_, nullptr);
+        if (aaPipelineLayout_) vkDestroyPipelineLayout(device_, aaPipelineLayout_, nullptr);
+        if (aaPool_) vkDestroyDescriptorPool(device_, aaPool_, nullptr);
+        if (aaLayout_) vkDestroyDescriptorSetLayout(device_, aaLayout_, nullptr);
         if (denoisePipeline_) vkDestroyPipeline(device_, denoisePipeline_, nullptr);
         if (denoiseShader_) vkDestroyShaderModule(device_, denoiseShader_, nullptr);
         if (denoisePipelineLayout_) vkDestroyPipelineLayout(device_, denoisePipelineLayout_, nullptr);
