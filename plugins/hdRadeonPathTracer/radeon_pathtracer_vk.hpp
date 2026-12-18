@@ -44,8 +44,11 @@ struct alignas(16) GpuInstanceData {
     float modelRow0[4] = {1, 0, 0, 0};
     float modelRow1[4] = {0, 1, 0, 0};
     float modelRow2[4] = {0, 0, 1, 0};
+    float prevModelRow0[4] = {1, 0, 0, 0};
+    float prevModelRow1[4] = {0, 1, 0, 0};
+    float prevModelRow2[4] = {0, 0, 1, 0};
 };
-static_assert(sizeof(GpuInstanceData) == 112);
+static_assert(sizeof(GpuInstanceData) == 160);
 
 struct alignas(16) GpuMaterialData {
     float albedoMetallic[4] = {0.72f, 0.72f, 0.72f, 0.0f};      // 0
@@ -164,6 +167,28 @@ public:
 
     const std::string& deviceName() const { return deviceName_; }
     const RenderStats& stats() const { return stats_; }
+    bool extMemFdSupported() const { return extMemFdSupported_; }
+    uint64_t renderTargetGeneration() const { return renderTargetGen_; }
+
+    bool hasMatchingLayout(const std::vector<uint64_t>& geomKeys) const {
+        if (!sceneReady_ || geomKeys.empty() || geomKeys.size() != cachedInstLayout_.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < geomKeys.size(); ++i) {
+            if (geomKeys[i] == 0 || geomKeys[i] != cachedInstLayout_[i].geometryKey) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool exportColorBufferFd(int& outFd, uint64_t& outAllocSize, uint64_t& outDataSize) {
+        return exportBufferFd(outColorBuf_, outColorAllocSize_, outFd, outAllocSize, outDataSize);
+    }
+
+    bool exportDepthBufferFd(int& outFd, uint64_t& outAllocSize, uint64_t& outDataSize) {
+        return exportBufferFd(outDepthBuf_, outDepthAllocSize_, outFd, outAllocSize, outDataSize);
+    }
 
     static constexpr uint32_t kMaxTextures = 512u;
 
@@ -567,7 +592,7 @@ public:
             const uint32_t instId = static_cast<uint32_t>(instInfos.size());
             const uint32_t instFlags = instanceInfoFlags(m);
             GpuInstanceData info = makeInstanceInfo(
-                bg.indexOffset, bg.vertexOffset, m.materialId, mats.size(), instFlags, m.transform, m.primId, m.instanceId);
+                bg.indexOffset, bg.vertexOffset, m.materialId, mats.size(), instFlags, m.transform, m.transform, m.primId, m.instanceId);
             instInfos.push_back(info);
 
             VkAccelerationStructureInstanceKHR vkInst{};
@@ -579,8 +604,16 @@ public:
             vkInst.accelerationStructureReference = bg.blasAddress;
             vkInstances.push_back(vkInst);
 
-            cachedInstLayout_.push_back({
-                m.geometryKey, bg.vertexOffset, bg.indexOffset, bg.vertCount, bg.triCount, bg.blasAddress, bg.displayColorSrc});
+            CachedInstLayout layout{};
+            layout.geometryKey = m.geometryKey;
+            layout.vertexOffset = bg.vertexOffset;
+            layout.indexOffset = bg.indexOffset;
+            layout.vertCount = bg.vertCount;
+            layout.triCount = bg.triCount;
+            layout.blasAddress = bg.blasAddress;
+            layout.displayColorSrc = bg.displayColorSrc;
+            std::memcpy(layout.prevTransform.data(), m.transform, sizeof(float) * 12);
+            cachedInstLayout_.push_back(std::move(layout));
             totalTris += bg.triCount;
         }
 
@@ -618,6 +651,8 @@ public:
         triMaterialsBuf_ = makeUploadSsbo(allTriMats.data(), allTriMats.size() * sizeof(uint32_t));
         displayColorsBuf_ = makeUploadSsbo(allDisplayColors4.data(), allDisplayColors4.size() * sizeof(float));
         instancesBuf_ = makeUploadSsbo(instInfos.data(), instInfos.size() * sizeof(GpuInstanceData));
+        curInstInfos_ = std::move(instInfos);
+        hasMotionPrevTransforms_ = false;
         materialsBuf_ = makeUploadSsbo(mats.data(), mats.size() * sizeof(GpuMaterialData));
         lightsBuf_ = makeUploadSsbo(lts.data(), lts.size() * sizeof(GpuLightData));
         lightCdfBuf_ = makeUploadSsbo(lightCdf.data(), lightCdf.size() * sizeof(float));
@@ -670,7 +705,10 @@ public:
         bool isOrtho = false,
         float apertureRadius = 0.0f,
         float focusDistance = 1.0f,
-        float orthoPixelWidth = 0.0f) {
+        float orthoPixelWidth = 0.0f,
+        bool skipCpuColorReadback = false,
+        bool skipCpuDepthReadback = false,
+        bool* outOidnRan = nullptr) {
         if (!sceneReady_ || width == 0 || height == 0) return;
 
         ensureRenderTargets(width, height);
@@ -685,6 +723,7 @@ public:
         const bool useAtrous = enableDenoise && !useOidn && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
         const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ && (apertureRadius <= 1e-6f);
         const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
+        const bool restirActive = restirEnabled_ && (lightCount_ > 1u) && lightCdfReady_;
 
         GpuCameraParams cam{};
         std::memcpy(cam.invView, invView16, sizeof(cam.invView));
@@ -693,7 +732,7 @@ public:
         std::memcpy(cam.prevViewProj, hasPrevFrame_ ? prevViewProj_ : viewProj16, sizeof(cam.prevViewProj));
         cam.dims[0] = width;
         cam.dims[1] = height;
-        cam.dims[2] = frameIndex_;
+        cam.dims[2] = (frameIndex_ & 0xFFFFu) | ((totalFrameCounter_ & 0xFFFFu) << 16u);
         cam.dims[3] = std::max<uint32_t>(sppPerFrame, 1u);
         const bool domeLocalZUp = domeHasExplicitOffset_ ? false : zUp;
         cam.counts[0] = lightCount_;
@@ -704,7 +743,8 @@ public:
             | (domeLocalZUp ? 4u : 0u)
             | (isOrtho ? 8u : 0u)
             | (temporalActive ? 16u : 0u)
-            | (useLightCdf ? 32u : 0u);
+            | (useLightCdf ? 32u : 0u)
+            | (restirActive ? 64u : 0u);
         cam.envParams[0] = domeTint_[0];
         cam.envParams[1] = domeTint_[1];
         cam.envParams[2] = domeTint_[2];
@@ -716,6 +756,10 @@ public:
         std::memcpy(cam.domeEnvX, domeEnvToWorld_.data() + 0, sizeof(float) * 4);
         std::memcpy(cam.domeEnvY, domeEnvToWorld_.data() + 4, sizeof(float) * 4);
         std::memcpy(cam.domeEnvZ, domeEnvToWorld_.data() + 8, sizeof(float) * 4);
+        // Pack previous camera world position into domeEnv{X,Y,Z}.w padding for exact motion-vector depth validation
+        cam.domeEnvX[3] = hasPrevFrame_ ? prevCamPos_[0] : invView16[12];
+        cam.domeEnvY[3] = hasPrevFrame_ ? prevCamPos_[1] : invView16[13];
+        cam.domeEnvZ[3] = hasPrevFrame_ ? prevCamPos_[2] : invView16[14];
         cam.dofParams[0] = std::max(apertureRadius, 0.0f);
         cam.dofParams[1] = std::max(focusDistance, 1e-3f);
         cam.dofParams[2] = std::max(orthoPixelWidth, 0.0f);
@@ -746,13 +790,13 @@ public:
 
         int atrousPasses = 0;
         if (useAtrous) {
-            atrousPasses = (nextAccumSamples < 32u) ? 3 : 2;
+            atrousPasses = (nextAccumSamples < 32u) ? 5 : ((nextAccumSamples < 96u) ? 3 : 2);
             const float blend = (nextAccumSamples <= 4u)
                 ? 1.0f
                 : ((nextAccumSamples < 32u)
-                    ? std::clamp(1.0f - float(nextAccumSamples - 4u) / 80.0f, 0.78f, 1.0f)
-                    : 0.80f);
-            const uint32_t steps[3] = {1u, 2u, 4u};
+                    ? std::clamp(1.0f - float(nextAccumSamples - 4u) / 96.0f, 0.80f, 1.0f)
+                    : 0.72f);
+            const uint32_t steps[5] = {1u, 2u, 4u, 8u, 16u};
             for (int p = 0; p < atrousPasses; ++p) {
                 VkMemoryBarrier dmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 dmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -767,23 +811,27 @@ public:
                 pc.width = width;
                 pc.height = height;
                 pc.stepSize = steps[p];
-                pc.writeRgba = (p == atrousPasses - 1) ? 1u : 0u;
+                // bit0 = last pass (remodulate albedo + ACES tonemap + write outHalfRgba4)
+                // bit1 = first pass (demodulate albedo + 3x3 firefly suppression)
+                pc.writeRgba = ((p == atrousPasses - 1) ? 1u : 0u) | ((p == 0) ? 2u : 0u);
                 pc.exposure = exposure;
                 pc.blendFactor = blend;
 
+                const int setIdx = (p == 0) ? 0 : (((p & 1) == 1) ? 1 : 2);
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, denoisePipeline_);
                 vkCmdBindDescriptorSets(
-                    cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, denoisePipelineLayout_, 0, 1, &denoiseSets_[p], 0, nullptr);
+                    cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, denoisePipelineLayout_, 0, 1, &denoiseSets_[setIdx], 0, nullptr);
                 vkCmdPushConstants(
                     cmd_, denoisePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 vkCmdDispatch(cmd_, gx, gy, 1u);
             }
         }
 
-        // Fast GPU-packed Float16Vec4 readback (7.37 MB @ 720p, zero CPU ACES/GfHalf stall!)
-        // vs Float32 linear HDR staging only when OIDN or explicit Float32 AOVs are requested.
-        const bool needHalfCopy = !useOidn && (outHalfRgba4 != nullptr || (outRgba8 != nullptr && outLinearRgba4 == nullptr));
-        const bool needDepthCopy = (outDepth != nullptr);
+        // Fast GPU-packed Float16Vec4 readback ONLY when CPU readback is requested
+        // (skipped completely on interactive Vulkan<->OpenGL zero-copy frames!).
+        const bool needHalfCopy = !useOidn && !skipCpuColorReadback &&
+            (outHalfRgba4 != nullptr || (outRgba8 != nullptr && outLinearRgba4 == nullptr));
+        const bool needDepthCopy = !skipCpuDepthReadback && (outDepth != nullptr);
         const bool needLinearCopy = useOidn || (outLinearRgba4 != nullptr);
         const bool needNormalCopy = useOidn || (outNormal4 != nullptr) || (outLinearDepth != nullptr);
         const bool needAlbedoCopy = useOidn || (outAlbedo4 != nullptr);
@@ -794,14 +842,23 @@ public:
         const VkDeviceSize depthBytes = nPixDev * sizeof(float);
         const VkDeviceSize idsBytes = nPixDev * 2u * sizeof(int32_t);
 
-        if (needHalfCopy || needDepthCopy || needLinearCopy || needNormalCopy || needAlbedoCopy || needIdsCopy || temporalEnabled_) {
+        // Lazy on-demand staging allocation (saves ~52 MB @ 720p / ~468 MB @ 4K when AOVs/OIDN unused!)
+        if (needHalfCopy) ensureStagingBuf(stageHalfBuf_, halfBytes);
+        if (needDepthCopy) ensureStagingBuf(stageDepthBuf_, depthBytes);
+        if (needLinearCopy) ensureStagingBuf(stageColorBuf_, vec4Bytes);
+        if (needAlbedoCopy) ensureStagingBuf(stageAlbedoBuf_, vec4Bytes);
+        if (needNormalCopy) ensureStagingBuf(stageNormalBuf_, vec4Bytes);
+        if (needIdsCopy) ensureStagingBuf(stageIdsBuf_, idsBytes);
+
+        if (needHalfCopy || needDepthCopy || needLinearCopy || needNormalCopy || needAlbedoCopy || needIdsCopy ||
+            temporalEnabled_ || skipCpuColorReadback || skipCpuDepthReadback) {
             VkMemoryBarrier cmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             cmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            cmb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            cmb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
             vkCmdPipelineBarrier(
                 cmd_,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 0, 1, &cmb, 0, nullptr, 0, nullptr);
 
             if (needHalfCopy) {
@@ -816,7 +873,7 @@ public:
                 VkBufferCopy copyReg{0, 0, vec4Bytes};
                 VkBuffer srcColor = accumBuf_.buffer;
                 if (useAtrous) {
-                    srcColor = (atrousPasses == 2) ? denoisePongBuf_.buffer : denoisePingBuf_.buffer;
+                    srcColor = ((atrousPasses & 1) == 0) ? denoisePongBuf_.buffer : denoisePingBuf_.buffer;
                 }
                 vkCmdCopyBuffer(cmd_, srcColor, stageColorBuf_.buffer, 1, &copyReg);
             }
@@ -839,6 +896,7 @@ public:
                 vkCmdCopyBuffer(cmd_, gbufNormalDepthBuf_.buffer, prevGbufNormalDepthBuf_.buffer, 1, &v4Reg);
                 vkCmdCopyBuffer(cmd_, outIdsBuf_.buffer, prevIdsBuf_.buffer, 1, &idReg);
                 vkCmdCopyBuffer(cmd_, momentsBuf_.buffer, prevMomentsBuf_.buffer, 1, &v4Reg);
+                vkCmdCopyBuffer(cmd_, curReservoirsBuf_.buffer, prevReservoirsBuf_.buffer, 1, &v4Reg);
             }
         }
 
@@ -920,7 +978,8 @@ public:
         }
 
         const float effExp = std::max(exposure, 0.01f);
-        if (outHalfRgba4) {
+        if (outOidnRan) *outOidnRan = oidnRan;
+        if (outHalfRgba4 && (!skipCpuColorReadback || useOidn)) {
             if (!useOidn && needHalfCopy) {
                 invalidate(stageHalfBuf_);
                 std::memcpy(outHalfRgba4, stageHalfBuf_.mapped, nPix * 4u * sizeof(uint16_t));
@@ -961,7 +1020,7 @@ public:
                 }
             }
         }
-        if (outDepth) {
+        if (outDepth && !skipCpuDepthReadback) {
             invalidate(stageDepthBuf_);
             std::memcpy(outDepth, stageDepthBuf_.mapped, nPix * sizeof(float));
         }
@@ -1007,8 +1066,27 @@ public:
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
         std::memcpy(prevViewProj_, viewProj16, sizeof(prevViewProj_));
+        prevCamPos_[0] = invView16[12];
+        prevCamPos_[1] = invView16[13];
+        prevCamPos_[2] = invView16[14];
         hasPrevFrame_ = true;
+        // Once a motion frame has rendered, sync prevModelRow = modelRow so subsequent static-object /
+        // camera-only frames never re-apply stale object motion vectors.
+        if (hasMotionPrevTransforms_ && instancesBuf_.mapped && !curInstInfos_.empty()) {
+            for (auto& info : curInstInfos_) {
+                std::memcpy(info.prevModelRow0, info.modelRow0, sizeof(float) * 4);
+                std::memcpy(info.prevModelRow1, info.modelRow1, sizeof(float) * 4);
+                std::memcpy(info.prevModelRow2, info.modelRow2, sizeof(float) * 4);
+            }
+            const VkDeviceSize instBytes = curInstInfos_.size() * sizeof(GpuInstanceData);
+            if (instBytes <= instancesBuf_.size) {
+                std::memcpy(instancesBuf_.mapped, curInstInfos_.data(), instBytes);
+                flush(instancesBuf_);
+            }
+            hasMotionPrevTransforms_ = false;
+        }
         frameIndex_ += 1u;
+        totalFrameCounter_ += 1u;
         stats_.accumulatedSamples = nextAccumSamples;
         stats_.lastRenderMs = ms;
         stats_.denoiserBackend = oidnRan
@@ -1047,6 +1125,7 @@ private:
         uint32_t triCount = 0;
         VkDeviceAddress blasAddress = 0;
         std::shared_ptr<const std::vector<uint32_t>> displayColorSrc;
+        std::array<float, 12> prevTransform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     };
 
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -1062,6 +1141,11 @@ private:
     PFN_vkGetAccelerationStructureBuildSizesKHR getASSizes_ = nullptr;
     PFN_vkCmdBuildAccelerationStructuresKHR cmdBuildAS_ = nullptr;
     PFN_vkGetAccelerationStructureDeviceAddressKHR getASAddress_ = nullptr;
+    PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;
+    bool extMemFdSupported_ = false;
+    uint64_t renderTargetGen_ = 0;
+    uint64_t outColorAllocSize_ = 0;
+    uint64_t outDepthAllocSize_ = 0;
 
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
@@ -1121,6 +1205,8 @@ private:
     Buffer gbufAlbedoBuf_;
     Buffer momentsBuf_;
     Buffer prevMomentsBuf_;
+    Buffer curReservoirsBuf_;
+    Buffer prevReservoirsBuf_;
     Buffer stageColorBuf_;
     Buffer stageAlbedoBuf_;
     Buffer stageNormalBuf_;
@@ -1137,19 +1223,24 @@ private:
     std::vector<float> oidnOutScratch_;
     std::vector<GpuMaterialData> lastMaterials_;
     std::vector<GpuLightData> lastLights_;
+    std::vector<GpuInstanceData> curInstInfos_;
     std::array<float, 3> lastDomeTint_ = {0.85f, 0.90f, 1.0f};
     float prevViewProj_[16]{};
+    float prevCamPos_[3]{0.0f, 0.0f, 0.0f};
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t frameIndex_ = 0;
+    uint32_t totalFrameCounter_ = 0;
     uint32_t lightCount_ = 0;
     int32_t textureCount_ = 0;
     int32_t envTexId_ = -1;
     bool envHasCdf_ = false;
     bool lightCdfReady_ = false;
     bool hasPrevFrame_ = false;
+    bool hasMotionPrevTransforms_ = false;
     bool temporalEnabled_ = true;
+    bool restirEnabled_ = true;
     bool sceneReady_ = false;
     bool sceneHasCutout_ = false;
     bool domeHasExplicitOffset_ = false;
@@ -1220,6 +1311,7 @@ private:
         size_t matCount,
         uint32_t flags,
         const float transform[12],
+        const float prevTransform[12],
         int32_t primId = 0,
         int32_t instanceId = 0) {
         GpuInstanceData info{};
@@ -1233,6 +1325,10 @@ private:
         std::memcpy(info.modelRow0, transform + 0, sizeof(float) * 4);
         std::memcpy(info.modelRow1, transform + 4, sizeof(float) * 4);
         std::memcpy(info.modelRow2, transform + 8, sizeof(float) * 4);
+        const float* prevXf = prevTransform ? prevTransform : transform;
+        std::memcpy(info.prevModelRow0, prevXf + 0, sizeof(float) * 4);
+        std::memcpy(info.prevModelRow1, prevXf + 4, sizeof(float) * 4);
+        std::memcpy(info.prevModelRow2, prevXf + 8, sizeof(float) * 4);
         return info;
     }
 
@@ -1342,10 +1438,12 @@ private:
 
         for (uint32_t i = 0; i < count; ++i) {
             const auto& m = meshes[i];
-            const auto& lay = cachedInstLayout_[i];
+            auto& lay = cachedInstLayout_[i];
             const uint32_t instFlags = instanceInfoFlags(m);
             instInfos.push_back(makeInstanceInfo(
-                lay.indexOffset, lay.vertexOffset, m.materialId, mats.size(), instFlags, m.transform, m.primId, m.instanceId));
+                lay.indexOffset, lay.vertexOffset, m.materialId, mats.size(), instFlags,
+                m.transform, lay.prevTransform.data(), m.primId, m.instanceId));
+            std::memcpy(lay.prevTransform.data(), m.transform, sizeof(float) * 12);
 
             // Keep per-triangle material SSBO synchronized on subset/material updates
             const size_t triBase = lay.indexOffset / 3u;
@@ -1402,6 +1500,8 @@ private:
         flush(displayColorsBuf_);
         std::memcpy(instancesBuf_.mapped, instInfos.data(), size_t(count) * sizeof(GpuInstanceData));
         flush(instancesBuf_);
+        curInstInfos_ = std::move(instInfos);
+        hasMotionPrevTransforms_ = true;
         std::memcpy(tlasInstancesBuf_.mapped, vkInstances.data(), size_t(count) * sizeof(VkAccelerationStructureInstanceKHR));
         flush(tlasInstancesBuf_);
 
@@ -1780,6 +1880,81 @@ private:
         submitCmd();
     }
 
+    void ensureStagingBuf(Buffer& buf, VkDeviceSize bytes) {
+        if (buf.buffer != VK_NULL_HANDLE && buf.size >= bytes) return;
+        freeBuffer(buf);
+        buf = makeBuffer(
+            bytes,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            true, false);
+    }
+
+    Buffer makeExportableDevSsbo(VkDeviceSize bytes, uint64_t& allocSizeOut) {
+        allocSizeOut = 0;
+        if (!extMemFdSupported_) {
+            return makeBuffer(
+                bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false, false);
+        }
+        Buffer b{};
+        b.size = bytes;
+        VkExternalMemoryBufferCreateInfo emci{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        emci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.pNext = &emci;
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(vkCreateBuffer(device_, &bci, nullptr, &b.buffer), "vkCreateBuffer(export)");
+
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(device_, b.buffer, &mr);
+
+        VkExportMemoryAllocateInfo emai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+        emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkMemoryDedicatedAllocateInfo mdai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        mdai.pNext = &emai;
+        mdai.buffer = b.buffer;
+
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.pNext = &mdai;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = memoryType(
+            mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        b.properties = memProps_.memoryTypes[mai.memoryTypeIndex].propertyFlags;
+        check(vkAllocateMemory(device_, &mai, nullptr, &b.memory), "vkAllocateMemory(export)");
+        check(vkBindBufferMemory(device_, b.buffer, b.memory, 0), "vkBindBufferMemory(export)");
+        allocSizeOut = mr.size;
+        return b;
+    }
+
+    bool exportBufferFd(
+        const Buffer& b,
+        uint64_t allocSize,
+        int& outFd,
+        uint64_t& outAllocSize,
+        uint64_t& outDataSize) const {
+        outFd = -1;
+        outAllocSize = 0;
+        outDataSize = 0;
+        if (!extMemFdSupported_ || !getMemoryFd_ || !b.memory || allocSize == 0) return false;
+        VkMemoryGetFdInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+        gi.memory = b.memory;
+        gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        if (getMemoryFd_(device_, &gi, &outFd) != VK_SUCCESS || outFd < 0) return false;
+        outAllocSize = allocSize;
+        outDataSize = b.size;
+        return true;
+    }
+
     void ensureRenderTargets(uint32_t w, uint32_t h) {
         if (w == width_ && h == height_ && accumBuf_.buffer) return;
         vkDeviceWaitIdle(device_);
@@ -1792,6 +1967,8 @@ private:
         freeBuffer(gbufAlbedoBuf_);
         freeBuffer(momentsBuf_);
         freeBuffer(prevMomentsBuf_);
+        freeBuffer(curReservoirsBuf_);
+        freeBuffer(prevReservoirsBuf_);
         freeBuffer(stageColorBuf_);
         freeBuffer(stageAlbedoBuf_);
         freeBuffer(stageNormalBuf_);
@@ -1802,6 +1979,8 @@ private:
         freeBuffer(outDepthBuf_);
         freeBuffer(outIdsBuf_);
         freeBuffer(prevIdsBuf_);
+        outColorAllocSize_ = 0;
+        outDepthAllocSize_ = 0;
 
         const VkDeviceSize pixels = VkDeviceSize(w) * VkDeviceSize(h);
         const VkDeviceSize vec4Bytes = pixels * 4u * sizeof(float);
@@ -1815,14 +1994,6 @@ private:
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                 false, false);
         };
-        auto makeReadbackBuf = [&](VkDeviceSize bytes) {
-            return makeBuffer(
-                bytes,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                true, false);
-        };
         accumBuf_ = makeDevSsbo(vec4Bytes);
         prevAccumBuf_ = makeDevSsbo(vec4Bytes);
         denoisePingBuf_ = makeDevSsbo(vec4Bytes);
@@ -1832,22 +2003,18 @@ private:
         gbufAlbedoBuf_ = makeDevSsbo(vec4Bytes);
         momentsBuf_ = makeDevSsbo(vec4Bytes);
         prevMomentsBuf_ = makeDevSsbo(vec4Bytes);
-        outColorBuf_ = makeDevSsbo(halfBytes);
-        outDepthBuf_ = makeDevSsbo(pixels * sizeof(float));
+        curReservoirsBuf_ = makeDevSsbo(vec4Bytes);
+        prevReservoirsBuf_ = makeDevSsbo(vec4Bytes);
+        outColorBuf_ = makeExportableDevSsbo(halfBytes, outColorAllocSize_);
+        outDepthBuf_ = makeExportableDevSsbo(pixels * sizeof(float), outDepthAllocSize_);
         outIdsBuf_ = makeDevSsbo(idsBytes);
         prevIdsBuf_ = makeDevSsbo(idsBytes);
-
-        stageColorBuf_ = makeReadbackBuf(vec4Bytes);
-        stageAlbedoBuf_ = makeReadbackBuf(vec4Bytes);
-        stageNormalBuf_ = makeReadbackBuf(vec4Bytes);
-        stageHalfBuf_ = makeReadbackBuf(halfBytes);
-        stageDepthBuf_ = makeReadbackBuf(pixels * sizeof(float));
-        stageIdsBuf_ = makeReadbackBuf(idsBytes);
 
         width_ = w;
         height_ = h;
         frameIndex_ = 0;
         hasPrevFrame_ = false;
+        renderTargetGen_ += 1u;
         stats_.accumulatedSamples = 0;
         if (sceneReady_) updateDescriptors();
     }
@@ -2092,7 +2259,7 @@ private:
         aw.accelerationStructureCount = 1;
         aw.pAccelerationStructures = &tlas_.handle;
 
-        std::array<VkDescriptorBufferInfo, 24> bis{{
+        std::array<VkDescriptorBufferInfo, 26> bis{{
             {verticesBuf_.buffer, 0, verticesBuf_.size},                      // 1
             {normalsBuf_.buffer, 0, normalsBuf_.size},                        // 2
             {indicesBuf_.buffer, 0, indicesBuf_.size},                        // 3
@@ -2117,6 +2284,8 @@ private:
             {prevIdsBuf_.buffer, 0, prevIdsBuf_.size},                        // 22
             {prevMomentsBuf_.buffer, 0, prevMomentsBuf_.size},                // 23
             {momentsBuf_.buffer, 0, momentsBuf_.size},                        // 24
+            {prevReservoirsBuf_.buffer, 0, prevReservoirsBuf_.size},          // 25 (ReSTIR-DI prev)
+            {curReservoirsBuf_.buffer, 0, curReservoirsBuf_.size},            // 26 (ReSTIR-DI cur)
         }};
 
         std::vector<VkDescriptorImageInfo> imgInfos(kMaxTextures);
@@ -2131,7 +2300,7 @@ private:
             imgInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
 
-        std::array<VkWriteDescriptorSet, 25> w{};
+        std::array<VkWriteDescriptorSet, 27> w{};
         w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[0].pNext = &aw;
         w[0].dstSet = descriptorSet_;
@@ -2139,7 +2308,7 @@ private:
         w[0].descriptorCount = 1;
         w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 
-        for (uint32_t i = 0; i < 24; ++i) {
+        for (uint32_t i = 0; i < 26; ++i) {
             w[i + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i + 1].dstSet = descriptorSet_;
             w[i + 1].dstBinding = i + 1;
@@ -2226,6 +2395,7 @@ private:
         check(vkEnumeratePhysicalDevices(instance_, &n, ps.data()), "vkEnumeratePhysicalDevices(list)");
 
         int bestScore = -1;
+        bool bestHasExtMemFd = false;
         for (auto p : ps) {
             VkPhysicalDeviceProperties pr{};
             vkGetPhysicalDeviceProperties(p, &pr);
@@ -2233,11 +2403,12 @@ private:
             vkEnumerateDeviceExtensionProperties(p, nullptr, &ec, nullptr);
             std::vector<VkExtensionProperties> eps(ec);
             vkEnumerateDeviceExtensionProperties(p, nullptr, &ec, eps.data());
-            bool hasAS = false, hasRQ = false, hasDHO = false;
+            bool hasAS = false, hasRQ = false, hasDHO = false, hasExtMemFd = false;
             for (const auto& e : eps) {
                 if (std::strcmp(e.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) hasAS = true;
                 if (std::strcmp(e.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) hasRQ = true;
                 if (std::strcmp(e.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) hasDHO = true;
+                if (std::strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) hasExtMemFd = true;
             }
             if (!hasAS || !hasRQ || !hasDHO) continue;
 
@@ -2258,6 +2429,7 @@ private:
                 bestScore = score;
                 physical_ = p;
                 deviceName_ = pr.deviceName;
+                bestHasExtMemFd = hasExtMemFd;
             }
         }
         if (!physical_) {
@@ -2278,11 +2450,14 @@ private:
         }
         if (queueFamily_ == UINT32_MAX) throw std::runtime_error("no Vulkan compute queue");
 
-        const char* requiredExts[] = {
+        std::vector<const char*> requiredExts = {
             VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
             VK_KHR_RAY_QUERY_EXTENSION_NAME,
             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         };
+        if (bestHasExtMemFd) {
+            requiredExts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        }
         VkPhysicalDeviceBufferDeviceAddressFeatures be{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
         VkPhysicalDeviceAccelerationStructureFeaturesKHR ae{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
         VkPhysicalDeviceRayQueryFeaturesKHR re{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
@@ -2306,8 +2481,8 @@ private:
         dci.pNext = &be;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 3;
-        dci.ppEnabledExtensionNames = requiredExts;
+        dci.enabledExtensionCount = static_cast<uint32_t>(requiredExts.size());
+        dci.ppEnabledExtensionNames = requiredExts.data();
         check(vkCreateDevice(physical_, &dci, nullptr, &device_), "vkCreateDevice");
         vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
 
@@ -2316,6 +2491,11 @@ private:
         getASSizes_ = loadProc<PFN_vkGetAccelerationStructureBuildSizesKHR>("vkGetAccelerationStructureBuildSizesKHR");
         cmdBuildAS_ = loadProc<PFN_vkCmdBuildAccelerationStructuresKHR>("vkCmdBuildAccelerationStructuresKHR");
         getASAddress_ = loadProc<PFN_vkGetAccelerationStructureDeviceAddressKHR>("vkGetAccelerationStructureDeviceAddressKHR");
+        if (bestHasExtMemFd) {
+            getMemoryFd_ = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+                vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
+            extMemFdSupported_ = (getMemoryFd_ != nullptr);
+        }
 
         VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -2331,10 +2511,10 @@ private:
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         check(vkCreateFence(device_, &fi, nullptr, &fence_), "vkCreateFence");
 
-        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[512], 13..24=SSBO
-        std::array<VkDescriptorSetLayoutBinding, 25> bindings{};
+        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[512], 13..26=SSBO
+        std::array<VkDescriptorSetLayoutBinding, 27> bindings{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 1; i <= 24; ++i) {
+        for (uint32_t i = 1; i <= 26; ++i) {
             if (i == 12) {
                 bindings[i] = {
                     i,
@@ -2354,7 +2534,7 @@ private:
             }
         }
 
-        std::array<VkDescriptorBindingFlags, 25> bindingFlags{};
+        std::array<VkDescriptorBindingFlags, 27> bindingFlags{};
         bindingFlags[12] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
         VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
@@ -2369,7 +2549,7 @@ private:
 
         std::array<VkDescriptorPoolSize, 4> psizes{{
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 22},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures},
         }};
@@ -2455,6 +2635,9 @@ private:
         if (const char* tm = std::getenv("ISAAC_RADEON_PT_TEMPORAL")) {
             temporalEnabled_ = (std::atoi(tm) != 0);
         }
+        if (const char* rs = std::getenv("ISAAC_RADEON_PT_RESTIR")) {
+            restirEnabled_ = (std::atoi(rs) != 0);
+        }
         if (denoiserMode_ != "atrous" && denoiserMode_ != "off") {
             const bool preferHip = (denoiserMode_ != "oidn-cpu");
             oidn_.init(preferHip);
@@ -2539,6 +2722,8 @@ private:
         freeBuffer(stageNormalBuf_);
         freeBuffer(stageAlbedoBuf_);
         freeBuffer(stageColorBuf_);
+        freeBuffer(prevReservoirsBuf_);
+        freeBuffer(curReservoirsBuf_);
         freeBuffer(prevMomentsBuf_);
         freeBuffer(momentsBuf_);
         freeBuffer(gbufAlbedoBuf_);

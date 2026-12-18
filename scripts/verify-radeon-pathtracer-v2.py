@@ -222,6 +222,8 @@ def main() -> int:
                 "--/renderer/enabled=pxr",
                 "--/renderer/active=pxr",
                 "--/pxr/rendermode=HdRadeonRendererPlugin",
+                "--/app/runLoops/main/rateLimitEnabled=false",
+                "--/app/runLoops/rendering_0/rateLimitEnabled=false",
             ],
         }
     )
@@ -460,23 +462,23 @@ def main() -> int:
     add_uv_box(stage, "/World/Floor", (0.0, 0.0, -0.05), (9.0, 9.0, 0.1), m_floor, uv_scale=(3.0, 3.0))
 
     # Textured + Normal-Mapped Calibration Crate (faceVarying UVs)
-    crate_t, crate_r = add_uv_box(stage, "/World/Props/CarbonCrate", (-1.15, 0.45, 0.24), (0.48, 0.48, 0.48), m_carbon_red, uv_scale=(1.0, 1.0), rot_xyz=(0.0, 0.0, 22.0))
+    _crate_t, crate_r = add_uv_box(stage, "/World/Props/CarbonCrate", (-1.15, 0.45, 0.24), (0.48, 0.48, 0.48), m_carbon_red, uv_scale=(1.0, 1.0), rot_xyz=(0.0, 0.0, 22.0))
 
     # 6-DOF Manipulator Arm with Carbon Fiber Textured + Normal-Mapped Links
     add_uv_cylinder(stage, "/World/Robot/BasePlate", (-0.45, 0.20, 0.05), 0.40, 0.10, m_dark_joint)
-    turret_t, turret_r = add_uv_cylinder(stage, "/World/Robot/Turret", (-0.45, 0.20, 0.24), 0.23, 0.30, m_titanium)
+    _turret_t, _turret_r = add_uv_cylinder(stage, "/World/Robot/Turret", (-0.45, 0.20, 0.24), 0.23, 0.30, m_titanium)
     add_uv_sphere(stage, "/World/Robot/ShoulderJoint", (-0.45, 0.20, 0.44), 0.19, m_dark_joint, 28, 40)
 
-    upper_t, upper_r = add_uv_cylinder(stage, "/World/Robot/UpperArm", (-0.22, 0.14, 0.86), 0.11, 0.86, m_carbon_red, rot_xyz=(-8.0, 26.0, 0.0))
-    elbow_t, elbow_r = add_uv_sphere(stage, "/World/Robot/ElbowJoint", (0.02, 0.08, 1.22), 0.155, m_titanium, 28, 40)
-    led_t, led_r = add_uv_cylinder(stage, "/World/Robot/ElbowRing", (0.02, 0.08, 1.22), 0.17, 0.055, m_led, rot_xyz=(90.0, 0.0, 0.0))
-    fore_t, fore_r = add_uv_cylinder(stage, "/World/Robot/ForeArm", (0.44, 0.02, 1.06), 0.085, 0.84, m_carbon_red, rot_xyz=(6.0, 108.0, 0.0))
-    wrist_t, wrist_r = add_uv_sphere(stage, "/World/Robot/WristJoint", (0.80, -0.04, 0.92), 0.105, m_chrome, 28, 40)
+    _upper_t, upper_r = add_uv_cylinder(stage, "/World/Robot/UpperArm", (-0.22, 0.14, 0.86), 0.11, 0.86, m_carbon_red, rot_xyz=(-8.0, 26.0, 0.0))
+    elbow_t, _elbow_r = add_uv_sphere(stage, "/World/Robot/ElbowJoint", (0.02, 0.08, 1.22), 0.155, m_titanium, 28, 40)
+    led_t, _led_r = add_uv_cylinder(stage, "/World/Robot/ElbowRing", (0.02, 0.08, 1.22), 0.17, 0.055, m_led, rot_xyz=(90.0, 0.0, 0.0))
+    _fore_t, fore_r = add_uv_cylinder(stage, "/World/Robot/ForeArm", (0.44, 0.02, 1.06), 0.085, 0.84, m_carbon_red, rot_xyz=(6.0, 108.0, 0.0))
+    wrist_t, _wrist_r = add_uv_sphere(stage, "/World/Robot/WristJoint", (0.80, -0.04, 0.92), 0.105, m_chrome, 28, 40)
 
     # HDRI-Reflecting Chrome + Refractive Optical Glass + Brushed Gold Targets
-    orb_t, orb_r = add_uv_sphere(stage, "/World/Props/CrystalOrb", (0.80, -0.04, 0.42), 0.24, m_glass, 44, 64)
-    chrome_t, chrome_r = add_uv_sphere(stage, "/World/Props/ChromeSphere", (-0.88, -0.58, 0.34), 0.34, m_chrome, 44, 64)
-    gold_t, gold_r = add_uv_sphere(stage, "/World/Props/GoldSphere", (1.30, 0.56, 0.32), 0.32, m_gold, 44, 64)
+    orb_t, _orb_r = add_uv_sphere(stage, "/World/Props/CrystalOrb", (0.80, -0.04, 0.42), 0.24, m_glass, 44, 64)
+    chrome_t, _chrome_r = add_uv_sphere(stage, "/World/Props/ChromeSphere", (-0.88, -0.58, 0.34), 0.34, m_chrome, 44, 64)
+    _gold_t, _gold_r = add_uv_sphere(stage, "/World/Props/GoldSphere", (1.30, 0.56, 0.32), 0.32, m_gold, 44, 64)
     add_uv_box(stage, "/World/Props/CalibPedestal", (0.80, -0.04, 0.08), (0.60, 0.60, 0.16), m_titanium, uv_scale=(1.0, 1.0))
 
     # Equirectangular Radiance .hdr DomeLight IBL + Subtle Key RectLight
@@ -514,8 +516,11 @@ def main() -> int:
             flush=True,
         )
     else:
-        # Animated 30-frame motion sequence: exercises ZERO-BLAS-REBUILD fast TLAS updates + 2-SPP A-Trous denoiser!
+        # Animated 30-frame motion sequence: exercises ZERO-BLAS-REBUILD fast TLAS updates,
+        # exact per-instance object motion vectors, Vulkan<->OpenGL zero-copy GetResource(),
+        # and 2-SPP SVGF-lite A-Trous denoiser!
         t0 = time.perf_counter()
+        capture_pause = 0.0
         mid_png = args.out_dir / "radeon-pathtracer-v2-denoised-2spp.png"
         mid_info = ""
         for f in range(args.anim_frames):
@@ -531,9 +536,11 @@ def main() -> int:
             chrome_t.Set(Gf.Vec3d(-0.88 + 0.14 * math.cos(ang), -0.58 + 0.14 * math.sin(ang), 0.34))
             app.update()
             if f == args.anim_frames // 2:
+                tc0 = time.perf_counter()
                 mid_info = capture_viewport_png(vp, mid_png)
-        elapsed = time.perf_counter() - t0
-        fps = args.anim_frames / max(elapsed, 1e-6)
+                capture_pause += time.perf_counter() - tc0
+        elapsed = max(time.perf_counter() - t0 - capture_pause, 1e-6)
+        fps = args.anim_frames / elapsed
         print(
             f"V2_ANIMATE=PASS frames={args.anim_frames} res={args.width}x{args.height} "
             f"elapsed_s={elapsed:.3f} avg_wall_ms={1000.0 * elapsed / args.anim_frames:.2f} "

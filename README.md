@@ -14,21 +14,25 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 <details>
 <summary>More live RX 7800 XT renders (Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
 
-| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.86 s`) | Animated 2-SPP + SVGF-lite (`0` BLAS rebuilds, `41.4 FPS` Kit) |
+| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.98 s`) | Animated 2-SPP + Albedo-Demod SVGF + Obj MV (`0` BLAS rebuilds, `44.0 FPS` Kit) |
 |---|---|
 | ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Animated 2-SPP A-Trous denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
 
-| Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) | Robotics Lab Manipulator (`1.12 s` — 128 SPP + OIDN) |
+| 24-Light Animated Warehouse (`2 SPP` + Spatiotemporal ReSTIR-DI, `588 FPS` converged) | Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) |
 |---|---|
-| ![Studio optics showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) | ![Robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) |
+| ![24-light animated warehouse with spatiotemporal ReSTIR-DI on RX 7800 XT](docs/assets/radeon-pathtracer-v5-warehouse-24lights-2spp.png) | ![Studio optics showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) |
 
-| Multi-Physics `step 0` | `step 20` (cloth + fluid) | `step 75` (Hydra Storm + Newton) |
-|---|---|---|
-| ![Step 0](docs/assets/showcase-multiphysics-step0.png) | ![Step 20](docs/assets/showcase-multiphysics-step20.png) | ![Step 75](docs/assets/showcase-multiphysics-step75.png) |
+| Robotics Lab Manipulator (`1.12 s` — 128 SPP + OIDN) | Multi-Physics `step 75` (Hydra Storm + Newton) |
+|---|---|
+| ![Robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) | ![Step 75](docs/assets/showcase-multiphysics-step75.png) |
 
-| Storm `ShadowAPI` OFF | `ShadowAPI` ON + Normal Map | Sun Rotated (`+38° → -38°`) |
+| Multi-Physics `step 0` | `step 20` (cloth + fluid) | Storm `ShadowAPI` ON + Normal Map |
 |---|---|---|
-| ![Shadows OFF](docs/assets/storm-shadows-off.png) | ![Shadows ON](docs/assets/storm-shadows-on-normal-map.png) | ![Sun rotated](docs/assets/storm-shadows-sun-rotated.png) |
+| ![Step 0](docs/assets/showcase-multiphysics-step0.png) | ![Step 20](docs/assets/showcase-multiphysics-step20.png) | ![Shadows ON](docs/assets/storm-shadows-on-normal-map.png) |
+
+| Storm `ShadowAPI` OFF | Sun Rotated (`+38° → -38°`) |
+|---|---|
+| ![Shadows OFF](docs/assets/storm-shadows-off.png) | ![Sun rotated](docs/assets/storm-shadows-sun-rotated.png) |
 
 </details>
 
@@ -75,7 +79,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 
 | Subsystem | Status | Implementation |
 |---|---|---|
-| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query`): SVGF-lite temporal + OIDN 2.x denoiser, bindless `VkImage` `sampler2D` (4× VRAM cut), 512-light CDF NEE, Ortho/DoF cameras, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, remote S3/`ArResolver` HDRI, OmniPBR/OmniSurface/MaterialX BSDFs (Aniso GGX, SSS, Clearcoat, Sheen) |
+| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query`): Vulkan↔OpenGL zero-copy `GetResource()` (`578 FPS` converged / `0.61 GB` idle VRAM @ 720p), per-instance object motion vectors, spatiotemporal ReSTIR-DI (512-light CDF), SVGF-lite + OIDN 2.x, bindless `VkImage` `sampler2D` (4× VRAM cut), Ortho/DoF, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, OmniPBR/OmniSurface/MaterialX BSDFs |
 | **Rasterizer & Shadows** | Supported | OpenUSD Hydra Storm + 2048×2048 Soft-PCF shadow maps + Session-Layer photometric normalization (`--storm`) |
 | **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Newton 1.2.1 GPU cloth/MPM/CUDA Graph |
 | **Sensors, Replicator & ROS 2** | Supported | Official C++ `isaacsim.ros2.bridge`, Vulkan Ray-Query Camera/LiDAR routing, `RadeonCamera` & `RadeonReplicatorAnnotator` AOVs, ROS 2 Rolling `dma-buf` zero-copy IPC, Nav2 & MoveIt 2 |

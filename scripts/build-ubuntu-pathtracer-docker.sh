@@ -89,7 +89,7 @@ docker run --rm \
       /src/plugin/hdRadeonPathTracer.cpp \
       -L/deps/usd-lib -L/deps/py-lib \
       -Wl,--no-as-needed \
-      -lusd_hd -lusd_hf -lusd_hio -lusd_tf -lusd_sdf -lusd_plug -lusd_vt -lusd_gf -lusd_python -lusd_boost -lpython3.12 \
+      -lusd_hd -lusd_hf -lusd_hgi -lusd_hio -lusd_tf -lusd_sdf -lusd_plug -lusd_vt -lusd_gf -lusd_python -lusd_boost -lpython3.12 \
       -Wl,--as-needed \
       -Wl,-l:libvulkan.so.1 -ldl -lpthread -Wl,-z,defs \
       -o /out/libhdRadeonPathTracer.so

@@ -7,6 +7,17 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-18, `v0.7.7` + Path Tracer v5 Zero-Copy + Object Motion Vectors + Spatiotemporal ReSTIR-DI)
+
+- **`HdRadeonPathTracer v5` Vulkan ↔ OpenGL Zero-Copy `GetResource()` & VRAM Diet**:
+  - `VK_KHR_external_memory_fd` + `GL_EXT_memory_object_fd` PBO → `HgiGL` GPU texture (`plugins/hdRadeonPathTracer/`) + lazy on-demand staging buffers + zero-copy transform-only Hydra scene sync:
+    - 720p converged viewport: **`1.70–1.74 ms/frame` (`575–588 FPS`)** vs `11.99 ms` (`83.4 FPS`) CPU fallback (**7.1× faster**, `0` OpenGL errors).
+    - 720p animated 2-SPP path tracing (with unfrozen `totalFrameCounter_` RNG/TAA + albedo-demodulated 5-pass tangent-plane SVGF + Split-Fresnel glass): **`12.94 ms` (`77.3 FPS`)** on dynamic cube; **`44.00 FPS` (`22.73 ms`, 2 SPP) / `47.74 FPS` (1 SPP, `4.16–4.48 ms` GPU render)** on 7-texture + HDRI animated robotics showcase (`verify-radeon-pathtracer-v2.py --mode animate`) even under 77–98% concurrent GPU load.
+    - 720p idle Isaac Sim 6.0.1 + Kit + Hydra + `HdRadeonPathTracer` VRAM delta: **`625.9 MB` (`0.61 GB`)**.
+    - All 8 AOVs (`probe-radeon-pathtracer-aovs.py`) & all 7 v4 features (`probe-radeon-pathtracer-v4-features.py`) PASS 100% with zero-copy active and lazy `glGetTexImage` CPU `Map()` fallback.
+- **Exact Per-Instance Object Motion Vectors (`prevModelRow0..2`) & Spatiotemporal ReSTIR-DI**:
+  - `scripts/probe-radeon-pathtracer-v5-restir.py` (24-light animated warehouse + moving robot/crates, 1280×720 live RX 7800 XT): `v5_restir_pass=true`; raw 2-SPP (`DENOISE=0`) ReSTIR-DI ON vs OFF reduced floor high-frequency noise by **21.3%** (`5.921` vs `7.521`) while running **8.0% faster** (`36.54` vs `33.84 FPS`, unbiased `mean_luma=131.57` vs `130.13`); denoised 2-SPP floor noise dropped to **`0.325`** with `577.3 FPS` converged viewport (`docs/assets/radeon-pathtracer-v5-warehouse-24lights-2spp.png`).
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-17, `v0.7.6` + Path Tracer v4 + Portable Ubuntu Prebuilt + In-Process ROCm PyTorch)
 
 - **`HdRadeonPathTracer v4` Live Hardware Gate & 720p Benchmarks**:

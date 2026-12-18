@@ -99,6 +99,14 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "tlasOnlyUpdates" in hdr
     assert "blasBuilds" in hdr
     assert "static_assert(sizeof(GpuMaterialData) == 320)" in hdr
+    assert "static_assert(sizeof(GpuInstanceData) == 160)" in hdr
+    assert "VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME" in hdr
+    assert "ensureStagingBuf" in hdr
+    assert "prevModelRow0" in hdr
+    assert "curReservoirsBuf_" in hdr
+    assert "prevReservoirsBuf_" in hdr
+    assert "hasMatchingLayout" in hdr
+    assert "ISAAC_RADEON_PT_RESTIR" in hdr
     assert "coatParams[4]" in hdr
     assert "anisoParams[4]" in hdr
     assert "sssColorWeight[4]" in hdr
@@ -149,6 +157,13 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "coat_roughness" in cpp
     assert "sheen_roughness" in cpp
     assert "!std::filesystem::exists(path)" not in cpp  # Must allow remote https:///omniverse:// ArResolver URIs
+    assert "GlExternalInterop" in cpp
+    assert "glImportMemoryFdEXT" in cpp
+    assert "glBufferStorageMemEXT" in cpp
+    assert "GetResource(" in cpp
+    assert "SetDrivers(" in cpp
+    assert "HgiTokens->renderDriver" in cpp
+    assert "ISAAC_RADEON_PT_ZEROCOPY" in cpp
 
     glsl = (ROOT / "shaders" / "radeon-pathtracer.comp").read_text(encoding="utf-8")
     assert "D_GGX_Aniso" in glsl
@@ -157,6 +172,15 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "D_Charlie" in glsl
     assert "sssColorWeight" in glsl
     assert "coatParams" in glsl
+    assert "prevModelRow0" in glsl
+    assert "evalDirectLightingReSTIR" in glsl
+    assert "prevReservoirs" in glsl
+    assert "curReservoirs" in glsl
+    assert "temporalSeq" in glsl
+    denoise_glsl = (ROOT / "shaders" / "radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+    assert "computeDemodFactor" in denoise_glsl
+    assert "dzPlane" in denoise_glsl
+    assert (ROOT / "scripts" / "probe-radeon-pathtracer-v5-restir.py").exists()
 
     ext_py = (
         ROOT
@@ -212,6 +236,7 @@ def test_showcase_assets_and_readme_links_valid() -> None:
         "radeon-pathtracer-v2-denoised-2spp.png",
         "radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png",
         "radeon-pathtracer-mdl-advanced-rx7800xt.png",
+        "radeon-pathtracer-v5-warehouse-24lights-2spp.png",
     ):
         png_path = ROOT / "docs" / "assets" / png_name
         assert png_path.exists(), f"Missing {png_path}"
