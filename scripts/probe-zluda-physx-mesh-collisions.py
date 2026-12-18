@@ -3,12 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Live GPU-PhysX 5 mesh-to-mesh collision verification probe under ZLUDA.
 
-Tests five non-convex torus mesh collision combinations in isolated subprocesses:
+Tests six non-convex mesh & primitive-vs-trimesh collision combinations in isolated subprocesses:
   1. dynamic convexHull vs static triangleMesh (none)
   2. dynamic convexDecomposition vs dynamic convexDecomposition
   3. dynamic convexDecomposition vs static triangleMesh (none)
   4. dynamic sdf vs static sdf
   5. dynamic sdf vs dynamic sdf
+  6. dynamic spheres + boxes + capsules + convexDecomposition vs static concave triangleMesh bowl
 """
 
 from __future__ import annotations
@@ -107,6 +108,80 @@ def _run_case(mode: str) -> int:
         elif mode == "sdf_dyn_vs_dyn":
             bottom = _add_torus(stage, "/World/BottomMesh", (0.0, 0.0, 0.14), "sdf", dynamic=True)
             top = _add_torus(stage, "/World/TopMesh", (0.04, 0.02, 0.65), "sdf", dynamic=True)
+        elif mode == "primitives_and_decomp_vs_trimesh_bowl":
+            from pxr import Vt
+
+            n = 24
+            pts, counts, idx = [], [], []
+            for i in range(n + 1):
+                for j in range(n + 1):
+                    x = (i / n - 0.5) * 4.0
+                    y = (j / n - 0.5) * 4.0
+                    z = 0.50 + 0.15 * (x * x + y * y)
+                    pts.append(Gf.Vec3f(x, y, z))
+            for i in range(n):
+                for j in range(n):
+                    a = i * (n + 1) + j
+                    b = a + 1
+                    c = a + (n + 1) + 1
+                    d = a + (n + 1)
+                    idx.extend([a, d, c, a, c, b])
+                    counts.extend([3, 3])
+            bowl = UsdGeom.Mesh.Define(stage, "/World/BowlTrimesh")
+            bowl.CreatePointsAttr(Vt.Vec3fArray(pts))
+            bowl.CreateFaceVertexCountsAttr(Vt.IntArray(counts))
+            bowl.CreateFaceVertexIndicesAttr(Vt.IntArray(idx))
+            UsdPhysics.CollisionAPI.Apply(bowl.GetPrim())
+            UsdPhysics.MeshCollisionAPI.Apply(bowl.GetPrim()).CreateApproximationAttr().Set("none")
+
+            bodies = []
+            for k in range(16):
+                s = UsdGeom.Sphere.Define(stage, f"/World/Sphere_{k}")
+                s.CreateRadiusAttr(0.12)
+                UsdGeom.Xformable(s).AddTranslateOp().Set(Gf.Vec3d((k % 4 - 1.5) * 0.35, (k // 4 - 1.5) * 0.35, 1.2 + 0.15 * k))
+                UsdPhysics.RigidBodyAPI.Apply(s.GetPrim())
+                UsdPhysics.CollisionAPI.Apply(s.GetPrim())
+                bodies.append(s.GetPrim())
+            for k in range(8):
+                b = UsdGeom.Cube.Define(stage, f"/World/Box_{k}")
+                b.CreateSizeAttr(0.22)
+                UsdGeom.Xformable(b).AddTranslateOp().Set(Gf.Vec3d((k % 4 - 1.5) * 0.45, (k // 4 - 0.5) * 0.5, 1.8 + 0.2 * k))
+                UsdPhysics.RigidBodyAPI.Apply(b.GetPrim())
+                UsdPhysics.CollisionAPI.Apply(b.GetPrim())
+                bodies.append(b.GetPrim())
+            for k in range(8):
+                c = UsdGeom.Capsule.Define(stage, f"/World/Cap_{k}")
+                c.CreateRadiusAttr(0.08)
+                c.CreateHeightAttr(0.25)
+                UsdGeom.Xformable(c).AddTranslateOp().Set(Gf.Vec3d((k % 4 - 1.5) * 0.4, (k // 4 - 0.5) * 0.6, 2.5 + 0.15 * k))
+                UsdPhysics.RigidBodyAPI.Apply(c.GetPrim())
+                UsdPhysics.CollisionAPI.Apply(c.GetPrim())
+                bodies.append(c.GetPrim())
+            for k in range(4):
+                bodies.append(
+                    _add_torus(
+                        stage,
+                        f"/World/DecompTorus_{k}",
+                        ((k - 1.5) * 0.45, 0.0, 2.0 + 0.3 * k),
+                        "convexDecomposition",
+                        dynamic=True,
+                    )
+                )
+
+            timeline = omni.timeline.get_timeline_interface()
+            timeline.play()
+            for _ in range(180):
+                app.update()
+            timeline.stop()
+
+            zs = [round(float(UsdGeom.Xformable(p).ComputeLocalToWorldTransform(0).ExtractTranslation()[2]), 4) for p in bodies]
+            ok = all(math.isfinite(z) and 0.50 <= z <= 3.0 for z in zs)
+            print(
+                "PHYSX_MESH_CASE="
+                + json.dumps({"mode": mode, "count": len(zs), "min_z": min(zs), "max_z": max(zs), "pass": ok}, sort_keys=True),
+                flush=True,
+            )
+            return 0 if ok else 1
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -149,6 +224,7 @@ def main() -> int:
         "convexDecomp_vs_trimesh",
         "sdf_dyn_vs_static",
         "sdf_dyn_vs_dyn",
+        "primitives_and_decomp_vs_trimesh_bowl",
     ]
     results = {}
     all_ok = True
