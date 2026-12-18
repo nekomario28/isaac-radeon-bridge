@@ -1,0 +1,209 @@
+From f5c2626cd6b80eb1ed969a16e046469a1aac2f3d Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge <maintainers@isaac-radeon-bridge.local>
+Date: Sat, 19 Dec 2026 01:43:27 +0900
+Subject: [PATCH] zluda: wire graph mem alloc/free nodes and stream capture
+ dependencies
+
+Wire cuGraphAddMemAllocNode, cuGraphMemAllocNodeGetParams,
+cuGraphAddMemFreeNode, cuGraphMemFreeNodeGetParams, and
+cuStreamUpdateCaptureDependencies{,_ptsz,_v2,_v2_ptsz} to their HIP
+counterparts, and add Option<&T> FromCuda conversion for optional const
+CUDA pointers.
+
+Eliminates Warp 1.17 CUDA error 801 warnings in wp_alloc_device_async
+and wp_free_device_async during CUDA Graph capture with in-graph
+stream-ordered allocations.
+---
+ zluda/src/impl/graph.rs  | 73 ++++++++++++++++++++++++++++++++++++++++
+ zluda/src/impl/stream.rs | 44 ++++++++++++++++++++++++
+ zluda/src/lib.rs         |  8 +++++
+ zluda_common/src/lib.rs  |  7 ++++
+ 4 files changed, 132 insertions(+)
+
+diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
+index 5480be7..e199951 100644
+--- a/zluda/src/impl/graph.rs
++++ b/zluda/src/impl/graph.rs
+@@ -235,3 +235,76 @@ pub(crate) unsafe fn launch(graph_exec: hipGraphExec_t, stream: hipStream_t) ->
+ pub(crate) unsafe fn launch_ptsz(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
+     hipGraphLaunch(graph_exec, stream)
+ }
++
++pub(crate) unsafe fn add_memory_alloc_node(
++    graph_node: *mut hipGraphNode_t,
++    graph: hipGraph_t,
++    dependencies: *const hipGraphNode_t,
++    num_dependencies: usize,
++    node_params: &mut cuda_types::cuda::CUDA_MEM_ALLOC_NODE_PARAMS,
++) -> CUresult {
++    let mut hip_params: hipMemAllocNodeParams = std::mem::zeroed();
++    hip_params.poolProps.allocType = hipMemAllocationType(node_params.poolProps.allocType.0);
++    hip_params.poolProps.handleTypes =
++        hipMemAllocationHandleType(node_params.poolProps.handleTypes.0);
++    hip_params.poolProps.location = hipMemLocation {
++        type_: hipMemLocationType(node_params.poolProps.location.type_.0),
++        id: node_params.poolProps.location.id,
++    };
++    hip_params.poolProps.win32SecurityAttributes = node_params.poolProps.win32SecurityAttributes;
++    hip_params.poolProps.maxSize = node_params.poolProps.maxSize;
++    hip_params.accessDescs = node_params.accessDescs.cast();
++    hip_params.accessDescCount = node_params.accessDescCount;
++    hip_params.bytesize = node_params.bytesize;
++    hip_params.dptr = node_params.dptr.0;
++    hipGraphAddMemAllocNode(
++        graph_node,
++        graph,
++        dependencies,
++        num_dependencies,
++        &mut hip_params,
++    )?;
++    node_params.dptr = cuda_types::cuda::CUdeviceptr_v2(hip_params.dptr);
++    Ok(())
++}
++
++pub(crate) unsafe fn memory_alloc_node_get_params(
++    node: hipGraphNode_t,
++    params_out: &mut cuda_types::cuda::CUDA_MEM_ALLOC_NODE_PARAMS,
++) -> CUresult {
++    let mut hip_params: hipMemAllocNodeParams = std::mem::zeroed();
++    hipGraphMemAllocNodeGetParams(node, &mut hip_params)?;
++    params_out.poolProps = std::mem::zeroed();
++    params_out.poolProps.allocType =
++        cuda_types::cuda::CUmemAllocationType(hip_params.poolProps.allocType.0);
++    params_out.poolProps.handleTypes =
++        cuda_types::cuda::CUmemAllocationHandleType(hip_params.poolProps.handleTypes.0);
++    params_out.poolProps.location = cuda_types::cuda::CUmemLocation {
++        type_: cuda_types::cuda::CUmemLocationType(hip_params.poolProps.location.type_.0),
++        id: hip_params.poolProps.location.id,
++    };
++    params_out.poolProps.win32SecurityAttributes = hip_params.poolProps.win32SecurityAttributes;
++    params_out.poolProps.maxSize = hip_params.poolProps.maxSize;
++    params_out.accessDescs = hip_params.accessDescs.cast();
++    params_out.accessDescCount = hip_params.accessDescCount;
++    params_out.bytesize = hip_params.bytesize;
++    params_out.dptr = cuda_types::cuda::CUdeviceptr_v2(hip_params.dptr);
++    Ok(())
++}
++
++pub(crate) unsafe fn add_memory_free_node(
++    graph_node: *mut hipGraphNode_t,
++    graph: hipGraph_t,
++    dependencies: *const hipGraphNode_t,
++    num_dependencies: usize,
++    dptr: hipDeviceptr_t,
++) -> hipError_t {
++    hipGraphAddMemFreeNode(graph_node, graph, dependencies, num_dependencies, dptr.0)
++}
++
++pub(crate) unsafe fn memory_free_node_get_params(
++    node: hipGraphNode_t,
++    dptr_out: *mut hipDeviceptr_t,
++) -> hipError_t {
++    hipGraphMemFreeNodeGetParams(node, dptr_out.cast())
++}
+diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
+index d24ea57..f7ad917 100644
+--- a/zluda/src/impl/stream.rs
++++ b/zluda/src/impl/stream.rs
+@@ -183,3 +183,47 @@ pub(crate) fn wait_event(
+ ) -> hipError_t {
+     unsafe { hipStreamWaitEvent(stream, event, flags) }
+ }
++
++pub(crate) unsafe fn update_capture_dependencies(
++    stream: hipStream_t,
++    dependencies: *mut hipGraphNode_t,
++    num_dependencies: usize,
++    flags: ::core::ffi::c_uint,
++) -> hipError_t {
++    hipStreamUpdateCaptureDependencies(stream, dependencies, num_dependencies, flags)
++}
++
++pub(crate) unsafe fn update_capture_dependencies_ptsz(
++    stream: hipStream_t,
++    dependencies: *mut hipGraphNode_t,
++    num_dependencies: usize,
++    flags: ::core::ffi::c_uint,
++) -> hipError_t {
++    hipStreamUpdateCaptureDependencies(stream, dependencies, num_dependencies, flags)
++}
++
++pub(crate) unsafe fn update_capture_dependencies_v2(
++    stream: hipStream_t,
++    dependencies: *mut hipGraphNode_t,
++    dependency_data: Option<&cuda_types::cuda::CUgraphEdgeData>,
++    num_dependencies: usize,
++    flags: ::core::ffi::c_uint,
++) -> hipError_t {
++    if dependency_data.is_some() {
++        return hipError_t::ErrorNotSupported;
++    }
++    hipStreamUpdateCaptureDependencies(stream, dependencies, num_dependencies, flags)
++}
++
++pub(crate) unsafe fn update_capture_dependencies_v2_ptsz(
++    stream: hipStream_t,
++    dependencies: *mut hipGraphNode_t,
++    dependency_data: Option<&cuda_types::cuda::CUgraphEdgeData>,
++    num_dependencies: usize,
++    flags: ::core::ffi::c_uint,
++) -> hipError_t {
++    if dependency_data.is_some() {
++        return hipError_t::ErrorNotSupported;
++    }
++    hipStreamUpdateCaptureDependencies(stream, dependencies, num_dependencies, flags)
++}
+diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
+index 8e967cc..7b3e1db 100644
+--- a/zluda/src/lib.rs
++++ b/zluda/src/lib.rs
+@@ -145,6 +145,10 @@ cuda_macros::cuda_function_declarations!(
+             cuGraphInstantiateWithParams_ptsz,
+             cuGraphLaunch,
+             cuGraphLaunch_ptsz,
++            cuGraphAddMemAllocNode,
++            cuGraphMemAllocNodeGetParams,
++            cuGraphAddMemFreeNode,
++            cuGraphMemFreeNodeGetParams,
+             cuGraphNodeGetDependencies,
+             cuGraphNodeGetDependencies_v2,
+             cuGraphNodeGetDependentNodes,
+@@ -254,6 +258,10 @@ cuda_macros::cuda_function_declarations!(
+             cuStreamQuery,
+             cuStreamQuery_ptsz,
+             cuStreamSynchronize,
++            cuStreamUpdateCaptureDependencies,
++            cuStreamUpdateCaptureDependencies_ptsz,
++            cuStreamUpdateCaptureDependencies_v2,
++            cuStreamUpdateCaptureDependencies_v2_ptsz,
+             cuStreamWaitEvent,
+             cuTexObjectCreate,
+             cuTexObjectDestroy,
+diff --git a/zluda_common/src/lib.rs b/zluda_common/src/lib.rs
+index 6e3fcf8..ca4b9ba 100644
+--- a/zluda_common/src/lib.rs
++++ b/zluda_common/src/lib.rs
+@@ -128,6 +128,12 @@ macro_rules! from_cuda_nop {
+                     Ok(unsafe { x.as_mut() })
+                 }
+             }
++
++            impl<'a, E: CudaErrorType> FromCuda<'a, *const $type_, E> for Option<&'a $type_> {
++                fn from_cuda(x: &'a *const $type_) -> Result<Self, E> {
++                    Ok(unsafe { x.as_ref() })
++                }
++            }
+         )*
+     };
+ }
+@@ -230,6 +236,7 @@ from_cuda_nop!(
+     CUlaunchConfig,
+     CUgraphEdgeData,
+     CUDA_GRAPH_INSTANTIATE_PARAMS,
++    CUDA_MEM_ALLOC_NODE_PARAMS,
+     cublasMath_t,
+     nvmlDevice_t,
+     nvmlProcessInfo_v1_t,
+-- 
+2.56.1
+

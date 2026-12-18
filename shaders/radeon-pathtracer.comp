@@ -51,10 +51,12 @@ struct MaterialData {
     vec4 anisoParams;         // x = anisotropy [-0.98..0.98], y = anisoRotRad, z = coatIor, w = sheenWeight
     vec4 sssColorWeight;      // rgb = subsurfaceColor, a = subsurfaceWeight [0..1]
     vec4 sheenColorRough;     // rgb = sheenColor, a = sheenRoughness [0.05..1]
+    ivec4 extraTexIds;        // x = emissiveTex, y = aoTex, z/w = reserved (-1 = none)
+    vec4 extraParams;         // x = aoStrength [0..1], y = emissiveTexWeight, z = aoChannel, w = reserved
 };
 
 struct LightData {
-    vec4 posDirType;          // xyz = world pos (or dir TO light for distant), w = type (0=Distant,1=Sphere,2=Rect,3=Disk,4=Dome)
+    vec4 posDirType;          // xyz = world pos (or dir TO light for distant), w = type (0=Distant,1=Sphere,2=Rect,3=Disk,4=Dome,5=Cylinder,6=Portal,7=EmissiveTri)
     vec4 colorIntensity;      // rgb = linear color, a = intensity * 2^exposure
     vec4 sizeParams;          // x = radius or sinHalfAngle or width, y = height, z = coneHalfAngleRad, w = enabled
     vec4 rightVec;            // xyz = world right axis, w = coneSoftness [0..1]
@@ -206,6 +208,16 @@ layout(std430, binding = 30, set = 0) buffer EmitGbufBuf {
 
 layout(std430, binding = 31, set = 0) buffer GbufSpecAlbedoBuf {
     vec4 gbufSpecAlbedo[]; // rgb = specDemodTint * hitFrac, a = metallic (<0 = glass)
+};
+
+// ReSTIR-GI 1-bounce indirect radiance reservoirs (2 vec4 per pixel = 32 bytes):
+// [idx*2 + 0] = vec4(samplePos.xyz, W), [idx*2 + 1] = vec4(radiance.rgb, M)
+layout(std430, binding = 32, set = 0) readonly buffer PrevGiReservoirsBuf {
+    vec4 prevGiReservoirs[];
+};
+
+layout(std430, binding = 33, set = 0) writeonly buffer CurGiReservoirsBuf {
+    vec4 curGiReservoirs[];
 };
 
 const float PI = 3.14159265359;
@@ -692,7 +704,7 @@ vec3 evalAreaLightIntersection(
         LightData L = lights[i];
         if (L.sizeParams.w < 0.5) continue;
         int ltype = int(L.posDirType.w + 0.5);
-        if (ltype == 0 || ltype == 4) continue;
+        if (ltype == 0 || ltype == 4 || ltype == 6 || ltype == 7) continue;
 
         float t = -1.0;
         float pdfLight = 0.0;
@@ -744,6 +756,33 @@ vec3 evalAreaLightIntersection(
                         t = cand;
                         float area = PI * radius * radius;
                         pdfLight = (t * t) / max(area * abs(denom), 1e-5);
+                    }
+                }
+            }
+        } else if (ltype == 5) {
+            // CylinderLight intersection (axis along rightVec, length = sizeParams.y, radius = sizeParams.x)
+            vec3 axis = normalize(L.rightVec.xyz);
+            float radius = max(L.sizeParams.x, 0.02);
+            float halfLen = max(L.sizeParams.y, 0.05) * 0.5;
+            vec3 oc = ro - L.posDirType.xyz;
+            vec3 rdP = rd - axis * dot(rd, axis);
+            vec3 ocP = oc - axis * dot(oc, axis);
+            float a = dot(rdP, rdP);
+            float b = dot(ocP, rdP);
+            float c = dot(ocP, ocP) - radius * radius;
+            float disc = b * b - a * c;
+            if (a > 1e-8 && disc > 0.0) {
+                float cand = (-b - sqrt(disc)) / a;
+                if (cand > EPS * 4.0 && cand < hitLightT) {
+                    vec3 p = ro + rd * cand;
+                    vec3 rel = p - L.posDirType.xyz;
+                    float axCoord = dot(rel, axis);
+                    if (abs(axCoord) <= halfLen) {
+                        t = cand;
+                        vec3 hitN = normalize(rel - axis * axCoord);
+                        float cosL = max(dot(hitN, -rd), 1e-4);
+                        float area = PI * radius * (2.0 * halfLen);
+                        pdfLight = (t * t) / max(area * cosL, 1e-5);
                     }
                 }
             }
@@ -858,6 +897,61 @@ float evalLightSampleUnshadowed(
         float cosLight = abs(dot(lightN, -lDir));
         if (cosLight < 1e-4) return 0.0;
         float area = PI * radius * radius;
+        float pdfLight = max(sDist2, 0.04) / max(area * cosLight, 1e-5);
+        li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
+    } else if (ltype == 5) {
+        vec3 axis = normalize(L.rightVec.xyz);
+        float radius = max(L.sizeParams.x, 0.02);
+        float len = max(L.sizeParams.y, 0.05);
+        vec3 dCenter = P - L.posDirType.xyz;
+        vec3 dPerp = dCenter - axis * dot(dCenter, axis);
+        vec3 uRad = (length(dPerp) > 1e-5) ? normalize(dPerp) : normalize(L.upVec.xyz);
+        vec3 vRad = normalize(cross(axis, uRad));
+        float sLen = (luv.x - 0.5) * len;
+        float phi = (luv.y - 0.5) * PI;
+        vec3 radial = uRad * cos(phi) + vRad * sin(phi);
+        vec3 samplePos = L.posDirType.xyz + axis * sLen + radial * radius;
+        vec3 toSample = samplePos - P;
+        float sDist2 = dot(toSample, toSample);
+        lDist = sqrt(max(sDist2, 1e-6));
+        lDir = toSample / lDist;
+        float cosLight = dot(radial, -lDir);
+        if (cosLight < 1e-4) return 0.0;
+        float area = PI * radius * len;
+        float pdfLight = max(sDist2, 0.04) / max(area * cosLight, 1e-5);
+        li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
+    } else if (ltype == 6) {
+        float w = max(L.sizeParams.x, 0.05);
+        float h = max(L.sizeParams.y, 0.05);
+        float sx = (luv.x - 0.5) * w;
+        float sy = (luv.y - 0.5) * h;
+        vec3 samplePos = L.posDirType.xyz + L.rightVec.xyz * sx + L.upVec.xyz * sy;
+        vec3 portalN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
+        vec3 toSample = samplePos - P;
+        float sDist2 = dot(toSample, toSample);
+        float sDist = sqrt(max(sDist2, 1e-6));
+        lDir = toSample / sDist;
+        lDist = 1e5;
+        float cosPortal = abs(dot(portalN, -lDir));
+        if (cosPortal < 1e-4) return 0.0;
+        float pdfPortal = max(sDist2, 0.04) / max(w * h * cosPortal, 1e-5);
+        vec3 envRad = evalEnvironment(lDir, false, true);
+        li = envRad / pdfPortal;
+    } else if (ltype == 7) {
+        float su = sqrt(luv.x);
+        float b0 = 1.0 - su;
+        float b1 = luv.y * su;
+        vec3 samplePos = L.posDirType.xyz + L.rightVec.xyz * b0 + L.upVec.xyz * b1;
+        vec3 crossE = cross(L.rightVec.xyz, L.upVec.xyz);
+        float area = max(0.5 * length(crossE), 1e-6);
+        vec3 lightN = normalize(crossE);
+        vec3 toSample = samplePos - P;
+        float sDist2 = dot(toSample, toSample);
+        float sDist = sqrt(max(sDist2, 1e-6));
+        lDir = toSample / sDist;
+        lDist = max(sDist - max(sDist * 2e-3, EPS * 12.0), EPS);
+        float cosLight = abs(dot(lightN, -lDir));
+        if (cosLight < 1e-4) return 0.0;
         float pdfLight = max(sDist2, 0.04) / max(area * cosLight, 1e-5);
         li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
     } else {
@@ -1222,6 +1316,64 @@ void evalDirectLightingSplit(
             pdfLight = max(sDist2, 0.04) / max(area * cosLight, 1e-5);
             li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
             useMis = true;
+        } else if (ltype == 5) {
+            vec3 axis = normalize(L.rightVec.xyz);
+            float radius = max(L.sizeParams.x, 0.02);
+            float len = max(L.sizeParams.y, 0.05);
+            vec3 dCenter = P - L.posDirType.xyz;
+            vec3 dPerp = dCenter - axis * dot(dCenter, axis);
+            vec3 uRad = (length(dPerp) > 1e-5) ? normalize(dPerp) : normalize(L.upVec.xyz);
+            vec3 vRad = normalize(cross(axis, uRad));
+            float sLen = (rand01(rng) - 0.5) * len;
+            float phi = (rand01(rng) - 0.5) * PI;
+            vec3 radial = uRad * cos(phi) + vRad * sin(phi);
+            vec3 samplePos = L.posDirType.xyz + axis * sLen + radial * radius;
+            vec3 toSample = samplePos - P;
+            float sDist2 = dot(toSample, toSample);
+            lDist = sqrt(max(sDist2, 1e-6));
+            lDir = toSample / lDist;
+            float cosLight = dot(radial, -lDir);
+            if (cosLight < 1e-4) continue;
+            float area = PI * radius * len;
+            pdfLight = max(sDist2, 0.04) / max(area * cosLight, 1e-5);
+            li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
+            useMis = true;
+        } else if (ltype == 6) {
+            float w = max(L.sizeParams.x, 0.05);
+            float h = max(L.sizeParams.y, 0.05);
+            float sx = (rand01(rng) - 0.5) * w;
+            float sy = (rand01(rng) - 0.5) * h;
+            vec3 samplePos = L.posDirType.xyz + L.rightVec.xyz * sx + L.upVec.xyz * sy;
+            vec3 portalN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
+            vec3 toSample = samplePos - P;
+            float sDist2 = dot(toSample, toSample);
+            float sDist = sqrt(max(sDist2, 1e-6));
+            lDir = toSample / sDist;
+            lDist = 1e5;
+            float cosPortal = abs(dot(portalN, -lDir));
+            if (cosPortal < 1e-4) continue;
+            pdfLight = max(sDist2, 0.04) / max(w * h * cosPortal, 1e-5);
+            vec3 envRad = evalEnvironment(lDir, false, true);
+            li = envRad / pdfLight;
+            useMis = true;
+        } else if (ltype == 7) {
+            float su = sqrt(rand01(rng));
+            float b0 = 1.0 - su;
+            float b1 = rand01(rng) * su;
+            vec3 samplePos = L.posDirType.xyz + L.rightVec.xyz * b0 + L.upVec.xyz * b1;
+            vec3 crossE = cross(L.rightVec.xyz, L.upVec.xyz);
+            float area = max(0.5 * length(crossE), 1e-6);
+            vec3 lightN = normalize(crossE);
+            vec3 toSample = samplePos - P;
+            float sDist2 = dot(toSample, toSample);
+            float sDist = sqrt(max(sDist2, 1e-6));
+            lDir = toSample / sDist;
+            lDist = max(sDist - max(sDist * 2e-3, EPS * 12.0), EPS);
+            float cosLight = abs(dot(lightN, -lDir));
+            if (cosLight < 1e-4) continue;
+            pdfLight = max(sDist2, 0.04) / max(area * cosLight, 1e-5);
+            li = (L.colorIntensity.rgb * L.colorIntensity.a) / pdfLight;
+            useMis = true;
         }
 
         float coneAtten = 1.0;
@@ -1394,6 +1546,9 @@ void main() {
     bool restirActive = ((uCam.counts.w & 64u) != 0u);
     bool prevFrameWasTemporal = ((uCam.counts.w & 128u) != 0u);
     bool restirHasPrev = ((uCam.counts.w & 256u) != 0u);
+    bool restirGiActive = ((uCam.counts.w & 512u) != 0u);
+    bool restirGiHasPrev = ((uCam.counts.w & 1024u) != 0u);
+    bool sceneHasMeshLights = ((uCam.counts.w & 2048u) != 0u);
 
     // Monotonic temporalSeq ensures every animated/moving frame gets fresh uncorrelated RNG & TAA jitter!
     uint rng = (gid.x * 1973u) ^ (gid.y * 9277u) ^ ((temporalSeq + 1u) * 26699u) | 1u;
@@ -1421,6 +1576,9 @@ void main() {
     bool primaryMoved = false;
     bool savedReservoirValid = false;
     vec4 savedReservoir = vec4(uintBitsToFloat(0xFFFFFFFFu), 0.0, 0.0, 0.0);
+    bool savedGiValid = false;
+    vec4 savedGiPosW = vec4(0.0);
+    vec4 savedGiRadM = vec4(0.0);
     vec4 frameNormalDist = vec4(0.0);
     vec3 skyAlbedoAccum = vec3(0.0);
     uint primaryHitCount = 0u;
@@ -1490,6 +1648,18 @@ void main() {
         bool stratifiedNextLobe = false;
         float minBounceRoughness = 0.0;
         float totalRayDist = 0.0;
+        bool giTracking = false;
+        bool giHitValid = false;
+        vec3 giOrigPos = vec3(0.0);
+        vec3 giOrigN = vec3(0.0, 0.0, 1.0);
+        vec3 giOrigNg = vec3(0.0, 0.0, 1.0);
+        vec3 giPrevWorldPos = vec3(0.0);
+        ivec2 giOrigIds = ivec2(-1, -1);
+        float giOrigTHit = 0.0;
+        vec3 giDiffBeforeIndirect = vec3(0.0);
+        vec3 giB0Scale = vec3(1.0);
+        float giCos0 = 1.0;
+        vec3 giSamplePos = vec3(0.0);
 
         uint rFlags = ((uCam.counts.w & 2u) != 0u) ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
         for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
@@ -1564,6 +1734,10 @@ void main() {
             float tHit = geomT;
             totalRayDist += tHit;
             vec3 hitPos = rayOrig + rayDir * tHit;
+            if (bounce == 1u && giTracking && !giHitValid) {
+                giSamplePos = hitPos;
+                giHitValid = true;
+            }
 
             uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
             uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
@@ -1684,6 +1858,18 @@ void main() {
                 float mInfl = clamp(materials[matId].uvXform[6].w, 0.0, 1.0);
                 metallic = clamp(mix(metallic, mSample, mInfl), 0.0, 1.0);
             }
+            ivec4 mExtraTex = materials[matId].extraTexIds;
+            vec4 mExtraParams = materials[matId].extraParams;
+            float surfAo = 1.0;
+            if (mExtraTex.y >= 0) {
+                uvec4 tmAo = texMeta[mExtraTex.y];
+                float xformScaleAo = uvXformScale(matId, 0);
+                float lodAo = log2(max(uvFootprint * xformScaleAo * float(max(tmAo.y, tmAo.z)), 1.0)) + bounceLodBias;
+                vec4 aoSample = sampleTex2DMip(mExtraTex.y, applyUvXform(matId, 0, uv), false, lodAo);
+                int aoCh = int(mExtraParams.z + 0.5);
+                float aoVal = (aoCh == 0) ? aoSample.r : ((aoCh == 1) ? aoSample.g : ((aoCh == 2) ? aoSample.b : aoSample.a));
+                surfAo = mix(1.0, clamp(aoVal, 0.0, 1.0), clamp(mExtraParams.x, 0.0, 1.0));
+            }
             if ((inst.flags & 1u) != 0u && (mOpFlags & 8u) == 0u) {
                 vec3 dc = displayColors[i0].rgb * w0 + displayColors[i1].rgb * bary.x + displayColors[i2].rgb * bary.y;
                 if ((inst.flags & 2u) != 0u && matId == inst.materialId) {
@@ -1795,13 +1981,30 @@ void main() {
             }
 
             // Emissive contribution: primary emission goes to sampleEmit (ZERO denoiser blur/bleed!);
-            // indirect emissive hits route to the active diffuse/specular path channel.
+            // indirect emissive hits route to the active diffuse/specular path channel (with MIS when mesh lights are NEE-sampled).
             vec4 mEmissive = materials[matId].emissiveStrength;
             if (mEmissive.a > 0.0) {
-                vec3 em = mEmissive.rgb * mEmissive.a;
+                vec3 emRgb = mEmissive.rgb;
+                if (mExtraTex.x >= 0) {
+                    uvec4 tmEm = texMeta[mExtraTex.x];
+                    float xformScaleEm = uvXformScale(matId, 0);
+                    float lodEm = log2(max(uvFootprint * xformScaleEm * float(max(tmEm.y, tmEm.z)), 1.0)) + bounceLodBias;
+                    vec3 emTex = sampleTex2DMip(mExtraTex.x, applyUvXform(matId, 0, uv), false, lodEm).rgb;
+                    emRgb *= emTex;
+                }
+                vec3 em = emRgb * mEmissive.a;
                 if (bounce == 0u) {
                     sampleEmit += em;
                 } else {
+                    if (sceneHasMeshLights && !prevWasDelta && prevBrdfPdf > 1e-6) {
+                        float triArea = max(0.5 * length(cross(modelMat * e1, modelMat * e2)), 1e-6);
+                        float cosL = max(abs(dot(NgFace, -rayDir)), 1e-4);
+                        float triPdf = (tHit * tHit) / max(triArea * cosL, 1e-5);
+                        uint nL = min(uCam.counts.x, 512u);
+                        bool useCdfEm = ((uCam.counts.w & 32u) != 0u) && (nL > 8u);
+                        float effTriPdf = useCdfEm ? (triPdf * clamp(uCam.dofParams.w, 1.0, 16.0) / max(float(nL), 1.0)) : triPdf;
+                        em *= misPowerHeuristic(prevBrdfPdf, effTriPdf);
+                    }
                     float emLum = dot(em, vec3(0.2126, 0.7152, 0.0722));
                     if (emLum > 10.0) em *= (10.0 / emLum);
                     if (primaryLobe == 1) sampleDiffIrrad += throughput * em;
@@ -2016,11 +2219,11 @@ void main() {
                 hitRoughSurface = true;
             }
             if (bounce == 0u) {
-                sampleDiffIrrad += dirDiffIrrad;
+                sampleDiffIrrad += dirDiffIrrad * mix(1.0, surfAo, 0.45);
                 sampleSpecDemod += dirSpecRad / primarySpecAlbedo;
             } else {
                 vec3 bDiffAlb = (bsdf.sheenWeight > 1e-4 || bsdf.sssWeight > 0.01) ? max(albedo, vec3(0.05)) : albedo;
-                vec3 direct = dirDiffIrrad * bDiffAlb + dirSpecRad;
+                vec3 direct = dirDiffIrrad * bDiffAlb * surfAo + dirSpecRad;
                 float dLum = dot(direct, vec3(0.2126, 0.7152, 0.0722));
                 float maxIndirectD = hitRoughSurface ? 5.0 : 10.0;
                 if (dLum > maxIndirectD) direct *= (maxIndirectD / dLum);
@@ -2118,13 +2321,25 @@ void main() {
                     if (bounce == 0u) {
                         primaryLobe = 1;
                         if (sheenWeight > 1e-4 || sssWeight > 0.01) {
-                            throughput = (kd * diffTint / primaryDiffAlbedo) / diffProb;
+                            throughput = (kd * diffTint * surfAo / primaryDiffAlbedo) / diffProb;
                         } else {
                             // Zero-division exact albedo demodulation at primary diffuse hit!
-                            throughput = kd / diffProb;
+                            throughput = (kd * surfAo) / diffProb;
+                        }
+                        if (restirGiActive && !sampleIsGlass && effRough >= 0.25 && bsdf.sssWeight <= 0.01) {
+                            giTracking = true;
+                            giOrigPos = hitPos;
+                            giOrigN = Nface;
+                            giOrigNg = NgFace;
+                            giPrevWorldPos = samplePrevWorldPos;
+                            giOrigIds = ivec2(int(round(inst.normalRow0.w)), int(round(inst.normalRow1.w)));
+                            giOrigTHit = tHit;
+                            giDiffBeforeIndirect = sampleDiffIrrad;
+                            giB0Scale = throughput;
+                            giCos0 = max(dot(Nface, L), 1e-4);
                         }
                     } else {
-                        throughput *= (kd * diffTint) / diffProb;
+                        throughput *= (kd * diffTint * surfAo) / diffProb;
                     }
                     nextDir = L;
                     prevWasDelta = false;
@@ -2144,6 +2359,106 @@ void main() {
                 float p = clamp(max(effThru.r, max(effThru.g, effThru.b)), 0.05, 0.95);
                 if (rand01(rng) > p) break;
                 throughput /= p;
+            }
+        }
+
+        // ── ReSTIR-GI 1-Bounce Indirect Diffuse Reservoir Spatiotemporal Reuse ──
+        if (giTracking && giHitValid) {
+            vec3 rawIndirect = max(sampleDiffIrrad - giDiffBeforeIndirect, vec3(0.0));
+            vec3 safeScale = max(giB0Scale, vec3(1e-4));
+            vec3 candRad = rawIndirect / safeScale;
+            float candPhat = dot(candRad, vec3(0.2126, 0.7152, 0.0722)) * giCos0 * INV_PI;
+            float candSrcPdf = giCos0 * INV_PI;
+
+            vec3 winPos = giSamplePos;
+            vec3 winRad = candRad;
+            float winPhat = candPhat;
+            float wSum = (candPhat > 1e-6) ? (candPhat / max(candSrcPdf, 1e-4)) : 0.0;
+            float mSum = 1.0;
+            bool reusedWinner = false;
+
+            if (restirGiHasPrev) {
+                uint prevGiIdx = pixelIdx;
+                bool canGiPrev = false;
+                float expPrevZ = giOrigTHit;
+                if (frameIdx > 0u) {
+                    canGiPrev = true;
+                    prevGiIdx = pixelIdx;
+                } else if (temporalActive) {
+                    canGiPrev = findPrevReprojectedPixel(
+                        giPrevWorldPos, giOrigN, giOrigIds, isOrtho, width, height, prevGiIdx, expPrevZ);
+                }
+                if (canGiPrev) {
+                    ivec2 baseCoord = ivec2(int(prevGiIdx % width), int(prevGiIdx / width));
+                    for (int tap = 0; tap < 2; ++tap) {
+                        ivec2 tc = baseCoord;
+                        if (tap == 1) {
+                            float ang = 2.0 * PI * rand01(rng);
+                            float rad = 2.0 + 6.0 * rand01(rng);
+                            tc = clamp(
+                                baseCoord + ivec2(int(round(cos(ang) * rad)), int(round(sin(ang) * rad))),
+                                ivec2(0), ivec2(int(width) - 1, int(height) - 1));
+                        }
+                        uint nIdx = uint(tc.y) * width + uint(tc.x);
+                        if (tap == 1) {
+                            vec4 nNd = prevGbufNormalDepth[nIdx];
+                            if (nNd.w <= 0.0 || dot(normalize(nNd.xyz), giOrigN) < 0.85 ||
+                                abs(nNd.w - expPrevZ) > max(0.10 * expPrevZ, 0.08)) {
+                                continue;
+                            }
+                        }
+                        vec4 pPosW = prevGiReservoirs[nIdx * 2u + 0u];
+                        vec4 pRadM = prevGiReservoirs[nIdx * 2u + 1u];
+                        float pW = clamp(pPosW.w, 0.0, 24.0);
+                        float pM = clamp(pRadM.w, 0.0, 8.0);
+                        if (pM < 0.5 || pW <= 1e-6) continue;
+                        vec3 toS = pPosW.xyz - giOrigPos;
+                        float sDist = length(toS);
+                        if (sDist < 0.08) continue;
+                        vec3 sDir = toS / sDist;
+                        float sCos = dot(giOrigN, sDir);
+                        if (sCos <= 0.03) continue;
+                        float pPhat = dot(pRadM.rgb, vec3(0.2126, 0.7152, 0.0722)) * sCos * INV_PI;
+                        float wCand = pPhat * pW * pM;
+                        wSum += wCand;
+                        mSum += pM;
+                        if (wCand > 0.0 && rand01(rng) * wSum < wCand) {
+                            winPos = pPosW.xyz;
+                            winRad = pRadM.rgb;
+                            winPhat = pPhat;
+                            reusedWinner = true;
+                        }
+                    }
+                }
+            }
+
+            float finalW = (winPhat > 1e-6 && mSum > 0.5)
+                ? clamp(wSum / max(mSum * winPhat, 1e-6), 0.0, 24.0)
+                : 0.0;
+            if (reusedWinner && finalW > 0.0) {
+                vec3 toW = winPos - giOrigPos;
+                float wDist = length(toW);
+                vec3 wDir = toW / max(wDist, 1e-5);
+                vec3 visGi = traceShadowTransmittance(
+                    giOrigPos + giOrigNg * EPS * 2.0,
+                    wDir,
+                    max(wDist - max(wDist * 2e-3, EPS * 12.0), EPS));
+                if (max(visGi.r, max(visGi.g, visGi.b)) <= 1e-4) {
+                    finalW = 0.0;
+                } else {
+                    float wCos = max(dot(giOrigN, wDir), 0.0);
+                    vec3 giContrib = giB0Scale * winRad * visGi * (wCos * INV_PI * finalW);
+                    float gLum = dot(giContrib, vec3(0.2126, 0.7152, 0.0722));
+                    if (gLum > 12.0) giContrib *= (12.0 / gLum);
+                    sampleDiffIrrad = giDiffBeforeIndirect + giContrib;
+                }
+            } else if (reusedWinner && finalW <= 0.0) {
+                sampleDiffIrrad = giDiffBeforeIndirect;
+            }
+            if (!savedGiValid) {
+                savedGiPosW = vec4(winPos, finalW);
+                savedGiRadM = vec4(winRad, min(mSum, 12.0));
+                savedGiValid = true;
             }
         }
 
@@ -2520,4 +2835,6 @@ void main() {
     outDepth[pixelIdx] = primaryDepth;
     outIds[pixelIdx] = primaryIds;
     curReservoirs[pixelIdx] = savedReservoir;
+    curGiReservoirs[pixelIdx * 2u + 0u] = savedGiPosW;
+    curGiReservoirs[pixelIdx * 2u + 1u] = savedGiRadM;
 }

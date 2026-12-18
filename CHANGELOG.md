@@ -10,6 +10,32 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.10] - 2026-12-19
+
+Patch release delivering full PhysX 5 GPU mesh-to-mesh collision stability under ZLUDA (fixing LLVM 21 `noundef`/`poison` UB miscompilation on PTX `.reg` allocas), ZLUDA CUDA Graph async memory-node APIs (`0011`), KFD topology HIP dGPU auto-selection for Ryzen+Radeon hosts, Isaac Lab Vision RL (`NewtonWarpRenderer`) live verification, `HdRadeonPathTracer v7` lighting/material/GI parity (Emissive & AO texture maps, Emissive Mesh Light NEE, `UsdLux.CylinderLight`, `UsdLux.PortalLight`, ReSTIR-GI, and 5-AOV Vulkan → HIP / ZLUDA zero-copy external memory export), and live Kit `carb.cudainterop` verification.
+
+### Added
+- **ZLUDA Upstream Patch `0010` — PTX Scalar/Vector `.local` Alloca Zero-Initialization & Automatic Cache Invalidation (`compat/zluda-upstream-patches/0010-ptx-zero-initialize-scalar-vector-local-allocas.patch`)**:
+  - Zero-initializes scalar and vector `StateSpace::Local` allocas (converted from PTX `.reg` declarations by `insert_explicit_load_store`) in `ptx/src/pass/llvm/emit.rs` and bumps ZLUDA's SQLite cache `compiler_version` to `"builtin-regzero"` so stale pre-fix ELF entries auto-invalidate.
+  - Root-causes and eliminates the LLVM 21 `noundef` + `poison` UB misoptimization where PhysX warp-cooperative guards (`if (lane < 4) val = ptr[lane]; shfl.sync(val, ...)`) were deleted, fixing page faults and contact-buffer overflows across all 5 GPU PhysX mesh-to-mesh collision combinations.
+  - **Live RX 7800 XT Verification (`scripts/probe-zluda-physx-mesh-collisions.py`)**: **5/5 PASS** (`convexHull_vs_trimesh`, `convexDecomp_vs_convexDecomp`, `convexDecomp_vs_trimesh`, `sdf_dyn_vs_static`, `sdf_dyn_vs_dyn`) with `0` page faults and `0` contact buffer overflows, plus non-regression PASS on `scripts/probe-zluda-physx-convex-and-particles.py`.
+- **ZLUDA Upstream Patch `0011` — CUDA Graph MemAlloc/MemFree Node Inspection & Capture Dependencies (`compat/zluda-upstream-patches/0011-zluda-wire-graph-mem-alloc-free-nodes-and-capture-de.patch`)**:
+  - Wires `cuGraphMemAllocNodeGetParams`, `cuGraphMemFreeNodeGetParams`, and `cuStreamUpdateCaptureDependencies{,_ptsz}` to ROCm HIP (`hipGraphMemAllocNodeGetParams` / `hipGraphMemFreeNodeGetParams` / `hipStreamUpdateCaptureDependencies`), completing 11 atomic upstream patches verified byte-exact (`ZLUDA_PATCH_SERIES_VERIFY=PASS count=11`).
+- **KFD Topology HIP dGPU Auto-Selection & Isaac Lab Vision RL Verification (`scripts/common-env.sh`, `scripts/radeon-compat-env.sh`, `scripts/run-isaaclab-radeon.sh`, `scripts/probe-isaaclab-vision-and-graph.py`)**:
+  - Replaced hardcoded `HIP_VISIBLE_DEVICES=0` with KFD topology detection (`isaac_radeon_detect_hip_dgpu_index`) so discrete Radeon GPUs are selected automatically even on Ryzen+Radeon APU+dGPU hosts where the iGPU enumerates first.
+  - Verified Isaac Lab `Isaac-Cartpole-Camera-Direct` (`NewtonWarpRenderer` + `CNNModel` PPO) end-to-end on RX 7800 XT (**13.0 s**, **585 steps/s**, finite responsive RGB/depth tensor `shape=[4, 6, 96, 96]`, `motion_delta_mean=0.007273`), plus standard `wp.ScopedCapture` & `torch.cuda.CUDAGraph` hardware capture/replay and `m.opt.graph_conditional=False` fallback for MuJoCo-Warp.
+- **`HdRadeonPathTracer v7` Lighting, Material, GI, & Zero-Copy AOV Export (`plugins/hdRadeonPathTracer/`, `shaders/radeon-pathtracer.comp`, `scripts/probe-radeon-pathtracer-v7-features.py`)**:
+  - Extended `GpuMaterialData` (320 → 352 bytes) with `extraTexIds` & `extraParams` for `UsdPreviewSurface` / MaterialX **Emissive texture maps** and **Ambient Occlusion (`occlusion`) texture maps**.
+  - Added **Emissive Mesh Light NEE** (auto-extracting up to 128 highest-power emissive mesh triangles with area-weighted CDF & indirect MIS), analytical **`UsdLux.CylinderLight`** intersection + visible-half-cylinder NEE, **`UsdLux.PortalLight`** (`portalLight` / `pluginLight`) sky-dome importance sampling, and **ReSTIR-GI** (32-byte/pixel spatiotemporal 1-bounce indirect diffuse reservoirs, bindings 32–33, `ISAAC_RADEON_PT_RESTIR_GI`).
+  - Exported all 5 GPU AOVs (`color`, `depth`, `normal`, `albedo`, `ids`) via `VK_KHR_external_memory_fd` (`hdRadeonPathTracerExportAovFd`) for zero-copy Vulkan → ROCm HIP (`hipImportExternalMemory`) and Vulkan → ZLUDA CUDA Driver API (`cuImportExternalMemory`) consumption.
+  - **Live RX 7800 XT Verification (`scripts/probe-radeon-pathtracer-v7-features.py`)**: **7/7 PASS** (`emissive_texture`: `231.12` vs `9.57`, `ao_texture`: `141.57` vs `35.73`, `mesh_light_nee`: `225.18` warm with 0 USD lights, `cylinder_light`: `148.85` cyan, `portal_light`: `165.46`, `restir_gi`: indirect red bounce `+21.23` with 0 direct/sky light, `vulkan_hip_zero_copy_aovs`: **5/5 AOVs** imported live into HIP VRAM), plus **live Kit `carb.cudainterop` + ZLUDA `cuImportExternalMemory` / `cuDeviceGetUuid` (`00000000030000000000000000000000`)** reading `536,676` live rendered bytes straight from Vulkan VRAM with `0` errors.
+
+### Fixed
+- **OIDN 2.5.x HIP Safety on RDNA3 / Isaac Sim (`plugins/hdRadeonPathTracer/oidn_denoiser.hpp`)**:
+  - Root-caused both standalone OIDN 2.5.1 HIP numerical corruption on `gfx1101` (`maxDiff = 1.322` on constant `0.5` grey) and in-process ROCm 7.1 vs 7.17 `libhsa-runtime64.so` ABI collision when `libOpenImageDenoise_device_hip.so` is dlopened inside Isaac Sim. Defaulted OIDN to the safe AVX-512 CPU backend (zero HIP plugin load) while preserving discrete-Radeon physical device enumeration + 64×64 numerical self-test + CPU fallback behind explicit opt-in `ISAAC_RADEON_OIDN_BACKEND=hip`.
+- **`UsdLux.DomeLight` Zero-Intensity Dark Stage Clamping (`plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp`)**:
+  - Fixed `domeScale` clamping `intensity = 0.0` up to `0.1f`, allowing indoor/night/GI-only scenes with an explicit `intensity=0` `DomeLight` to render truly black sky instead of ambient blue tint.
+
 ## [0.7.9] - 2026-12-18
 
 Patch release eliminating remaining 2-SPP specular/refraction speckle and texture-shimmer artifacts in `HdRadeonPathTracer v5.2`: world-space accumulated ray-cone mip LOD, Toksvig normal-map specular AA, secondary clearcoat lobe-splitting suppression, and variance-adaptive mirror/glass SVGF denoising.

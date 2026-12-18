@@ -181,7 +181,13 @@ isaac_radeon_configure_runtime_env() {
       export ISAAC_RADEON_ZLUDA_DIR="$zluda_dir"
       [[ -n "$pci_bus" ]] && export ISAAC_RADEON_ZLUDA_PCI_BUS_ID="$pci_bus"
       [[ -n "$vulkan_uuid" ]] && export ISAAC_RADEON_VULKAN_DEVICE_UUID="$vulkan_uuid"
-      export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-${ISAAC_RADEON_HIP_DEVICE_INDEX:-0}}"
+      if [[ -z "${HIP_VISIBLE_DEVICES:-}" ]]; then
+        if [[ -n "${ISAAC_RADEON_HIP_DEVICE_INDEX:-}" ]]; then
+          export HIP_VISIBLE_DEVICES="$ISAAC_RADEON_HIP_DEVICE_INDEX"
+        else
+          export HIP_VISIBLE_DEVICES="$(isaac_radeon_detect_hip_dgpu_index)"
+        fi
+      fi
       if [[ -n "$uuid_shim" && -f "$uuid_shim" ]]; then
         case ":${LD_PRELOAD:-}:" in
           *":$uuid_shim:"*) ;;

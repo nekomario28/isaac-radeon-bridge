@@ -168,6 +168,55 @@ isaac_radeon_detect_best_amd_gpu() {
   return 1
 }
 
+isaac_radeon_detect_hip_dgpu_index() {
+  # Detect the 0-based HIP/ROCm GPU index corresponding to the discrete AMD Radeon GPU
+  # by scanning KFD topology GPU nodes (simd_count > 0) in node order. On Ryzen APU +
+  # Radeon dGPU hosts where the iGPU enumerates before the dGPU, hardcoding 0 selects
+  # the iGPU instead of the dGPU.
+  local kfd_dir="${ISAAC_RADEON_KFD_NODES_DIR:-/sys/class/kfd/kfd/topology/nodes}"
+  if [[ ! -d "$kfd_dir" ]]; then
+    printf '0\n'
+    return 0
+  fi
+  local target_pci="${ISAAC_RADEON_VK_DEVICE:-${MESA_VK_DEVICE_SELECT:-}}"
+  target_pci="${target_pci%!}"
+  local target_dev_hex=""
+  if [[ "${target_pci,,}" =~ ^1002:([0-9a-f]{4})$ ]]; then
+    target_dev_hex="${BASH_REMATCH[1]}"
+  fi
+
+  local hip_idx=0 best_idx="" best_tier=99 best_simds=-1
+  local node_name props simds vendor dev_dec dev_hex info tier
+  while IFS= read -r node_name; do
+    [[ "$node_name" =~ ^[0-9]+$ ]] || continue
+    props="$kfd_dir/$node_name/properties"
+    [[ -r "$props" ]] || continue
+    simds="$(awk '$1 == "simd_count" { print $2; exit }' "$props" 2>/dev/null || echo 0)"
+    [[ "$simds" =~ ^[0-9]+$ ]] || simds=0
+    (( simds > 0 )) || continue
+
+    vendor="$(awk '$1 == "vendor_id" { print $2; exit }' "$props" 2>/dev/null || echo 0)"
+    dev_dec="$(awk '$1 == "device_id" { print $2; exit }' "$props" 2>/dev/null || echo 0)"
+    if [[ "$vendor" == "4098" && "$dev_dec" =~ ^[0-9]+$ ]]; then
+      printf -v dev_hex '%04x' "$dev_dec"
+      if [[ -n "$target_dev_hex" && "$dev_hex" == "$target_dev_hex" ]]; then
+        printf '%s\n' "$hip_idx"
+        return 0
+      fi
+      info="$(isaac_radeon_classify_pci_device "$dev_hex")"
+      tier="${info%%|*}"
+      if (( tier < best_tier || (tier == best_tier && simds > best_simds) )); then
+        best_tier="$tier"
+        best_simds="$simds"
+        best_idx="$hip_idx"
+      fi
+    fi
+    (( hip_idx += 1 ))
+  done < <(ls -1 "$kfd_dir" 2>/dev/null | sort -n)
+
+  printf '%s\n' "${best_idx:-0}"
+}
+
 isaac_radeon_apply_rocm_arch_overrides() {
   [[ "${ISAAC_RADEON_NO_AUTO_HSA_OVERRIDE:-0}" == "1" ]] && return 0
   [[ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]] && return 0

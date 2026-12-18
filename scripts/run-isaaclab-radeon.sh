@@ -97,9 +97,19 @@ ensure_ready() {
   # shellcheck source=radeon-compat-env.sh
   source "$ROOT/scripts/radeon-compat-env.sh"
   isaac_radeon_configure_runtime_env "$ROOT"
-  # Isolate discrete AMD Radeon GPU index 0 so PyTorch ROCm and Warp ZLUDA agree on cuda:0.
-  export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
-  export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+  # Isolate the discrete AMD Radeon GPU so PyTorch ROCm and Warp ZLUDA agree on cuda:0.
+  if [[ -z "${HIP_VISIBLE_DEVICES:-}" ]]; then
+    export HIP_VISIBLE_DEVICES="$(isaac_radeon_detect_hip_dgpu_index)"
+  fi
+  export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-$HIP_VISIBLE_DEVICES}"
+  # Prefer host ROCm 7.x libamdhip64.so over PyTorch's bundled ROCm 7.1 copy when available
+  # (ROCm 7.2 fixes hipGraphAddMemFreeNode returning hipErrorInvalidValue during Warp graph capture).
+  if [[ "${ISAAC_RADEON_PRELOAD_SYSTEM_HIP:-1}" != "0" && -f /opt/rocm/lib/libamdhip64.so.7 ]]; then
+    case ":${LD_PRELOAD:-}:" in
+      *":/opt/rocm/lib/libamdhip64.so:"*|*":/opt/rocm/lib/libamdhip64.so.7:"*) ;;
+      *) export LD_PRELOAD="/opt/rocm/lib/libamdhip64.so${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+    esac
+  fi
   export PYTHONDONTWRITEBYTECODE=1
 }
 
@@ -150,6 +160,11 @@ PY
         env.sim.physics.use_cuda_graph=false
     )
     echo "ISAACLAB_RADEON_VERIFY=PASS"
+    ;;
+  --verify-vision)
+    ensure_ready
+    "$ISAACLAB_VENV/bin/python" "$ROOT/scripts/probe-isaaclab-vision-and-graph.py"
+    echo "ISAACLAB_RADEON_VISION_VERIFY=PASS"
     ;;
   list_envs)
     ensure_ready

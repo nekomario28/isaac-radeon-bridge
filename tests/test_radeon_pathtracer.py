@@ -103,7 +103,14 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "uploadTextures" in hdr
     assert "tlasOnlyUpdates" in hdr
     assert "blasBuilds" in hdr
-    assert "static_assert(sizeof(GpuMaterialData) == 320)" in hdr
+    assert "static_assert(sizeof(GpuMaterialData) == 352)" in hdr
+    assert "extraTexIds[4]" in hdr
+    assert "extraParams[4]" in hdr
+    assert "curGiReservoirsBuf_" in hdr
+    assert "prevGiReservoirsBuf_" in hdr
+    assert "appendEmissiveMeshLights" in hdr
+    assert "exportAovBufferFd" in hdr
+    assert "ISAAC_RADEON_PT_RESTIR_GI" in hdr
     assert "static_assert(sizeof(GpuInstanceData) == 160)" in hdr
     assert "VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME" in hdr
     assert "ensureStagingBuf" in hdr
@@ -152,6 +159,14 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "GetGeomSubsets" in cpp
     assert "DecodeFaceIndexFromCoarseFaceParam" in cpp
     assert "UsdTransform2d" in cpp
+    assert "hdRadeonPathTracerExportAovFd" in cpp
+    assert "cylinderLight" in cpp
+    assert 'TfToken("portalLight")' in cpp
+
+    oidn = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
+    assert "ISAAC_RADEON_OIDN_BACKEND" in oidn
+    assert "oidnGetNumPhysicalDevices" in oidn
+    assert "oidnNewDeviceByID" in oidn
     assert "shapingConeAngle" in cpp
     assert "domeOffset" in cpp
     assert "stageUpAxis" in cpp

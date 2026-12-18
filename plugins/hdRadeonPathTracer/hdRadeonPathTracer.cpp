@@ -462,6 +462,7 @@ struct LightRecord {
     float radius = 0.25f;
     float width = 1.0f;
     float height = 1.0f;
+    float length = 1.0f;
     float coneHalfAngleRad = 0.0f; // 0 = no cone shaping
     float coneSoftness = 0.0f;     // [0..1]
     bool normalize = false;        // UsdLux inputs:normalize (constant flux regardless of area)
@@ -633,11 +634,21 @@ struct GlExternalInterop {
     }
 };
 
+class HdRadeonRenderParam;
+static std::mutex gActiveParamMutex;
+static HdRadeonRenderParam* gActiveRenderParam = nullptr;
+
 // ── Shared Scene Param & Lazy Vulkan Engine ──────────────────────────────────
 class HdRadeonRenderParam final : public HdRenderParam {
 public:
-    HdRadeonRenderParam() = default;
-    ~HdRadeonRenderParam() override = default;
+    HdRadeonRenderParam() {
+        std::lock_guard<std::mutex> lk(gActiveParamMutex);
+        gActiveRenderParam = this;
+    }
+    ~HdRadeonRenderParam() override {
+        std::lock_guard<std::mutex> lk(gActiveParamMutex);
+        if (gActiveRenderParam == this) gActiveRenderParam = nullptr;
+    }
 
     std::mutex mutex;
     std::map<SdfPath, MeshRecord> meshes;
@@ -892,13 +903,15 @@ public:
             const float expScale = std::pow(2.0f, std::clamp(lr.exposure, -10.0f, 12.0f));
             const float power = lr.intensity * expScale;
             if (lr.typeId == HdPrimTypeTokens->domeLight) {
-                float domeScale = 1.0f;
-                if (lr.hdriTexId >= 0) {
-                    domeScale = (power > 50.0f) ? std::clamp(power / 1000.0f, 0.1f, 3.0f)
-                                                : std::clamp(power, 0.1f, 3.0f);
-                } else {
-                    domeScale = (power > 50.0f) ? std::clamp(power / 1000.0f, 0.2f, 2.0f)
-                                                : std::clamp(power * 0.55f, 0.1f, 2.5f);
+                float domeScale = 0.0f;
+                if (power > 1e-6f) {
+                    if (lr.hdriTexId >= 0) {
+                        domeScale = (power > 50.0f) ? std::clamp(power / 1000.0f, 0.1f, 3.0f)
+                                                    : std::clamp(power, 0.0f, 3.0f);
+                    } else {
+                        domeScale = (power > 50.0f) ? std::clamp(power / 1000.0f, 0.2f, 2.0f)
+                                                    : std::clamp(power * 0.55f, 0.0f, 2.5f);
+                    }
                 }
                 domeTint = {
                     lr.color[0] * domeScale,
@@ -984,6 +997,37 @@ public:
                 gl.sizeParams[2] = lr.coneHalfAngleRad;
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
+                gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
+            } else if (lr.typeId == HdPrimTypeTokens->cylinderLight) {
+                gl.posDirType[0] = float(pos[0]);
+                gl.posDirType[1] = float(pos[1]);
+                gl.posDirType[2] = float(pos[2]);
+                gl.posDirType[3] = 5.0f;
+                const float rWorld = std::max(lr.radius * scaleY, 0.02f);
+                const float lenWorld = std::max(lr.length * scaleX, 0.05f);
+                gl.colorIntensity[3] = normAreaIntensity(power, 2.0f * 3.14159265f * rWorld * lenWorld, lr.normalize);
+                gl.sizeParams[0] = rWorld;
+                gl.sizeParams[1] = lenWorld;
+                gl.sizeParams[2] = lr.coneHalfAngleRad;
+                gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
+                gl.rightVec[3] = lr.coneSoftness;
+                gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
+            } else if (lr.typeId == TfToken("portalLight") || lr.typeId == HdPrimTypeTokens->pluginLight) {
+                gl.posDirType[0] = float(pos[0]);
+                gl.posDirType[1] = float(pos[1]);
+                gl.posDirType[2] = float(pos[2]);
+                gl.posDirType[3] = 6.0f;
+                const float wWorld = std::max(lr.width * scaleX, 0.05f);
+                const float hWorld = std::max(lr.height * scaleY, 0.05f);
+                gl.colorIntensity[0] = 1.0f;
+                gl.colorIntensity[1] = 1.0f;
+                gl.colorIntensity[2] = 1.0f;
+                gl.colorIntensity[3] = std::max(power, 1.0f);
+                gl.sizeParams[0] = wWorld;
+                gl.sizeParams[1] = hWorld;
+                gl.sizeParams[2] = 0.0f;
+                gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
+                gl.rightVec[3] = 0.0f;
                 gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
             } else {
                 continue;
@@ -2024,6 +2068,10 @@ public:
             bool hasOrmEnable = false;
             bool ormEnable = false;
             std::string ormTexPath;
+            std::string emissiveTexPath;
+            std::string aoTexPath;
+            float aoStrength = 1.0f;
+            int aoChannel = 0; // .r (ORM & grayscale compatible)
             float diffuseTint[3] = {1.0f, 1.0f, 1.0f};
             bool hasDiffuseTint = false;
             float albedoBrightness = 1.0f;
@@ -2186,6 +2234,11 @@ public:
                         } else if (outName == "opacity") {
                             opacityTexPath = fit->second;
                             slot = 4;
+                        } else if (outName == "emissiveColor" || outName == "emissive_color" || outName == "emission_color") {
+                            emissiveTexPath = fit->second;
+                        } else if (outName == "occlusion" || outName == "ambientOcclusion" || outName == "ao") {
+                            aoTexPath = fit->second;
+                            aoChannel = channelFromOutputName(inName, 0);
                         }
                         if (slot >= 0) {
                             slotXforms[slot] = xformForTexNode(rel.inputId);
@@ -2247,6 +2300,17 @@ public:
                                        k == "geometry_opacity_image") {
                                 const std::string p = extractAssetPathString(pVal);
                                 if (!p.empty()) { opacityTexPath = p; slotUseOmni[4] = true; }
+                            } else if (k == "emissive_mask_texture" || k == "emissive_color_texture" ||
+                                       k == "emission_color_texture" || k == "emission_color_image" ||
+                                       k == "emissive_texture") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) { emissiveTexPath = p; }
+                            } else if (k == "ao_texture" || k == "ambient_occlusion_texture" ||
+                                       k == "occlusion_texture") {
+                                const std::string p = extractAssetPathString(pVal);
+                                if (!p.empty()) { aoTexPath = p; aoChannel = 0; }
+                            } else if (k == "ao_to_diffuse" || k == "ao_influence" || k == "occlusion_strength") {
+                                extractFloat(pVal, aoStrength);
                             } else if (k == "texture_scale") {
                                 if (extractVec2(pVal, omniScale)) omniXformSet = true;
                             } else if (k == "texture_translate") {
@@ -2391,6 +2455,10 @@ public:
 
             // Route OmniPBR ORM_texture (R=AO, G=Roughness, B=Metallic) when enabled
             if (!ormTexPath.empty() && (!hasOrmEnable || ormEnable)) {
+                if (aoTexPath.empty()) {
+                    aoTexPath = ormTexPath;
+                    aoChannel = 0;
+                }
                 if (roughnessTexPath.empty()) {
                     roughnessTexPath = ormTexPath;
                     slotUseOmni[2] = true;
@@ -2409,6 +2477,7 @@ public:
                 mat.emissiveStrength[1] = 0.0f;
                 mat.emissiveStrength[2] = 0.0f;
                 mat.emissiveStrength[3] = 0.0f;
+                emissiveTexPath.clear();
             } else if (hasEmissionWeight) {
                 const float w = std::max(0.0f, emissionWeight);
                 mat.emissiveStrength[3] *= w;
@@ -2416,8 +2485,17 @@ public:
                     mat.emissiveStrength[0] = 0.0f;
                     mat.emissiveStrength[1] = 0.0f;
                     mat.emissiveStrength[2] = 0.0f;
+                    emissiveTexPath.clear();
                 }
+            } else if (!emissiveTexPath.empty() && mat.emissiveStrength[3] <= 0.0f) {
+                mat.emissiveStrength[0] = 1.0f;
+                mat.emissiveStrength[1] = 1.0f;
+                mat.emissiveStrength[2] = 1.0f;
+                mat.emissiveStrength[3] = 1.0f;
             }
+            mat.extraParams[0] = std::clamp(aoStrength, 0.0f, 1.0f);
+            mat.extraParams[1] = 1.0f;
+            mat.extraParams[2] = static_cast<float>(std::clamp(aoChannel, 0, 3));
 
             // Pack normal bump factor & flags into GpuMaterialData
             mat.glassTintPad[3] = std::max(0.0f, bumpFactor);
@@ -2558,6 +2636,21 @@ public:
                         mat.opacityFlags &= ~1u;
                     }
                 }
+                if (!emissiveTexPath.empty()) {
+                    mat.extraTexIds[0] = param->registerTextureLocked(
+                        emissiveTexPath, /*isSrgb=*/!isLinearHdrExtension(emissiveTexPath), /*flipVertical=*/true);
+                    if (mat.extraTexIds[0] >= 0 &&
+                        (mat.emissiveStrength[0] + mat.emissiveStrength[1] + mat.emissiveStrength[2]) <= 1e-4f) {
+                        mat.emissiveStrength[0] = 1.0f;
+                        mat.emissiveStrength[1] = 1.0f;
+                        mat.emissiveStrength[2] = 1.0f;
+                        if (mat.emissiveStrength[3] <= 0.0f) mat.emissiveStrength[3] = 1.0f;
+                    }
+                }
+                if (!aoTexPath.empty()) {
+                    mat.extraTexIds[1] = param->registerTextureLocked(
+                        aoTexPath, /*isSrgb=*/false, /*flipVertical=*/true);
+                }
                 if (authoredDiffuse || mat.texIds[0] >= 0) {
                     mat.opacityFlags |= 8u; // hasAuthoredDiffuse: do not tint by mesh displayColor
                 }
@@ -2625,6 +2718,7 @@ public:
         lr.radius = readFloat(HdLightTokens->radius, 0.25f);
         lr.width = readFloat(HdLightTokens->width, 1.0f);
         lr.height = readFloat(HdLightTokens->height, 1.0f);
+        lr.length = readFloat(HdLightTokens->length, 1.0f);
 
         // UsdLuxShapingAPI SpotLight cone angle & softness
         VtValue coneVal = sceneDelegate->GetLightParamValue(id, HdLightTokens->shapingConeAngle);
@@ -3542,6 +3636,9 @@ public:
             HdPrimTypeTokens->sphereLight,
             HdPrimTypeTokens->rectLight,
             HdPrimTypeTokens->diskLight,
+            HdPrimTypeTokens->cylinderLight,
+            TfToken("portalLight"),
+            HdPrimTypeTokens->pluginLight,
             HdPrimTypeTokens->domeLight,
             HdPrimTypeTokens->simpleLight,
         };
@@ -3676,6 +3773,9 @@ public:
             typeId == HdPrimTypeTokens->sphereLight ||
             typeId == HdPrimTypeTokens->rectLight ||
             typeId == HdPrimTypeTokens->diskLight ||
+            typeId == HdPrimTypeTokens->cylinderLight ||
+            typeId == TfToken("portalLight") ||
+            typeId == HdPrimTypeTokens->pluginLight ||
             typeId == HdPrimTypeTokens->domeLight ||
             typeId == HdPrimTypeTokens->simpleLight) {
             return new HdRadeonLight(sprimId, typeId);
@@ -3738,6 +3838,40 @@ private:
     std::unique_ptr<HdRadeonRenderParam> _renderParam;
     HdResourceRegistrySharedPtr _resourceRegistry;
 };
+
+extern "C" __attribute__((visibility("default"))) int hdRadeonPathTracerExportAovFd(
+    const char* aovName,
+    int* outFd,
+    uint64_t* outAllocSize,
+    uint64_t* outDataSize,
+    uint32_t* outWidth,
+    uint32_t* outHeight) {
+    if (!aovName || !outFd || !outAllocSize || !outDataSize) return 0;
+    *outFd = -1;
+    *outAllocSize = 0;
+    *outDataSize = 0;
+    if (outWidth) *outWidth = 0;
+    if (outHeight) *outHeight = 0;
+
+    std::lock_guard<std::mutex> gLk(gActiveParamMutex);
+    auto* param = gActiveRenderParam;
+    if (!param) return 0;
+    std::lock_guard<std::mutex> pLk(param->mutex);
+    if (!param->engine || !param->engine->extMemFdSupported()) return 0;
+
+    int fd = -1;
+    uint64_t allocSize = 0;
+    uint64_t dataSize = 0;
+    if (!param->engine->exportAovBufferFd(aovName, fd, allocSize, dataSize)) {
+        return 0;
+    }
+    *outFd = fd;
+    *outAllocSize = allocSize;
+    *outDataSize = dataSize;
+    if (outWidth) *outWidth = param->engine->currentWidth();
+    if (outHeight) *outHeight = param->engine->currentHeight();
+    return 1;
+}
 
 } // namespace
 

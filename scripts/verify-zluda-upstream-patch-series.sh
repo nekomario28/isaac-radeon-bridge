@@ -19,8 +19,8 @@ shopt -s nullglob
 PATCHES=("$PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
 shopt -u nullglob
 
-if [[ "${#PATCHES[@]}" -ne 9 ]]; then
-  echo "Expected 9 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
+if [[ "${#PATCHES[@]}" -ne 11 ]]; then
+  echo "Expected 11 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
   exit 1
 fi
 
@@ -45,7 +45,7 @@ for i in 0 1 2 4; do
   git -C "$solo" apply --check "$p"
 done
 
-# 2. Verify 0001..0008 applied sequentially match the monolithic patch byte-for-byte.
+# 2. Verify 0001..0010 applied sequentially match the monolithic patch byte-for-byte.
 seq_dir="$TMP/seq"
 ref_dir="$TMP/ref"
 git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$seq_dir"
@@ -56,6 +56,7 @@ done
 git -C "$ref_dir" apply "$MONO_PATCH"
 
 for rel in \
+  ptx/src/pass/llvm/emit.rs \
   ptx/src/pass/replace_instructions_with_functions.rs \
   zluda/src/impl/device.rs \
   zluda/src/impl/driver.rs \

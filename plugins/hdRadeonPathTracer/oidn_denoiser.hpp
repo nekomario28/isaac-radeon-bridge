@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -50,6 +52,10 @@ public:
         };
 
         pNewDevice_ = reinterpret_cast<FnNewDevice>(loadSym("oidnNewDevice"));
+        pNewDeviceByID_ = reinterpret_cast<FnNewDeviceByID>(loadSym("oidnNewDeviceByID"));
+        pGetNumPhysicalDevices_ = reinterpret_cast<FnGetNumPhysicalDevices>(loadSym("oidnGetNumPhysicalDevices"));
+        pGetPhysicalDeviceInt_ = reinterpret_cast<FnGetPhysicalDeviceInt>(loadSym("oidnGetPhysicalDeviceInt"));
+        pGetPhysicalDeviceString_ = reinterpret_cast<FnGetPhysicalDeviceString>(loadSym("oidnGetPhysicalDeviceString"));
         pCommitDevice_ = reinterpret_cast<FnCommitDevice>(loadSym("oidnCommitDevice"));
         pReleaseDevice_ = reinterpret_cast<FnReleaseDevice>(loadSym("oidnReleaseDevice"));
         pGetDeviceError_ = reinterpret_cast<FnGetDeviceError>(loadSym("oidnGetDeviceError"));
@@ -74,9 +80,10 @@ public:
         }
 
         // OIDNDeviceType: DEFAULT=0, CPU=1, SYCL=2, CUDA=3, HIP=4
-        auto selfTestDevice = [&](void* dev) -> bool {
+        auto selfTestDevice = [&](void* dev, float& maxDiffOut) -> bool {
             // Verify the backend does not corrupt a noiseless 64x64 grey gradient
-            // (guards against upstream OIDN HIP kernel bugs on some ROCm/gfx builds).
+            // (guards against upstream OIDN HIP CK kernel races on some ROCm/gfx1101 builds).
+            maxDiffOut = -1.0f;
             constexpr uint32_t kW = 64u, kH = 64u;
             constexpr size_t kN = size_t(kW) * size_t(kH);
             constexpr size_t kBytes = kN * 3u * sizeof(float);
@@ -100,8 +107,13 @@ public:
                     float maxDiff = 0.0f;
                     for (size_t i = 0; i < outImg.size(); ++i) {
                         const float d = std::abs(outImg[i] - 0.5f);
-                        if (!std::isfinite(outImg[i]) || d > maxDiff) maxDiff = d;
+                        if (!std::isfinite(outImg[i])) {
+                            maxDiff = 999.0f;
+                            break;
+                        }
+                        if (d > maxDiff) maxDiff = d;
                     }
+                    maxDiffOut = maxDiff;
                     pass = (maxDiff < 0.05f);
                 }
             }
@@ -111,8 +123,7 @@ public:
             return pass;
         };
 
-        auto tryDevice = [&](int devType, const char* label, bool runSelfTest) -> bool {
-            void* dev = pNewDevice_(devType);
+        auto validateAndAdoptDevice = [&](void* dev, const std::string& label, bool runSelfTest) -> bool {
             if (!dev) return false;
             const char* errMsg = nullptr;
             if (pGetDeviceError_(dev, &errMsg) != 0) {
@@ -124,23 +135,66 @@ public:
                 pReleaseDevice_(dev);
                 return false;
             }
-            if (runSelfTest && !selfTestDevice(dev)) {
-                std::cerr << "[HdRadeonPathTracer] OIDN " << label
-                          << " failed numerical self-test; falling back to OIDN CPU\n";
-                pReleaseDevice_(dev);
-                return false;
+            if (runSelfTest) {
+                float maxDiff = -1.0f;
+                if (!selfTestDevice(dev, maxDiff)) {
+                    std::cerr << "[HdRadeonPathTracer] OIDN " << label
+                              << " failed numerical self-test (maxDiff=" << maxDiff
+                              << "); falling back to OIDN CPU\n";
+                    pReleaseDevice_(dev);
+                    return false;
+                }
             }
             device_ = dev;
             backendName_ = label;
             return true;
         };
 
+        auto tryDiscreteHipDevice = [&](bool runSelfTest) -> bool {
+            if (pGetNumPhysicalDevices_ && pGetPhysicalDeviceInt_ && pNewDeviceByID_) {
+                const int nDevs = pGetNumPhysicalDevices_();
+                int bestId = -1;
+                std::string bestName;
+                for (int i = 0; i < nDevs; ++i) {
+                    if (pGetPhysicalDeviceInt_(i, "type") != 4) continue;
+                    const char* rawName = pGetPhysicalDeviceString_ ? pGetPhysicalDeviceString_(i, "name") : nullptr;
+                    const std::string devName = rawName ? std::string(rawName) : std::string("AMD Radeon GPU");
+                    const bool isIntegrated = (devName.find("Graphics") != std::string::npos &&
+                                               devName.find("RX ") == std::string::npos &&
+                                               devName.find("PRO ") == std::string::npos);
+                    if (bestId < 0 || !isIntegrated) {
+                        bestId = i;
+                        bestName = devName;
+                        if (!isIntegrated) break;
+                    }
+                }
+                if (bestId >= 0) {
+                    void* dev = pNewDeviceByID_(bestId);
+                    if (validateAndAdoptDevice(dev, "HIP (" + bestName + ")", runSelfTest)) {
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            return validateAndAdoptDevice(pNewDevice_(4), "HIP (AMD Radeon GPU)", runSelfTest);
+        };
+
+        // Default to CPU backend: probing OIDN HIP dlopens libOpenImageDenoise_device_hip.so
+        // (linked to system ROCm libamdhip64.so), which can collide with PyTorch's bundled ROCm
+        // libhsa-runtime64.so inside Isaac Sim and suffers from upstream OIDN 2.5.x gfx1101 HIP
+        // kernel numerical corruption (maxDiff > 1.3 on constant 0.5 grey). Users on verified
+        // ROCm/OIDN builds can explicitly opt in with ISAAC_RADEON_OIDN_BACKEND=hip.
+        const char* envBackend = std::getenv("ISAAC_RADEON_OIDN_BACKEND");
+        const std::string backendPref = envBackend ? std::string(envBackend) : std::string("cpu");
+        const bool wantHip = (backendPref == "hip" || backendPref == "HIP" || backendPref == "hip-unsafe");
+        const bool forceHipUnsafe = (backendPref == "hip-unsafe");
+
         bool ok = false;
-        if (preferHip) {
-            ok = tryDevice(4, "HIP (AMD Radeon GPU)", /*runSelfTest=*/true);
+        if (preferHip && wantHip) {
+            ok = tryDiscreteHipDevice(/*runSelfTest=*/!forceHipUnsafe);
         }
         if (!ok) {
-            ok = tryDevice(1, "CPU", /*runSelfTest=*/false);
+            ok = validateAndAdoptDevice(pNewDevice_(1), "CPU", /*runSelfTest=*/false);
         }
         if (!ok) {
             cleanup();
@@ -239,6 +293,10 @@ public:
 
 private:
     using FnNewDevice = void* (*)(int);
+    using FnNewDeviceByID = void* (*)(int);
+    using FnGetNumPhysicalDevices = int (*)();
+    using FnGetPhysicalDeviceInt = int (*)(int, const char*);
+    using FnGetPhysicalDeviceString = const char* (*)(int, const char*);
     using FnCommitDevice = void (*)(void*);
     using FnReleaseDevice = void (*)(void*);
     using FnGetDeviceError = int (*)(void*, const char**);
@@ -287,6 +345,10 @@ private:
     std::string backendName_;
 
     FnNewDevice pNewDevice_ = nullptr;
+    FnNewDeviceByID pNewDeviceByID_ = nullptr;
+    FnGetNumPhysicalDevices pGetNumPhysicalDevices_ = nullptr;
+    FnGetPhysicalDeviceInt pGetPhysicalDeviceInt_ = nullptr;
+    FnGetPhysicalDeviceString pGetPhysicalDeviceString_ = nullptr;
     FnCommitDevice pCommitDevice_ = nullptr;
     FnReleaseDevice pReleaseDevice_ = nullptr;
     FnGetDeviceError pGetDeviceError_ = nullptr;

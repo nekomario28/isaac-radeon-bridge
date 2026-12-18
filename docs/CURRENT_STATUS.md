@@ -7,6 +7,21 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-19, `v0.7.10` — PhysX GPU Mesh-to-Mesh Collisions 5/5, ZLUDA Patches 0010–0011, Isaac Lab Vision RL, `HdRadeonPathTracer v7`, & Kit `carb.cudainterop` Zero-Copy)
+
+- **PhysX 5 GPU Mesh-to-Mesh Collisions (`compat/zluda-upstream-patches/0010`, `scripts/probe-zluda-physx-mesh-collisions.py`)**:
+  - Root-caused LLVM 21 `noundef`/`poison` UB guard elimination on uninitialized PTX `.reg` allocas (converted to `StateSpace::Local` by `insert_explicit_load_store`), zero-initialized scalar/vector local allocas in `ptx/src/pass/llvm/emit.rs`, and bumped ZLUDA cache `compiler_version` to `"builtin-regzero"`.
+  - Live RX 7800 XT `./python.sh` verification: **5/5 PASS** (`convexHull_vs_trimesh`, `convexDecomp_vs_convexDecomp`, `convexDecomp_vs_trimesh`, `sdf_dyn_vs_static`, `sdf_dyn_vs_dyn`) with `0` page faults and `0` contact-buffer overflows, plus non-regression PASS on `scripts/probe-zluda-physx-convex-and-particles.py`.
+- **ZLUDA Patch `0011` (`cuGraphMemAllocNodeGetParams` / `cuGraphMemFreeNodeGetParams` / `cuStreamUpdateCaptureDependencies{,_ptsz}`), KFD HIP dGPU Auto-Selection, & Isaac Lab Vision RL (`scripts/probe-isaaclab-vision-and-graph.py`)**:
+  - `ZLUDA_PATCH_SERIES_VERIFY=PASS count=11 standalone_checked=4 byte_exact_with_monolith=true`.
+  - `scripts/common-env.sh` `isaac_radeon_detect_hip_dgpu_index` automatically resolves the discrete Radeon HIP index on APU+dGPU hosts.
+  - `Isaac-Cartpole-Camera-Direct` (`NewtonWarpRenderer` + `CNNModel` PPO) completed live on RX 7800 XT (**13.0 s**, **585 steps/s**, finite responsive tensor `shape=[4, 6, 96, 96]`, `motion_delta_mean=0.007273`); `wp.ScopedCapture` and `torch.cuda.CUDAGraph` verified live; MuJoCo-Warp `m.opt.graph_conditional=False` identified as the official non-conditional CUDA Graph path on ROCm 7.1.
+- **`HdRadeonPathTracer v7` + Vulkan → HIP / ZLUDA Zero-Copy AOVs + Kit `carb.cudainterop` (`scripts/probe-radeon-pathtracer-v7-features.py`)**:
+  - Live RX 7800 XT **7/7 PASS**: `emissive_texture` (`231.12` vs `9.57`), `ao_texture` (`141.57` vs `35.73`), `mesh_light_nee` (`225.18` warm with 0 USD lights), `cylinder_light` (`148.85` cyan), `portal_light` (`165.46`), `restir_gi` (indirect red bounce `+21.23` with `DomeLight intensity=0` fix), and **5/5 Vulkan → HIP zero-copy AOVs** (`color`, `depth`, `normal`, `albedo`, `ids` via `hdRadeonPathTracerExportAovFd` + `hipImportExternalMemory`).
+  - Live Kit `carb.cudainterop` + ZLUDA `cuImportExternalMemory` / `cuExternalMemoryGetMappedBuffer` / `cuDeviceGetUuid` (`00000000030000000000000000000000`) verified live on RX 7800 XT (`536,676` non-zero RGBA16F bytes read from Vulkan VRAM with `0` errors).
+  - v5 24-light ReSTIR-DI non-regression PASS (`anim_2spp_fps=24.85`, `conv_fps=480.7`, `floor_hf_noise=0.704`).
+  - OIDN 2.5.1 HIP standalone on `gfx1101` measured `maxDiff=1.322` corruption on constant `0.5` grey (plus in-process ROCm 7.1/7.17 HSA ABI collision); defaulted to safe CPU backend with explicit opt-in `ISAAC_RADEON_OIDN_BACKEND=hip`.
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-18, `HdRadeonPathTracer v6` — Split Diffuse/Specular NRD SVGF, Virtual Motion Vectors, Quality Presets, & Full Bug-Sweep)
 
 - **`HdRadeonPathTracer v6` Split Diffuse/Specular NRD SVGF + Virtual Motion Vectors + Quality Presets**:

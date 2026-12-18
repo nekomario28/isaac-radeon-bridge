@@ -1,0 +1,89 @@
+From c82073deb8d93c7d148757335c624b3814b103cf Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge <isaac-radeon-bridge@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:06:37 +0900
+Subject: [PATCH] ptx: zero-initialize scalar/vector local allocas to prevent
+ poison/noundef UB in warp shuffles
+
+In ZLUDA's PTX-to-LLVM pipeline, insert_explicit_load_store lowers PTX
+virtual registers (.reg) into StateSpace::Local allocas without initializers.
+Warp-cooperative CUDA kernels (including PhysX 5 midphaseGeneratePairs,
+triangleTriangleCollision, and SDF narrowphase) routinely write a register
+only on a subset of lanes (e.g. if (lane < 4) r = ptr[lane];) before all
+32 lanes execute shfl.sync.idx(r, 0..3). Because __zluda_ptx_impl_shfl_sync_*
+in zluda_ptx_impl.bc marks its value parameter noundef, LLVM 21 treats the
+uninitialized alloca on inactive lanes as poison flowing into a noundef
+argument (immediate UB) and eliminates the guarding lane-bounds branch,
+causing all 32 lanes to perform out-of-bounds global loads.
+
+Zero-initializing scalar and vector Local/Reg allocas in the entry block
+gives inactive lanes a defined 0 (while mem2reg/SROA eliminates the store
+whenever all paths define the register), fixing GPU PhysX convexDecomposition
+vs triangleMesh page faults and SDF contact buffer overflows. Also bumps
+ZLUDA's module cache compiler_version key to invalidate stale cached ELFs.
+---
+ ptx/src/pass/llvm/emit.rs | 25 ++++++++++++++++++++++++-
+ zluda/src/impl/module.rs  |  2 +-
+ 2 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/ptx/src/pass/llvm/emit.rs b/ptx/src/pass/llvm/emit.rs
+index 68b82c3..e424225 100644
+--- a/ptx/src/pass/llvm/emit.rs
++++ b/ptx/src/pass/llvm/emit.rs
+@@ -547,10 +547,11 @@ impl<'a> MethodEmitContext<'a> {
+     }
+ 
+     fn emit_variable(&mut self, var: ast::Variable<SpirvWord>) -> Result<(), TranslateError> {
++        let llvm_type = get_type(self.context, &var.info.v_type)?;
+         let alloca = unsafe {
+             LLVMZludaBuildAlloca(
+                 self.variables_builder.get(),
+-                get_type(self.context, &var.info.v_type)?,
++                llvm_type,
+                 get_state_space(var.info.state_space)?,
+                 self.resolver.get_or_add_raw(var.name),
+             )
+@@ -562,6 +563,28 @@ impl<'a> MethodEmitContext<'a> {
+         if !var.info.array_init.is_empty() {
+             return Err(error_unreachable());
+         }
++        // PTX virtual registers (.reg) are lowered to `StateSpace::Local` allocas
++        // by `insert_explicit_load_store` before LLVM emission. Hardware registers
++        // never hold LLVM poison, whereas leaving conditionally written registers
++        // (e.g. warp-cooperative `if (lane < 4) v = ptr[lane]; shfl.sync(v, ...)`)
++        // uninitialized causes LLVM's optimizer to observe `poison` flowing into
++        // `noundef` parameters of `__zluda_ptx_impl_*` bitcode and delete the
++        // guarding branch as unreachable UB. Zero-initializing scalar/vector local
++        // allocas in the entry block is eliminated by mem2reg/SROA whenever all
++        // paths define the register, while giving inactive lanes a defined 0.
++        if matches!(
++            var.info.state_space,
++            ast::StateSpace::Reg | ast::StateSpace::Local
++        ) && matches!(var.info.v_type, ast::Type::Scalar(_) | ast::Type::Vector(..))
++        {
++            unsafe {
++                LLVMBuildStore(
++                    self.variables_builder.get(),
++                    LLVMConstNull(llvm_type),
++                    alloca,
++                )
++            };
++        }
+         Ok(())
+     }
+ 
+diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
+index df50bb1..05ff3ac 100644
+--- a/zluda/src/impl/module.rs
++++ b/zluda/src/impl/module.rs
+@@ -668,7 +668,7 @@ fn get_cache_key<'a, 'b>(
+     let serialized_attributes = serde_json::to_string(attributes).ok()?;
+     Some(zluda_cache::ModuleKey {
+         hash: blake3::hash(text.as_bytes()).to_hex(),
+-        compiler_version: "builtin",
++        compiler_version: "builtin-regzero",
+         zluda_version: env!("VERGEN_GIT_SHA"),
+         device: isa,
+         backend_key: serialized_attributes,
+-- 
+2.56.1
+
