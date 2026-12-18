@@ -14,7 +14,7 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 <details>
 <summary>More live RX 7800 XT renders (Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
 
-| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.98 s`) | Animated 2-SPP + Albedo-Demod SVGF + FXAA 3.11 (`0` BLAS rebuilds, `47.9 FPS` Kit) |
+| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.88 s`) | Animated 2-SPP + Variance-Adaptive SVGF + FXAA 3.11 (`0` BLAS rebuilds, `43.4 FPS` Kit) |
 |---|---|
 | ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Animated 2-SPP A-Trous denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
 

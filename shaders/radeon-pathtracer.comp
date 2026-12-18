@@ -1323,6 +1323,7 @@ void main() {
         bool prevWasDelta = true;
         bool hitRoughSurface = false;
         float minBounceRoughness = 0.0;
+        float totalRayDist = 0.0;
 
         uint rFlags = ((uCam.counts.w & 2u) != 0u) ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
         for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
@@ -1383,6 +1384,7 @@ void main() {
             }
 
             float tHit = geomT;
+            totalRayDist += tHit;
             vec3 hitPos = rayOrig + rayDir * tHit;
 
             uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
@@ -1439,14 +1441,19 @@ void main() {
             float transmission = clamp(mRghIor.z, 0.0, 1.0);
             float clearcoat = clamp(mRghIor.w, 0.0, 1.0);
 
-            // Analytical ray-cone UV footprint LOD for mipmapped texture sampling (eliminates distant shimmer)
-            float triWorldArea = max(length(cross(e1, e2)), 1e-8);
+            // Analytical world-space accumulated ray-cone UV footprint LOD (eliminates texture & reflection shimmer)
+            mat3 modelMat = transpose(mat3(
+                inst.modelRow0.xyz,
+                inst.modelRow1.xyz,
+                inst.modelRow2.xyz
+            ));
+            float triWorldArea = max(length(cross(modelMat * e1, modelMat * e2)), 1e-8);
             vec2 duv1Base = uv1 - uv0;
             vec2 duv2Base = uv2 - uv0;
             float triUvArea = abs(duv1Base.x * duv2Base.y - duv1Base.y * duv2Base.x);
-            float coneDiam = (isOrtho ? orthoFootprint : (tHit * pixelSpread)) / max(abs(dot(NgFace, -rayDir)), 0.2);
+            float coneDiam = (isOrtho ? orthoFootprint : (totalRayDist * pixelSpread)) / max(abs(dot(NgFace, -rayDir)), 0.2);
             float uvFootprint = coneDiam * sqrt(max(triUvArea, 1e-10) / triWorldArea);
-            float bounceLodBias = (bounce > 0u) ? (1.0 + roughness * 2.5) : 0.0;
+            float bounceLodBias = (bounce > 0u) ? (1.5 + roughness * 2.5) : 0.0;
 
             // Sample bound 2D UV textures with per-slot UsdTransform2d / OmniPBR UV transforms & mip LOD
             if (mTexIds.x >= 0) {
@@ -1508,11 +1515,6 @@ void main() {
                 if (abs(det) > 1e-7) {
                     float invDet = 1.0 / det;
                     vec3 tLocal = (e1 * duv2.y - e2 * duv1.y) * invDet;
-                    mat3 modelMat = transpose(mat3(
-                        inst.modelRow0.xyz,
-                        inst.modelRow1.xyz,
-                        inst.modelRow2.xyz
-                    ));
                     surfT = modelMat * tLocal;
                     surfT = surfT - Nface * dot(surfT, Nface);
                     float tLen = length(surfT);
@@ -1529,9 +1531,12 @@ void main() {
                 if ((mOpFlags & 32u) != 0u) surfB = -surfB;
                 if (mTexIds.y >= 0 && bumpFactor > 1e-4) {
                     uvec4 tm1 = texMeta[mTexIds.y];
-                    float lod1 = log2(max(uvFootprint * float(max(tm1.y, tm1.z)), 1.0)) + bounceLodBias;
+                    float lod1 = log2(max(uvFootprint * float(max(tm1.y, tm1.z)), 1.0)) + bounceLodBias + 0.35;
                     vec3 mapN = sampleTex2DMip(mTexIds.y, applyUvXform(matId, 1, uv), false, lod1).xyz * 2.0 - 1.0;
-                    mapN.xy *= bumpFactor;
+                    float effBump = bumpFactor * clamp(1.0 - max(lod1, 0.0) * 0.12, 0.25, 1.0);
+                    mapN.xy *= effBump;
+                    // Toksvig-style specular roughness AA prevents normal-map moire / sparkle on fine weaves
+                    roughness = clamp(sqrt(roughness * roughness + min(max(lod1, 0.0) * 0.018, 0.08)), 0.02, 1.0);
                     vec3 perturbed = normalize(surfT * mapN.x + surfB * mapN.y + Nface * max(mapN.z, 0.15));
                     if (dot(perturbed, NgFace) > 0.05) {
                         Nface = perturbed;
@@ -1709,10 +1714,13 @@ void main() {
             float coatF0 = (coatIor - 1.0) / (coatIor + 1.0);
             coatF0 *= coatF0;
 
+            // Avoid noisy stochastic clearcoat lobe splitting on secondary bounces at low SPP
+            // (eliminates bright/dark salt-and-pepper noise when chrome/glass reflects clearcoated floors)
+            float effClearcoat = (bounce > 0u && spp <= 4u) ? 0.0 : clearcoat;
             vec4 mSheen = materials[matId].sheenColorRough;
             float NdotV_s = max(dot(Nface, V), 1e-4);
-            float Fc_view = clearcoat * F_Schlick(NdotV_s, vec3(coatF0)).r;
-            float coatProb = (clearcoat > 1e-4) ? clamp(Fc_view * 1.4, 0.08 * clearcoat, 0.55) : 0.0;
+            float Fc_view = effClearcoat * F_Schlick(NdotV_s, vec3(coatF0)).r;
+            float coatProb = (effClearcoat > 1e-4) ? clamp(Fc_view * 1.4, 0.08 * effClearcoat, 0.55) : 0.0;
 
             vec3 F0 = mix(vec3(0.04), albedo, metallic);
             vec3 F_view = F_Schlick(NdotV_s, F0);
@@ -1727,7 +1735,7 @@ void main() {
             bsdf.ay = ay;
             bsdf.T = T_aniso;
             bsdf.B = B_aniso;
-            bsdf.clearcoat = clearcoat;
+            bsdf.clearcoat = effClearcoat;
             bsdf.coatAlpha = max(coatRough * coatRough, 0.0016);
             bsdf.coatF0 = coatF0;
             bsdf.coatColor = mCoat.rgb;
@@ -1964,13 +1972,13 @@ void main() {
                     // Responsive anti-ghosting: quickly flush history if shadow/reflection abruptly changed
                     float lumaDiff = abs(histLum - curLum);
                     float maxAllowed = isSmoothSpec
-                        ? max(1.8 * histStd + 0.18 * max(curLum, 0.10), 0.14)
+                        ? max(2.8 * histStd + 0.30 * max(curLum, 0.15), 0.24)
                         : max(3.5 * histStd + 0.35 * max(curLum, 0.12), 0.25);
                     if (lumaDiff > maxAllowed) {
-                        prevLen = min(prevLen, isSmoothSpec ? 1.0 : 2.0);
+                        prevLen = min(prevLen, isSmoothSpec ? 2.0 : 2.0);
                     }
-                    float maxHist = isSmoothSpec ? (primaryMoved ? 4.5 : 8.0) : 16.0;
-                    float minAlpha = isSmoothSpec ? (primaryMoved ? 0.24 : 0.12) : 0.08;
+                    float maxHist = isSmoothSpec ? (primaryMoved ? 6.0 : 10.0) : 16.0;
+                    float minAlpha = isSmoothSpec ? (primaryMoved ? 0.18 : 0.10) : 0.08;
                     totalFrames = min(prevLen + 1.0, maxHist);
                     float alphaBlend = max(1.0 / totalFrames, minAlpha);
                     avgLin = mix(histCol, frameRadiance, alphaBlend);

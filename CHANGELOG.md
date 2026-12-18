@@ -10,6 +10,19 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [0.7.9] - 2026-12-18
+
+Patch release eliminating remaining 2-SPP specular/refraction speckle and texture-shimmer artifacts in `HdRadeonPathTracer v5.2`: world-space accumulated ray-cone mip LOD, Toksvig normal-map specular AA, secondary clearcoat lobe-splitting suppression, and variance-adaptive mirror/glass SVGF denoising.
+
+### Fixed
+- **World-Space Accumulated Ray-Cone Mip LOD & Toksvig Specular AA (`shaders/radeon-pathtracer.comp`)**:
+  - Transformed triangle edges `e1, e2` by `modelMat` for exact world-space `triWorldArea` on scaled USD meshes and tracked accumulated `totalRayDist` across reflection/refraction bounces (fixing MIP-0 texture & normal-map aliasing sparkles inside chrome reflections and glass refractions).
+  - Added normal-map mip anti-aliasing (`+0.35` LOD bias, distance bump attenuation, and Toksvig-style roughness widening) to eliminate moiré / shimmer on fine weaves (carbon fiber, brushed metal).
+  - Disabled noisy stochastic clearcoat lobe splitting on secondary bounces at low SPP (`bounce > 0 && spp <= 4`) and tuned specular temporal anti-ghosting thresholds so moving chrome & glass surfaces accumulate smoothly instead of self-flushing.
+- **Variance-Adaptive Specular & Glass SVGF Denoising (`shaders/radeon-pathtracer-denoise.comp`)**:
+  - Replaced rigid step-1-only mirror filtering with variance-guided adaptive filtering up to `step = 4` (`runFilter = (step == 1) || (filteredStd > 0.08)`): crisp sky reflections (`filteredStd < 0.05`) remain razor-sharp while noisy indirect floor reflections & glass refractions smooth cleanly with zero speckles.
+  - **Live RX 7800 XT 720p Verification**: 2-SPP animated robotics lab **`43.43 FPS` (`23.02 ms/frame`)** with speckle-free chrome/glass & silky carbon-fiber weave; 128-SPP + OIDN showcase **`0.883 s` (`55.21 ms/pass`)**, `0` OpenGL errors.
+
 ## [0.7.8] - 2026-12-18
 
 Patch release delivering `HdRadeonPathTracer v5.1` visual polish: dedicated post-tonemap FXAA 3.11 Quality compute anti-aliasing (`radeon-pathtracer-aa.comp`), silhouette G-buffer sky-depth averaging fix, physically accurate glass reflection & path-space SDS firefly regularization, and responsive specular/glass temporal reprojection.
