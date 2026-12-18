@@ -180,6 +180,15 @@ public:
     const RenderStats& stats() const { return stats_; }
     bool extMemFdSupported() const { return extMemFdSupported_; }
     uint64_t renderTargetGeneration() const { return renderTargetGen_; }
+    bool willRunOidn(uint32_t sppPerFrame, bool enableDenoise, uint32_t targetMaxSamples) const {
+        if (!enableDenoise || !oidn_.available() || denoiserMode_ == "atrous" || denoiserMode_ == "off") {
+            return false;
+        }
+        const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
+        const bool isConvergedFrame = (targetMaxSamples > 0u && nextAccumSamples >= targetMaxSamples);
+        const bool isOidnCheckpoint = isConvergedFrame || (nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
+        return (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
+    }
 
     bool hasMatchingLayout(const std::vector<uint64_t>& geomKeys) const {
         if (!sceneReady_ || geomKeys.empty() || geomKeys.size() != cachedInstLayout_.size()) {
@@ -670,7 +679,11 @@ public:
         lastMaterials_ = mats;
         lastLights_ = lts;
         lastDomeTint_ = domeTint_;
+        lastDomeEnvToWorld_ = domeEnvToWorld_;
+        lastDomeHasExplicitOffset_ = domeHasExplicitOffset_;
         hasPrevFrame_ = false;
+        hasPrevReservoirs_ = false;
+        prevFrameWasTemporal_ = false;
 
         sceneReady_ = true;
         frameIndex_ = 0;
@@ -688,6 +701,8 @@ public:
         stats_.accumulatedSamples = 0;
         if (invalidateHistory) {
             hasPrevFrame_ = false;
+            hasPrevReservoirs_ = false;
+            prevFrameWasTemporal_ = false;
         }
     }
 
@@ -736,6 +751,7 @@ public:
         const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ && (apertureRadius <= 1e-6f);
         const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
         const bool restirActive = restirEnabled_ && (lightCount_ > 1u) && lightCdfReady_;
+        const bool restirHasPrev = restirActive && hasPrevReservoirs_ && hasPrevFrame_;
 
         GpuCameraParams cam{};
         std::memcpy(cam.invView, invView16, sizeof(cam.invView));
@@ -756,7 +772,9 @@ public:
             | (isOrtho ? 8u : 0u)
             | (temporalActive ? 16u : 0u)
             | (useLightCdf ? 32u : 0u)
-            | (restirActive ? 64u : 0u);
+            | (restirActive ? 64u : 0u)
+            | (prevFrameWasTemporal_ ? 128u : 0u)
+            | (restirHasPrev ? 256u : 0u);
         cam.envParams[0] = domeTint_[0];
         cam.envParams[1] = domeTint_[1];
         cam.envParams[2] = domeTint_[2];
@@ -890,7 +908,7 @@ public:
         if (needIdsCopy) ensureStagingBuf(stageIdsBuf_, idsBytes);
 
         if (needHalfCopy || needDepthCopy || needLinearCopy || needNormalCopy || needAlbedoCopy || needIdsCopy ||
-            temporalEnabled_ || skipCpuColorReadback || skipCpuDepthReadback) {
+            temporalEnabled_ || restirActive || skipCpuColorReadback || skipCpuDepthReadback) {
             VkMemoryBarrier cmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             cmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             cmb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
@@ -931,10 +949,14 @@ public:
             if (temporalEnabled_) {
                 VkBufferCopy v4Reg{0, 0, vec4Bytes};
                 VkBufferCopy idReg{0, 0, idsBytes};
-                vkCmdCopyBuffer(cmd_, accumBuf_.buffer, prevAccumBuf_.buffer, 1, &v4Reg);
+                vkCmdCopyBuffer(cmd_, diffAccumBuf_.buffer, prevDiffAccumBuf_.buffer, 1, &v4Reg);
+                vkCmdCopyBuffer(cmd_, specAccumBuf_.buffer, prevSpecAccumBuf_.buffer, 1, &v4Reg);
                 vkCmdCopyBuffer(cmd_, gbufNormalDepthBuf_.buffer, prevGbufNormalDepthBuf_.buffer, 1, &v4Reg);
                 vkCmdCopyBuffer(cmd_, outIdsBuf_.buffer, prevIdsBuf_.buffer, 1, &idReg);
                 vkCmdCopyBuffer(cmd_, momentsBuf_.buffer, prevMomentsBuf_.buffer, 1, &v4Reg);
+            }
+            if (restirActive) {
+                VkBufferCopy v4Reg{0, 0, vec4Bytes};
                 vkCmdCopyBuffer(cmd_, curReservoirsBuf_.buffer, prevReservoirsBuf_.buffer, 1, &v4Reg);
             }
         }
@@ -961,18 +983,7 @@ public:
             return static_cast<uint8_t>(std::clamp(s * 255.0f + 0.5f, 0.0f, 255.0f));
         };
         auto floatToHalfBits = [](float f) -> uint16_t {
-            uint32_t u = 0;
-            std::memcpy(&u, &f, sizeof(u));
-            const uint32_t sign = (u >> 16u) & 0x8000u;
-            const int32_t exp = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127 + 15;
-            uint32_t mant = u & 0x007FFFFFu;
-            if (exp <= 0) {
-                if (exp < -10) return static_cast<uint16_t>(sign);
-                mant = (mant | 0x00800000u) >> static_cast<uint32_t>(1 - exp);
-                return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13u));
-            }
-            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
-            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | ((mant + 0x00001000u) >> 13u));
+            return encodeHalfBits(f);
         };
         auto halfBitsToFloat = [](uint16_t h) -> float {
             const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16u;
@@ -1109,6 +1120,10 @@ public:
         prevCamPos_[1] = invView16[13];
         prevCamPos_[2] = invView16[14];
         hasPrevFrame_ = true;
+        prevFrameWasTemporal_ = temporalActive;
+        if (restirActive) {
+            hasPrevReservoirs_ = true;
+        }
         // Once a motion frame has rendered, sync prevModelRow = modelRow so subsequent static-object /
         // camera-only frames never re-apply stale object motion vectors.
         if (hasMotionPrevTransforms_ && instancesBuf_.mapped && !curInstInfos_.empty()) {
@@ -1130,7 +1145,7 @@ public:
         stats_.lastRenderMs = ms;
         stats_.denoiserBackend = oidnRan
             ? ("OIDN " + oidn_.backendName())
-            : (useAtrous ? (temporalEnabled_ ? "Vulkan SVGF-lite A-Trous" : "Vulkan A-Trous") : "None");
+            : (useAtrous ? (temporalEnabled_ ? "Vulkan Split-NRD SVGF" : "Vulkan Split-NRD A-Trous") : "None");
         const double estRays = double(width) * double(height) * double(std::max<uint32_t>(sppPerFrame, 1u)) * 3.5;
         stats_.mraysPerSec = (ms > 1e-4) ? (estRays / (ms * 1000.0)) : 0.0;
     }
@@ -1244,9 +1259,16 @@ private:
     Buffer envCdfBuf_;
 
     Buffer accumBuf_;
-    Buffer prevAccumBuf_;
+    Buffer diffAccumBuf_;
+    Buffer prevDiffAccumBuf_;
+    Buffer specAccumBuf_;
+    Buffer prevSpecAccumBuf_;
+    Buffer emitGbufBuf_;
+    Buffer gbufSpecAlbedoBuf_;
     Buffer denoisePingBuf_;
     Buffer denoisePongBuf_;
+    Buffer denoiseSpecPingBuf_;
+    Buffer denoiseSpecPongBuf_;
     Buffer gbufNormalDepthBuf_;
     Buffer prevGbufNormalDepthBuf_;
     Buffer gbufAlbedoBuf_;
@@ -1272,6 +1294,12 @@ private:
     std::vector<GpuLightData> lastLights_;
     std::vector<GpuInstanceData> curInstInfos_;
     std::array<float, 3> lastDomeTint_ = {0.85f, 0.90f, 1.0f};
+    std::array<float, 12> lastDomeEnvToWorld_ = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
+    bool lastDomeHasExplicitOffset_ = false;
     float prevViewProj_[16]{};
     float prevCamPos_[3]{0.0f, 0.0f, 0.0f};
 
@@ -1285,6 +1313,8 @@ private:
     bool envHasCdf_ = false;
     bool lightCdfReady_ = false;
     bool hasPrevFrame_ = false;
+    bool hasPrevReservoirs_ = false;
+    bool prevFrameWasTemporal_ = false;
     bool hasMotionPrevTransforms_ = false;
     bool temporalEnabled_ = true;
     bool restirEnabled_ = true;
@@ -1484,6 +1514,8 @@ private:
         auto* dcDst = static_cast<float*>(displayColorsBuf_.mapped);
         const size_t totalVertSlots = displayColorsBuf_.size / (4u * sizeof(float));
 
+        size_t lastWrittenTriBase = SIZE_MAX;
+        uint32_t lastWrittenVertOffset = UINT32_MAX;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& m = meshes[i];
             auto& lay = cachedInstLayout_[i];
@@ -1494,8 +1526,10 @@ private:
             std::memcpy(lay.prevTransform.data(), m.transform, sizeof(float) * 12);
 
             // Keep per-triangle material SSBO synchronized on subset/material updates
+            // (skip duplicate writes when PointInstancer instances share indexOffset)
             const size_t triBase = lay.indexOffset / 3u;
-            if (triMatDst && triBase + lay.triCount <= totalTriSlots) {
+            if (triMatDst && triBase != lastWrittenTriBase && triBase + lay.triCount <= totalTriSlots) {
+                lastWrittenTriBase = triBase;
                 const uint32_t clampedMatId = std::min<uint32_t>(m.materialId, maxMid);
                 if (m.triMaterialIds && m.triMaterialIds->size() == lay.triCount) {
                     for (uint32_t t = 0; t < lay.triCount; ++t) {
@@ -1509,7 +1543,9 @@ private:
             }
 
             // Keep per-vertex displayColor SSBO synchronized on color updates
-            if (dcDst && size_t(lay.vertexOffset) + lay.vertCount <= totalVertSlots) {
+            if (dcDst && lay.vertexOffset != lastWrittenVertOffset &&
+                size_t(lay.vertexOffset) + lay.vertCount <= totalVertSlots) {
+                lastWrittenVertOffset = lay.vertexOffset;
                 const bool hasDc = (m.displayColors && !m.displayColors->empty() &&
                                     lay.displayColorSrc && lay.displayColorSrc->size() == lay.vertCount);
                 if (hasDc) {
@@ -1569,12 +1605,18 @@ private:
             (!mats.empty() && std::memcmp(mats.data(), lastMaterials_.data(), mats.size() * sizeof(GpuMaterialData)) != 0);
         const bool lightsChanged = (lts.size() != lastLights_.size()) ||
             (!lts.empty() && std::memcmp(lts.data(), lastLights_.data(), lts.size() * sizeof(GpuLightData)) != 0) ||
-            (domeTint_ != lastDomeTint_);
+            (domeTint_ != lastDomeTint_) ||
+            (domeEnvToWorld_ != lastDomeEnvToWorld_) ||
+            (domeHasExplicitOffset_ != lastDomeHasExplicitOffset_);
         if (matsChanged || lightsChanged) {
             hasPrevFrame_ = false;
+            hasPrevReservoirs_ = false;
+            prevFrameWasTemporal_ = false;
             lastMaterials_ = mats;
             lastLights_ = lts;
             lastDomeTint_ = domeTint_;
+            lastDomeEnvToWorld_ = domeEnvToWorld_;
+            lastDomeHasExplicitOffset_ = domeHasExplicitOffset_;
         }
 
         const VkDeviceSize ltBytes = lts.size() * sizeof(GpuLightData);
@@ -2007,9 +2049,16 @@ private:
         if (w == width_ && h == height_ && accumBuf_.buffer) return;
         vkDeviceWaitIdle(device_);
         freeBuffer(accumBuf_);
-        freeBuffer(prevAccumBuf_);
+        freeBuffer(diffAccumBuf_);
+        freeBuffer(prevDiffAccumBuf_);
+        freeBuffer(specAccumBuf_);
+        freeBuffer(prevSpecAccumBuf_);
+        freeBuffer(emitGbufBuf_);
+        freeBuffer(gbufSpecAlbedoBuf_);
         freeBuffer(denoisePingBuf_);
         freeBuffer(denoisePongBuf_);
+        freeBuffer(denoiseSpecPingBuf_);
+        freeBuffer(denoiseSpecPongBuf_);
         freeBuffer(gbufNormalDepthBuf_);
         freeBuffer(prevGbufNormalDepthBuf_);
         freeBuffer(gbufAlbedoBuf_);
@@ -2043,9 +2092,16 @@ private:
                 false, false);
         };
         accumBuf_ = makeDevSsbo(vec4Bytes);
-        prevAccumBuf_ = makeDevSsbo(vec4Bytes);
+        diffAccumBuf_ = makeDevSsbo(vec4Bytes);
+        prevDiffAccumBuf_ = makeDevSsbo(vec4Bytes);
+        specAccumBuf_ = makeDevSsbo(vec4Bytes);
+        prevSpecAccumBuf_ = makeDevSsbo(vec4Bytes);
+        emitGbufBuf_ = makeDevSsbo(vec4Bytes);
+        gbufSpecAlbedoBuf_ = makeDevSsbo(vec4Bytes);
         denoisePingBuf_ = makeDevSsbo(vec4Bytes);
         denoisePongBuf_ = makeDevSsbo(vec4Bytes);
+        denoiseSpecPingBuf_ = makeDevSsbo(vec4Bytes);
+        denoiseSpecPongBuf_ = makeDevSsbo(vec4Bytes);
         gbufNormalDepthBuf_ = makeDevSsbo(vec4Bytes);
         prevGbufNormalDepthBuf_ = makeDevSsbo(vec4Bytes);
         gbufAlbedoBuf_ = makeDevSsbo(vec4Bytes);
@@ -2062,12 +2118,18 @@ private:
         height_ = h;
         frameIndex_ = 0;
         hasPrevFrame_ = false;
+        hasPrevReservoirs_ = false;
+        prevFrameWasTemporal_ = false;
         renderTargetGen_ += 1u;
         stats_.accumulatedSamples = 0;
         if (sceneReady_) updateDescriptors();
     }
 
     static uint16_t encodeHalfBits(float f) {
+        if (!std::isfinite(f)) {
+            if (std::isnan(f)) return 0u;
+            return (f < 0.0f) ? uint16_t(0xFBFFu) : uint16_t(0x7BFFu);
+        }
         uint32_t u = 0;
         std::memcpy(&u, &f, sizeof(u));
         const uint32_t sign = (u >> 16u) & 0x8000u;
@@ -2079,7 +2141,10 @@ private:
             return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13u));
         }
         if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
-        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | ((mant + 0x00001000u) >> 13u));
+        // Use addition (not bitwise OR!) so mantissa rounding carry increments odd exponents instead of dropping by 2x!
+        uint32_t mag = (static_cast<uint32_t>(exp) << 10u) + ((mant + 0x00001000u) >> 13u);
+        if (mag >= 0x7C00u) mag = 0x7BFFu;
+        return static_cast<uint16_t>(sign | mag);
     }
 
     void destroyGpuTexture(GpuTexture& t) {
@@ -2307,7 +2372,7 @@ private:
         aw.accelerationStructureCount = 1;
         aw.pAccelerationStructures = &tlas_.handle;
 
-        std::array<VkDescriptorBufferInfo, 26> bis{{
+        std::array<VkDescriptorBufferInfo, 31> bis{{
             {verticesBuf_.buffer, 0, verticesBuf_.size},                      // 1
             {normalsBuf_.buffer, 0, normalsBuf_.size},                        // 2
             {indicesBuf_.buffer, 0, indicesBuf_.size},                        // 3
@@ -2327,13 +2392,18 @@ private:
             {displayColorsBuf_.buffer, 0, displayColorsBuf_.size},            // 17 (per-vertex displayColor)
             {outIdsBuf_.buffer, 0, outIdsBuf_.size},                          // 18 (ivec2 primId, instanceId)
             {lightCdfBuf_.buffer, 0, lightCdfBuf_.size},                      // 19 (vec2 light CDF/PMF)
-            {prevAccumBuf_.buffer, 0, prevAccumBuf_.size},                    // 20
+            {prevDiffAccumBuf_.buffer, 0, prevDiffAccumBuf_.size},            // 20 (prev diffuse)
             {prevGbufNormalDepthBuf_.buffer, 0, prevGbufNormalDepthBuf_.size},// 21
             {prevIdsBuf_.buffer, 0, prevIdsBuf_.size},                        // 22
             {prevMomentsBuf_.buffer, 0, prevMomentsBuf_.size},                // 23
             {momentsBuf_.buffer, 0, momentsBuf_.size},                        // 24
             {prevReservoirsBuf_.buffer, 0, prevReservoirsBuf_.size},          // 25 (ReSTIR-DI prev)
             {curReservoirsBuf_.buffer, 0, curReservoirsBuf_.size},            // 26 (ReSTIR-DI cur)
+            {diffAccumBuf_.buffer, 0, diffAccumBuf_.size},                    // 27 (split diffuse)
+            {specAccumBuf_.buffer, 0, specAccumBuf_.size},                    // 28 (split specular)
+            {prevSpecAccumBuf_.buffer, 0, prevSpecAccumBuf_.size},            // 29 (prev specular)
+            {emitGbufBuf_.buffer, 0, emitGbufBuf_.size},                      // 30 (primary emit + specHitDist)
+            {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size},          // 31 (specDemodTint + metallic/glass)
         }};
 
         std::vector<VkDescriptorImageInfo> imgInfos(kMaxTextures);
@@ -2348,7 +2418,7 @@ private:
             imgInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
 
-        std::array<VkWriteDescriptorSet, 27> w{};
+        std::array<VkWriteDescriptorSet, 32> w{};
         w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[0].pNext = &aw;
         w[0].dstSet = descriptorSet_;
@@ -2356,7 +2426,7 @@ private:
         w[0].descriptorCount = 1;
         w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 
-        for (uint32_t i = 0; i < 26; ++i) {
+        for (uint32_t i = 0; i < 31; ++i) {
             w[i + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i + 1].dstSet = descriptorSet_;
             w[i + 1].dstBinding = i + 1;
@@ -2374,25 +2444,37 @@ private:
         }
         vkUpdateDescriptorSets(device_, static_cast<uint32_t>(w.size()), w.data(), 0, nullptr);
 
-        // Update 3 ping-pong descriptor sets for SVGF-lite Variance-Guided A-Trous denoiser:
-        // pass 0: accum -> ping, pass 1: ping -> pong, pass 2: pong -> ping (+ outColor)
+        // Update 3 ping-pong descriptor sets for Split Diffuse/Specular NRD-style SVGF denoiser:
+        // pass 0: (diffAccum, specAccum) -> (ping, specPing)
+        // odd:    (ping, specPing)       -> (pong, specPong)
+        // even:   (pong, specPong)       -> (ping, specPing)
         if (denoisePipeline_ != VK_NULL_HANDLE) {
-            const std::array<std::pair<const Buffer*, const Buffer*>, 3> pairs{{
-                {&accumBuf_, &denoisePingBuf_},
-                {&denoisePingBuf_, &denoisePongBuf_},
-                {&denoisePongBuf_, &denoisePingBuf_},
+            struct DenoisePair {
+                const Buffer* inDiff;
+                const Buffer* inSpec;
+                const Buffer* outDiff;
+                const Buffer* outSpec;
+            };
+            const std::array<DenoisePair, 3> pairs{{
+                {&diffAccumBuf_, &specAccumBuf_, &denoisePingBuf_, &denoiseSpecPingBuf_},
+                {&denoisePingBuf_, &denoiseSpecPingBuf_, &denoisePongBuf_, &denoiseSpecPongBuf_},
+                {&denoisePongBuf_, &denoiseSpecPongBuf_, &denoisePingBuf_, &denoiseSpecPingBuf_},
             }};
             for (int p = 0; p < 3; ++p) {
-                std::array<VkDescriptorBufferInfo, 6> dbis{{
-                    {pairs[p].first->buffer, 0, pairs[p].first->size},
-                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},
-                    {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},
-                    {pairs[p].second->buffer, 0, pairs[p].second->size},
-                    {outColorBuf_.buffer, 0, outColorBuf_.size},
-                    {momentsBuf_.buffer, 0, momentsBuf_.size},
+                std::array<VkDescriptorBufferInfo, 10> dbis{{
+                    {pairs[p].inDiff->buffer, 0, pairs[p].inDiff->size},              // 0
+                    {pairs[p].inSpec->buffer, 0, pairs[p].inSpec->size},              // 1
+                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},        // 2
+                    {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},                  // 3
+                    {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size},          // 4
+                    {emitGbufBuf_.buffer, 0, emitGbufBuf_.size},                      // 5
+                    {momentsBuf_.buffer, 0, momentsBuf_.size},                        // 6
+                    {pairs[p].outDiff->buffer, 0, pairs[p].outDiff->size},            // 7
+                    {pairs[p].outSpec->buffer, 0, pairs[p].outSpec->size},            // 8
+                    {outColorBuf_.buffer, 0, outColorBuf_.size},                      // 9
                 }};
-                std::array<VkWriteDescriptorSet, 6> dw{};
-                for (uint32_t b = 0; b < 6; ++b) {
+                std::array<VkWriteDescriptorSet, 10> dw{};
+                for (uint32_t b = 0; b < 10; ++b) {
                     dw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                     dw[b].dstSet = denoiseSets_[p];
                     dw[b].dstBinding = b;
@@ -2400,7 +2482,7 @@ private:
                     dw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                     dw[b].pBufferInfo = &dbis[b];
                 }
-                vkUpdateDescriptorSets(device_, 6, dw.data(), 0, nullptr);
+                vkUpdateDescriptorSets(device_, 10, dw.data(), 0, nullptr);
             }
         }
 
@@ -2448,6 +2530,8 @@ private:
         freeBuffer(lightsBuf_);
         freeBuffer(lightCdfBuf_);
         hasPrevFrame_ = false;
+        hasPrevReservoirs_ = false;
+        prevFrameWasTemporal_ = false;
     }
 
     void init(const std::string& spirvPath, const std::string& denoiseSpvPath, const std::string& aaSpvPath) {
@@ -2580,10 +2664,10 @@ private:
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         check(vkCreateFence(device_, &fi, nullptr, &fence_), "vkCreateFence");
 
-        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[512], 13..26=SSBO
-        std::array<VkDescriptorSetLayoutBinding, 27> bindings{};
+        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[512], 13..31=SSBO
+        std::array<VkDescriptorSetLayoutBinding, 32> bindings{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 1; i <= 26; ++i) {
+        for (uint32_t i = 1; i <= 31; ++i) {
             if (i == 12) {
                 bindings[i] = {
                     i,
@@ -2603,7 +2687,7 @@ private:
             }
         }
 
-        std::array<VkDescriptorBindingFlags, 27> bindingFlags{};
+        std::array<VkDescriptorBindingFlags, 32> bindingFlags{};
         bindingFlags[12] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
         VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
@@ -2618,7 +2702,7 @@ private:
 
         std::array<VkDescriptorPoolSize, 4> psizes{{
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 29},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures},
         }};
@@ -2725,16 +2809,16 @@ private:
     }
 
     void initDenoiser(const std::string& denoiseSpvPath) {
-        std::array<VkDescriptorSetLayoutBinding, 6> dbs{};
-        for (uint32_t i = 0; i < 6; ++i) {
+        std::array<VkDescriptorSetLayoutBinding, 10> dbs{};
+        for (uint32_t i = 0; i < 10; ++i) {
             dbs[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
         VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dl.bindingCount = 6;
+        dl.bindingCount = 10;
         dl.pBindings = dbs.data();
         check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &denoiseLayout_), "denoise layout");
 
-        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 18};
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 30};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dp.maxSets = 3;
         dp.poolSizeCount = 1;
@@ -2862,9 +2946,16 @@ private:
         freeBuffer(gbufAlbedoBuf_);
         freeBuffer(prevGbufNormalDepthBuf_);
         freeBuffer(gbufNormalDepthBuf_);
+        freeBuffer(denoiseSpecPongBuf_);
+        freeBuffer(denoiseSpecPingBuf_);
         freeBuffer(denoisePongBuf_);
         freeBuffer(denoisePingBuf_);
-        freeBuffer(prevAccumBuf_);
+        freeBuffer(gbufSpecAlbedoBuf_);
+        freeBuffer(emitGbufBuf_);
+        freeBuffer(prevSpecAccumBuf_);
+        freeBuffer(specAccumBuf_);
+        freeBuffer(prevDiffAccumBuf_);
+        freeBuffer(diffAccumBuf_);
         freeBuffer(accumBuf_);
         if (aaPipeline_) vkDestroyPipeline(device_, aaPipeline_, nullptr);
         if (aaShader_) vkDestroyShaderModule(device_, aaShader_, nullptr);

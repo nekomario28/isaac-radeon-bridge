@@ -14,11 +14,11 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 <details>
 <summary>More live RX 7800 XT renders (Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
 
-| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.88 s`) | Animated 2-SPP + Variance-Adaptive SVGF + FXAA 3.11 (`0` BLAS rebuilds, `43.4 FPS` Kit) |
+| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.94 s`, `0` FP16 spikes) | Animated 2-SPP + Split Diffuse/Specular NRD SVGF + Virtual MV + FXAA (`0` BLAS rebuilds, `39.2 FPS` Kit) |
 |---|---|
-| ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Animated 2-SPP A-Trous denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
+| ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Animated 2-SPP Split NRD SVGF denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
 
-| 24-Light Animated Warehouse (`2 SPP` + Spatiotemporal ReSTIR-DI + FXAA, `40.7 FPS` / `555 FPS` conv) | Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) |
+| 24-Light Animated Warehouse (`2 SPP` + Bounded ReSTIR-DI + Split SVGF, `28.6 FPS` / `556 FPS` conv) | Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) |
 |---|---|
 | ![24-light animated warehouse with spatiotemporal ReSTIR-DI on RX 7800 XT](docs/assets/radeon-pathtracer-v5-warehouse-24lights-2spp.png) | ![Studio optics showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) |
 
@@ -79,7 +79,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 
 | Subsystem | Status | Implementation |
 |---|---|---|
-| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query`): Vulkan↔OpenGL zero-copy `GetResource()` (`578 FPS` converged / `0.61 GB` idle VRAM @ 720p), per-instance object motion vectors, spatiotemporal ReSTIR-DI (512-light CDF), SVGF-lite + OIDN 2.x, bindless `VkImage` `sampler2D` (4× VRAM cut), Ortho/DoF, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, OmniPBR/OmniSurface/MaterialX BSDFs |
+| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query` v6): Vulkan↔OpenGL zero-copy `GetResource()` (`580 FPS` converged / `0.61 GB` idle VRAM @ 720p), NRD-style Split Diffuse/Specular 5-pass SVGF + Virtual Motion Vectors + FXAA 3.11 + OIDN 2.x, quality presets (`fast`/`balanced`/`high`/`ultra`), bounded spatiotemporal ReSTIR-DI (512-light CDF), per-instance object motion vectors, bindless `VkImage` `sampler2D`, Ortho/DoF, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, OmniPBR/OmniSurface/MaterialX BSDFs |
 | **Rasterizer & Shadows** | Supported | OpenUSD Hydra Storm + 2048×2048 Soft-PCF shadow maps + Session-Layer photometric normalization (`--storm`) |
 | **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Newton 1.2.1 GPU cloth/MPM/CUDA Graph |
 | **Sensors, Replicator & ROS 2** | Supported | Official C++ `isaacsim.ros2.bridge`, Vulkan Ray-Query Camera/LiDAR routing, `RadeonCamera` & `RadeonReplicatorAnnotator` AOVs, ROS 2 Rolling `dma-buf` zero-copy IPC, Nav2 & MoveIt 2 |
@@ -127,8 +127,8 @@ All figures below were measured directly on an AMD Radeon RX 7800 XT (RADV NAVI3
 
 | Workload | Measured Result | Reproducer / Details |
 |---|---|---|
-| **Radeon Path Tracer (720p animated, 2 SPP + SVGF-lite)** | **41.40 FPS** Kit wall-clock (`24.16 ms/frame`, `~6.1 ms` GPU render under load, `0` BLAS rebuilds, `0` GL errors) | [`scripts/verify-radeon-pathtracer-v2.py`](scripts/verify-radeon-pathtracer-v2.py) |
-| **Radeon Path Tracer (720p, 128 SPP + OIDN)** | Textured HDRI **`0.858 s`** (peak **1,646 MRays/s** — **2.85×** faster with bindless `VkImage`), Robotics Lab `1.12 s`, TurtleBot3 CAD USD `1.91 s` | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
+| **Radeon Path Tracer v6 (720p interactive, Split NRD SVGF + Virtual MV)** | **`34.92 FPS`** (`balanced` 4 SPP, `28.6 ms/frame`) / **`39.24 FPS`** (`fast` 2 SPP, `25.5 ms/frame`); camera orbit **`36.10 FPS`** (`MAE = 3.35/255` vs 128-SPP GT, `0` BLAS rebuilds, `0` GL errors) | [`scripts/verify-radeon-pathtracer-v2.py`](scripts/verify-radeon-pathtracer-v2.py) |
+| **Radeon Path Tracer v6 (720p, 128 SPP + OIDN)** | Textured HDRI **`0.943 s`** (`0` sky FP16 spikes, exact carry-safe half encoder), Robotics Lab `1.12 s`, TurtleBot3 CAD USD `1.91 s` | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
 | **Advanced MDL/MaterialX BSDFs & `UsdSkel`** | Aniso GGX / Backlit SSS / Clearcoat / Sheen 4/4 PASS; FSD & C++ `HdExtComputation` skinning PASS | [`scripts/probe-radeon-pathtracer-mdl-advanced.py`](scripts/probe-radeon-pathtracer-mdl-advanced.py) |
 | **Stock GPU-PhysX 5 & `omni.physx.tensors`** | **485/485** kernels, **50/50** symbols, `ArticulationView` (`1.5e-5 rad` err) + `RigidContactView` (`431.4 N`), Franka Pick-Place & Stacking PASS | [`scripts/probe-zluda-physx-tensors.py`](scripts/probe-zluda-physx-tensors.py) |
 | **Newton 1.2.1 GPU RL (CUDA Graph)** | **1.78M env-steps/s** (256 envs, `1.46×` CUDA Graph speedup) | [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) |

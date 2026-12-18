@@ -1,49 +1,72 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// SVGF Albedo-Demodulated, Tangent-Plane Variance-Guided 5-Pass A-Trous Denoiser (v5):
-//  - Pass-0 (bit1): Albedo demodulation on diffuse/rough textured surfaces + 3x3 outlier suppression
-//    so high-frequency textures (carbon fiber, tiles, CAD decals) stay 100% pixel-sharp while
-//    irradiance noise is smoothly filtered across texels without albedo edge-blocking!
-//  - Exact screen-space tangent-plane depth edge-stopping (zero grazing-angle floor noise,
-//    razor-sharp object silhouettes up to 65x65px support across steps 1, 2, 4, 8, 16).
-//  - 3x3 Gaussian-filtered temporal luminance variance (momentsBuf) guiding sigmaL.
-//  - Final pass (bit0): Albedo remodulation + ACES filmic tone mapping + GPU Float16Vec4 packing.
+// NRD-Style Split Diffuse / Specular Variance-Guided 5-Pass A-Trous SVGF Denoiser (v6):
+//  - Diffuse irradiance (inDiff) is already albedo-demodulated at the primary hit -> full
+//    5-pass (step = 1, 2, 4, 8, 16; 65x65px) tangent-plane variance-guided filtering removes
+//    all GI/shadow blotches while keeping 100% pixel-sharp textures & zero dark-albedo amplification.
+//  - Specular radiance (inSpec) is filtered with a separate lobe-aware roughness & hit-distance
+//    A-Trous kernel:
+//      * Mirror / Optical Glass (roughness < 0.045 or transmissive): ZERO spatial blur beyond
+//        a tight Pass-0 1px firefly guard -> razor-sharp reflections & crystal-clear refraction!
+//      * Glossy metals & tiles (0.045..0.30): tight roughness- and hit-distance-modulated kernel
+//        (step <= 2..4) with 2x-steeper normal edge-stopping so contact reflections stay crisp!
+//      * Rough specular (> 0.30): widens smoothly up to step 8..16.
+//  - Primary emission & primary HDRI sky live in emitGbuf -> ZERO blur, ZERO bleed onto metals!
+//  - Final pass (bit0): exact coverage-preserving recombination:
+//      final = filteredDiff * diffAlbedo + filteredSpec * specAlbedo + emitGbuf.rgb
+//    written into outDiff (for FXAA / linear readback) and optional ACES Float16Vec4 outHalfRgba4.
 
 #version 460
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(std430, binding = 0, set = 0) readonly buffer InRadianceBuf {
-    vec4 inRadiance[];
+layout(std430, binding = 0, set = 0) readonly buffer InDiffBuf {
+    vec4 inDiff[]; // rgb = demodulated diffuse irradiance, a = histLen (pass0) or variance (pass>0)
 };
 
-layout(std430, binding = 1, set = 0) readonly buffer GbufNormalDepthBuf {
-    vec4 gbufNormalDepth[];
+layout(std430, binding = 1, set = 0) readonly buffer InSpecBuf {
+    vec4 inSpec[]; // rgb = demodulated specular/glass radiance, a = histLen (pass0) or variance (pass>0)
 };
 
-layout(std430, binding = 2, set = 0) readonly buffer GbufAlbedoBuf {
-    vec4 gbufAlbedo[];
+layout(std430, binding = 2, set = 0) readonly buffer GbufNormalDepthBuf {
+    vec4 gbufNormalDepth[]; // xyz = world normal, w = linear hit dist (>5e4 = sky)
 };
 
-layout(std430, binding = 3, set = 0) writeonly buffer OutRadianceBuf {
-    vec4 outRadiance[];
+layout(std430, binding = 3, set = 0) readonly buffer GbufAlbedoBuf {
+    vec4 gbufAlbedo[]; // rgb = diffAlbedo * hitFrac, a = primary roughness
 };
 
-layout(std430, binding = 4, set = 0) writeonly buffer OutColorBuf {
-    uvec2 outHalfRgba4[];
+layout(std430, binding = 4, set = 0) readonly buffer GbufSpecAlbedoBuf {
+    vec4 gbufSpecAlbedo[]; // rgb = specDemodTint * hitFrac, a = metallic (<0 = glass)
 };
 
-// SVGF-lite temporal moments: x = m1, y = m2, z = historyLen, w = variance
-layout(std430, binding = 5, set = 0) readonly buffer MomentsBuf {
+layout(std430, binding = 5, set = 0) readonly buffer EmitGbufBuf {
+    vec4 emitGbuf[]; // rgb = primary emissive + partial/full sky, a = specHitDist (m)
+};
+
+// Temporal moments: x = diffM1, y = diffM2, z = specM1, w = specM2
+layout(std430, binding = 6, set = 0) readonly buffer MomentsBuf {
     vec4 moments[];
+};
+
+layout(std430, binding = 7, set = 0) writeonly buffer OutDiffBuf {
+    vec4 outDiff[]; // pass<last: (filteredDiff, newDiffVar); last pass: (recombinedLinearHdr, 1.0)
+};
+
+layout(std430, binding = 8, set = 0) writeonly buffer OutSpecBuf {
+    vec4 outSpec[]; // (filteredSpec, newSpecVar)
+};
+
+layout(std430, binding = 9, set = 0) writeonly buffer OutColorBuf {
+    uvec2 outHalfRgba4[];
 };
 
 layout(push_constant) uniform DenoisePush {
     uint width;
     uint height;
     uint stepSize;
-    uint writeRgba;    // bit0 = last pass (remodulate + write outHalfRgba4), bit1 = first pass (demodulate + firefly clamp)
+    uint writeRgba;    // bit0 = last pass (recombine + optional outHalfRgba4), bit1 = first pass (variance init + firefly guard), bit2 = skipOutHalf (FXAA writes outHalf)
     float exposure;
     float blendFactor;
 } uPush;
@@ -63,19 +86,17 @@ vec3 acesToneMap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
-// Smooth demodulation factor: diffuse/rough surfaces demodulate by albedo so textures stay razor-sharp;
-// mirrors/glass (roughness < 0.10) stay in radiance space so sharp reflections aren't distorted.
+// Legacy helper retained for clean semantic readability of diffuse demodulation domain
 vec3 computeDemodFactor(vec4 ar) {
-    float demodMix = smoothstep(0.10, 0.22, ar.a);
-    return mix(vec3(1.0), max(ar.rgb, vec3(0.05)), demodMix);
+    return max(ar.rgb, vec3(0.0));
 }
 
-vec3 readWorkingColor(uint sIdx, vec4 sAR, bool isFirstPass) {
-    vec3 c = inRadiance[sIdx].rgb;
-    if (isFirstPass) {
-        c /= computeDemodFactor(sAR);
-    }
-    return c;
+float maxSpecFilterStep(float rough, bool isGlass) {
+    if (isGlass || rough < 0.045) return 0.0;
+    if (rough < 0.14) return 2.0;
+    if (rough < 0.28) return 4.0;
+    if (rough < 0.48) return 8.0;
+    return 16.0;
 }
 
 void main() {
@@ -87,78 +108,159 @@ void main() {
     const bool skipOutHalf = ((uPush.writeRgba & 4u) != 0u);
 
     uint idx = gid.y * uPush.width + gid.x;
-    vec4 cRad = inRadiance[idx];
+    vec4 cDiffRaw = inDiff[idx];
+    vec4 cSpecRaw = inSpec[idx];
     vec4 cND = gbufNormalDepth[idx];
     vec4 cAR = gbufAlbedo[idx];
+    vec4 cSA = gbufSpecAlbedo[idx];
+    vec4 cEmit = emitGbuf[idx];
 
     bool isSky = cND.w > 5e4;
-    bool isMirror = cAR.a < 0.08;
-    vec3 cDemod = isSky ? vec3(1.0) : computeDemodFactor(cAR);
-    vec3 centerCol = isSky ? cRad.rgb : readWorkingColor(idx, cAR, isFirstPass);
+    bool isGlass = (cSA.a < -0.5);
+    float r0 = clamp(cAR.a, 0.0, 1.0);
+    float m0 = clamp(cSA.a, 0.0, 1.0);
+    float hitDist0 = max(cEmit.a, 0.0);
 
-    // Pass 0 (first pass): 3x3 statistical firefly suppression in demodulated lighting space
-    if (!isSky && isFirstPass && uPush.blendFactor > 0.05) {
-        vec3 m1 = vec3(0.0);
-        vec3 m2 = vec3(0.0);
-        float cnt = 0.0;
-        for (int dy = -1; dy <= 1; ++dy) {
-            int sy = clamp(int(gid.y) + dy, 0, int(uPush.height) - 1);
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (dx == 0 && dy == 0) continue;
-                int sx = clamp(int(gid.x) + dx, 0, int(uPush.width) - 1);
-                uint sIdx = uint(sy) * uPush.width + uint(sx);
-                vec4 sND = gbufNormalDepth[sIdx];
-                if (sND.w > 5e4) continue;
-                if (abs(sND.w - cND.w) > max(0.08 * cND.w, 0.05)) continue;
-                vec3 sc = readWorkingColor(sIdx, gbufAlbedo[sIdx], true);
-                m1 += sc;
-                m2 += sc * sc;
-                cnt += 1.0;
-            }
+    if (isSky) {
+        vec3 skyRgb = cEmit.rgb;
+        outDiff[idx] = isLastPass ? vec4(skyRgb, 1.0) : vec4(0.0);
+        outSpec[idx] = vec4(0.0);
+        if (isLastPass && !skipOutHalf) {
+            vec3 tm = acesToneMap(skyRgb * max(uPush.exposure, 0.01));
+            outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
         }
-        if (cnt >= 4.0) {
-            vec3 mean = m1 / cnt;
-            vec3 variance = max(m2 / cnt - mean * mean, vec3(0.0));
-            vec3 sigma = sqrt(variance);
-            // Suppress isolated 1-pixel specular fireflies while keeping sharp reflection highlights intact
-            float kClip = isMirror ? 2.2 : 2.0;
-            vec3 lo = max(mean - sigma * kClip, vec3(0.0));
-            vec3 hi = mean + sigma * kClip + vec3(isMirror ? 0.12 : 0.08);
-            centerCol = clamp(centerCol, lo, hi);
-        }
+        return;
     }
 
-    vec3 outCol = centerCol;
+    vec3 centerDiff = cDiffRaw.rgb;
+    vec3 centerSpec = cSpecRaw.rgb;
 
-    if (!isSky && uPush.blendFactor > 0.01) {
+    float diffVar0 = 0.0;
+    float specVar0 = 0.0;
+    float diffHistLen = 4.0;
+    float specHistLen = 4.0;
+
+    if (isFirstPass) {
+        vec4 mom = moments[idx];
+        diffHistLen = max(cDiffRaw.a, 1.0);
+        specHistLen = max(cSpecRaw.a, 1.0);
+        diffVar0 = max(mom.y - mom.x * mom.x, 0.0);
+        specVar0 = max(mom.w - mom.z * mom.z, 0.0);
+
+        // Pass-0 separate 3x3 statistical firefly suppression & spatial variance bootstrap
+        if (uPush.blendFactor > 0.05) {
+            vec3 dM1 = vec3(0.0), dM2 = vec3(0.0);
+            vec3 sM1 = vec3(0.0), sM2 = vec3(0.0);
+            float dCnt = 0.0, sCnt = 0.0;
+            float n0Len0 = length(cND.xyz);
+            vec3 n0Init = (n0Len0 > 1e-4) ? (cND.xyz / n0Len0) : vec3(0.0, 0.0, 1.0);
+
+            for (int dy = -1; dy <= 1; ++dy) {
+                int sy = clamp(int(gid.y) + dy, 0, int(uPush.height) - 1);
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int sx = clamp(int(gid.x) + dx, 0, int(uPush.width) - 1);
+                    uint sIdx = uint(sy) * uPush.width + uint(sx);
+                    vec4 sND = gbufNormalDepth[sIdx];
+                    if (sND.w > 5e4) continue;
+                    if (abs(sND.w - cND.w) > max(0.08 * cND.w, 0.05)) continue;
+                    float snL = length(sND.xyz);
+                    vec3 snInit = (snL > 1e-4) ? (sND.xyz / snL) : n0Init;
+                    if (dot(n0Init, snInit) < 0.85) continue;
+
+                    vec3 sd = inDiff[sIdx].rgb;
+                    dM1 += sd;
+                    dM2 += sd * sd;
+                    dCnt += 1.0;
+
+                    vec4 sSA = gbufSpecAlbedo[sIdx];
+                    if ((sSA.a < -0.5) == isGlass && abs(gbufAlbedo[sIdx].a - r0) < 0.25) {
+                        vec3 ss = inSpec[sIdx].rgb;
+                        sM1 += ss;
+                        sM2 += ss * ss;
+                        sCnt += 1.0;
+                    }
+                }
+            }
+
+            if (dCnt >= 4.0) {
+                vec3 meanD = dM1 / dCnt;
+                vec3 varD = max(dM2 / dCnt - meanD * meanD, vec3(0.0));
+                vec3 sigD = sqrt(varD);
+                vec3 loD = max(meanD - sigD * 2.2, vec3(0.0));
+                vec3 hiD = meanD + sigD * 2.2 + vec3(0.08);
+                centerDiff = clamp(centerDiff, loD, hiD);
+                if (diffHistLen < 3.5) {
+                    float spVarD = luma(varD);
+                    diffVar0 = mix(spVarD, diffVar0, clamp((diffHistLen - 1.0) / 2.5, 0.0, 1.0));
+                }
+            }
+            if (sCnt >= 4.0) {
+                vec3 meanS = sM1 / sCnt;
+                vec3 varS = max(sM2 / sCnt - meanS * meanS, vec3(0.0));
+                vec3 sigS = sqrt(varS);
+                // Preserve crisp sky/studio mirror glints while sniping isolated 1px indirect fireflies
+                // inside near-field mirror reflections & glass refractions (ZERO spatial blur!).
+                bool isNearMirror = (isGlass || r0 < 0.06) && (hitDist0 < 500.0);
+                float kSpec = isNearMirror ? 1.85 : ((isGlass || r0 < 0.06) ? 3.2 : 2.3);
+                float padSpec = isNearMirror ? 0.06 : ((isGlass || r0 < 0.06) ? 0.35 : 0.14);
+                vec3 loS = max(meanS - sigS * kSpec, vec3(0.0));
+                vec3 hiS = meanS + sigS * kSpec + vec3(padSpec);
+                centerSpec = clamp(centerSpec, loS, hiS);
+                if (specHistLen < 3.5) {
+                    float spVarS = luma(varS);
+                    specVar0 = mix(spVarS, specVar0, clamp((specHistLen - 1.0) / 2.5, 0.0, 1.0));
+                }
+            }
+        }
+        if (diffHistLen < 4.0) {
+            diffVar0 = max(diffVar0, 0.06 / diffHistLen);
+        }
+        if (specHistLen < 4.0) {
+            specVar0 = max(specVar0, 0.04 / specHistLen);
+        }
+    } else {
+        diffVar0 = max(cDiffRaw.a, 0.0);
+        specVar0 = max(cSpecRaw.a, 0.0);
+    }
+
+    vec3 outDiffCol = centerDiff;
+    vec3 outSpecCol = centerSpec;
+    float outDiffVar = diffVar0;
+    float outSpecVar = specVar0;
+
+    bool hasDiffuseEnergy = (!isGlass && m0 < 0.995);
+    float specCapStep = maxSpecFilterStep(r0, isGlass);
+    // Smooth mirrors & optical glass get ZERO spatial A-Trous blur (only Pass-0 1px firefly clamp),
+    // keeping reflected tile grids & glass refractions 100% razor-sharp!
+    bool runSpecFilter = (float(uPush.stepSize) <= specCapStep);
+
+    if (uPush.blendFactor > 0.01 && (hasDiffuseEnergy || runSpecFilter)) {
         float n0Len = length(cND.xyz);
         vec3 n0 = (n0Len > 1e-4) ? (cND.xyz / n0Len) : vec3(0.0, 0.0, 1.0);
         float z0 = cND.w;
-        vec3 a0 = cAR.rgb;
-        float r0 = cAR.a;
-        float l0 = luma(centerCol);
+        float dL0 = luma(centerDiff);
+        float sL0 = luma(centerSpec);
 
-        // Variance-adaptive mirror/glass filtering:
-        // Clean sky reflections (low variance) stay 100% mirror-sharp (step 1 minimal blend),
-        // while noisy indirect reflections/refractions (high variance) filter smoothly up to step 4!
-        if (!isMirror || uPush.stepSize <= 4u) {
-            // Exact 1-pixel screen-space tangent-plane depth gradient (min-abs side avoids silhouette bleed)
-            int xL = max(int(gid.x) - 1, 0);
-            int xR = min(int(gid.x) + 1, int(uPush.width) - 1);
-            int yD = max(int(gid.y) - 1, 0);
-            int yU = min(int(gid.y) + 1, int(uPush.height) - 1);
-            float zL = gbufNormalDepth[gid.y * uPush.width + uint(xL)].w;
-            float zR = gbufNormalDepth[gid.y * uPush.width + uint(xR)].w;
-            float zD = gbufNormalDepth[uint(yD) * uPush.width + gid.x].w;
-            float zU = gbufNormalDepth[uint(yU) * uPush.width + gid.x].w;
-            float dzdx = (abs(zR - z0) < abs(z0 - zL)) ? (zR - z0) : (z0 - zL);
-            float dzdy = (abs(zU - z0) < abs(z0 - zD)) ? (zU - z0) : (z0 - zD);
-            if (abs(dzdx) > max(0.06 * z0, 0.04)) dzdx = 0.0;
-            if (abs(dzdy) > max(0.06 * z0, 0.04)) dzdy = 0.0;
+        // Exact 1-pixel screen-space tangent-plane depth gradient (min-abs side prevents silhouette bleed)
+        int xL = max(int(gid.x) - 1, 0);
+        int xR = min(int(gid.x) + 1, int(uPush.width) - 1);
+        int yD = max(int(gid.y) - 1, 0);
+        int yU = min(int(gid.y) + 1, int(uPush.height) - 1);
+        float zL = gbufNormalDepth[gid.y * uPush.width + uint(xL)].w;
+        float zR = gbufNormalDepth[gid.y * uPush.width + uint(xR)].w;
+        float zD = gbufNormalDepth[uint(yD) * uPush.width + gid.x].w;
+        float zU = gbufNormalDepth[uint(yU) * uPush.width + gid.x].w;
+        float dzdx = (abs(zR - z0) < abs(z0 - zL)) ? (zR - z0) : (z0 - zL);
+        float dzdy = (abs(zU - z0) < abs(z0 - zD)) ? (zU - z0) : (z0 - zD);
+        if (abs(dzdx) > max(0.06 * z0, 0.04)) dzdx = 0.0;
+        if (abs(dzdy) > max(0.06 * z0, 0.04)) dzdy = 0.0;
 
-            // 3x3 Gaussian-filtered temporal luminance variance (SVGF eq. 5)
-            float varSum = 0.0;
-            float varW = 0.0;
+        // 3x3 Gaussian-filtered variance (SVGF eq. 5) for both Diffuse & Specular
+        float gDiffVar = diffVar0;
+        float gSpecVar = specVar0;
+        if (!isFirstPass) {
+            float dvSum = 0.0, svSum = 0.0, vW = 0.0;
             const float g3[3] = float[3](0.25, 0.5, 0.25);
             for (int vy = -1; vy <= 1; ++vy) {
                 int sy = clamp(int(gid.y) + vy, 0, int(uPush.height) - 1);
@@ -166,87 +268,137 @@ void main() {
                     int sx = clamp(int(gid.x) + vx, 0, int(uPush.width) - 1);
                     uint vIdx = uint(sy) * uPush.width + uint(sx);
                     float kw = g3[vx + 1] * g3[vy + 1];
-                    varSum += max(moments[vIdx].w, 0.0) * kw;
-                    varW += kw;
+                    dvSum += max(inDiff[vIdx].a, 0.0) * kw;
+                    svSum += max(inSpec[vIdx].a, 0.0) * kw;
+                    vW += kw;
                 }
             }
-            float demodLum = max(luma(cDemod), 0.12);
-            float filteredStd = sqrt(max(varSum / max(varW, 1e-4), 0.0)) / demodLum;
-            float histLen = max(moments[idx].z, 1.0);
-            float histBoost = mix(1.55, 0.90, clamp((histLen - 1.0) / 14.0, 0.0, 1.0));
-            float stepI_f = float(uPush.stepSize);
-            float sigmaPlane = max(0.018 * z0 + 0.004 * stepI_f, 0.010);
+            gDiffVar = dvSum / max(vW, 1e-4);
+            gSpecVar = svSum / max(vW, 1e-4);
+        }
 
-            bool runFilter = !isMirror || (uPush.stepSize == 1u) || (filteredStd > 0.08);
-            if (runFilter) {
-                float sigmaL = isMirror
-                    ? max(0.08 + 1.90 * filteredStd + 0.10 * l0, 0.08)
-                    : max((0.32 + 2.80 * filteredStd + 0.26 * l0) * histBoost, 0.20);
-                float normalPow = isMirror ? 32.0 : 64.0;
-                // On demodulated rough surfaces, let lighting filter freely across texels (zero texture blur!);
-                // keep tight albedo edge-stopping only on non-demodulated smooth specular surfaces.
-                float albedoScale = isMirror ? 24.0 : mix(20.0, 0.5, smoothstep(0.10, 0.22, r0));
+        float diffStd = sqrt(max(gDiffVar, 0.0));
+        float specStd = sqrt(max(gSpecVar, 0.0));
+        float stepI_f = float(uPush.stepSize);
+        float sigmaPlane = max(0.018 * z0 + 0.004 * stepI_f, 0.010);
 
-                vec3 sum = vec3(0.0);
-                float wSum = 0.0;
-                int stepI = int(uPush.stepSize);
-                int rad = isMirror ? 1 : 2;
+        // Diffuse edge-stopping parameters (broad irradiance filter — NO albedo edge blocking!)
+        float diffHistBoost = isFirstPass ? mix(1.45, 0.95, clamp((diffHistLen - 1.0) / 14.0, 0.0, 1.0)) : 1.0;
+        float sigmaLDiff = max((0.28 + 3.0 * diffStd + 0.22 * dL0) * diffHistBoost, 0.18);
 
-                for (int dy = -rad; dy <= rad; ++dy) {
-                    int oy = dy * stepI;
-                    int sy = clamp(int(gid.y) + oy, 0, int(uPush.height) - 1);
-                    float ky = kKernel[abs(dy)];
-                    for (int dx = -rad; dx <= rad; ++dx) {
-                        int ox = dx * stepI;
-                        int sx = clamp(int(gid.x) + ox, 0, int(uPush.width) - 1);
-                        float kx = kKernel[abs(dx)];
-                        uint sIdx = uint(sy) * uPush.width + uint(sx);
+        // Specular edge-stopping parameters:
+        // Tight normal power (~220 at low roughness, ~48 at high roughness) because reflected rays rotate at 2x normal angle!
+        // Contact reflections (small hitDist0) tighten luminance/normal stopping to stay razor-sharp!
+        float hitDistFactor = clamp(hitDist0 / max(0.18 * z0 + hitDist0, 1e-4), 0.12, 1.0);
+        float specLobeScale = smoothstep(0.04, 0.24, r0) * mix(0.45, 1.0, hitDistFactor);
+        float specNormalPow = mix(220.0, 48.0, clamp(r0, 0.0, 1.0));
+        float roughSigmaScale = mix(1.45, 2.85, smoothstep(0.08, 0.45, r0));
+        float sigmaLSpec = max((0.08 + roughSigmaScale * specStd + 0.16 * sL0) * mix(0.55, 1.25, specLobeScale), 0.07);
 
-                        vec4 sND = gbufNormalDepth[sIdx];
-                        if (sND.w > 5e4) continue;
-                        vec4 sAR = gbufAlbedo[sIdx];
-                        vec3 sCol = (dx == 0 && dy == 0) ? centerCol : readWorkingColor(sIdx, sAR, isFirstPass);
+        vec3 dSum = vec3(0.0);
+        float dWSum = 0.0;
+        float dVarW2Sum = 0.0;
 
-                        float snLen = length(sND.xyz);
-                        vec3 sn = (snLen > 1e-4) ? (sND.xyz / snLen) : n0;
-                        float wN = pow(max(dot(n0, sn), 0.0), normalPow);
+        vec3 sSum = vec3(0.0);
+        float sWSum = 0.0;
+        float sVarW2Sum = 0.0;
 
-                        float zExpected = z0 + dzdx * float(ox) + dzdy * float(oy);
-                        float dzPlane = abs(sND.w - zExpected) / sigmaPlane;
-                        float wZ = exp(-dzPlane * dzPlane);
+        int stepI = int(uPush.stepSize);
+        int specRad = (r0 < 0.16) ? 1 : 2;
+        int loopRad = hasDiffuseEnergy ? 2 : specRad;
 
-                        vec3 da = a0 - sAR.rgb;
-                        float wA = exp(-dot(da, da) * albedoScale);
-                        float dr = abs(r0 - sAR.a);
-                        float wR = exp(-dr * dr * 28.0);
+        for (int dy = -loopRad; dy <= loopRad; ++dy) {
+            int oy = dy * stepI;
+            int sy = clamp(int(gid.y) + oy, 0, int(uPush.height) - 1);
+            float ky = kKernel[abs(dy)];
+            for (int dx = -loopRad; dx <= loopRad; ++dx) {
+                int ox = dx * stepI;
+                int sx = clamp(int(gid.x) + ox, 0, int(uPush.width) - 1);
+                float kx = kKernel[abs(dx)];
+                uint sIdx = uint(sy) * uPush.width + uint(sx);
 
-                        float sL = luma(sCol);
-                        float dL = abs(l0 - sL) / sigmaL;
-                        float wL = exp(-dL);
+                vec4 sND = gbufNormalDepth[sIdx];
+                if (sND.w > 5e4) continue;
 
-                        float w = kx * ky * wN * wZ * wA * wR * wL;
-                        sum += sCol * w;
-                        wSum += w;
-                    }
+                float snLen = length(sND.xyz);
+                vec3 sn = (snLen > 1e-4) ? (sND.xyz / snLen) : n0;
+                float nDot = max(dot(n0, sn), 0.0);
+
+                float zExpected = z0 + dzdx * float(ox) + dzdy * float(oy);
+                float dzPlane = abs(sND.w - zExpected) / sigmaPlane;
+                float wZ = exp(-dzPlane * dzPlane);
+                float wBase = kx * ky * wZ;
+                if (wBase < 1e-6) continue;
+
+                vec4 sSA = gbufSpecAlbedo[sIdx];
+                bool sIsGlass = (sSA.a < -0.5);
+
+                // 1. Diffuse irradiance tap (no albedo edge-stop -> razor-sharp textures!)
+                if (hasDiffuseEnergy && !sIsGlass && sSA.a < 0.995) {
+                    vec3 tapD = (dx == 0 && dy == 0) ? centerDiff : inDiff[sIdx].rgb;
+                    float wND = pow(nDot, 64.0);
+                    float dL = abs(dL0 - luma(tapD)) / sigmaLDiff;
+                    float wLD = exp(-dL);
+                    float wd = wBase * wND * wLD;
+                    dSum += tapD * wd;
+                    dWSum += wd;
+                    float tapVarD = (dx == 0 && dy == 0) ? diffVar0 : max(inDiff[sIdx].a, 0.0);
+                    dVarW2Sum += wd * wd * tapVarD;
                 }
-                vec3 filtered = (wSum > 1e-5) ? (sum / wSum) : centerCol;
-                float mirrorStrength = clamp(filteredStd * 3.0, 0.25, 0.92);
-                float effBlend = isMirror ? (uPush.blendFactor * mirrorStrength) : uPush.blendFactor;
-                outCol = mix(centerCol, filtered, clamp(effBlend, 0.0, 1.0));
+
+                // 2. Specular lobe-aware tap
+                if (runSpecFilter && (sIsGlass == isGlass) && abs(dx) <= specRad && abs(dy) <= specRad) {
+                    vec3 tapS = (dx == 0 && dy == 0) ? centerSpec : inSpec[sIdx].rgb;
+                    float sr = clamp(gbufAlbedo[sIdx].a, 0.0, 1.0);
+                    float dr = abs(r0 - sr);
+                    float wR = exp(-dr * dr * 72.0);
+                    float dm = abs(m0 - clamp(sSA.a, 0.0, 1.0));
+                    float wM = exp(-dm * dm * 24.0);
+                    // Hit-distance edge stopping prevents distant ceiling reflections bleeding into sharp contact reflections
+                    float sHitDist = max(emitGbuf[sIdx].a, 0.0);
+                    float dHit = abs(hitDist0 - sHitDist) / max(0.35 * max(hitDist0, sHitDist), 0.15);
+                    float wHit = exp(-min(dHit * dHit, 12.0) * (1.0 - r0) * 0.5);
+                    float wNS = pow(nDot, specNormalPow);
+                    float sL = abs(sL0 - luma(tapS)) / sigmaLSpec;
+                    float wLS = exp(-sL);
+                    float ws = wBase * wNS * wR * wM * wHit * wLS;
+                    sSum += tapS * ws;
+                    sWSum += ws;
+                    float tapVarS = (dx == 0 && dy == 0) ? specVar0 : max(inSpec[sIdx].a, 0.0);
+                    sVarW2Sum += ws * ws * tapVarS;
+                }
             }
+        }
+
+        if (hasDiffuseEnergy && dWSum > 1e-5) {
+            vec3 filtD = dSum / dWSum;
+            outDiffCol = mix(centerDiff, filtD, clamp(uPush.blendFactor, 0.0, 1.0));
+            outDiffVar = dVarW2Sum / (dWSum * dWSum);
+        }
+        if (runSpecFilter && sWSum > 1e-5) {
+            vec3 filtS = sSum / sWSum;
+            float specEffBlend = clamp(uPush.blendFactor * mix(0.45, 1.0, specLobeScale), 0.0, 1.0);
+            outSpecCol = mix(centerSpec, filtS, specEffBlend);
+            outSpecVar = sVarW2Sum / (sWSum * sWSum);
         }
     }
 
-    // Remodulate crisp native-resolution texture albedo on final pass
-    if (!isSky && isLastPass) {
-        outCol *= cDemod;
-    }
+    if (isLastPass) {
+        // Exact coverage-preserving recombination:
+        // cAR.rgb = diffAlbedo * hitFrac, cSA.rgb = specDemodTint * hitFrac, cEmit.rgb = (emit + sky) / spp
+        vec3 diffAlb = computeDemodFactor(cAR);
+        vec3 specAlb = max(cSA.rgb, vec3(0.0));
+        vec3 finalRgb = max(outDiffCol * diffAlb + outSpecCol * specAlb + cEmit.rgb, vec3(0.0));
+        outDiff[idx] = vec4(finalRgb, 1.0);
+        outSpec[idx] = vec4(outSpecCol, outSpecVar);
 
-    outRadiance[idx] = vec4(outCol, cRad.a);
-
-    if (isLastPass && !skipOutHalf) {
-        vec3 exposed = outCol * max(uPush.exposure, 0.01);
-        vec3 tm = acesToneMap(exposed);
-        outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
+        if (!skipOutHalf) {
+            vec3 exposed = finalRgb * max(uPush.exposure, 0.01);
+            vec3 tm = acesToneMap(exposed);
+            outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
+        }
+    } else {
+        outDiff[idx] = vec4(outDiffCol, outDiffVar);
+        outSpec[idx] = vec4(outSpecCol, outSpecVar);
     }
 }

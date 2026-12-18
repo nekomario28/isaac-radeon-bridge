@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import importlib
 import os
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -32,10 +32,12 @@ class TestHdRadeonPathTracerV4Contracts(unittest.TestCase):
         self.assertIn("sampleLightIndexCdf", pt)
         self.assertIn("sampleConcentricDisk", pt)
         self.assertIn("buffer MomentsBuf", pt)
-        self.assertIn("buffer PrevAccumBuf", pt)
+        self.assertIn("buffer PrevDiffAccumBuf", pt)
+        self.assertIn("buffer PrevSpecAccumBuf", pt)
 
         self.assertIn("buffer MomentsBuf", den)
-        self.assertIn("filteredStd", den)
+        self.assertIn("diffStd", den)
+        self.assertIn("specStd", den)
 
     def test_vk_engine_and_delegate_have_curves_points_and_portable_rpath(self) -> None:
         vk = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")

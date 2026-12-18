@@ -110,6 +110,14 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "prevModelRow0" in hdr
     assert "curReservoirsBuf_" in hdr
     assert "prevReservoirsBuf_" in hdr
+    assert "diffAccumBuf_" in hdr
+    assert "specAccumBuf_" in hdr
+    assert "emitGbufBuf_" in hdr
+    assert "gbufSpecAlbedoBuf_" in hdr
+    assert "prevFrameWasTemporal_" in hdr
+    assert "willRunOidn(" in hdr
+    assert "encodeHalfBits(" in hdr
+    assert "(static_cast<uint32_t>(exp) << 10u) + ((mant + 0x00001000u) >> 13u)" in hdr
     assert "hasMatchingLayout" in hdr
     assert "ISAAC_RADEON_PT_RESTIR" in hdr
     assert "ISAAC_RADEON_PT_FXAA" in hdr
@@ -171,6 +179,9 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "SetDrivers(" in cpp
     assert "HgiTokens->renderDriver" in cpp
     assert "ISAAC_RADEON_PT_ZEROCOPY" in cpp
+    assert "ISAAC_RADEON_PT_QUALITY" in cpp
+    assert "qualityPreset" in cpp
+    assert "UploadHalfRgba4ToGpu" in cpp
 
     glsl = (ROOT / "shaders" / "radeon-pathtracer.comp").read_text(encoding="utf-8")
     assert "D_GGX_Aniso" in glsl
@@ -181,12 +192,23 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "coatParams" in glsl
     assert "prevModelRow0" in glsl
     assert "evalDirectLightingReSTIR" in glsl
+    assert "evalCookTorranceBRDFSplit" in glsl
+    assert "computeExpectedPrevZ" in glsl
+    assert "diffAccum" in glsl
+    assert "specAccum" in glsl
+    assert "emitGbuf" in glsl
+    assert "gbufSpecAlbedo" in glsl
+    assert "virtualPos" in glsl
+    assert "specParallax" in glsl
     assert "prevReservoirs" in glsl
     assert "curReservoirs" in glsl
     assert "temporalSeq" in glsl
     denoise_glsl = (ROOT / "shaders" / "radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
     assert "computeDemodFactor" in denoise_glsl
     assert "dzPlane" in denoise_glsl
+    assert "maxSpecFilterStep" in denoise_glsl
+    assert "gbufSpecAlbedo" in denoise_glsl
+    assert "emitGbuf" in denoise_glsl
     assert (ROOT / "scripts" / "probe-radeon-pathtracer-v5-restir.py").exists()
 
     ext_py = (

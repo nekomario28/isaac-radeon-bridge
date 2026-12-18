@@ -88,6 +88,7 @@ namespace {
 
 TF_DEFINE_PRIVATE_TOKENS(
     _settingTokens,
+    (qualityPreset)
     (samplesPerFrame)
     (maxSamples)
     (maxBounces)
@@ -660,14 +661,48 @@ public:
     std::atomic<bool> zeroCopyEnabled{true};
     std::atomic<bool> zeroCopyLogged{false};
 
-    std::atomic<int> samplesPerFrame{2};
+    std::atomic<int> samplesPerFrame{4};
     std::atomic<int> maxSamples{128};
     std::atomic<int> maxBounces{6};
     std::atomic<float> exposure{1.0f};
     std::atomic<bool> denoiseEnabled{true};
     std::atomic<bool> logStats{false};
     std::atomic<int> stageUpAxis{2}; // 0=Y-up, 1=Z-up, 2=auto
+    std::string qualityPreset{"balanced"};
     bool activeDomeHasZOffset = false;
+
+    bool applyQualityPreset(const std::string& rawPreset) {
+        const std::string p = toLowerCopy(rawPreset);
+        if (p == "fast" || p == "interactive" || p == "low") {
+            samplesPerFrame.store(2);
+            maxSamples.store(64);
+            maxBounces.store(6);
+            qualityPreset = "fast";
+            return true;
+        }
+        if (p == "balanced" || p == "default" || p == "medium") {
+            samplesPerFrame.store(4);
+            maxSamples.store(128);
+            maxBounces.store(6);
+            qualityPreset = "balanced";
+            return true;
+        }
+        if (p == "high" || p == "quality") {
+            samplesPerFrame.store(8);
+            maxSamples.store(256);
+            maxBounces.store(8);
+            qualityPreset = "high";
+            return true;
+        }
+        if (p == "ultra" || p == "reference") {
+            samplesPerFrame.store(16);
+            maxSamples.store(512);
+            maxBounces.store(8);
+            qualityPreset = "ultra";
+            return true;
+        }
+        return false;
+    }
 
     int32_t registerTextureLocked(const std::string& rawPath, bool isSrgb, bool flipVertical) {
         if (rawPath.empty()) return -1;
@@ -699,9 +734,11 @@ public:
                 const std::string denoiseSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_DENOISE_SPV", "radeon-pathtracer-denoise.comp.spv");
                 const std::string aaSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_AA_SPV", "radeon-pathtracer-aa.comp.spv");
                 engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv);
-                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v5 initialized on: "
+                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v6 initialized on: "
                           << engine->deviceName()
-                          << " (SPV: " << spv
+                          << " (Preset: " << qualityPreset
+                          << ", SPP: " << samplesPerFrame.load()
+                          << ", SPV: " << spv
                           << ", Denoise: " << (denoiseSpv.empty() ? "off" : denoiseSpv)
                           << ", FXAA: " << (aaSpv.empty() ? "off" : aaSpv) << ")\n";
             } catch (const std::exception& e) {
@@ -2863,6 +2900,7 @@ public:
             return false;
         }
         _gpuValid = true;
+        _cpuValid = false;
         return true;
     }
 
@@ -3319,9 +3357,18 @@ protected:
             ? static_cast<int32_t*>(instanceIdBuf->RawDataForFormat(HdFormatInt32, width, height))
             : nullptr;
 
+        const uint32_t spp = static_cast<uint32_t>(std::max(_param->samplesPerFrame.load(), 1));
+        const uint32_t bounces = static_cast<uint32_t>(std::clamp(_param->maxBounces.load(), 1, 10));
+        const float exposure = _param->exposure.load();
+        const bool enableDenoise = _param->denoiseEnabled.load();
+        const bool oidnExpected = engine->willRunOidn(spp, enableDenoise, static_cast<uint32_t>(maxSamples));
+
         if (colorBuf) {
-            if (directHalf && !directHalfPtr) _halfRgbaScratch.resize(nPix * 4u);
-            else if (!directHalf && !directLinearPtr) _linearRgbaScratch.resize(nPix * 4u);
+            if (directHalf && !directHalfPtr && (!tryZeroCopyColor || oidnExpected)) {
+                _halfRgbaScratch.resize(nPix * 4u);
+            } else if (!directHalf && !directLinearPtr) {
+                _linearRgbaScratch.resize(nPix * 4u);
+            }
         }
         if (depthBuf && !tryZeroCopyDepth && !directDepthPtr) _depthScratch.resize(nPix);
         if (cameraDepthBuf && !directCamDepthPtr) _linearDepthScratch.resize(nPix);
@@ -3329,11 +3376,6 @@ protected:
         if (albedoBuf && !directAlbedoPtr) _albedoScratch.resize(nPix * 4u);
         if (primIdBuf && !directPrimIdPtr) _primIdScratch.resize(nPix);
         if (instanceIdBuf && !directInstIdPtr) _instanceIdScratch.resize(nPix);
-
-        const uint32_t spp = static_cast<uint32_t>(std::max(_param->samplesPerFrame.load(), 1));
-        const uint32_t bounces = static_cast<uint32_t>(std::clamp(_param->maxBounces.load(), 1, 10));
-        const float exposure = _param->exposure.load();
-        const bool enableDenoise = _param->denoiseEnabled.load();
 
         const int upMode = _param->stageUpAxis.load();
         bool zUp = true;
@@ -3366,7 +3408,9 @@ protected:
             enableDenoise,
             (colorBuf && !directHalf) ? (directLinearPtr ? directLinearPtr : _linearRgbaScratch.data()) : nullptr,
             static_cast<uint32_t>(maxSamples),
-            (colorBuf && directHalf) ? (directHalfPtr ? directHalfPtr : _halfRgbaScratch.data()) : nullptr,
+            (colorBuf && directHalf && (!tryZeroCopyColor || oidnExpected))
+                ? (directHalfPtr ? directHalfPtr : _halfRgbaScratch.data())
+                : nullptr,
             normalBuf ? (directNormalPtr ? directNormalPtr : _normalScratch.data()) : nullptr,
             albedoBuf ? (directAlbedoPtr ? directAlbedoPtr : _albedoScratch.data()) : nullptr,
             primIdBuf ? (directPrimIdPtr ? directPrimIdPtr : _primIdScratch.data()) : nullptr,
@@ -3514,7 +3558,8 @@ public:
 
     HdRenderSettingDescriptorList GetRenderSettingDescriptors() const override {
         return {
-            {"Samples Per Frame", _settingTokens->samplesPerFrame, VtValue(2)},
+            {"Quality Preset", _settingTokens->qualityPreset, VtValue(std::string("balanced"))},
+            {"Samples Per Frame", _settingTokens->samplesPerFrame, VtValue(4)},
             {"Max Samples", _settingTokens->maxSamples, VtValue(128)},
             {"Max Bounces", _settingTokens->maxBounces, VtValue(6)},
             {"Exposure", _settingTokens->exposure, VtValue(1.0f)},
@@ -3525,7 +3570,15 @@ public:
 
     void SetRenderSetting(TfToken const& key, VtValue const& value) override {
         HdRenderDelegate::SetRenderSetting(key, value);
-        if (key == _settingTokens->samplesPerFrame && value.IsHolding<int>()) {
+        if (key == _settingTokens->qualityPreset) {
+            std::string s;
+            if (value.IsHolding<std::string>()) s = value.UncheckedGet<std::string>();
+            else if (value.IsHolding<TfToken>()) s = value.UncheckedGet<TfToken>().GetString();
+            if (!s.empty()) {
+                std::lock_guard<std::mutex> lock(_renderParam->mutex);
+                _renderParam->applyQualityPreset(s);
+            }
+        } else if (key == _settingTokens->samplesPerFrame && value.IsHolding<int>()) {
             _renderParam->samplesPerFrame.store(std::max(value.UncheckedGet<int>(), 1));
         } else if (key == _settingTokens->maxSamples && value.IsHolding<int>()) {
             _renderParam->maxSamples.store(std::max(value.UncheckedGet<int>(), 1));
@@ -3552,7 +3605,8 @@ public:
         std::lock_guard<std::mutex> lock(_renderParam->mutex);
         if (_renderParam->engine) {
             const auto& st = _renderParam->engine->stats();
-            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v3 (Vulkan VK_KHR_ray_query)"));
+            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v6 (Vulkan VK_KHR_ray_query)"));
+            stats["qualityPreset"] = VtValue(_renderParam->qualityPreset);
             stats["device"] = VtValue(st.deviceName);
             stats["accumulatedSamples"] = VtValue(static_cast<int>(st.accumulatedSamples));
             stats["lastRenderMs"] = VtValue(st.lastRenderMs);
@@ -3650,6 +3704,11 @@ private:
     void _init() {
         _renderParam = std::make_unique<HdRadeonRenderParam>();
         _resourceRegistry = std::make_shared<HdResourceRegistry>();
+        if (const char* envPreset = std::getenv("ISAAC_RADEON_PT_QUALITY")) {
+            if (*envPreset) {
+                _renderParam->applyQualityPreset(envPreset);
+            }
+        }
         if (const char* envSpp = std::getenv("ISAAC_RADEON_PT_SPP_PER_FRAME")) {
             _renderParam->samplesPerFrame.store(std::clamp(std::atoi(envSpp), 1, 64));
         }

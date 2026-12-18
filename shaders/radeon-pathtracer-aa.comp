@@ -1,13 +1,13 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Post-tonemap FXAA 3.11 Quality Compute Anti-Aliasing Pass (v5.1):
+// Post-tonemap FXAA 3.11 Quality Compute Anti-Aliasing Pass (v6):
 //  - Reads linear HDR radiance (post-SVGF or raw), applies ACES filmic tone mapping
-//    and perceptual sRGB conversion for edge detection & 12-step bidirectional edge-span
-//    subpixel coverage reconstruction, then converts cleanly back to linear Float16Vec4
-//    for Hydra's HdxColorCorrectionTask.
-//  - Eliminates jagged staircase artifacts on silhouettes, cube corners, racks, and thin
-//    robotic geometry at 1-2 SPP (~0.15 ms @ 720p on RDNA3).
+//    and perceptual sRGB conversion ONLY on detected high-contrast silhouette edges
+//    (12-step bidirectional edge-span subpixel reconstruction), while flat & fine texture
+//    pixels exit directly with exact bit-accurate ACES Float16Vec4 packing (zero sRGB round-trip!).
+//  - Tuned subpixel blending (0.35) eliminates staircase jaggies on silhouettes, cube corners,
+//    and thin robotic geometry while preserving 100% crispness of carbon weave & specular glints.
 
 #version 460
 
@@ -53,11 +53,15 @@ float srgbLuma(vec3 s) {
     return dot(s, vec3(0.299, 0.587, 0.114));
 }
 
-vec3 fetchSrgb(int x, int y) {
+vec3 fetchLinearTm(int x, int y) {
     int cx = clamp(x, 0, int(uPush.width) - 1);
     int cy = clamp(y, 0, int(uPush.height) - 1);
     vec3 lin = max(inRadiance[uint(cy) * uPush.width + uint(cx)].rgb, vec3(0.0));
-    return linearToSrgb(acesToneMap(lin * max(uPush.exposure, 0.01)));
+    return acesToneMap(lin * max(uPush.exposure, 0.01));
+}
+
+vec3 fetchSrgb(int x, int y) {
+    return linearToSrgb(fetchLinearTm(x, y));
 }
 
 vec3 sampleSrgbBilinear(vec2 p) {
@@ -79,13 +83,13 @@ void main() {
     int ix = int(gid.x);
     int iy = int(gid.y);
 
-    vec3 rgbM = fetchSrgb(ix, iy);
+    vec3 linM = fetchLinearTm(ix, iy);
     if (uPush.enableAa == 0u) {
-        vec3 linOut = srgbToLinear(rgbM);
-        outHalfRgba4[idx] = uvec2(packHalf2x16(linOut.rg), packHalf2x16(vec2(linOut.b, 1.0)));
+        outHalfRgba4[idx] = uvec2(packHalf2x16(linM.rg), packHalf2x16(vec2(linM.b, 1.0)));
         return;
     }
 
+    vec3 rgbM = linearToSrgb(linM);
     vec3 rgbN = fetchSrgb(ix, iy - 1);
     vec3 rgbS = fetchSrgb(ix, iy + 1);
     vec3 rgbW = fetchSrgb(ix - 1, iy);
@@ -101,10 +105,9 @@ void main() {
     float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
     float lumaRange = lumaMax - lumaMin;
 
-    // Early out on flat / low-contrast interior pixels (preserves 100% texture crispness)
-    if (lumaRange < max(0.0312, lumaMax * 0.0833)) {
-        vec3 linOut = srgbToLinear(rgbM);
-        outHalfRgba4[idx] = uvec2(packHalf2x16(linOut.rg), packHalf2x16(vec2(linOut.b, 1.0)));
+    // Early out with exact linear ACES output on flat / low-contrast interior pixels (0% texture blur!)
+    if (lumaRange < max(0.04, lumaMax * 0.10)) {
+        outHalfRgba4[idx] = uvec2(packHalf2x16(linM.rg), packHalf2x16(vec2(linM.b, 1.0)));
         return;
     }
 
@@ -120,11 +123,12 @@ void main() {
     float lumaNESE = lumaNE + lumaSE;
     float lumaSWSE = lumaSW + lumaSE;
 
-    // Subpixel aliasing factor (FXAA 3.11)
+    // Gentle subpixel aliasing factor (0.35) preserves crisp carbon weave & specular glints
+    // while the 12-step edge-span search smooths staircase silhouettes cleanly.
     float lumaAvg = (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNESE) * (1.0 / 12.0);
     float subpixA = clamp(abs(lumaAvg - lumaM) / max(lumaRange, 1e-5), 0.0, 1.0);
     float subpixB = (-2.0 * subpixA + 3.0) * subpixA * subpixA;
-    float subpixBlend = subpixB * subpixB * 0.75;
+    float subpixBlend = subpixB * subpixB * 0.35;
 
     // Determine dominant edge orientation (horizontal vs vertical)
     float edgeH = abs(-2.0 * lumaW + lumaNWSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNESE);
