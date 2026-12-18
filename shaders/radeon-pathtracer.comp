@@ -1485,8 +1485,9 @@ void main() {
         }
         outND = mix(gbufNormalDepth[pixelIdx], frameNormalDist, alphaBlend);
         outAR = mix(gbufAlbedo[pixelIdx], frameAlbedoRough, alphaBlend);
-    } else if (temporalActive && primaryHitValid) {
+    } else if (temporalActive && primaryHitValid && frameAlbedoRough.a >= 0.15) {
         // Interactive camera / animation frame: SVGF-lite 2x2 geometric temporal reprojection
+        // (skip mirrors/glass roughness < 0.15 so sharp reflections never ghost on motion)
         vec4 prevClip = uCam.prevViewProj * vec4(primaryHitPos, 1.0);
         if (abs(prevClip.w) > 1e-6) {
             vec2 prevNdc = prevClip.xy / prevClip.w;
@@ -1526,10 +1527,10 @@ void main() {
                         if (pId != primaryIds) continue;
                         vec4 pND = prevGbufNormalDepth[sIdx];
                         if (pND.w > 5e4) continue;
-                        if (abs(pND.w - curZ) > max(0.08 * curZ, 0.06)) continue;
+                        if (abs(pND.w - curZ) > max(0.025 * curZ, 0.02)) continue;
                         float pnLen = length(pND.xyz);
                         vec3 prevN = (pnLen > 1e-4) ? (pND.xyz / pnLen) : curN;
-                        if (dot(prevN, curN) < 0.90) continue;
+                        if (dot(prevN, curN) < 0.96) continue;
 
                         vec4 pAcc = prevAccum[sIdx];
                         if (pAcc.a <= 0.0 || any(isnan(pAcc.rgb)) || any(isinf(pAcc.rgb))) continue;

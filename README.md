@@ -14,7 +14,7 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 <details>
 <summary>More live RX 7800 XT renders (Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
 
-| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN) | Animated 2-SPP + A-Trous (`0` BLAS rebuilds, `38.8 FPS` Kit) |
+| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.86 s`) | Animated 2-SPP + SVGF-lite (`0` BLAS rebuilds, `41.4 FPS` Kit) |
 |---|---|
 | ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Animated 2-SPP A-Trous denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
 
@@ -123,8 +123,8 @@ All figures below were measured directly on an AMD Radeon RX 7800 XT (RADV NAVI3
 
 | Workload | Measured Result | Reproducer / Details |
 |---|---|---|
-| **Radeon Path Tracer (720p animated, 2 SPP + A-Trous)** | `~5.12 ms/frame` (`1,250–1,300 MRays/s`, **38.8 FPS** Kit wall-clock, `0` BLAS rebuilds, `0` GL errors) | [`scripts/verify-radeon-pathtracer-v2.py`](scripts/verify-radeon-pathtracer-v2.py) |
-| **Radeon Path Tracer (720p, 128 SPP + OIDN)** | Robotics Lab `1.12 s`, TurtleBot3 CAD USD `1.91 s`, Textured HDRI `2.45 s` | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
+| **Radeon Path Tracer (720p animated, 2 SPP + SVGF-lite)** | **41.40 FPS** Kit wall-clock (`24.16 ms/frame`, `~6.1 ms` GPU render under load, `0` BLAS rebuilds, `0` GL errors) | [`scripts/verify-radeon-pathtracer-v2.py`](scripts/verify-radeon-pathtracer-v2.py) |
+| **Radeon Path Tracer (720p, 128 SPP + OIDN)** | Textured HDRI **`0.858 s`** (peak **1,646 MRays/s** — **2.85×** faster with bindless `VkImage`), Robotics Lab `1.12 s`, TurtleBot3 CAD USD `1.91 s` | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
 | **Advanced MDL/MaterialX BSDFs & `UsdSkel`** | Aniso GGX / Backlit SSS / Clearcoat / Sheen 4/4 PASS; FSD & C++ `HdExtComputation` skinning PASS | [`scripts/probe-radeon-pathtracer-mdl-advanced.py`](scripts/probe-radeon-pathtracer-mdl-advanced.py) |
 | **Stock GPU-PhysX 5 & `omni.physx.tensors`** | **485/485** kernels, **50/50** symbols, `ArticulationView` (`1.5e-5 rad` err) + `RigidContactView` (`431.4 N`), Franka Pick-Place & Stacking PASS | [`scripts/probe-zluda-physx-tensors.py`](scripts/probe-zluda-physx-tensors.py) |
 | **Newton 1.2.1 GPU RL (CUDA Graph)** | **1.78M env-steps/s** (256 envs, `1.46×` CUDA Graph speedup) | [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) |
