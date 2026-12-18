@@ -79,9 +79,9 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 
 | Subsystem | Status | Implementation |
 |---|---|---|
-| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query` v6): Vulkan↔OpenGL zero-copy `GetResource()` (`580 FPS` converged / `0.61 GB` idle VRAM @ 720p), NRD-style Split Diffuse/Specular 5-pass SVGF + Virtual Motion Vectors + FXAA 3.11 + OIDN 2.x, quality presets (`fast`/`balanced`/`high`/`ultra`), bounded spatiotemporal ReSTIR-DI (512-light CDF), per-instance object motion vectors, bindless `VkImage` `sampler2D`, Ortho/DoF, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, OmniPBR/OmniSurface/MaterialX BSDFs |
+| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query` v7): Vulkan↔OpenGL zero-copy `GetResource()` (`580 FPS` converged / `0.61 GB` idle VRAM @ 720p), 5-AOV Vulkan→HIP/ZLUDA zero-copy `OPAQUE_FD` export, NRD-style Split Diffuse/Specular 5-pass SVGF + Virtual Motion Vectors + FXAA 3.11 + OIDN 2.x, quality presets (`fast`/`balanced`/`high`/`ultra`), bounded spatiotemporal ReSTIR-DI (512-light CDF) & ReSTIR-GI, Emissive Mesh Light NEE, `CylinderLight`/`PortalLight`, Emissive/AO texture maps, per-instance object motion vectors, bindless `VkImage` `sampler2D`, Ortho/DoF, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, OmniPBR/OmniSurface/MaterialX BSDFs |
 | **Rasterizer & Shadows** | Supported | OpenUSD Hydra Storm + 2048×2048 Soft-PCF shadow maps + Session-Layer photometric normalization (`--storm`) |
-| **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Newton 1.2.1 GPU cloth/MPM/CUDA Graph |
+| **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, full GPU mesh-to-mesh collisions (`convexDecomposition` / `triangleMesh` / SDF), `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Kit `carb.cudainterop`, Newton 1.2.1 GPU cloth/MPM/CUDA Graph |
 | **Sensors, Replicator & ROS 2** | Supported | Official C++ `isaacsim.ros2.bridge`, Vulkan Ray-Query Camera/LiDAR routing, `RadeonCamera` & `RadeonReplicatorAnnotator` AOVs, ROS 2 Rolling `dma-buf` zero-copy IPC, Nav2 & MoveIt 2 |
 | **Isaac Lab v3.0.0 RL** | Supported | Native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`rsl_rl`, `skrl`, `rl_games`, `stable-baselines3`) |
 | **NVIDIA OptiX / `omni.hydra.rtx` / DLSS / TensorRT / NVENC** | Unsupported | Replaced by Vulkan/Hydra equivalents above; never spoofed |
@@ -94,7 +94,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 flowchart LR
   App["Isaac Sim 6.0.1 / Isaac Lab v3.0.0<br/>(unmodified scripts & GUI)"]
   App --> Render["Rendering<br/>HdRadeonPathTracer (VK_KHR_ray_query + OIDN)<br/>or Hydra Storm + Shadow Shim"]
-  App --> Physics["GPU Physics & RL<br/>Patched ZLUDA (9 patches) → ROCm HIP<br/>PhysX 5 (485/485) · Newton · PyTorch ROCm"]
+  App --> Physics["GPU Physics & RL<br/>Patched ZLUDA (11 patches) → ROCm HIP<br/>PhysX 5 (485/485) · Newton · PyTorch ROCm"]
   App --> Sensors["Sensors & ROS 2<br/>Vulkan Ray-Query P17 (Camera / LiDAR / AOVs)<br/>isaacsim.ros2.bridge + DMA-BUF Zero-Copy"]
   Render --> GPU["AMD Radeon Linux<br/>Mesa RADV Vulkan + ROCm/KFD"]
   Physics --> GPU
@@ -130,7 +130,7 @@ All figures below were measured directly on an AMD Radeon RX 7800 XT (RADV NAVI3
 | **Radeon Path Tracer v6 (720p interactive, Split NRD SVGF + Virtual MV)** | **`34.92 FPS`** (`balanced` 4 SPP, `28.6 ms/frame`) / **`39.24 FPS`** (`fast` 2 SPP, `25.5 ms/frame`); camera orbit **`36.10 FPS`** (`MAE = 3.35/255` vs 128-SPP GT, `0` BLAS rebuilds, `0` GL errors) | [`scripts/verify-radeon-pathtracer-v2.py`](scripts/verify-radeon-pathtracer-v2.py) |
 | **Radeon Path Tracer v6 (720p, 128 SPP + OIDN)** | Textured HDRI **`0.943 s`** (`0` sky FP16 spikes, exact carry-safe half encoder), Robotics Lab `1.12 s`, TurtleBot3 CAD USD `1.91 s` | [`plugins/hdRadeonPathTracer/`](plugins/hdRadeonPathTracer/) |
 | **Advanced MDL/MaterialX BSDFs & `UsdSkel`** | Aniso GGX / Backlit SSS / Clearcoat / Sheen 4/4 PASS; FSD & C++ `HdExtComputation` skinning PASS | [`scripts/probe-radeon-pathtracer-mdl-advanced.py`](scripts/probe-radeon-pathtracer-mdl-advanced.py) |
-| **Stock GPU-PhysX 5 & `omni.physx.tensors`** | **485/485** kernels, **50/50** symbols, `ArticulationView` (`1.5e-5 rad` err) + `RigidContactView` (`431.4 N`), Franka Pick-Place & Stacking PASS | [`scripts/probe-zluda-physx-tensors.py`](scripts/probe-zluda-physx-tensors.py) |
+| **Stock GPU-PhysX 5 & `omni.physx.tensors`** | **485/485** kernels, **50/50** symbols, **6/6** mesh-to-mesh collision suite (`convexDecomposition` / `triangleMesh` / SDF), `ArticulationView` (`1.5e-5 rad` err) + `RigidContactView` (`431.4 N`), Franka Pick-Place & Stacking PASS | [`scripts/probe-zluda-physx-mesh-collisions.py`](scripts/probe-zluda-physx-mesh-collisions.py) |
 | **Newton 1.2.1 GPU RL (CUDA Graph)** | **1.78M env-steps/s** (256 envs, `1.46×` CUDA Graph speedup) | [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) |
 | **Isaac Lab v3.0.0 RL (`cuda:0`)** | Cartpole **228,370 steps/s** (4,096 envs); Go2/AnymalD/G1 **1,381–1,663 steps/s**; Franka Lift/Drawer, UR10, Shadow Hand **961–1,653 steps/s**; Vision CNN **859–879 steps/s**; `rl_games` **61,746 FPS** | [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) |
 | **GPU Sensors (Vulkan P17) & ROS 2** | Depth `0.428 ms` (`63×`), 16-ch LiDAR `0.337 ms` (`27×`), ROS 2 `dma-buf` 1 MiB `PointCloud2` `0.053 ms` (`2.12×`), closed-loop Nav2 & MoveIt PASS | [`scripts/probe-nav2-closed-loop-radeon.py`](scripts/probe-nav2-closed-loop-radeon.py) |
@@ -156,7 +156,7 @@ All figures below were measured directly on an AMD Radeon RX 7800 XT (RADV NAVI3
 - [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Distro setup (Ubuntu, Fedora, Arch/CachyOS) & troubleshooting
 - [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware verification matrix
 - [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 training guide
-- [`docs/ZLUDA_UPSTREAM_PATCHES.md`](docs/ZLUDA_UPSTREAM_PATCHES.md) — 9 atomic upstream-ready ZLUDA patches & `vosen/ZLUDA` PR queue
+- [`docs/ZLUDA_UPSTREAM_PATCHES.md`](docs/ZLUDA_UPSTREAM_PATCHES.md) — 11 atomic upstream-ready ZLUDA patches & `vosen/ZLUDA` PR queue
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Full hardware receipts & capability boundaries
 - [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)
 

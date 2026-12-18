@@ -93,6 +93,9 @@ Important shared helpers include:
 - `run-p19-chained-ab-bench.sh` / `probe-p19-chained-ab.py` — real-device P18+P19 Vulkan Ray Query + PointCloud Compaction A/B/C benchmark (`separate` vs `chained` vs `chained_ring3`) with bit-exact point/summary parity verification.
 - `build-ubuntu-pathtracer-docker.sh` — compiles a portable zero-RPATH Ubuntu 24.04 (`glibc 2.39`) `libhdRadeonPathTracer.so` + SPIR-V bundle inside Docker for `--pathtracer-plugin-dir` prebuilt packaging.
 - `probe-radeon-pathtracer-v4-features.py` — live hardware probe verifying `HdRadeonPathTracer v4` bindless `VkImage` `sampler2D`, SVGF-lite temporal reprojection, 16-light power-weighted CDF NEE, `UsdGeom.BasisCurves`, `UsdGeom.Points`, thin-lens DoF, and Orthographic cameras.
+- `probe-radeon-pathtracer-v7-features.py` — live hardware probe verifying `HdRadeonPathTracer v7` Emissive/AO texture maps, Emissive Mesh Light NEE, `UsdLux.CylinderLight`, `UsdLux.PortalLight`, ReSTIR-GI indirect bounce, and 5-AOV Vulkan → ROCm HIP zero-copy `OPAQUE_FD` import.
+- `probe-zluda-physx-mesh-collisions.py` — live 6-case GPU-PhysX 5 mesh-to-mesh & primitive-vs-trimesh collision probe under ZLUDA (`convexHull`, `convexDecomposition`, `triangleMesh`, SDF, and 36-body concave bowl drop).
+- `probe-isaaclab-vision-and-graph.py` — live Isaac Lab Vision RL (`NewtonWarpRenderer`) pixel-responsiveness and Warp/PyTorch CUDA Graph capture probe.
 
 ## Current ray/LiDAR & transport progression
 

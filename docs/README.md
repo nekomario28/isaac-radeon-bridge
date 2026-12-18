@@ -11,7 +11,7 @@ Curated documentation for `isaac-radeon-bridge`. All hardware status claims are 
 - [`INSTALL_AND_TROUBLESHOOTING.md`](INSTALL_AND_TROUBLESHOOTING.md) — Cross-distro (Ubuntu / Fedora / Arch / CachyOS) & RDNA2/3/3.5/4 setup, Storm shadow tuning, and troubleshooting.
 - [`HARDWARE_COMPATIBILITY_MATRIX.md`](HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 GPU compatibility matrix.
 - [`ISAACLAB_ON_RADEON.md`](ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 PPO training on AMD Radeon.
-- [`ZLUDA_UPSTREAM_PATCHES.md`](ZLUDA_UPSTREAM_PATCHES.md) — 9 atomic upstream-ready ZLUDA patches and `vosen/ZLUDA` PR queue.
+- [`ZLUDA_UPSTREAM_PATCHES.md`](ZLUDA_UPSTREAM_PATCHES.md) — 11 atomic upstream-ready ZLUDA patches and `vosen/ZLUDA` PR queue.
 - [`ECOSYSTEM_INTEGRATION_ROADMAP.md`](ECOSYSTEM_INTEGRATION_ROADMAP.md) — Isaac ROS, Nav2, MoveIt 2, RViz2/Foxglove, zero-copy `rosidl::BufferBackend`, and RL/VLA integration roadmap.
 - [`BOOTSTRAP.md`](BOOTSTRAP.md) — Minimal host prerequisite notes.
 - [`CACHYOS_COMPAT.md`](CACHYOS_COMPAT.md) — Arch / CachyOS Mesa RADV and ROCm compatibility notes.
