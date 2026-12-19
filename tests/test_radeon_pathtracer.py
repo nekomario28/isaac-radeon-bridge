@@ -311,8 +311,9 @@ def test_showcase_assets_and_readme_links_valid() -> None:
 
 def test_zluda_upstream_nine_patch_series_complete() -> None:
     patch_dir = ROOT / "compat" / "zluda-upstream-patches"
-    patches = sorted(p.name for p in patch_dir.glob("000*.patch"))
-    assert len(patches) == 9
+    patches = sorted(p.name for p in patch_dir.glob("00*.patch"))
+    assert len(patches) == 12
+    assert "0012-zluda-guard-graph-auto-free-on-launch-race.patch" in patches
     assert (patch_dir / "README.md").exists()
     zluda_doc = (ROOT / "docs" / "ZLUDA_UPSTREAM_PATCHES.md").read_text(encoding="utf-8")
     for name in patches:
@@ -324,20 +325,84 @@ def test_zluda_upstream_nine_patch_series_complete() -> None:
     assert (ROOT / "scripts" / "probe-zluda-physx-tensors.py").exists()
     assert (ROOT / "scripts" / "probe-radeon-pathtracer-aovs.py").exists()
     assert (ROOT / "scripts" / "probe-radeon-pathtracer-mdl-advanced.py").exists()
+    assert (ROOT / "scripts" / "probe-radeon-pathtracer-multicam-zerocopy-rl.py").exists()
+    assert (ROOT / "scripts" / "probe-physx-mesh-manipulation-rl.py").exists()
 
     master_dir = ROOT / "compat" / "zluda-upstream-master-prs"
-    master_patches = sorted(p.name for p in master_dir.glob("000*.patch"))
-    assert len(master_patches) >= 8
+    master_patches = sorted(p.name for p in master_dir.glob("00*.patch"))
+    assert len(master_patches) >= 9
     assert "0007-zluda-implement-launch-host-func-and-async-2d-3d-memcpy.patch" in master_patches
     assert "0008-zluda-implement-mipmapped-arrays-and-external-memory-interop.patch" in master_patches
+    assert "0009-zluda-implement-external-semaphore-interop.patch" in master_patches
     p7 = (master_dir / "0007-zluda-implement-launch-host-func-and-async-2d-3d-memcpy.patch").read_text(encoding="utf-8")
     p8 = (master_dir / "0008-zluda-implement-mipmapped-arrays-and-external-memory-interop.patch").read_text(encoding="utf-8")
+    p9 = (master_dir / "0009-zluda-implement-external-semaphore-interop.patch").read_text(encoding="utf-8")
     assert "launch_host_func_ordered_and_ptsz" in p7
     assert "memcpy_2d_and_3d_async_roundtrip" in p7
     assert "mipmapped_array_create_get_level_copy_and_destroy" in p8
     assert "external_memory_attribute_and_validation" in p8
     assert "dlsym" not in p8
+    assert "external_semaphore_validation_and_zero_count" in p9
+    assert "dlsym" not in p9
     assert (master_dir / "README.md").exists()
+
+
+def test_radeon_pathtracer_tensor_bridge_contract() -> None:
+    from compat.radeon_pathtracer_tensor_bridge import AOV_SPECS, _CudaArrayView
+
+    assert set(AOV_SPECS.keys()) == {"color", "depth", "normal", "albedo", "ids"}
+    assert AOV_SPECS["color"] == ((4,), "<f2", 8)
+    assert AOV_SPECS["depth"] == ((), "<f4", 4)
+    assert AOV_SPECS["normal"] == ((4,), "<f4", 16)
+    assert AOV_SPECS["albedo"] == ((4,), "<f4", 16)
+    assert AOV_SPECS["ids"] == ((2,), "<i4", 8)
+
+    view = _CudaArrayView(ptr=0x1000, shape=(240, 320, 4), typestr="<f2", owner=object())
+    cai = view.__cuda_array_interface__
+    assert cai["shape"] == (240, 320, 4)
+    assert cai["typestr"] == "<f2"
+    assert cai["data"] == (0x1000, False)
+    assert cai["version"] == 3
+    assert cai["strides"] is None
+
+
+def test_isaaclab_radeon_sitecustomize_hooks(monkeypatch) -> None:
+    import importlib.util
+    import sys
+    import types
+
+    sc_path = ROOT / "compat" / "isaaclab-radeon-site" / "sitecustomize.py"
+    spec = importlib.util.spec_from_file_location("_test_isaaclab_sitecustomize", sc_path)
+    assert spec is not None and spec.loader is not None
+    sc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sc)
+
+    # 1. mujoco_warp put_model hook forces graph_conditional = False
+    fake_io = types.SimpleNamespace()
+
+    def _orig_put_model(m):
+        return types.SimpleNamespace(opt=types.SimpleNamespace(graph_conditional=True))
+
+    fake_io.put_model = _orig_put_model
+    sc._patch_mujoco_warp_io(fake_io)
+    out_model = fake_io.put_model("dummy")
+    assert out_model.opt.graph_conditional is False
+
+    # 2. backend_utils get_default_renderer_cfg hook falls back to NewtonWarpRendererCfg
+    class _FakeNewtonRendererCfg:
+        pass
+
+    fake_newton_mod = types.ModuleType("isaaclab_newton.renderers")
+    fake_newton_mod.NewtonWarpRendererCfg = _FakeNewtonRendererCfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "isaaclab_newton.renderers", fake_newton_mod)
+    monkeypatch.setenv("ISAAC_RADEON_CAMERA_FALLBACK", "1")
+
+    fake_bu = types.SimpleNamespace(get_default_renderer_cfg=lambda: "rtx_default")
+    sc._patch_backend_utils(fake_bu)
+    assert isinstance(fake_bu.get_default_renderer_cfg(), _FakeNewtonRendererCfg)
+
+    monkeypatch.setenv("ISAAC_RADEON_CAMERA_FALLBACK", "0")
+    assert fake_bu.get_default_renderer_cfg() == "rtx_default"
 
 
 def test_docker_overlay_workflow_has_concurrency_guard() -> None:

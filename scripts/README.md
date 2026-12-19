@@ -96,7 +96,9 @@ Important shared helpers include:
 - `probe-radeon-pathtracer-v7-features.py` — live hardware probe verifying `HdRadeonPathTracer v7` Emissive/AO texture maps, Emissive Mesh Light NEE, `UsdLux.CylinderLight`, `UsdLux.PortalLight`, ReSTIR-GI indirect bounce, and 5-AOV Vulkan → ROCm HIP zero-copy `OPAQUE_FD` import.
 - `probe-radeon-pathtracer-restir-gi-spatial.py` — live RX 7800 XT 4-mode benchmark (`128-SPP ref` vs `4-SPP MC` vs `Temporal-only ReSTIR-GI` vs `Spatial ReSTIR-GI`, denoiser OFF) measuring Laplacian HF noise, RMSE/PSNR, energy unbiasedness, 6 cm thin-wall zero light-leakage, and frame-time overhead.
 - `probe-zluda-physx-mesh-collisions.py` — live 6-case GPU-PhysX 5 mesh-to-mesh & primitive-vs-trimesh collision probe under ZLUDA (`convexHull`, `convexDecomposition`, `triangleMesh`, SDF, and 36-body concave bowl drop).
-- `probe-isaaclab-vision-and-graph.py` — live Isaac Lab Vision RL (`NewtonWarpRenderer`) pixel-responsiveness and Warp/PyTorch CUDA Graph capture probe.
+- `probe-physx-mesh-manipulation-rl.py` — live 16-env vectorized GPU-PhysX 5 complex-mesh manipulation RL training loop (`convexDecomposition` tori pushed inside concave `triangleMesh` trays via `omni.physics.tensors` GPU views + PyTorch ROCm REINFORCE policy + `HdRadeonPathTracer v7.1` showcase capture).
+- `probe-isaaclab-vision-and-graph.py` — live Isaac Lab Vision RL (`NewtonWarpRenderer`, `use_cuda_graph=True`), default-renderer fallback check, and Warp/PyTorch CUDA Graph capture probe.
+- `probe-radeon-pathtracer-multicam-zerocopy-rl.py` — live 4-camera × 5-AOV zero-copy `HdRadeonPathTracer v7.1` → ROCm HIP → PyTorch `cuda:0` Vision-RL CNN training probe via `compat/radeon_pathtracer_tensor_bridge.py`.
 
 ## Current ray/LiDAR & transport progression
 

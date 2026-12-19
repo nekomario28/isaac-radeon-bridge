@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
-# Verifies the 11-patch upstream-ready ZLUDA patch series:
+# Verifies the 12-patch upstream-ready ZLUDA patch series:
 #   1. Always validates patch numbering, format-patch headers, and diff syntax.
 #   2. When a local upstream ZLUDA git checkout is present under _deps/zluda-src-*,
 #      verifies standalone `git apply --whitespace=error --check` for independent
-#      patches AND proves sequential application of 0001..0011 with
+#      patches AND proves sequential application of 0001..0012 with
 #      `--whitespace=error` is byte-for-byte identical to the combined
 #      compat/zluda-v7-preview.3-physx-sm-selection.patch.
 
@@ -20,8 +20,8 @@ shopt -s nullglob
 PATCHES=("$PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
 shopt -u nullglob
 
-if [[ "${#PATCHES[@]}" -ne 11 ]]; then
-  echo "Expected 11 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
+if [[ "${#PATCHES[@]}" -ne 12 ]]; then
+  echo "Expected 12 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
   exit 1
 fi
 
@@ -46,7 +46,7 @@ for i in 0 1 2 4; do
   git -C "$solo" apply --whitespace=error --check "$p"
 done
 
-# 2. Verify 0001..0011 applied sequentially match the monolithic patch byte-for-byte.
+# 2. Verify 0001..0012 applied sequentially match the monolithic patch byte-for-byte.
 seq_dir="$TMP/seq"
 ref_dir="$TMP/ref"
 git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$seq_dir"

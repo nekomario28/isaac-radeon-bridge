@@ -4,7 +4,6 @@
 """Verify Isaac Lab Vision RL (NewtonWarpRenderer) and ordinary Warp/Torch CUDA Graphs on Radeon."""
 
 import json
-import os
 import sys
 
 import torch
@@ -73,10 +72,12 @@ def verify_ordinary_cuda_graphs() -> dict:
 def verify_vision_rl() -> dict:
     import gymnasium as gym
     import isaaclab_tasks  # noqa: F401
+    from isaaclab.utils.backend_utils import get_default_renderer_cfg
     from isaaclab_tasks.utils import parse_env_cfg
 
-    cfg = parse_env_cfg("Isaac-Cartpole-Camera-Direct", device="cuda:0", num_envs=4)
-    cfg.sim.physics.use_cuda_graph = False
+    default_renderer = type(get_default_renderer_cfg()).__name__
+    cfg = parse_env_cfg("Isaac-Cartpole-Camera-Direct", device="cuda:0", num_envs=8)
+    cfg.sim.physics.use_cuda_graph = True
     env = gym.make("Isaac-Cartpole-Camera-Direct", cfg=cfg)
     try:
         obs, _ = env.reset()
@@ -94,13 +95,16 @@ def verify_vision_rl() -> dict:
         motion_delta = float((p1 - p0).abs().mean().item())
         passed = (
             finite
-            and list(p0.shape) == [4, 6, 96, 96]
+            and default_renderer == "NewtonWarpRendererCfg"
+            and list(p0.shape) == [8, 6, 96, 96]
             and str(p0.device) == "cuda:0"
             and std0 > 1e-3
             and motion_delta > 1e-4
         )
         result = {
             "task": "Isaac-Cartpole-Camera-Direct",
+            "use_cuda_graph": True,
+            "default_renderer_fallback": default_renderer,
             "shape": list(p0.shape),
             "device": str(p0.device),
             "dtype": str(p0.dtype),

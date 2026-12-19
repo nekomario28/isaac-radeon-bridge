@@ -1,0 +1,175 @@
+From 94e8235c71150ffc032d30d90aa449354fcef8c6 Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge <maintainers@isaac-radeon-bridge.local>
+Date: Sat, 19 Dec 2026 14:50:16 +0900
+Subject: [PATCH] zluda: guard ROCm HIP AUTO_FREE_ON_LAUNCH async graph replay
+ race
+
+ROCm HIP's hipGraphInstantiateFlagAutoFreeOnLaunch (flag bit 0x1) can
+unmap/free virtual memory pages belonging to an in-flight previous launch
+when the same hipGraphExec_t is launched back-to-back asynchronously on a
+stream (e.g. Warp / MuJoCo-Warp Isaac Lab decimation=2 stepping), causing
+deterministic GPU page faults.
+
+At cuGraphInstantiateWith{Flags,Params} time, inspect graph nodes:
+- If every hipGraphNodeTypeMemAlloc pointer already has a matching
+  hipGraphNodeTypeMemFree node in the graph (and there are no opaque
+  child graphs), CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH is a
+  semantic no-op; clear bit 0x1 so back-to-back async launches run at
+  full hardware speed with zero synchronization overhead.
+- If a graph retains unmatched in-graph allocations (or child graphs),
+  keep the flag and synchronize the stream before re-launching that
+  specific graph_exec handle, tracking lifetime until cuGraphExecDestroy.
+---
+ zluda/src/impl/graph.rs | 99 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 94 insertions(+), 5 deletions(-)
+
+diff --git a/zluda/src/impl/graph.rs b/zluda/src/impl/graph.rs
+index e199951..0a0bc2f 100644
+--- a/zluda/src/impl/graph.rs
++++ b/zluda/src/impl/graph.rs
+@@ -1,12 +1,66 @@
+ use cuda_types::cuda::{CUerror, CUgraphExecUpdateResult, CUresult, CUresultConsts};
+ use hip_runtime_sys::*;
++use std::collections::HashSet;
++use std::sync::{Mutex, OnceLock};
+ use zluda_common::FromCuda;
+ 
++const CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH: u64 = 1;
++
++static AUTO_FREE_SYNC_EXECS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
++
++fn auto_free_sync_execs() -> &'static Mutex<HashSet<usize>> {
++    AUTO_FREE_SYNC_EXECS.get_or_init(|| Mutex::new(HashSet::new()))
++}
++
++unsafe fn graph_has_unmatched_mem_alloc(graph: hipGraph_t) -> bool {
++    let mut num_nodes: usize = 0;
++    if hipGraphGetNodes(graph, std::ptr::null_mut(), &mut num_nodes).is_err() {
++        return true;
++    }
++    if num_nodes == 0 {
++        return false;
++    }
++    let mut nodes: Vec<hipGraphNode_t> = vec![std::mem::zeroed(); num_nodes];
++    if hipGraphGetNodes(graph, nodes.as_mut_ptr(), &mut num_nodes).is_err() {
++        return true;
++    }
++    nodes.truncate(num_nodes);
++    let mut allocs: HashSet<usize> = HashSet::new();
++    let mut frees: HashSet<usize> = HashSet::new();
++    for node in nodes {
++        let mut node_type: hipGraphNodeType = std::mem::zeroed();
++        if hipGraphNodeGetType(node, &mut node_type).is_err() {
++            return true;
++        }
++        if node_type == hipGraphNodeType::hipGraphNodeTypeGraph {
++            return true;
++        } else if node_type == hipGraphNodeType::hipGraphNodeTypeMemAlloc {
++            let mut params: hipMemAllocNodeParams = std::mem::zeroed();
++            if hipGraphMemAllocNodeGetParams(node, &mut params).is_ok() && !params.dptr.is_null() {
++                allocs.insert(params.dptr as usize);
++            } else {
++                return true;
++            }
++        } else if node_type == hipGraphNodeType::hipGraphNodeTypeMemFree {
++            let mut dptr: *mut ::core::ffi::c_void = std::ptr::null_mut();
++            if hipGraphMemFreeNodeGetParams(node, std::ptr::from_mut(&mut dptr).cast()).is_ok()
++                && !dptr.is_null()
++            {
++                frees.insert(dptr as usize);
++            }
++        }
++    }
++    allocs.iter().any(|ptr| !frees.contains(ptr))
++}
++
+ pub(crate) unsafe fn destroy(graph: hipGraph_t) -> hipError_t {
+     hipGraphDestroy(graph)
+ }
+ 
+ pub(crate) unsafe fn exec_destroy(graph_exec: hipGraphExec_t) -> hipError_t {
++    if let Ok(mut set) = auto_free_sync_execs().lock() {
++        set.remove(&(graph_exec as usize));
++    }
+     hipGraphExecDestroy(graph_exec)
+ }
+ 
+@@ -170,7 +224,22 @@ pub(crate) unsafe fn instantiate_with_flags(
+     graph: hipGraph_t,
+     flags: u64,
+ ) -> hipError_t {
+-    hipGraphInstantiateWithFlags(graph_exec, graph, flags)
++    let mut effective_flags = flags;
++    let mut needs_launch_sync = false;
++    if (effective_flags & CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) != 0 {
++        if !graph_has_unmatched_mem_alloc(graph) {
++            effective_flags &= !CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH;
++        } else {
++            needs_launch_sync = true;
++        }
++    }
++    let res = hipGraphInstantiateWithFlags(graph_exec, graph, effective_flags);
++    if res.is_ok() && needs_launch_sync && !graph_exec.is_null() {
++        if let Ok(mut set) = auto_free_sync_execs().lock() {
++            set.insert((*graph_exec) as usize);
++        }
++    }
++    res
+ }
+ 
+ pub(crate) unsafe fn instantiate_with_params(
+@@ -182,15 +251,28 @@ pub(crate) unsafe fn instantiate_with_params(
+         hipGraphInstantiateWithFlags(graph_exec, graph, 0)?;
+         return Ok(());
+     };
+-    let upload_stream: hipStream_t =
+-        FromCuda::<_, CUerror>::from_cuda(&cu_params.hUploadStream)?;
++    let upload_stream: hipStream_t = FromCuda::<_, CUerror>::from_cuda(&cu_params.hUploadStream)?;
++    let mut effective_flags = cu_params.flags;
++    let mut needs_launch_sync = false;
++    if (effective_flags & CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) != 0 {
++        if !graph_has_unmatched_mem_alloc(graph) {
++            effective_flags &= !CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH;
++        } else {
++            needs_launch_sync = true;
++        }
++    }
+     let mut hip_params = hipGraphInstantiateParams {
+         errNode_out: std::mem::zeroed(),
+-        flags: cu_params.flags,
++        flags: effective_flags,
+         result_out: hipGraphInstantiateResult::hipGraphInstantiateSuccess,
+         uploadStream: upload_stream,
+     };
+     hipGraphInstantiateWithParams(graph_exec, graph, &mut hip_params)?;
++    if needs_launch_sync && !graph_exec.is_null() {
++        if let Ok(mut set) = auto_free_sync_execs().lock() {
++            set.insert((*graph_exec) as usize);
++        }
++    }
+     let err_ptr: *mut hipGraphNode_t =
+         FromCuda::<_, CUerror>::from_cuda(&std::ptr::from_mut(&mut cu_params.hErrNode_out))?;
+     *err_ptr = hip_params.errNode_out;
+@@ -229,11 +311,18 @@ pub(crate) unsafe fn upload_ptsz(graph_exec: hipGraphExec_t, stream: hipStream_t
+ }
+ 
+ pub(crate) unsafe fn launch(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
++    if auto_free_sync_execs()
++        .lock()
++        .map(|set| set.contains(&(graph_exec as usize)))
++        .unwrap_or(false)
++    {
++        let _ = hipStreamSynchronize(stream);
++    }
+     hipGraphLaunch(graph_exec, stream)
+ }
+ 
+ pub(crate) unsafe fn launch_ptsz(graph_exec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
+-    hipGraphLaunch(graph_exec, stream)
++    launch(graph_exec, stream)
+ }
+ 
+ pub(crate) unsafe fn add_memory_alloc_node(
+-- 
+2.56.1
+

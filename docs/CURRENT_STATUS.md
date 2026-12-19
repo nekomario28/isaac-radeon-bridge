@@ -7,6 +7,23 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-19, ZLUDA Patch `0012` `11.61×` CUDA Graph Fix, Upstream PRs `#720`/`#721`, Multi-Cam Zero-Copy Vision-RL & PhysX 5 GPU Mesh Manipulation RL)
+
+- **MuJoCo-Warp / Isaac Lab v3.0.0 Full Hardware CUDA Graph Replay (`compat/zluda-upstream-patches/0012`, `compat/isaaclab-radeon-site/sitecustomize.py`, `scripts/run-isaaclab-radeon.sh`)**:
+  - Root-caused the back-to-back MuJoCo-Warp `use_cuda_graph=True` GPU page fault to a ROCm HIP async use-after-free race in `hipGraphInstantiateFlagAutoFreeOnLaunch` (flag `0x1`): launch #2 unmapped in-graph `MemAllocNode` VRAM pages still read by launch #1's in-flight GPU kernels.
+  - Shipped ZLUDA Patch `0012` (`ZLUDA_PATCH_SERIES_VERIFY=PASS count=12 standalone_checked=4 whitespace_clean=true byte_exact_with_monolith=true`), which strips `AUTO_FREE_ON_LAUNCH` when every `MemAllocNode` is already paired with a `MemFreeNode` (and serializes relaunch otherwise), paired with `compat/isaaclab-radeon-site/sitecustomize.py` (`m.opt.graph_conditional=False` + `get_default_renderer_cfg()` → `NewtonWarpRendererCfg`) so `scripts/run-isaaclab-radeon.sh` now defaults to **`use_cuda_graph=true`**.
+  - Live RX 7800 XT measurements (zero `LD_PRELOAD` shims, zero faults):
+    - `Isaac-Cartpole-Direct` (256 envs × 300 steps): Eager `2,693.4 env-steps/s` (`28.51 s`) → CUDA Graph **`31,265.6 env-steps/s` (`2.46 s`, `11.61×` speedup, `vram_delta_mb=0.0`)**; `./scripts/run-isaaclab-radeon.sh --verify` (15 PPO iters, `CUDA graph took: 0.373 s`): **`20,873 steps/s`**, ep len `9.06 → 113.65`, `13.16 s` total — **PASS**.
+    - Unmodified `Isaac-Reach-Franka` (256 envs, 15 PPO iters, `use_cuda_graph=true` default): **`6,529 steps/s`** (`0.875 s` collection, `CUDA graph took: 0.366 s`) — **PASS**.
+    - `Isaac-Cartpole-Camera-Direct` (16 envs, `NewtonWarpRenderer` + `use_cuda_graph=true`): **`1,561.4 env-steps/s`** (`shape=[16, 6, 96, 96]`, `finite=true`, `motion_delta_mean=0.00638`, `default_renderer_fallback="NewtonWarpRendererCfg"`) — **PASS** (`scripts/probe-isaaclab-vision-and-graph.py --verify-vision`).
+- **Reusable Zero-Copy Multi-Camera Vision-RL Bridge (`compat/radeon_pathtracer_tensor_bridge.py`, `scripts/probe-radeon-pathtracer-multicam-zerocopy-rl.py`)**:
+  - Live RX 7800 XT **PASS**: 4 cameras (`Overhead`, `Wrist`, `LeftShoulder`, `RightShoulder`) × 5 AOVs (`color`, `depth`, `normal`, `albedo`, `ids`) exported via `VK_KHR_external_memory_fd` → `hipImportExternalMemory` → zero-copy `__cuda_array_interface__` `torch.Tensor` on `cuda:0` (**5/5 `zero_copy_ptr_match=true`**, `0.287 s`), batched `(4, 4, 240, 320)` RGB-D trained end-to-end with a 7-DoF PyTorch ROCm CNN (`loss: 0.002962 → 0.000560`; `docs/assets/multicam-zerocopy-vision-rl-rx7800xt.png`).
+- **16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`scripts/probe-physx-mesh-manipulation-rl.py`)**:
+  - Live RX 7800 XT **PASS** (`all_pass=true`, `0` PhysX errors/faults, `17,280 env-steps` in `9.93 s`, **`1,740.3 env-steps/s`**): 16 vectorized concave `triangleMesh` trays + dynamic `convexDecomposition` tori + dynamic pushers actuated via `omni.physics.tensors` (`cuda:0`) + PyTorch ROCm REINFORCE policy: mean reward **`-0.4716 → -0.2047`**, goal distance **`0.3768 m → 0.053 m`** (eval `0.1863 m`), max displacement **`0.7475 m`** (`docs/assets/physx-mesh-manipulation-rl-rx7800xt.png`).
+- **Upstream `vosen/ZLUDA` PRs & Staged `master` Series (`compat/zluda-upstream-master-prs/`)**:
+  - Submitted **PR `#720`** (`0007`: `cuLaunchHostFunc` + `cuMemcpy{2D,3D}Async_v2`) and **PR `#721`** (`0008`: `cuMipmappedArray*` + HIP external memory interop), both `MERGEABLE` on `e9959ef` alongside `#711`, `#712`, `#716` (with `#707` and `#713` already merged).
+  - Staged and RX 7800 XT tested **`0009-zluda-implement-external-semaphore-interop.patch`** (`external_semaphore_validation_and_zero_count_zluda`: `ok`, `0.07 s`, `git apply --check --whitespace=error` clean on `e9959ef`).
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-19, `HdRadeonPathTracer v7.1` ReSTIR-GI Spatial Reuse & ZLUDA Warp-Intrinsic Audit)
 
 - **`HdRadeonPathTracer v7.1` Spatiotemporal ReSTIR-GI Spatial Reuse (`shaders/radeon-pathtracer-restir-gi.comp`, `scripts/probe-radeon-pathtracer-restir-gi-spatial.py`)**:

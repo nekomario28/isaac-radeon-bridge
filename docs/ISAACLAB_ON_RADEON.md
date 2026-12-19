@@ -8,7 +8,8 @@ Unmodified official **NVIDIA Isaac Lab `v3.0.0`** runs end-to-end on AMD Radeon 
 |---|---|---|
 | **RL Policy / PPO (`rsl_rl`, `skrl`, `torch`)** | **Native PyTorch ROCm** (`torch==2.11.0+rocm7.1`) | Runs directly on `libamdhip64.so` + ROCm MIOpen/hipBLASLt at native speed (avoiding NVIDIA cu128 PyTorch fatbin incompatibility). |
 | **Physics Simulation (`newton==1.6.1` / `warp-lang==1.17.0`)** | **Patched ZLUDA** (`libcuda.so.1` → `libamdhip64.so`) | Compiles Warp PTX directly to native RDNA3 ISA on the same ROCm HIP runtime. |
-| **PyTorch ↔ Warp Interop (`wp.from_torch` / `wp.to_torch`)** | **Zero-Copy Shared VRAM Pointer** | Both runtimes share the same HIP device pointer address space on `cuda:0` when `HIP_VISIBLE_DEVICES=0` and `CUDA_VISIBLE_DEVICES=0` isolate the discrete Radeon GPU. |
+| **PyTorch ↔ Warp Interop (`wp.from_torch` / `wp.to_torch`)** | **Zero-Copy Shared VRAM Pointer** | Both runtimes share the same HIP device pointer address space on `cuda:0` when `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` isolate the discrete Radeon GPU (auto-resolved via KFD topology in `scripts/common-env.sh`). |
+| **CUDA Graph & Vision Fallback (`compat/isaaclab-radeon-site/sitecustomize.py`)** | **Hardware CUDA Graph Replay (`use_cuda_graph=true` default) + `NewtonWarpRendererCfg`** | Transparently disables `mujoco_warp` CUDA 12.4 `graph_conditional` while keeping full hardware CUDA Graph replay enabled (ZLUDA Patch `0012` fixes ROCm HIP's `AUTO_FREE_ON_LAUNCH` race), and routes `get_default_renderer_cfg()` away from NVIDIA RTX to `NewtonWarpRendererCfg`. |
 
 ## Quick Start
 
@@ -28,6 +29,9 @@ Unmodified official **NVIDIA Isaac Lab `v3.0.0`** runs end-to-end on AMD Radeon 
 
 | Task | Envs | Physics / Policy | Throughput | Convergence & Timing |
 |---|---|---|---|---|
+| **`Isaac-Cartpole-Direct` (CUDA Graph ON)** | 256 | Newton `1.6.1` (`newton_mjwarp`) + **Hardware CUDA Graph** (ZLUDA Patch `0012`) + `rsl_rl` PPO | **31,266 env-steps/s** raw sim (**`11.61×`** vs `2,693` eager, `0.0 MB` VRAM delta); **20,873 steps/s** full PPO | `--verify` (15 PPO iters, `CUDA graph took: 0.373 s`) in **13.16 s**; ep len `9.06 → 113.65` |
+| **`Isaac-Reach-Franka` (CUDA Graph ON)** | 256 | Newton `1.6.1` (`newton_mjwarp`) + **Hardware CUDA Graph** + `rsl_rl` PPO (unmodified) | **6,529 steps/sec** (`0.875 s` collection, `CUDA graph took: 0.366 s`) | 15 PPO iters / 92,160 steps on RX 7800 XT — **PASS** (`0` GPU faults) |
+| **`Isaac-Cartpole-Camera-Direct` (CUDA Graph ON)** | 16 | `NewtonWarpRenderer` (`96×96` tiled GPU cameras) + **Hardware CUDA Graph** | **1,561.4 env-steps/s** (`shape=[16, 6, 96, 96]`, `finite=true`, `motion_delta=0.00638`) | Full Vision-RL CUDA Graph replay + default-renderer fallback verified — **PASS** |
 | **`Isaac-Cartpole-Direct`** | **4,096** | Newton `1.6.1` (`newton_mjwarp`) + HIP mempool + `rsl_rl 5.5.1` PPO (`torch 2.11.0+rocm7.1`) | **228,370 steps/sec** (`0.143 s` collection) | 20 iters / 1.31M steps in **9.34 s**; mean reward converged to **`+1.04`**, episode len **`131.2`** |
 | **`Isaac-Cartpole-Direct`** | 256 | Newton `1.6.1` (`newton_mjwarp`) + `rsl_rl 5.5.1` PPO (`torch 2.11.0+rocm7.1`) | **20,628 steps/sec** (`0.20 s/iter`) | 30 iters / 122,880 steps in **7.36 s**; mean reward converged to **`+1.83`**, episode len **`122.5`** |
 | **`Isaac-Ant-Direct`** | 256 | Newton `1.6.1` (`newton_mjwarp`) + `rsl_rl 5.5.1` PPO (`torch 2.11.0+rocm7.1`) | **17,579 steps/sec** | 15 iters in **11.77 s**; mean episode len climbed monotonically `138.5 → 307.5` |
@@ -48,6 +52,6 @@ Unmodified official **NVIDIA Isaac Lab `v3.0.0`** runs end-to-end on AMD Radeon 
 
 ## Notes & Known Requirements
 
-1. **Discrete GPU Pinning**: On systems with an AMD Ryzen iGPU + discrete Radeon dGPU, set `HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0` (handled automatically by `run-isaaclab-radeon.sh`) so both PyTorch ROCm and Warp ZLUDA agree on device ordinal `cuda:0`.
-2. **Conditional CUDA Graphs (`env.sim.physics.use_cuda_graph=false`)**: While standalone Newton `SolverFeatherstone` CUDA Graph capture runs at `1.78M env-steps/s` (`scripts/probe-zluda-cuda-graph-newton-rl.py`), Isaac Lab's `newton_mjwarp` (`mujoco_warp`) solver invokes `wp.capture_while()`, which requires CUDA 12.4 Conditional Graph Nodes (`wp_cuda_graph_insert_while` / `CU_GRAPH_NODE_TYPE_CONDITIONAL`, not yet supported by ROCm HIP). Passing `env.sim.physics.use_cuda_graph=false` (defaulted automatically by `run-isaaclab-radeon.sh train`) runs eagerly at up to `228,370 steps/sec` with full PPO convergence.
+1. **Discrete GPU Pinning**: On systems with an AMD Ryzen iGPU + discrete Radeon dGPU, `scripts/common-env.sh` (`isaac_radeon_detect_hip_dgpu_index`) automatically resolves the discrete Radeon HIP ordinal via KFD topology so both PyTorch ROCm and Warp ZLUDA agree on `cuda:0`.
+2. **Hardware CUDA Graphs Enabled by Default (`use_cuda_graph=true`)**: `compat/isaaclab-radeon-site/sitecustomize.py` automatically sets `m.opt.graph_conditional = False` in `mujoco_warp._src.io.put_model` (avoiding CUDA 12.4 `CU_GRAPH_NODE_TYPE_CONDITIONAL` `WHILE` nodes not yet supported by ROCm HIP), while ZLUDA Patch `0012` fixes ROCm HIP's `hipGraphInstantiateFlagAutoFreeOnLaunch` async replay race on paired `MemAllocNode`/`MemFreeNode` graphs. This delivers up to **`11.61×` simulation speedup** (`2,693 → 31,266 env-steps/s` on 256-env `Isaac-Cartpole-Direct` with `0.0 MB` VRAM growth). Pass `env.sim.physics.use_cuda_graph=false` to opt out, or `ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL=1` / `ISAAC_RADEON_CAMERA_FALLBACK=0` to disable individual hooks.
 3. **Clean Isolation**: `_deps/IsaacLab` and `_deps/isaaclab-venv` live entirely under gitignored `_deps/` and never modify `$ISAAC_ROOT`.

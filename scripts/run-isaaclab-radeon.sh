@@ -111,6 +111,16 @@ ensure_ready() {
     esac
   fi
   export PYTHONDONTWRITEBYTECODE=1
+  # Transparently force MuJoCo-Warp non-conditional CUDA Graph lowering on ROCm HIP
+  # (eliminates CUDA 12.4 conditional WHILE requirement; works with ZLUDA patch 0012
+  # for full hardware CUDA Graph capture & replay at ~11x eager speedup).
+  export ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL="${ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL:-0}"
+  if [[ -d "$ROOT/compat/isaaclab-radeon-site" ]]; then
+    case ":${PYTHONPATH:-}:" in
+      *":$ROOT/compat/isaaclab-radeon-site:"*) ;;
+      *) export PYTHONPATH="$ROOT/compat/isaaclab-radeon-site${PYTHONPATH:+:$PYTHONPATH}" ;;
+    esac
+  fi
 }
 
 cmd="${1:-}"
@@ -157,7 +167,7 @@ PY
       cd "$tmp_run"
       "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/reinforcement_learning/train.py" \
         --task Isaac-Cartpole-Direct --num_envs 256 --max_iterations 15 \
-        env.sim.physics.use_cuda_graph=false
+        env.sim.physics.use_cuda_graph=true
     )
     echo "ISAACLAB_RADEON_VERIFY=PASS"
     ;;
@@ -176,15 +186,7 @@ PY
     ;;
   train)
     ensure_ready
-    has_graph_override=0
-    for a in "$@"; do
-      [[ "$a" == *use_cuda_graph* ]] && has_graph_override=1
-    done
-    if [[ "$has_graph_override" -eq 0 ]]; then
-      exec "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/reinforcement_learning/train.py" "$@" env.sim.physics.use_cuda_graph=false
-    else
-      exec "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/reinforcement_learning/train.py" "$@"
-    fi
+    exec "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/reinforcement_learning/train.py" "$@"
     ;;
   *)
     echo "Unknown command: $cmd" >&2

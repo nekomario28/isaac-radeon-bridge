@@ -14,6 +14,10 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 <details>
 <summary>More live RX 7800 XT renders (Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
 
+| Multi-Camera Zero-Copy Vision-RL (`4 cams × 5 AOVs`, `5/5` ptr match, ROCm CNN) | 16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`convexDecomposition` vs concave `triangleMesh`) |
+|---|---|
+| ![4-camera zero-copy Vision-RL over HdRadeonPathTracer v7.1 on RX 7800 XT](docs/assets/multicam-zerocopy-vision-rl-rx7800xt.png) | ![16-env PhysX 5 GPU complex-mesh manipulation RL on RX 7800 XT](docs/assets/physx-mesh-manipulation-rl-rx7800xt.png) |
+
 | Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.94 s`, `0` FP16 spikes) | Animated 2-SPP + Split Diffuse/Specular NRD SVGF + Virtual MV + FXAA (`0` BLAS rebuilds, `39.2 FPS` Kit) |
 |---|---|
 | ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Animated 2-SPP Split NRD SVGF denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
@@ -81,9 +85,9 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 |---|---|---|
 | **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query` v7.1): Vulkan↔OpenGL zero-copy `GetResource()` (`580 FPS` converged / `0.61 GB` idle VRAM @ 720p), 5-AOV Vulkan→HIP/ZLUDA zero-copy `OPAQUE_FD` export, NRD-style Split Diffuse/Specular 5-pass SVGF + Virtual Motion Vectors + FXAA 3.11 + OIDN 2.x, quality presets (`fast`/`balanced`/`high`/`ultra`), bounded spatiotemporal ReSTIR-DI (512-light CDF) & Spatiotemporal ReSTIR-GI with Bitterli Eq. 49 Pairwise-MIS Spatial Reuse (Jacobian + `rayQuery` visibility + G-buffer rejection), Emissive Mesh Light NEE, `CylinderLight`/`PortalLight`, Emissive/AO texture maps, per-instance object motion vectors, bindless `VkImage` `sampler2D`, Ortho/DoF, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, OmniPBR/OmniSurface/MaterialX BSDFs |
 | **Rasterizer & Shadows** | Supported | OpenUSD Hydra Storm + 2048×2048 Soft-PCF shadow maps + Session-Layer photometric normalization (`--storm`) |
-| **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, full GPU mesh-to-mesh collisions (`convexDecomposition` / `triangleMesh` / SDF), `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Kit `carb.cudainterop`, Newton 1.2.1 GPU cloth/MPM/CUDA Graph |
-| **Sensors, Replicator & ROS 2** | Supported | Official C++ `isaacsim.ros2.bridge`, Vulkan Ray-Query Camera/LiDAR routing, `RadeonCamera` & `RadeonReplicatorAnnotator` AOVs, ROS 2 Rolling `dma-buf` zero-copy IPC, Nav2 & MoveIt 2 |
-| **Isaac Lab v3.0.0 RL** | Supported | Native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`rsl_rl`, `skrl`, `rl_games`, `stable-baselines3`) |
+| **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, full GPU mesh-to-mesh collisions (`convexDecomposition` / `triangleMesh` / SDF) & 16-env GPU mesh-manipulation RL (`1,740 env-steps/s`), `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Kit `carb.cudainterop`, Newton GPU cloth/MPM/CUDA Graph |
+| **Sensors, Replicator & ROS 2** | Supported | Official C++ `isaacsim.ros2.bridge`, Vulkan Ray-Query Camera/LiDAR routing, reusable zero-copy multi-camera `HdRadeonPathTracer` → ROCm PyTorch tensor bridge (`4 cams × 5 AOVs`), `RadeonCamera` & `RadeonReplicatorAnnotator` AOVs, ROS 2 Rolling `dma-buf` zero-copy IPC, Nav2 & MoveIt 2 |
+| **Isaac Lab v3.0.0 RL** | Supported | Native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`rsl_rl`, `skrl`, `rl_games`, `stable-baselines3`) with **hardware CUDA Graph replay ON by default** (**`11.61×` sim speedup** via ZLUDA Patch `0012`) and automatic `NewtonWarpRendererCfg` camera fallback |
 | **NVIDIA OptiX / `omni.hydra.rtx` / DLSS / TensorRT / NVENC** | Unsupported | Replaced by Vulkan/Hydra equivalents above; never spoofed |
 
 ---
@@ -94,7 +98,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 flowchart LR
   App["Isaac Sim 6.0.1 / Isaac Lab v3.0.0<br/>(unmodified scripts & GUI)"]
   App --> Render["Rendering<br/>HdRadeonPathTracer (VK_KHR_ray_query + OIDN)<br/>or Hydra Storm + Shadow Shim"]
-  App --> Physics["GPU Physics & RL<br/>Patched ZLUDA (11 patches) → ROCm HIP<br/>PhysX 5 (485/485) · Newton · PyTorch ROCm"]
+  App --> Physics["GPU Physics & RL<br/>Patched ZLUDA (12 patches) → ROCm HIP<br/>PhysX 5 (485/485) · Newton CUDA Graph · PyTorch ROCm"]
   App --> Sensors["Sensors & ROS 2<br/>Vulkan Ray-Query P17 (Camera / LiDAR / AOVs)<br/>isaacsim.ros2.bridge + DMA-BUF Zero-Copy"]
   Render --> GPU["AMD Radeon Linux<br/>Mesa RADV Vulkan + ROCm/KFD"]
   Physics --> GPU
