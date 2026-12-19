@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
-# Verifies the 5-patch upstream-ready ZLUDA patch series:
+# Verifies the 11-patch upstream-ready ZLUDA patch series:
 #   1. Always validates patch numbering, format-patch headers, and diff syntax.
 #   2. When a local upstream ZLUDA git checkout is present under _deps/zluda-src-*,
-#      verifies standalone `git apply --check` for patches 0001..0004 AND proves
-#      sequential application of 0001..0005 is byte-for-byte identical to the
-#      combined compat/zluda-v7-preview.3-physx-sm-selection.patch.
+#      verifies standalone `git apply --whitespace=error --check` for independent
+#      patches AND proves sequential application of 0001..0011 with
+#      `--whitespace=error` is byte-for-byte identical to the combined
+#      compat/zluda-v7-preview.3-physx-sm-selection.patch.
 
 set -euo pipefail
 
@@ -42,18 +43,18 @@ for i in 0 1 2 4; do
   p="${PATCHES[$i]}"
   solo="$TMP/solo-$i"
   git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$solo"
-  git -C "$solo" apply --check "$p"
+  git -C "$solo" apply --whitespace=error --check "$p"
 done
 
-# 2. Verify 0001..0010 applied sequentially match the monolithic patch byte-for-byte.
+# 2. Verify 0001..0011 applied sequentially match the monolithic patch byte-for-byte.
 seq_dir="$TMP/seq"
 ref_dir="$TMP/ref"
 git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$seq_dir"
 git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$ref_dir"
 for p in "${PATCHES[@]}"; do
-  git -C "$seq_dir" apply "$p"
+  git -C "$seq_dir" apply --whitespace=error "$p"
 done
-git -C "$ref_dir" apply "$MONO_PATCH"
+git -C "$ref_dir" apply --whitespace=error "$MONO_PATCH"
 
 for rel in \
   ptx/src/pass/llvm/emit.rs \
@@ -73,4 +74,4 @@ do
   }
 done
 
-echo "ZLUDA_PATCH_SERIES_VERIFY=PASS count=${#PATCHES[@]} standalone_checked=4 byte_exact_with_monolith=true"
+echo "ZLUDA_PATCH_SERIES_VERIFY=PASS count=${#PATCHES[@]} standalone_checked=4 whitespace_clean=true byte_exact_with_monolith=true"

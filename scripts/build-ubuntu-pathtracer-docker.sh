@@ -77,6 +77,7 @@ docker run --rm \
     glslangValidator -V --target-env vulkan1.2 /src/shaders/radeon-pathtracer.comp -o /out/radeon-pathtracer.comp.spv
     glslangValidator -V --target-env vulkan1.2 /src/shaders/radeon-pathtracer-denoise.comp -o /out/radeon-pathtracer-denoise.comp.spv
     glslangValidator -V --target-env vulkan1.2 /src/shaders/radeon-pathtracer-aa.comp -o /out/radeon-pathtracer-aa.comp.spv
+    glslangValidator -V --target-env vulkan1.2 /src/shaders/radeon-pathtracer-restir-gi.comp -o /out/radeon-pathtracer-restir-gi.comp.spv
     cp -f /src/plugin/plugInfo.json /out/plugInfo.json
     g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared \
       -Wall -Wextra -Wno-missing-field-initializers \

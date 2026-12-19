@@ -77,11 +77,23 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
     assert "sampleSrgbBilinear" in aa_text
     assert "edgeBlend" in aa_text
 
+    restir_gi_shader = ROOT / "shaders" / "radeon-pathtracer-restir-gi.comp"
+    restir_gi_text = restir_gi_shader.read_text(encoding="utf-8")
+    assert "computeJacobian" in restir_gi_text
+    assert "isVisibleOpaque" in restir_gi_text
+    assert "mCanonical" in restir_gi_text
+    assert "spatialGiReservoirs" in restir_gi_text
+
     glslang = shutil.which("glslangValidator")
     if glslang is None:
         pytest.skip("glslangValidator not installed on test runner")
     with tempfile.TemporaryDirectory() as tmp:
-        for src, min_sz in ((shader, 4096), (denoise_shader, 2048), (aa_shader, 2048)):
+        for src, min_sz in (
+            (shader, 4096),
+            (denoise_shader, 2048),
+            (aa_shader, 2048),
+            (restir_gi_shader, 2048),
+        ):
             out_spv = Path(tmp) / f"{src.name}.spv"
             proc = subprocess.run(
                 [glslang, "-V", "--target-env", "vulkan1.2", str(src), "-o", str(out_spv)],
@@ -107,7 +119,15 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "extraTexIds[4]" in hdr
     assert "extraParams[4]" in hdr
     assert "curGiReservoirsBuf_" in hdr
+    assert "spatialGiReservoirsBuf_" in hdr
     assert "prevGiReservoirsBuf_" in hdr
+    assert "giSpatialPipeline_" in hdr
+    assert "initRestirGiSpatial" in hdr
+    assert "ISAAC_RADEON_PT_RESTIR_GI_SPATIAL" in hdr
+
+    cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    assert "hasStageUsdLuxLight" in cpp
+    assert "ISAAC_RADEON_PATHTRACER_RESTIR_GI_SPV" in cpp
     assert "appendEmissiveMeshLights" in hdr
     assert "exportAovBufferFd" in hdr
     assert "ISAAC_RADEON_PT_RESTIR_GI" in hdr

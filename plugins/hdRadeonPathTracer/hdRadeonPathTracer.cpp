@@ -744,14 +744,16 @@ public:
                 const std::string spv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_SPV", "radeon-pathtracer.comp.spv");
                 const std::string denoiseSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_DENOISE_SPV", "radeon-pathtracer-denoise.comp.spv");
                 const std::string aaSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_AA_SPV", "radeon-pathtracer-aa.comp.spv");
-                engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv);
-                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v6 initialized on: "
+                const std::string restirGiSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_RESTIR_GI_SPV", "radeon-pathtracer-restir-gi.comp.spv");
+                engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv, restirGiSpv);
+                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v7.1 initialized on: "
                           << engine->deviceName()
                           << " (Preset: " << qualityPreset
                           << ", SPP: " << samplesPerFrame.load()
                           << ", SPV: " << spv
                           << ", Denoise: " << (denoiseSpv.empty() ? "off" : denoiseSpv)
-                          << ", FXAA: " << (aaSpv.empty() ? "off" : aaSpv) << ")\n";
+                          << ", FXAA: " << (aaSpv.empty() ? "off" : aaSpv)
+                          << ", ReSTIR-GI-Spatial: " << (restirGiSpv.empty() ? "off" : restirGiSpv) << ")\n";
             } catch (const std::exception& e) {
                 initError = e.what();
                 std::cerr << "[HdRadeonPathTracer] Vulkan init failed: " << initError << "\n";
@@ -898,8 +900,19 @@ public:
         std::vector<radeon_pt::GpuLightData> gpuLights;
         std::array<float, 3> domeTint = {0.75f, 0.82f, 0.92f};
 
+        bool hasStageUsdLuxLight = false;
+        for (const auto& [path, lr] : lights) {
+            if (lr.visible && lr.typeId != HdPrimTypeTokens->simpleLight) {
+                hasStageUsdLuxLight = true;
+                break;
+            }
+        }
+
         for (const auto& [path, lr] : lights) {
             if (!lr.visible) continue;
+            if (hasStageUsdLuxLight && lr.typeId == HdPrimTypeTokens->simpleLight) {
+                continue;
+            }
             const float expScale = std::pow(2.0f, std::clamp(lr.exposure, -10.0f, 12.0f));
             const float power = lr.intensity * expScale;
             if (lr.typeId == HdPrimTypeTokens->domeLight) {

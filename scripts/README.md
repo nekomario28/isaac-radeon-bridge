@@ -94,6 +94,7 @@ Important shared helpers include:
 - `build-ubuntu-pathtracer-docker.sh` — compiles a portable zero-RPATH Ubuntu 24.04 (`glibc 2.39`) `libhdRadeonPathTracer.so` + SPIR-V bundle inside Docker for `--pathtracer-plugin-dir` prebuilt packaging.
 - `probe-radeon-pathtracer-v4-features.py` — live hardware probe verifying `HdRadeonPathTracer v4` bindless `VkImage` `sampler2D`, SVGF-lite temporal reprojection, 16-light power-weighted CDF NEE, `UsdGeom.BasisCurves`, `UsdGeom.Points`, thin-lens DoF, and Orthographic cameras.
 - `probe-radeon-pathtracer-v7-features.py` — live hardware probe verifying `HdRadeonPathTracer v7` Emissive/AO texture maps, Emissive Mesh Light NEE, `UsdLux.CylinderLight`, `UsdLux.PortalLight`, ReSTIR-GI indirect bounce, and 5-AOV Vulkan → ROCm HIP zero-copy `OPAQUE_FD` import.
+- `probe-radeon-pathtracer-restir-gi-spatial.py` — live RX 7800 XT 4-mode benchmark (`128-SPP ref` vs `4-SPP MC` vs `Temporal-only ReSTIR-GI` vs `Spatial ReSTIR-GI`, denoiser OFF) measuring Laplacian HF noise, RMSE/PSNR, energy unbiasedness, 6 cm thin-wall zero light-leakage, and frame-time overhead.
 - `probe-zluda-physx-mesh-collisions.py` — live 6-case GPU-PhysX 5 mesh-to-mesh & primitive-vs-trimesh collision probe under ZLUDA (`convexHull`, `convexDecomposition`, `triangleMesh`, SDF, and 36-body concave bowl drop).
 - `probe-isaaclab-vision-and-graph.py` — live Isaac Lab Vision RL (`NewtonWarpRenderer`) pixel-responsiveness and Warp/PyTorch CUDA Graph capture probe.
 

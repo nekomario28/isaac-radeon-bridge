@@ -129,6 +129,16 @@ struct FxaaPushConstants {
 };
 static_assert(sizeof(FxaaPushConstants) == 16);
 
+struct RestirGiPushConstants {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t frameIdx = 0;
+    uint32_t totalFrameCounter = 0;
+    float exposure = 1.0f;
+    uint32_t flags = 0;
+};
+static_assert(sizeof(RestirGiPushConstants) == 24);
+
 struct TextureInput {
     uint32_t width = 1;
     uint32_t height = 1;
@@ -170,8 +180,9 @@ public:
     explicit PathTracerEngine(
         const std::string& spirvPath,
         const std::string& denoiseSpvPath = "",
-        const std::string& aaSpvPath = "") {
-        init(spirvPath, denoiseSpvPath, aaSpvPath);
+        const std::string& aaSpvPath = "",
+        const std::string& restirGiSpvPath = "") {
+        init(spirvPath, denoiseSpvPath, aaSpvPath, restirGiSpvPath);
     }
     ~PathTracerEngine() { cleanup(); }
 
@@ -867,6 +878,36 @@ public:
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSet_, 0, nullptr);
         vkCmdDispatch(cmd_, gx, gy, 1u);
 
+        // Pass 1.5: Spatiotemporal ReSTIR-GI Spatial Reuse (Jacobian + Visibility-Aware Pairwise MIS)
+        const bool runRestirGiSpatial = restirGiActive && restirGiSpatialEnabled_ && (giSpatialPipeline_ != VK_NULL_HANDLE);
+        if (runRestirGiSpatial) {
+            VkMemoryBarrier gmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            gmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            gmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &gmb, 0, nullptr, 0, nullptr);
+
+            RestirGiPushConstants gpc{};
+            gpc.width = width;
+            gpc.height = height;
+            gpc.frameIdx = frameIndex_;
+            gpc.totalFrameCounter = totalFrameCounter_;
+            gpc.exposure = exposure;
+            gpc.flags = ((cam.hdriParams[2] == 0) ? 1u : 0u)
+                | 2u
+                | ((frameIndex_ > 0u) ? 4u : 0u);
+
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, giSpatialPipeline_);
+            vkCmdBindDescriptorSets(
+                cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, giSpatialPipelineLayout_, 0, 1, &giSpatialSet_, 0, nullptr);
+            vkCmdPushConstants(
+                cmd_, giSpatialPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gpc), &gpc);
+            vkCmdDispatch(cmd_, gx, gy, 1u);
+        }
+
         int atrousPasses = 0;
         if (useAtrous) {
             atrousPasses = (nextAccumSamples < 32u) ? 5 : ((nextAccumSamples < 96u) ? 3 : 2);
@@ -1009,8 +1050,9 @@ public:
                 vkCmdCopyBuffer(cmd_, curReservoirsBuf_.buffer, prevReservoirsBuf_.buffer, 1, &v4Reg);
             }
             if (restirGiActive) {
-                VkBufferCopy giReg{0, 0, vec4Bytes * 2u};
-                vkCmdCopyBuffer(cmd_, curGiReservoirsBuf_.buffer, prevGiReservoirsBuf_.buffer, 1, &giReg);
+                VkBufferCopy giReg{0, 0, vec4Bytes * 4u};
+                VkBuffer srcGiBuf = runRestirGiSpatial ? spatialGiReservoirsBuf_.buffer : curGiReservoirsBuf_.buffer;
+                vkCmdCopyBuffer(cmd_, srcGiBuf, prevGiReservoirsBuf_.buffer, 1, &giReg);
             }
         }
 
@@ -1287,6 +1329,14 @@ private:
     VkShaderModule aaShader_ = VK_NULL_HANDLE;
     VkPipeline aaPipeline_ = VK_NULL_HANDLE;
 
+    // Optional Spatiotemporal ReSTIR-GI Spatial Reuse pipeline (Pass 1.5)
+    VkDescriptorSetLayout giSpatialLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool giSpatialPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet giSpatialSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout giSpatialPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule giSpatialShader_ = VK_NULL_HANDLE;
+    VkPipeline giSpatialPipeline_ = VK_NULL_HANDLE;
+
     std::vector<BlasEntry> blases_;
     std::vector<CachedInstLayout> cachedInstLayout_;
     Buffer tlasInstancesBuf_;
@@ -1336,6 +1386,7 @@ private:
     Buffer curReservoirsBuf_;
     Buffer prevReservoirsBuf_;
     Buffer curGiReservoirsBuf_;
+    Buffer spatialGiReservoirsBuf_;
     Buffer prevGiReservoirsBuf_;
     Buffer stageColorBuf_;
     Buffer stageAlbedoBuf_;
@@ -1381,6 +1432,7 @@ private:
     bool temporalEnabled_ = true;
     bool restirEnabled_ = true;
     bool restirGiEnabled_ = true;
+    bool restirGiSpatialEnabled_ = true;
     bool fxaaEnabled_ = true;
     bool sceneReady_ = false;
     bool sceneHasCutout_ = false;
@@ -2233,6 +2285,7 @@ private:
         freeBuffer(curReservoirsBuf_);
         freeBuffer(prevReservoirsBuf_);
         freeBuffer(curGiReservoirsBuf_);
+        freeBuffer(spatialGiReservoirsBuf_);
         freeBuffer(prevGiReservoirsBuf_);
         freeBuffer(stageColorBuf_);
         freeBuffer(stageAlbedoBuf_);
@@ -2280,8 +2333,9 @@ private:
         prevMomentsBuf_ = makeDevSsbo(vec4Bytes);
         curReservoirsBuf_ = makeDevSsbo(vec4Bytes);
         prevReservoirsBuf_ = makeDevSsbo(vec4Bytes);
-        curGiReservoirsBuf_ = makeDevSsbo(vec4Bytes * 2u);
-        prevGiReservoirsBuf_ = makeDevSsbo(vec4Bytes * 2u);
+        curGiReservoirsBuf_ = makeDevSsbo(vec4Bytes * 4u);
+        spatialGiReservoirsBuf_ = makeDevSsbo(vec4Bytes * 4u);
+        prevGiReservoirsBuf_ = makeDevSsbo(vec4Bytes * 4u);
         outColorBuf_ = makeExportableDevSsbo(halfBytes, outColorAllocSize_);
         outDepthBuf_ = makeExportableDevSsbo(pixels * sizeof(float), outDepthAllocSize_);
         outIdsBuf_ = makeExportableDevSsbo(idsBytes, outIdsAllocSize_);
@@ -2682,6 +2736,42 @@ private:
                 vkUpdateDescriptorSets(device_, 2, aw2.data(), 0, nullptr);
             }
         }
+
+        // Update ReSTIR-GI Spatial Reuse descriptor set (0=TLAS, 1..9=SSBOs)
+        if (giSpatialPipeline_ != VK_NULL_HANDLE) {
+            VkWriteDescriptorSetAccelerationStructureKHR gaw{
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+            gaw.accelerationStructureCount = 1;
+            gaw.pAccelerationStructures = &tlas_.handle;
+
+            std::array<VkDescriptorBufferInfo, 9> gbis{{
+                {curGiReservoirsBuf_.buffer, 0, curGiReservoirsBuf_.size},         // 1
+                {spatialGiReservoirsBuf_.buffer, 0, spatialGiReservoirsBuf_.size}, // 2
+                {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},         // 3
+                {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},                   // 4
+                {outIdsBuf_.buffer, 0, outIdsBuf_.size},                           // 5
+                {diffAccumBuf_.buffer, 0, diffAccumBuf_.size},                     // 6
+                {accumBuf_.buffer, 0, accumBuf_.size},                             // 7
+                {momentsBuf_.buffer, 0, momentsBuf_.size},                         // 8
+                {outColorBuf_.buffer, 0, outColorBuf_.size},                       // 9
+            }};
+            std::array<VkWriteDescriptorSet, 10> gw{};
+            gw[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            gw[0].pNext = &gaw;
+            gw[0].dstSet = giSpatialSet_;
+            gw[0].dstBinding = 0;
+            gw[0].descriptorCount = 1;
+            gw[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            for (uint32_t b = 0; b < 9; ++b) {
+                gw[b + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                gw[b + 1].dstSet = giSpatialSet_;
+                gw[b + 1].dstBinding = b + 1;
+                gw[b + 1].descriptorCount = 1;
+                gw[b + 1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                gw[b + 1].pBufferInfo = &gbis[b];
+            }
+            vkUpdateDescriptorSets(device_, static_cast<uint32_t>(gw.size()), gw.data(), 0, nullptr);
+        }
     }
 
     void clearScene() {
@@ -2711,7 +2801,11 @@ private:
         prevFrameWasTemporal_ = false;
     }
 
-    void init(const std::string& spirvPath, const std::string& denoiseSpvPath, const std::string& aaSpvPath) {
+    void init(
+        const std::string& spirvPath,
+        const std::string& denoiseSpvPath,
+        const std::string& aaSpvPath,
+        const std::string& restirGiSpvPath) {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "isaac-radeon-pathtracer";
         app.apiVersion = VK_API_VERSION_1_2;
@@ -2966,6 +3060,14 @@ private:
             }
         }
 
+        // Optional Spatiotemporal ReSTIR-GI Spatial Reuse pipeline (Pass 1.5)
+        if (!restirGiSpvPath.empty()) {
+            std::ifstream checkRgi(restirGiSpvPath, std::ios::binary);
+            if (checkRgi.good()) {
+                initRestirGiSpatial(restirGiSpvPath);
+            }
+        }
+
         // Optional Intel OIDN 2.x AI Denoiser (dlopen -> native AMD HIP GPU or CPU)
         if (const char* dm = std::getenv("ISAAC_RADEON_PT_DENOISER")) {
             if (*dm) denoiserMode_ = dm;
@@ -2978,6 +3080,9 @@ private:
         }
         if (const char* rgi = std::getenv("ISAAC_RADEON_PT_RESTIR_GI")) {
             restirGiEnabled_ = (std::atoi(rgi) != 0);
+        }
+        if (const char* rgis = std::getenv("ISAAC_RADEON_PT_RESTIR_GI_SPATIAL")) {
+            restirGiSpatialEnabled_ = (std::atoi(rgis) != 0);
         }
         if (const char* fx = std::getenv("ISAAC_RADEON_PT_FXAA")) {
             fxaaEnabled_ = (std::atoi(fx) != 0);
@@ -3094,6 +3199,66 @@ private:
         check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &aaPipeline_), "aa pipeline");
     }
 
+    void initRestirGiSpatial(const std::string& restirGiSpvPath) {
+        std::array<VkDescriptorSetLayoutBinding, 10> bindings{};
+        bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 1; i < 10; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 10;
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &giSpatialLayout_), "restir-gi spatial layout");
+
+        std::array<VkDescriptorPoolSize, 2> dps{{
+            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9},
+        }};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 1;
+        dp.poolSizeCount = static_cast<uint32_t>(dps.size());
+        dp.pPoolSizes = dps.data();
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &giSpatialPool_), "restir-gi spatial pool");
+
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = giSpatialPool_;
+        da.descriptorSetCount = 1;
+        da.pSetLayouts = &giSpatialLayout_;
+        check(vkAllocateDescriptorSets(device_, &da, &giSpatialSet_), "restir-gi spatial set");
+
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(RestirGiPushConstants);
+
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &giSpatialLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(
+            vkCreatePipelineLayout(device_, &pl, nullptr, &giSpatialPipelineLayout_),
+            "restir-gi spatial pipeline layout");
+
+        auto words = readSpv(restirGiSpvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &giSpatialShader_), "restir-gi spatial shader");
+
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = giSpatialShader_;
+        st.pName = "main";
+
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = giSpatialPipelineLayout_;
+        check(
+            vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &giSpatialPipeline_),
+            "restir-gi spatial pipeline");
+    }
+
     void cleanup() {
         if (!device_) {
             if (instance_) vkDestroyInstance(instance_, nullptr);
@@ -3120,6 +3285,7 @@ private:
         freeBuffer(stageAlbedoBuf_);
         freeBuffer(stageColorBuf_);
         freeBuffer(prevGiReservoirsBuf_);
+        freeBuffer(spatialGiReservoirsBuf_);
         freeBuffer(curGiReservoirsBuf_);
         freeBuffer(prevReservoirsBuf_);
         freeBuffer(curReservoirsBuf_);
@@ -3139,6 +3305,11 @@ private:
         freeBuffer(prevDiffAccumBuf_);
         freeBuffer(diffAccumBuf_);
         freeBuffer(accumBuf_);
+        if (giSpatialPipeline_) vkDestroyPipeline(device_, giSpatialPipeline_, nullptr);
+        if (giSpatialShader_) vkDestroyShaderModule(device_, giSpatialShader_, nullptr);
+        if (giSpatialPipelineLayout_) vkDestroyPipelineLayout(device_, giSpatialPipelineLayout_, nullptr);
+        if (giSpatialPool_) vkDestroyDescriptorPool(device_, giSpatialPool_, nullptr);
+        if (giSpatialLayout_) vkDestroyDescriptorSetLayout(device_, giSpatialLayout_, nullptr);
         if (aaPipeline_) vkDestroyPipeline(device_, aaPipeline_, nullptr);
         if (aaShader_) vkDestroyShaderModule(device_, aaShader_, nullptr);
         if (aaPipelineLayout_) vkDestroyPipelineLayout(device_, aaPipelineLayout_, nullptr);

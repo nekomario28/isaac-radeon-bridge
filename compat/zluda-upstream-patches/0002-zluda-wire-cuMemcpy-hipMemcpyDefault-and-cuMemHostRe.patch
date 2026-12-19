@@ -37,7 +37,7 @@ index 800fad6..c0afe80 100644
  pub(crate) unsafe fn copy_async(
      dst: hipDeviceptr_t,
      src: hipDeviceptr_t,
-@@ -330,3 +343,24 @@ pub(crate) unsafe fn copy_dto_d_v2(
+@@ -330,3 +343,23 @@ pub(crate) unsafe fn copy_dto_d_v2(
  pub(crate) unsafe fn copy_3d_v2(memcpy: HIP_MEMCPY3D) -> hipError_t {
      hipDrvMemcpy3D(&memcpy)
  }
@@ -61,7 +61,6 @@ index 800fad6..c0afe80 100644
 +pub(crate) unsafe fn host_unregister(p: *mut ::core::ffi::c_void) -> hipError_t {
 +    hipHostUnregister(p)
 +}
-+
 diff --git a/zluda/src/lib.rs b/zluda/src/lib.rs
 index 54e1598..328754f 100644
 --- a/zluda/src/lib.rs

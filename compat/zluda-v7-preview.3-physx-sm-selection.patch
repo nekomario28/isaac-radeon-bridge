@@ -1,8 +1,150 @@
 diff --git a/ptx/src/pass/llvm/emit.rs b/ptx/src/pass/llvm/emit.rs
-index 68b82c3..e424225 100644
+index 68b82c3..ade4b5d 100644
 --- a/ptx/src/pass/llvm/emit.rs
 +++ b/ptx/src/pass/llvm/emit.rs
-@@ -547,10 +547,11 @@ impl<'a> MethodEmitContext<'a> {
+@@ -213,8 +213,15 @@ impl<'a, 'input> ModuleEmitContext<'a, 'input> {
+                 unsafe { LLVMAppendBasicBlockInContext(self.context, fn_, LLVM_UNNAMED.as_ptr()) };
+             unsafe { LLVMPositionBuilderAtEnd(self.builder.get(), real_bb) };
+             let base_32bit_memory = method.kernel_meta32.as_ref().map(|m| m.implicit_memory_ptr);
+-            let mut method_emitter =
+-                MethodEmitContext::new(self, fn_, variables_builder, base_32bit_memory, is_kernel);
++            let definitely_initialized = compute_entry_definitely_initialized(&statements);
++            let mut method_emitter = MethodEmitContext::new(
++                self,
++                fn_,
++                variables_builder,
++                base_32bit_memory,
++                is_kernel,
++                definitely_initialized,
++            );
+             for var in method.return_arguments {
+                 method_emitter.emit_variable(var)?;
+             }
+@@ -458,6 +465,99 @@ fn get_input_argument_type(
+     }
+ }
+ 
++fn compute_entry_definitely_initialized(
++    statements: &[Statement<ast::Instruction<SpirvWord>, SpirvWord>],
++) -> rustc_hash::FxHashSet<SpirvWord> {
++    let mut var_types = rustc_hash::FxHashMap::<SpirvWord, &ast::Type>::default();
++    for stmt in statements {
++        if let Statement::Variable(var) = stmt {
++            if matches!(
++                var.info.state_space,
++                ast::StateSpace::Reg | ast::StateSpace::Local
++            ) && matches!(var.info.v_type, ast::Type::Scalar(_) | ast::Type::Vector(..))
++            {
++                var_types.insert(var.name, &var.info.v_type);
++            }
++        }
++    }
++    let mut definitely_init = rustc_hash::FxHashSet::default();
++    let mut loaded_or_escaped = rustc_hash::FxHashSet::default();
++    let mut seen_entry_label = false;
++    for stmt in statements {
++        match stmt {
++            Statement::Label(_) => {
++                if seen_entry_label {
++                    break;
++                }
++                seen_entry_label = true;
++            }
++            Statement::Variable(_)
++            | Statement::Constant(_)
++            | Statement::SetMode(_)
++            | Statement::FpModeRequired { .. } => {}
++            Statement::Conditional(_) | Statement::RetValue(_, _) => break,
++            Statement::PtrAccess(PtrAccess { ptr_src, .. }) => {
++                loaded_or_escaped.insert(*ptr_src);
++            }
++            Statement::Conversion(ImplicitConversion { src, .. }) => {
++                loaded_or_escaped.insert(*src);
++            }
++            Statement::RepackVector(RepackVectorDetails { unpacked, .. }) => {
++                loaded_or_escaped.extend(unpacked.iter().copied());
++            }
++            Statement::VectorRead(VectorRead { vector_src, .. }) => {
++                loaded_or_escaped.insert(*vector_src);
++            }
++            Statement::VectorWrite(VectorWrite {
++                vector_src,
++                scalar_src,
++                ..
++            }) => {
++                loaded_or_escaped.insert(*vector_src);
++                loaded_or_escaped.insert(*scalar_src);
++            }
++            Statement::FpSaturate { src, .. } => {
++                loaded_or_escaped.insert(*src);
++            }
++            Statement::FunctionPointer(_) => {}
++            Statement::Instruction(inst) => match inst {
++                ast::Instruction::Bra { .. }
++                | ast::Instruction::Ret { .. }
++                | ast::Instruction::Trap {} => break,
++                ast::Instruction::St { data, arguments } => {
++                    loaded_or_escaped.insert(arguments.src2);
++                    if matches!(
++                        data.state_space,
++                        ast::StateSpace::Local | ast::StateSpace::Reg
++                    ) && !loaded_or_escaped.contains(&arguments.src1)
++                        && var_types
++                            .get(&arguments.src1)
++                            .is_some_and(|ty| **ty == data.typ)
++                    {
++                        definitely_init.insert(arguments.src1);
++                    } else {
++                        loaded_or_escaped.insert(arguments.src1);
++                    }
++                }
++                ast::Instruction::Ld { arguments, .. } => {
++                    loaded_or_escaped.insert(arguments.src);
++                }
++                ast::Instruction::Cvta { arguments, .. } => {
++                    loaded_or_escaped.insert(arguments.src);
++                }
++                ast::Instruction::Mov { arguments, .. } => {
++                    loaded_or_escaped.insert(arguments.src);
++                }
++                ast::Instruction::Call { arguments, .. } => {
++                    loaded_or_escaped.extend(arguments.input_arguments.iter().copied());
++                }
++                _ => {}
++            },
++        }
++    }
++    definitely_init
++}
++
+ struct MethodEmitContext<'a> {
+     context: LLVMContextRef,
+     module: LLVMModuleRef,
+@@ -468,6 +568,7 @@ struct MethodEmitContext<'a> {
+     carry_flag: Option<LLVMValueRef>,
+     base_32bit_memory: Option<SpirvWord>,
+     is_kernel: bool,
++    definitely_initialized: rustc_hash::FxHashSet<SpirvWord>,
+ }
+ 
+ impl<'a> MethodEmitContext<'a> {
+@@ -477,6 +578,7 @@ impl<'a> MethodEmitContext<'a> {
+         variables_builder: Builder,
+         base_32bit_memory: Option<SpirvWord>,
+         is_kernel: bool,
++        definitely_initialized: rustc_hash::FxHashSet<SpirvWord>,
+     ) -> MethodEmitContext<'a> {
+         MethodEmitContext {
+             context: parent.context,
+@@ -488,6 +590,7 @@ impl<'a> MethodEmitContext<'a> {
+             carry_flag: None,
+             base_32bit_memory,
+             is_kernel,
++            definitely_initialized,
+         }
+     }
+ 
+@@ -547,10 +650,11 @@ impl<'a> MethodEmitContext<'a> {
      }
  
      fn emit_variable(&mut self, var: ast::Variable<SpirvWord>) -> Result<(), TranslateError> {
@@ -15,7 +157,7 @@ index 68b82c3..e424225 100644
                  get_state_space(var.info.state_space)?,
                  self.resolver.get_or_add_raw(var.name),
              )
-@@ -562,6 +563,28 @@ impl<'a> MethodEmitContext<'a> {
+@@ -562,6 +666,29 @@ impl<'a> MethodEmitContext<'a> {
          if !var.info.array_init.is_empty() {
              return Err(error_unreachable());
          }
@@ -32,6 +174,7 @@ index 68b82c3..e424225 100644
 +            var.info.state_space,
 +            ast::StateSpace::Reg | ast::StateSpace::Local
 +        ) && matches!(var.info.v_type, ast::Type::Scalar(_) | ast::Type::Vector(..))
++            && !self.definitely_initialized.contains(&var.name)
 +        {
 +            unsafe {
 +                LLVMBuildStore(
@@ -1601,7 +1744,7 @@ index 800fad6..193d193 100644
 +    hipMemPoolGetAttribute(pool, attr, value)
 +}
 diff --git a/zluda/src/impl/module.rs b/zluda/src/impl/module.rs
-index f49c724..05ff3ac 100644
+index f49c724..8553ecb 100644
 --- a/zluda/src/impl/module.rs
 +++ b/zluda/src/impl/module.rs
 @@ -162,6 +162,365 @@ impl Module {
@@ -2013,7 +2156,7 @@ index f49c724..05ff3ac 100644
      Some(zluda_cache::ModuleKey {
          hash: blake3::hash(text.as_bytes()).to_hex(),
 -        compiler_version: "builtin",
-+        compiler_version: "builtin-regzero",
++        compiler_version: "builtin-regzero2",
          zluda_version: env!("VERGEN_GIT_SHA"),
          device: isa,
          backend_key: serialized_attributes,

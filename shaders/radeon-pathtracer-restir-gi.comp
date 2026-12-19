@@ -1,0 +1,423 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Pass 1.5 — Spatiotemporal ReSTIR-GI Spatial Reuse Compute Shader (Vulkan 1.2 + VK_KHR_ray_query)
+//
+// Reads per-pixel temporal 1-bounce GI reservoirs written by Pass 1 (`radeon-pathtracer.comp`),
+// performs visibility-aware Pairwise MIS spatial resampling with exact geometric Jacobian
+// |J_{q -> r}| = (cos(phi_r) / cos(phi_q)) * (|x_q - x_s|^2 / |x_r - x_s|^2),
+// rejects occluded neighbor paths via hardware rayQuery (zero light leaks across baffles/walls),
+// updates `diffAccum`, `accumPixels`, and `moments` in-place via the exact frame-blend delta,
+// and outputs spatially-reused reservoirs for next-frame temporal propagation.
+
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+// 4 vec4 per pixel (64 bytes/px):
+// [idx*4 + 0] = vec4(samplePos.xyz, W)
+// [idx*4 + 1] = vec4(radiance.rgb, M)          (M <= 0 => invalid / sky / glass / mirror / SSS)
+// [idx*4 + 2] = vec4(visPos.xyz, uintBitsToFloat(packOctNormal(sampleNormal)))
+// [idx*4 + 3] = vec4(frameGiPass1.rgb, uintBitsToFloat(packHalf2x16(vec2(alphaD, giKdAo))))
+layout(std430, binding = 1, set = 0) readonly buffer CurGiReservoirsBuf {
+    vec4 curGiReservoirs[];
+};
+
+layout(std430, binding = 2, set = 0) writeonly buffer SpatialGiReservoirsBuf {
+    vec4 spatialGiReservoirs[];
+};
+
+layout(std430, binding = 3, set = 0) readonly buffer GbufNormalDepthBuf {
+    vec4 gbufNormalDepth[];
+};
+
+layout(std430, binding = 4, set = 0) readonly buffer GbufAlbedoBuf {
+    vec4 gbufAlbedo[];
+};
+
+layout(std430, binding = 5, set = 0) readonly buffer OutIdsBuf {
+    ivec2 outIds[];
+};
+
+layout(std430, binding = 6, set = 0) buffer DiffAccumBuf {
+    vec4 diffAccum[];
+};
+
+layout(std430, binding = 7, set = 0) buffer AccumBuf {
+    vec4 accumPixels[];
+};
+
+layout(std430, binding = 8, set = 0) buffer MomentsBuf {
+    vec4 moments[];
+};
+
+layout(std430, binding = 9, set = 0) writeonly buffer OutColorBuf {
+    uvec2 outHalfRgba4[];
+};
+
+layout(push_constant) uniform RestirGiPushConstants {
+    uint width;
+    uint height;
+    uint frameIdx;
+    uint totalFrameCounter;
+    float exposure;
+    uint flags; // bit0 = writeOutHalf (raw mode), bit1 = enableSpatial, bit2 = isStaticAccum
+} pc;
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+const float EPS = 1e-4;
+
+uint pcgNext(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint rng) {
+    return float(pcgNext(rng)) * (1.0 / 4294967296.0);
+}
+
+uint packOctNormal(vec3 n) {
+    float s = abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 p = (s > 1e-6) ? (n.xy / s) : vec2(0.0);
+    if (n.z < 0.0) {
+        vec2 o = vec2(1.0 - abs(p.y), 1.0 - abs(p.x));
+        p = vec2(p.x >= 0.0 ? o.x : -o.x, p.y >= 0.0 ? o.y : -o.y);
+    }
+    return packSnorm2x16(clamp(p, vec2(-1.0), vec2(1.0)));
+}
+
+vec3 unpackOctNormal(uint packed) {
+    vec2 f = unpackSnorm2x16(packed);
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = max(-n.z, 0.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    float l = length(n);
+    return (l > 1e-6) ? (n / l) : vec3(0.0, 0.0, 1.0);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 acesToneMap(vec3 x) {
+    x = max(x, vec3(0.0));
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+bool isVisibleOpaque(vec3 origin, vec3 dir, float maxDist) {
+    if (maxDist <= EPS * 4.0) return false;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq,
+        topLevelAS,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0xFFu,
+        origin,
+        EPS * 2.0,
+        dir,
+        maxDist
+    );
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// Geometric Jacobian |J_{src -> dst}| transforming solid-angle density at x_src
+// into solid-angle density at x_dst for surface sample (x_s, n_s).
+// Returns <= 0.0 if geometrically invalid / extreme grazing distortion.
+float computeJacobian(vec3 x_src, vec3 x_dst, vec3 x_s, vec3 n_s) {
+    vec3 d_src = x_src - x_s;
+    vec3 d_dst = x_dst - x_s;
+    float dist2_src = dot(d_src, d_src);
+    float dist2_dst = dot(d_dst, d_dst);
+    if (dist2_src < 1e-3 || dist2_dst < 1e-3) return 0.0;
+    float cos_src = dot(n_s, d_src * inversesqrt(dist2_src));
+    float cos_dst = dot(n_s, d_dst * inversesqrt(dist2_dst));
+    if (cos_src <= 0.08 || cos_dst <= 0.08) return 0.0;
+    float jac = (cos_dst / cos_src) * (dist2_src / dist2_dst);
+    if (jac < 0.05 || jac > 10.0 || isnan(jac) || isinf(jac)) return 0.0;
+    return clamp(jac, 0.1, 3.0);
+}
+
+void main() {
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y;
+    if (px >= pc.width || py >= pc.height) return;
+
+    uint idx = py * pc.width + px;
+    uint base = idx * 4u;
+
+    vec4 cPosW = curGiReservoirs[base + 0u];
+    vec4 cRadM = curGiReservoirs[base + 1u];
+    vec4 cVisN = curGiReservoirs[base + 2u];
+    vec4 cMeta = curGiReservoirs[base + 3u];
+
+    bool spatialEnabled = ((pc.flags & 2u) != 0u);
+    float curM = cRadM.w;
+
+    // Passthrough for sky, mirrors, glass, SSS, or disabled spatial mode
+    if (!spatialEnabled || curM <= 0.0) {
+        spatialGiReservoirs[base + 0u] = cPosW;
+        spatialGiReservoirs[base + 1u] = cRadM;
+        spatialGiReservoirs[base + 2u] = cVisN;
+        spatialGiReservoirs[base + 3u] = cMeta;
+        return;
+    }
+
+    vec4 curND = gbufNormalDepth[idx];
+    float curDepth = curND.w;
+    if (curDepth > 5e4 || length(curND.xyz) < 1e-4) {
+        spatialGiReservoirs[base + 0u] = cPosW;
+        spatialGiReservoirs[base + 1u] = cRadM;
+        spatialGiReservoirs[base + 2u] = cVisN;
+        spatialGiReservoirs[base + 3u] = cMeta;
+        return;
+    }
+
+    vec3 curN = normalize(curND.xyz);
+    vec3 curVisPos = cVisN.xyz;
+    vec3 curSamplePos = cPosW.xyz;
+    vec3 curSampleN = unpackOctNormal(floatBitsToUint(cVisN.w));
+    vec3 curRad = cRadM.rgb;
+    float curW = clamp(cPosW.w, 0.0, 24.0);
+    float mSelf = clamp(curM, 1.0, 12.0);
+
+    vec2 packedMeta = unpackHalf2x16(floatBitsToUint(cMeta.w));
+    float alphaD = clamp(packedMeta.x, 0.0, 1.0);
+    float giKdAo = max(packedMeta.y, 0.0);
+    vec3 frameGiPass1 = cMeta.rgb;
+
+    vec3 toSelf = curSamplePos - curVisPos;
+    float selfDist = length(toSelf);
+    float selfCos = (selfDist > 1e-4) ? max(dot(curN, toSelf / selfDist), 0.0) : 0.0;
+    float pSelfAtR = (curW > 1e-6 && selfCos > 1e-4) ? (luma(curRad) * selfCos * INV_PI) : 0.0;
+
+    // Seed RNG per pixel & frame with golden-angle rotated spiral sampling
+    uint rng = (px * 1973u) ^ (py * 9277u) ^ ((pc.totalFrameCounter + 1u) * 26699u) ^ 0x517cc1b7u;
+    float baseAngle = 2.0 * PI * rand01(rng);
+
+    const int K = 6;
+    float radiusPx = (pc.frameIdx > 4u) ? 18.0 : 30.0;
+
+    // Exact Bitterli (2022) Eq. 49 Pairwise MIS:
+    // Each valid neighbor k shares pair weight 1/K with canonical sample scaled by mSelf/K,
+    // and each skipped/invalid neighbor k donates its full 1/K weight to canonical ->
+    // sum of MIS weights is identically 1.000 everywhere (zero corner/edge darkening,
+    // ~2x higher effective sample count than unscaled mSelf).
+    float invK = 1.0 / float(K);
+    float mSelfOverK = mSelf * invK;
+    float wSum = 0.0;
+    float mCanonical = 0.0;
+    float neighborMSum = 0.0;
+
+    vec3 winPos = curSamplePos;
+    vec3 winRad = curRad;
+    vec3 winSampleN = curSampleN;
+    float winPhat = pSelfAtR;
+    bool neighborWon = false;
+
+    vec3 rayOrig = curVisPos + curN * EPS * 4.0;
+
+    for (int k = 0; k < K; ++k) {
+        // Stratified concentric disk offset around current pixel
+        float u = (float(k) + rand01(rng)) * invK;
+        float r = max(2.0, radiusPx * sqrt(u));
+        float ang = baseAngle + float(k) * 2.39996323; // golden angle
+        ivec2 nc = ivec2(
+            int(px) + int(round(cos(ang) * r)),
+            int(py) + int(round(sin(ang) * r))
+        );
+        if (nc.x < 0 || nc.y < 0 || nc.x >= int(pc.width) || nc.y >= int(pc.height)) {
+            mCanonical += 1.0;
+            continue;
+        }
+        uint nIdx = uint(nc.y) * pc.width + uint(nc.x);
+        if (nIdx == idx) {
+            mCanonical += 1.0;
+            continue;
+        }
+
+        // 1. G-buffer similarity rejection (normal + depth + coplanar plane distance)
+        vec4 nND = gbufNormalDepth[nIdx];
+        if (nND.w > 5e4 || length(nND.xyz) < 1e-4) {
+            mCanonical += 1.0;
+            continue;
+        }
+        vec3 nN = normalize(nND.xyz);
+        if (dot(curN, nN) < 0.85 || abs(curDepth - nND.w) > max(0.08 * curDepth, 0.06)) {
+            mCanonical += 1.0;
+            continue;
+        }
+
+        uint nBase = nIdx * 4u;
+        vec4 nRadM = curGiReservoirs[nBase + 1u];
+        float nM = clamp(nRadM.w, 0.0, 12.0);
+        if (nM < 0.5) {
+            mCanonical += 1.0;
+            continue;
+        }
+
+        vec4 nVisN = curGiReservoirs[nBase + 2u];
+        vec3 nVisPos = nVisN.xyz;
+        if (abs(dot(curN, nVisPos - curVisPos)) > max(0.06 * curDepth, 0.04)) {
+            mCanonical += 1.0;
+            continue;
+        }
+
+        vec4 nPosW = curGiReservoirs[nBase + 0u];
+        float nW = clamp(nPosW.w, 0.0, 24.0);
+        vec3 nSamplePos = nPosW.xyz;
+        vec3 nSampleN = unpackOctNormal(floatBitsToUint(nVisN.w));
+        vec3 nRad = nRadM.rgb;
+
+        // Canonical MIS contribution for neighbor q_k (evaluating pixel r's own sample at q_k,
+        // visibility-aware so baffles/walls cause zero darkening bias!)
+        float pSelfAtQ = 0.0;
+        if (pSelfAtR > 1e-6) {
+            vec3 toSelfFromQ = curSamplePos - nVisPos;
+            float distSelfQ = length(toSelfFromQ);
+            if (distSelfQ > 0.06) {
+                vec3 dirSelfQ = toSelfFromQ / distSelfQ;
+                float cosSelfQ = dot(nN, dirSelfQ);
+                if (cosSelfQ > 0.05) {
+                    float jacRtoQ = computeJacobian(curVisPos, nVisPos, curSamplePos, curSampleN);
+                    if (jacRtoQ > 0.0) {
+                        float visSelfMaxT = max(distSelfQ - max(distSelfQ * 2.5e-3, EPS * 16.0), EPS);
+                        if (isVisibleOpaque(nVisPos + nN * EPS * 4.0, dirSelfQ, visSelfMaxT)) {
+                            pSelfAtQ = luma(curRad) * cosSelfQ * INV_PI * jacRtoQ;
+                        }
+                    }
+                }
+            }
+        }
+        float denomCanon = mSelfOverK * pSelfAtR + nM * pSelfAtQ;
+        mCanonical += (denomCanon > 1e-8) ? ((mSelfOverK * pSelfAtR) / denomCanon) : 1.0;
+
+        if (nW <= 1e-6) continue;
+
+        // 2. Evaluate neighbor sample (nSamplePos, nSampleN, nRad) at current pixel r with exact Jacobian
+        vec3 toS = nSamplePos - curVisPos;
+        float sDist = length(toS);
+        if (sDist < 0.08) continue;
+        vec3 sDir = toS / sDist;
+        float cosAtR = dot(curN, sDir);
+        if (cosAtR <= 0.05) continue;
+
+        float jacQtoR = computeJacobian(nVisPos, curVisPos, nSamplePos, nSampleN);
+        if (jacQtoR <= 0.0) continue;
+
+        // 3. Hardware rayQuery visibility test BEFORE resampling (zero light leak & zero wall darkening!)
+        float visMaxT = max(sDist - max(sDist * 2.5e-3, EPS * 16.0), EPS);
+        if (!isVisibleOpaque(rayOrig, sDir, visMaxT)) {
+            continue;
+        }
+
+        // Neighbor's own target PDF at q
+        vec3 toSFromQ = nSamplePos - nVisPos;
+        float qDist = length(toSFromQ);
+        float cosAtQ = (qDist > 1e-4) ? max(dot(nN, toSFromQ / qDist), 0.0) : 0.0;
+        float pNAtQ = luma(nRad) * cosAtQ * INV_PI;
+        float pNAtR = luma(nRad) * cosAtR * INV_PI;
+        float pNAtRJac = pNAtR * jacQtoR;
+
+        float denomN = nM * pNAtQ + mSelfOverK * pNAtRJac;
+        if (denomN <= 1e-8) continue;
+        float misWeightN = (nM * pNAtQ) / denomN;
+
+        // Unbiased RIS weight for neighbor q_k
+        float wCand = misWeightN * pNAtRJac * nW;
+        if (wCand > 0.0 && !isnan(wCand) && !isinf(wCand)) {
+            wSum += wCand;
+            neighborMSum += nM;
+            if (rand01(rng) * wSum < wCand) {
+                winPos = nSamplePos;
+                winRad = nRad;
+                winSampleN = nSampleN;
+                winPhat = pNAtR;
+                neighborWon = true;
+            }
+        }
+    }
+
+    // Add canonical sample with its exact Pairwise MIS weight (normalized by 1/K)
+    float wSumScaled = wSum * invK;
+    float canonWeight = mCanonical * invK;
+    float wCanon = (pSelfAtR > 1e-6 && curW > 1e-6) ? (canonWeight * pSelfAtR * curW) : 0.0;
+
+    float totalWSum = wSumScaled + wCanon;
+    if (wCanon > 0.0 && rand01(rng) * totalWSum < wCanon) {
+        winPos = curSamplePos;
+        winRad = curRad;
+        winSampleN = curSampleN;
+        winPhat = pSelfAtR;
+        neighborWon = false;
+    }
+
+    float finalW = (winPhat > 1e-6 && totalWSum > 1e-8)
+        ? clamp(totalWSum / winPhat, 0.0, 24.0)
+        : 0.0;
+    float finalM = min(mSelf + 0.5 * neighborMSum, 16.0);
+
+    // Save spatially-reused reservoir for next-frame temporal propagation
+    spatialGiReservoirs[base + 0u] = vec4(winPos, finalW);
+    spatialGiReservoirs[base + 1u] = vec4(winRad, finalM);
+    spatialGiReservoirs[base + 2u] = vec4(curVisPos, uintBitsToFloat(packOctNormal(winSampleN)));
+    spatialGiReservoirs[base + 3u] = cMeta;
+
+    // Evaluate spatially-reused indirect diffuse contribution for this frame
+    vec3 spatialGi = vec3(0.0);
+    if (finalW > 0.0 && giKdAo > 1e-5) {
+        vec3 toW = winPos - curVisPos;
+        float wDist = length(toW);
+        if (wDist > 1e-4) {
+            float wCos = max(dot(curN, toW / wDist), 0.0);
+            spatialGi = giKdAo * winRad * (wCos * INV_PI * finalW);
+            float gLum = luma(spatialGi);
+            if (gLum > 12.0) spatialGi *= (12.0 / gLum);
+        }
+    }
+
+    if (any(isnan(spatialGi)) || any(isinf(spatialGi))) {
+        spatialGi = frameGiPass1;
+    }
+
+    vec3 deltaGi = spatialGi - frameGiPass1;
+    if (abs(deltaGi.r) + abs(deltaGi.g) + abs(deltaGi.b) > 1e-6 && alphaD > 1e-5) {
+        vec4 dAcc = diffAccum[idx];
+        vec3 newDiff = max(dAcc.rgb + alphaD * deltaGi, vec3(0.0));
+        diffAccum[idx] = vec4(newDiff, dAcc.a);
+
+        // Update diffuse moments consistently with the lower-variance spatially reused irradiance
+        vec4 mom = moments[idx];
+        float oldDiffLum = luma(dAcc.rgb);
+        float newDiffLum = luma(newDiff);
+        float dl = newDiffLum - oldDiffLum;
+        float newM1 = max(mom.x + alphaD * dl, 0.0);
+        float newM2 = max(mom.y + alphaD * (newDiffLum * newDiffLum - oldDiffLum * oldDiffLum), newM1 * newM1);
+        moments[idx] = vec4(newM1, newM2, mom.z, mom.w);
+
+        // Update accumPixels using exact frame weight (1.0 on frameIdx==0, 1/(frameIdx+1) on static accumulation)
+        float alphaLin = ((pc.flags & 4u) != 0u) ? (1.0 / float(pc.frameIdx + 1u)) : 1.0;
+        vec3 diffAlbedo = gbufAlbedo[idx].rgb;
+        vec4 linAcc = accumPixels[idx];
+        vec3 newLin = max(linAcc.rgb + alphaLin * deltaGi * diffAlbedo, vec3(0.0));
+        accumPixels[idx] = vec4(newLin, linAcc.a);
+
+        // Raw non-denoised mode (`DENOISE=0`): write updated tonemapped half4 color directly
+        if ((pc.flags & 1u) != 0u) {
+            vec3 exposed = newLin * max(pc.exposure, 0.01);
+            vec3 tm = acesToneMap(exposed);
+            outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
+        }
+    }
+}

@@ -69,10 +69,10 @@ diff --git a/zluda/src/impl/memory.rs b/zluda/src/impl/memory.rs
 index c0afe80..a6cc003 100644
 --- a/zluda/src/impl/memory.rs
 +++ b/zluda/src/impl/memory.rs
-@@ -364,3 +364,73 @@ pub(crate) unsafe fn host_unregister(p: *mut ::core::ffi::c_void) -> hipError_t
+@@ -363,2 +363,73 @@ pub(crate) unsafe fn host_unregister(p: *mut ::core::ffi::c_void) -> hipError_t
      hipHostUnregister(p)
  }
- 
++
 +pub(crate) unsafe fn alloc_async(
 +    dptr: *mut hipDeviceptr_t,
 +    bytesize: usize,
