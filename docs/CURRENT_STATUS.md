@@ -161,7 +161,9 @@ Isaac Sim: 6.0.1-rc.7+release.42383.32955d8d.gl
      Docker overlay (docker/Dockerfile.isaac-radeon-overlay).
    - Upstream vosen/ZLUDA master PRs MERGED: #707 (cuMemcpy/cuMemHostRegister, f483e62 / v7-preview.23) and
      #713 (PTX red atomic reduction, ddfd719 / v7-preview.24); OPEN: #711 (CUDA Graph APIs), #712 (fatbin SM
-     selection), and #716 (stream info/query APIs); PR #3 (stream-ordered mempools) queued in compat/zluda-upstream-master-prs/.
+     selection), and #716 (stream info/query APIs); staged & RX 7800 XT GPU-tested on e9959ef in
+     compat/zluda-upstream-master-prs/: 0003 (stream-ordered mempools), 0007 (cuLaunchHostFunc + async 2D/3D
+     memcpy), and 0008 (cuMipmappedArray + HIP external memory interop).
    - ZLUDA Patch 0007 Vulkan <-> CUDA/HIP zero-copy external interop (scripts/probe-zluda-vulkan-external-interop.sh):
      ZLUDA_ATTRS posix_fd=1 timeline_semaphore=1, VkBuffer <-> CUdeviceptr zero-copy + cuPointerGetAttribute,
      VkImage -> CUmipmappedArray -> Level 0 (dynamic dlsym for PyTorch ROCm 7.1 ABI compatibility),
