@@ -32,11 +32,51 @@ git am /path/to/isaac-radeon-bridge/compat/zluda-upstream-patches/000*.patch
 
 See [`compat/zluda-upstream-patches/README.md`](../compat/zluda-upstream-patches/README.md) for per-patch file lists.
 
-## Upstream `vosen/ZLUDA` `master` PR Queue
+## Upstream `vosen/ZLUDA` `master` Triage & PR Roadmap (Checked against `e9959ef`, 2026-12-19)
 
-- **PR #1 (merged in `v7-preview.23` / `f483e62`):** [`vosen/ZLUDA#707`](https://github.com/vosen/ZLUDA/pull/707) — `cuMemcpy`, `cuMemHostRegister`, `cuMemHostUnregister` with `#[test_cuda]` tests.
-- **PR #5 (merged in `v7-preview.24` / `ddfd719`):** [`vosen/ZLUDA#713`](https://github.com/vosen/ZLUDA/pull/713) — PTX `red` atomic reduction instruction in `ptx_parser` + LLVM `atomicrmw` (`test_ptx!`).
-- **PR #2 (submitted):** [`vosen/ZLUDA#711`](https://github.com/vosen/ZLUDA/pull/711) — CUDA Graph inspection, instantiation, and upload driver APIs (`cuGraph*`) with explicit `hipGraphNodeType` → `CUgraphNodeType` mapping and `#[test_cuda]` test.
-- **PR #4 (submitted):** [`vosen/ZLUDA#712`](https://github.com/vosen/ZLUDA/pull/712) — Select highest compatible SM version from fatbin PTX via `FatbinFileHeader::sm_version` (resolves `// TODO: actually sort by SM`).
-- **PR #6 (submitted):** [`vosen/ZLUDA#716`](https://github.com/vosen/ZLUDA/pull/716) — `cuStreamGetFlags/Priority/Device/Id/Ctx` and `cuStreamQuery_ptsz` with creation-time context tracking and `#[test_cuda]` test.
-- **Rebased queue (`v7-preview.24` / `ddfd719`):** Staged and RX 7800 XT GPU-tested under [`compat/zluda-upstream-master-prs/`](../compat/zluda-upstream-master-prs/) (`0003` stream-ordered memory pools is queued after `#711` merges to avoid `zluda_common/src/lib.rs` overlap).
+Every change in the 11-patch `v7-preview.3` backport series is triaged below against live `vosen/ZLUDA` `master` (`e9959ef`) into five buckets: **Merged**, **Open PRs**, **Next PR Queue**, **Coordinate / Issue First**, and **Bridge-Local Only**.
+
+### 1. Already Merged Upstream (`master`)
+
+| Local Backport | Upstream PR / Commit | Notes |
+|---|---|---|
+| **01** (`shfl.sync` 5-bit lane mask) | `vosen/ZLUDA#668` (`b0737a7`) | Fixed upstream in `ptx/lib/zluda_ptx_impl.cpp:314`; dropped from `master` queue |
+| **02** (`cuMemcpy`, `cuMemHostRegister*`, `cuMemHostUnregister`) | **Merged: [`vosen/ZLUDA#707`](https://github.com/vosen/ZLUDA/pull/707)** (`f483e62` / `v7-preview.23`) | Includes `add_allocation` tracking and `#[test_cuda]` tests |
+| **05** part 2 (`red.global.add.f32`) | **Merged: [`vosen/ZLUDA#713`](https://github.com/vosen/ZLUDA/pull/713)** (`ddfd719` / `v7-preview.24`) | Re-implemented properly in `ptx_parser` + AST + LLVM `atomicrmw` (`test_ptx!`) |
+| **08** base (`cuStreamQuery`) | Already in `master` | `_ptsz` variant folded into open PR `#716` |
+
+### 2. Open Upstream PRs (All `MERGEABLE` on `e9959ef`, 0 Conflicts)
+
+| Master Patch | Local Backport | Open PR | Scope |
+|---|---|---|---|
+| `0002` | **03** | [`vosen/ZLUDA#711`](https://github.com/vosen/ZLUDA/pull/711) | 15 CUDA Graph inspection, instantiation, and upload APIs with explicit `hipGraphNodeType` → `CUgraphNodeType` mapping + `#[test_cuda]` |
+| `0004` | **05** part 1 | [`vosen/ZLUDA#712`](https://github.com/vosen/ZLUDA/pull/712) | Select highest compatible SM version from fatbin PTX via `FatbinFileHeader::sm_version` (resolves `// TODO: actually sort by SM`) |
+| `0006` | **08** (`_ptsz`) + **09** | [`vosen/ZLUDA#716`](https://github.com/vosen/ZLUDA/pull/716) | `cuStreamGetFlags/Priority/Device/Id/Ctx` and `cuStreamQuery_ptsz` with creation-time context tracking + `#[test_cuda]` |
+
+### 3. Next Upstream PR Queue (Cleanly Split & Dependency-Ordered)
+
+Rather than submitting local patch `0007` as a single 930-line multi-subsystem PR, split it into small, cross-platform, reviewable PRs and sequence graph/mempool PRs around `#711`:
+
+| Order | Proposed PR | Source Patch | Dependencies | Scope & Upstream Cleanup Required |
+|---|---|---|---|---|
+| **Next #1** | `zluda: implement cuLaunchHostFunc and cuMemcpy{2D,3D}Async_v2` | **07** (Split A) | **None** (0 conflicts on `e9959ef`) | Tiny, cross-platform HIP wrapper (`cuMemcpy2D_v2`/`3D_v2` already exist on `master`, async variants & `cuLaunchHostFunc` are missing) + `#[test_cuda]` |
+| **Next #2** | `zluda: implement cuMipmappedArray and HIP external memory interop` | **07** (Split B) | **None** (0 conflicts on `e9959ef`) | `cuMipmappedArray{Create,GetLevel,Destroy}`, `cuImportExternalMemory`, `cuExternalMemoryGetMapped{Buffer,MipmappedArray}`, `cuDestroyExternalMemory`, `HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED`; bind directly via `hip_runtime_sys` (drop bridge-local ROCm 7.1 `dlsym` shim) |
+| **Next #3** | `zluda: implement stream-ordered memory pool APIs` | **04** (staged: `compat/zluda-upstream-master-prs/0003-*`) | Queue after **`#711`** (shared `zluda_common/src/lib.rs`) | Already rebased & RX 7800 XT GPU-tested (`3/3 ok` `#[test_cuda]`): `cuDevice*MemPool`, `cuMemAlloc*Async`, `cuMemFreeAsync`, `cuMemPool*`, `MEMORY_POOLS_SUPPORTED` |
+| **Next #4** | `zluda: implement graph mem alloc/free nodes and stream capture dependencies` | **11** | Queue after **`#711`** (`zluda/src/impl/graph.rs`) | `cuGraph{AddMemAllocNode,MemAllocNodeGetParams,AddMemFreeNode,MemFreeNodeGetParams}` + `cuStreamUpdateCaptureDependencies{,_ptsz,_v2,_v2_ptsz}` (uses ROCm 7.2 HIP headers already on `master`) |
+| **Next #5** | `zluda: implement HIP external semaphore interop` | **07** (Split C) | Optional after Next #2 | Pure HIP `cu{Import,Signal,Wait,Destroy}ExternalSemaphore*` (Windows + Linux); keep Linux DRM `syncobj` fallback out of the initial PR unless maintainers request it |
+
+### 4. Coordinate / File Upstream Issue First (Do Not Blindly Duplicate)
+
+- **Local `10` (Uninitialized PTX `.reg` → LLVM 21 `noundef`/`poison` UB across 88/96 `__zluda_ptx_impl_*` helpers):**
+  - Upstream `master` (`e9959ef`) still emits bare `LLVMZludaBuildAlloca` without initialization in `ptx/src/pass/llvm/emit.rs:604`.
+  - A ZLUDA contributor has already acknowledged the root cause and indicated they plan to write an upstream fix (e.g., removing `noundef` / freezing values at `zluda_ptx_impl` boundaries or handling uninitialized registers in the compiler).
+  - **Action:** Coordinate first (or file a minimal `test_ptx!` reproducer Issue noting that **88/96** helpers in `zluda_ptx_impl.bc`—including `shfl.sync`, `vote.sync`, `match.any.sync`, `redux.sync`, `bar.red`, `prmt`, `bfe`/`bfi`, `dp2a`, and `mma.sync`—carry `noundef`), and offer our entry-block `compute_entry_definitely_initialized` patch only if desired.
+- **Warp / MuJoCo-Warp Full CUDA Graph Replay & Conditional Graphs (Issue only, no patch yet):**
+  - File a focused upstream Issue covering (a) full MuJoCo-Warp graph replay fault with in-graph transient mempool allocations (`graph_conditional=False`) and (b) CUDA 12.4 conditional graph nodes (`cuGraphConditionalHandleCreate` / `WHILE`, pending ROCm/HIP support).
+
+### 5. Keep Bridge-Local Only (Do Not Upstream As-Is)
+
+- **Local `06` (`.callprototype` PTX text-level devirtualization in `zluda/src/impl/module.rs`):** Pragmatic PhysX 5 compatibility bridge; proper upstream support belongs in `ptx_parser` + `ptx` LLVM lowering (track as a compiler feature-request Issue rather than a text-rewrite PR).
+- **Local `07` bridge-only fallbacks:** Linux DRM `syncobj` timeline semaphore emulation via `hipLaunchHostFunc` and dynamic `dlsym` lookup for PyTorch ROCm 7.1 ABI compatibility stay in `compat/zluda-upstream-patches/0007-*`.
+
+See [`compat/zluda-upstream-master-prs/`](../compat/zluda-upstream-master-prs/) for the staged `master` PR patches and RX 7800 XT `#[test_cuda]` / `test_ptx!` receipts.
