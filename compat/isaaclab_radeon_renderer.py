@@ -1,0 +1,1416 @@
+# Copyright 2026 isaac-radeon-bridge contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Native kitless AMD Radeon Vulkan Hardware Path Tracer backend for Isaac Lab v3.0.0.
+
+Implements `RadeonPathTracerRendererCfg` and `RadeonPathTracerRenderer` (subclassing
+`isaaclab.renderers.RendererCfg` and `isaaclab.renderers.BaseRenderer`) backed by
+`libradeon_pathtracer_engine.so` (`PathTracerEngine` v7.2, `VK_KHR_ray_query`) and
+zero-copy `VK_KHR_external_memory_fd` -> ROCm HIP -> PyTorch/Warp (`cuda:0`) AOV export.
+
+Key properties:
+  - 100% kitless (`launcher_type = None`): zero Isaac Sim Kit, zero OpenUSD Hydra runtime.
+  - 1:1 physics-to-visual geometry & per-step transform sync directly from `NewtonBackend.model`
+    with BLAS deduplication across cloned environments and zero-BLAS-rebuild TLAS updates.
+  - Physically-based multi-bounce path tracing with ReSTIR-DI/GI, SVGF spatial/temporal
+    denoising, and FXAA directly on AMD RDNA2/RDNA3/RDNA4 Vulkan RT hardware.
+  - Zero-copy GPU-to-GPU AOV handoff into Isaac Lab `CameraData.output` (`rgb`, `rgba`,
+    `rgb_hdr`, `albedo`, `depth`, `distance_to_camera`, `distance_to_image_plane`,
+    `normals`, `instance_id_segmentation_fast`).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Sequence
+
+import numpy as np
+
+from compat.radeon_pathtracer_tensor_bridge import (
+    MappedAovHandle,
+    _HipExtMemBufferDesc,
+    _HipExtMemHandleDesc,
+    _resolve_hip_library,
+)
+
+if TYPE_CHECKING:
+    import warp as wp
+
+logger = logging.getLogger(__name__)
+
+
+# ── C ABI Struct Definitions (matching plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp) ──
+
+class RptMeshDesc(ctypes.Structure):
+    _fields_ = [
+        ("geometry_key", ctypes.c_uint64),
+        ("positions", ctypes.POINTER(ctypes.c_float)),
+        ("normals", ctypes.POINTER(ctypes.c_float)),
+        ("uvs", ctypes.POINTER(ctypes.c_float)),
+        ("uvs1", ctypes.POINTER(ctypes.c_float)),
+        ("display_colors", ctypes.POINTER(ctypes.c_float)),
+        ("num_verts", ctypes.c_uint32),
+        ("indices", ctypes.POINTER(ctypes.c_uint32)),
+        ("num_indices", ctypes.c_uint32),
+        ("material_id", ctypes.c_uint32),
+        ("material_bound", ctypes.c_int32),
+        ("prim_id", ctypes.c_int32),
+        ("instance_id", ctypes.c_int32),
+        ("transform", ctypes.c_float * 12),
+    ]
+
+
+class RptMaterialDesc(ctypes.Structure):
+    _fields_ = [
+        ("albedo", ctypes.c_float * 3),
+        ("metallic", ctypes.c_float),
+        ("roughness", ctypes.c_float),
+        ("ior", ctypes.c_float),
+        ("transmission", ctypes.c_float),
+        ("clearcoat", ctypes.c_float),
+        ("emissive", ctypes.c_float * 3),
+        ("emissive_strength", ctypes.c_float),
+        ("tex_ids", ctypes.c_int32 * 4),
+        ("opacity_tex_id", ctypes.c_int32),
+        ("emissive_tex_id", ctypes.c_int32),
+        ("ao_tex_id", ctypes.c_int32),
+        ("opacity_flags", ctypes.c_uint32),
+        ("opacity_const", ctypes.c_float),
+        ("opacity_threshold", ctypes.c_float),
+        ("bump_factor", ctypes.c_float),
+        ("ao_strength", ctypes.c_float),
+    ]
+
+
+class RptLightDesc(ctypes.Structure):
+    _fields_ = [
+        ("pos_dir", ctypes.c_float * 3),
+        ("type", ctypes.c_float),
+        ("color", ctypes.c_float * 3),
+        ("intensity", ctypes.c_float),
+        ("size_params", ctypes.c_float * 4),
+        ("right_vec", ctypes.c_float * 4),
+        ("up_vec", ctypes.c_float * 4),
+    ]
+
+
+def resolve_engine_artifacts(repo_root: Path | None = None) -> tuple[Path, Path, Path, Path, Path]:
+    """Locate `libradeon_pathtracer_engine.so` and its 4 SPIR-V compute shaders."""
+    root = repo_root or Path(__file__).resolve().parents[1]
+    build_dir = Path(os.environ.get("ISAAC_RADEON_PT_BUILD_DIR", root / "build" / "hd-radeon-pathtracer"))
+    plugin_dir = build_dir / "plugin"
+    lib_path = plugin_dir / "libradeon_pathtracer_engine.so"
+    if not lib_path.exists():
+        # Also check packaged prebuilt bundle layout if present.
+        alt = root / "prebuilt" / "hd-radeon-pathtracer" / "libradeon_pathtracer_engine.so"
+        if alt.exists():
+            plugin_dir = alt.parent
+            lib_path = alt
+    spv = plugin_dir / "radeon-pathtracer.comp.spv"
+    denoise_spv = plugin_dir / "radeon-pathtracer-denoise.comp.spv"
+    aa_spv = plugin_dir / "radeon-pathtracer-aa.comp.spv"
+    gi_spv = plugin_dir / "radeon-pathtracer-restir-gi.comp.spv"
+    return lib_path, spv, denoise_spv, aa_spv, gi_spv
+
+
+def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
+    if not lib_path.exists():
+        raise FileNotFoundError(
+            f"RadeonPathTracer standalone engine not found at {lib_path}. "
+            "Build it with `./scripts/ensure-hd-radeon-pathtracer.sh /path/to/isaacsim`."
+        )
+    lib = ctypes.CDLL(str(lib_path))
+
+    lib.rpt_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.rpt_create.restype = ctypes.c_void_p
+
+    lib.rpt_destroy.argtypes = [ctypes.c_void_p]
+    lib.rpt_destroy.restype = None
+
+    lib.rpt_device_name.argtypes = [ctypes.c_void_p]
+    lib.rpt_device_name.restype = ctypes.c_char_p
+
+    lib.rpt_upload_textures.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+        ctypes.c_int32,
+    ]
+    lib.rpt_upload_textures.restype = ctypes.c_int
+
+    lib.rpt_upload_udim_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32]
+    lib.rpt_upload_udim_table.restype = ctypes.c_int
+
+    lib.rpt_upload_scene.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(RptMeshDesc),
+        ctypes.c_uint32,
+        ctypes.POINTER(RptMaterialDesc),
+        ctypes.c_uint32,
+        ctypes.POINTER(RptLightDesc),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.rpt_upload_scene.restype = ctypes.c_int
+
+    lib.rpt_update_transforms.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
+    lib.rpt_update_transforms.restype = ctypes.c_int
+
+    lib.rpt_reset_accumulation.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.rpt_reset_accumulation.restype = None
+
+    lib.rpt_render_frame.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.rpt_render_frame.restype = ctypes.c_int
+
+    lib.rpt_export_aov_fd.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.rpt_export_aov_fd.restype = ctypes.c_int
+
+    lib.rpt_get_stats.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.rpt_get_stats.restype = ctypes.c_int
+    return lib
+
+
+# ── Pure-NumPy Geometry Primitives (matching Newton GeoType local conventions) ──
+
+def _build_unit_box() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Unit box [-1, 1]^3 with crisp flat face normals and [0, 1] UVs."""
+    faces = [
+        ((0, 0, 1), [(-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]),
+        ((0, 0, -1), [(1, -1, -1), (-1, -1, -1), (-1, 1, -1), (1, 1, -1)]),
+        ((1, 0, 0), [(1, -1, -1), (1, 1, -1), (1, 1, 1), (1, -1, 1)]),
+        ((-1, 0, 0), [(-1, 1, -1), (-1, -1, -1), (-1, -1, 1), (-1, 1, 1)]),
+        ((0, 1, 0), [(1, 1, -1), (-1, 1, -1), (-1, 1, 1), (1, 1, 1)]),
+        ((0, -1, 0), [(-1, -1, -1), (1, -1, -1), (1, -1, 1), (-1, -1, 1)]),
+    ]
+    pos, nrm, uvs, idx = [], [], [], []
+    uv_quad = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for fi, (n, corners) in enumerate(faces):
+        base = fi * 4
+        for ci, c in enumerate(corners):
+            pos.append(c)
+            nrm.append(n)
+            uvs.append(uv_quad[ci])
+        idx.extend([base, base + 1, base + 2, base, base + 2, base + 3])
+    return (
+        np.asarray(pos, dtype=np.float32),
+        np.asarray(nrm, dtype=np.float32),
+        np.asarray(uvs, dtype=np.float32),
+        np.asarray(idx, dtype=np.uint32),
+    )
+
+
+def _build_unit_plane(uv_repeat: float = 20.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Unit plane [-1, 1]^2 at z=0 with normal +Z."""
+    pos = np.array(
+        [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]],
+        dtype=np.float32,
+    )
+    nrm = np.array([[0.0, 0.0, 1.0]] * 4, dtype=np.float32)
+    uvs = np.array(
+        [[0.0, 0.0], [uv_repeat, 0.0], [uv_repeat, uv_repeat], [0.0, uv_repeat]],
+        dtype=np.float32,
+    )
+    idx = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
+    return pos, nrm, uvs, idx
+
+
+def _build_unit_sphere(slices: int = 24, stacks: int = 16) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Unit sphere of radius 1 centered at origin."""
+    pos, nrm, uvs, idx = [], [], [], []
+    for st in range(stacks + 1):
+        v = st / stacks
+        phi = math.pi * v
+        sin_p, cos_p = math.sin(phi), math.cos(phi)
+        for sl in range(slices + 1):
+            u = sl / slices
+            theta = 2.0 * math.pi * u
+            x = sin_p * math.cos(theta)
+            y = sin_p * math.sin(theta)
+            z = cos_p
+            pos.append((x, y, z))
+            nrm.append((x, y, z))
+            uvs.append((u, v))
+    stride = slices + 1
+    for st in range(stacks):
+        for sl in range(slices):
+            a = st * stride + sl
+            b = a + stride
+            idx.extend([a, b, a + 1, a + 1, b, b + 1])
+    return (
+        np.asarray(pos, dtype=np.float32),
+        np.asarray(nrm, dtype=np.float32),
+        np.asarray(uvs, dtype=np.float32),
+        np.asarray(idx, dtype=np.uint32),
+    )
+
+
+def _build_cylinder(radius: float, half_height: float, slices: int = 24) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Z-aligned cylinder with radius `radius` and z in [-half_height, +half_height]."""
+    pos, nrm, uvs, idx = [], [], [], []
+    # Side wall
+    for i in range(slices + 1):
+        u = i / slices
+        ang = 2.0 * math.pi * u
+        ca, sa = math.cos(ang), math.sin(ang)
+        pos.append((radius * ca, radius * sa, -half_height))
+        nrm.append((ca, sa, 0.0))
+        uvs.append((u, 0.0))
+        pos.append((radius * ca, radius * sa, half_height))
+        nrm.append((ca, sa, 0.0))
+        uvs.append((u, 1.0))
+    for i in range(slices):
+        b = i * 2
+        idx.extend([b, b + 2, b + 1, b + 1, b + 2, b + 3])
+    # Top cap (+Z)
+    top_center = len(pos)
+    pos.append((0.0, 0.0, half_height))
+    nrm.append((0.0, 0.0, 1.0))
+    uvs.append((0.5, 0.5))
+    top_ring = len(pos)
+    for i in range(slices):
+        ang = 2.0 * math.pi * i / slices
+        ca, sa = math.cos(ang), math.sin(ang)
+        pos.append((radius * ca, radius * sa, half_height))
+        nrm.append((0.0, 0.0, 1.0))
+        uvs.append((0.5 + 0.5 * ca, 0.5 + 0.5 * sa))
+    for i in range(slices):
+        idx.extend([top_center, top_ring + i, top_ring + ((i + 1) % slices)])
+    # Bottom cap (-Z)
+    bot_center = len(pos)
+    pos.append((0.0, 0.0, -half_height))
+    nrm.append((0.0, 0.0, -1.0))
+    uvs.append((0.5, 0.5))
+    bot_ring = len(pos)
+    for i in range(slices):
+        ang = 2.0 * math.pi * i / slices
+        ca, sa = math.cos(ang), math.sin(ang)
+        pos.append((radius * ca, radius * sa, -half_height))
+        nrm.append((0.0, 0.0, -1.0))
+        uvs.append((0.5 + 0.5 * ca, 0.5 + 0.5 * sa))
+    for i in range(slices):
+        idx.extend([bot_center, bot_ring + ((i + 1) % slices), bot_ring + i])
+    return (
+        np.asarray(pos, dtype=np.float32),
+        np.asarray(nrm, dtype=np.float32),
+        np.asarray(uvs, dtype=np.float32),
+        np.asarray(idx, dtype=np.uint32),
+    )
+
+
+def _build_capsule(radius: float, half_height: float, slices: int = 24, hemi_stacks: int = 8) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Z-aligned capsule with cylindrical z in [-half_height, +half_height] and hemisphere caps."""
+    pos, nrm, uvs, idx = [], [], [], []
+    rings: list[tuple[float, float, float, float]] = []  # (z, ring_r, nz, nr)
+    # Top hemisphere (pole z = +half_height + radius down to equator z = +half_height)
+    for st in range(hemi_stacks + 1):
+        phi = 0.5 * math.pi * (st / hemi_stacks)
+        nr = math.sin(phi)
+        nz = math.cos(phi)
+        rings.append((half_height + radius * nz, radius * nr, nz, nr))
+    # Bottom hemisphere (equator z = -half_height down to pole z = -half_height - radius)
+    for st in range(hemi_stacks + 1):
+        phi = 0.5 * math.pi + 0.5 * math.pi * (st / hemi_stacks)
+        nr = math.sin(phi)
+        nz = math.cos(phi)
+        rings.append((-half_height + radius * nz, radius * nr, nz, nr))
+
+    total_rings = len(rings)
+    for ri, (z, rr, nz, nr) in enumerate(rings):
+        v = ri / max(total_rings - 1, 1)
+        for sl in range(slices + 1):
+            u = sl / slices
+            ang = 2.0 * math.pi * u
+            ca, sa = math.cos(ang), math.sin(ang)
+            pos.append((rr * ca, rr * sa, z))
+            nrm.append((nr * ca, nr * sa, nz))
+            uvs.append((u, v))
+    stride = slices + 1
+    for ri in range(total_rings - 1):
+        for sl in range(slices):
+            a = ri * stride + sl
+            b = a + stride
+            idx.extend([a, b, a + 1, a + 1, b, b + 1])
+    return (
+        np.asarray(pos, dtype=np.float32),
+        np.asarray(nrm, dtype=np.float32),
+        np.asarray(uvs, dtype=np.float32),
+        np.asarray(idx, dtype=np.uint32),
+    )
+
+
+def _build_cone(radius: float, half_height: float, slices: int = 24) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Z-aligned cone with tip at +half_height and circular base of `radius` at -half_height."""
+    pos, nrm, uvs, idx = [], [], [], []
+    height = max(2.0 * half_height, 1e-5)
+    slope = radius / height
+    inv_len = 1.0 / math.sqrt(1.0 + slope * slope)
+    nr, nz = inv_len, slope * inv_len
+    for i in range(slices + 1):
+        u = i / slices
+        ang = 2.0 * math.pi * u
+        ca, sa = math.cos(ang), math.sin(ang)
+        pos.append((radius * ca, radius * sa, -half_height))
+        nrm.append((nr * ca, nr * sa, nz))
+        uvs.append((u, 0.0))
+        pos.append((0.0, 0.0, half_height))
+        nrm.append((nr * ca, nr * sa, nz))
+        uvs.append((u, 1.0))
+    for i in range(slices):
+        b = i * 2
+        idx.extend([b, b + 2, b + 1])
+    bot_center = len(pos)
+    pos.append((0.0, 0.0, -half_height))
+    nrm.append((0.0, 0.0, -1.0))
+    uvs.append((0.5, 0.5))
+    bot_ring = len(pos)
+    for i in range(slices):
+        ang = 2.0 * math.pi * i / slices
+        ca, sa = math.cos(ang), math.sin(ang)
+        pos.append((radius * ca, radius * sa, -half_height))
+        nrm.append((0.0, 0.0, -1.0))
+        uvs.append((0.5 + 0.5 * ca, 0.5 + 0.5 * sa))
+    for i in range(slices):
+        idx.extend([bot_center, bot_ring + ((i + 1) % slices), bot_ring + i])
+    return (
+        np.asarray(pos, dtype=np.float32),
+        np.asarray(nrm, dtype=np.float32),
+        np.asarray(uvs, dtype=np.float32),
+        np.asarray(idx, dtype=np.uint32),
+    )
+
+
+# ── Camera & Transform Math Helpers ──
+
+def quat_xyzw_to_rotmat(q: np.ndarray) -> np.ndarray:
+    """Convert quaternion(s) `(..., 4)` in `(x, y, z, w)` order to `(..., 3, 3)` rotation matrix."""
+    x, y, z, w = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    n = np.sqrt(x * x + y * y + z * z + w * w)
+    n = np.where(n > 1e-8, n, 1.0)
+    x, y, z, w = x / n, y / n, z / n, w / n
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    out = np.empty((*q.shape[:-1], 3, 3), dtype=np.float32)
+    out[..., 0, 0] = 1.0 - 2.0 * (yy + zz)
+    out[..., 0, 1] = 2.0 * (xy - wz)
+    out[..., 0, 2] = 2.0 * (xz + wy)
+    out[..., 1, 0] = 2.0 * (xy + wz)
+    out[..., 1, 1] = 1.0 - 2.0 * (xx + zz)
+    out[..., 1, 2] = 2.0 * (yz - wx)
+    out[..., 2, 0] = 2.0 * (xz - wy)
+    out[..., 2, 1] = 2.0 * (yz + wx)
+    out[..., 2, 2] = 1.0 - 2.0 * (xx + yy)
+    return out
+
+
+def quat_mul_xyzw(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Hamilton product of quaternions `(..., 4)` in `(x, y, z, w)` order."""
+    x1, y1, z1, w1 = q1[..., 0], q1[..., 1], q1[..., 2], q1[..., 3]
+    x2, y2, z2, w2 = q2[..., 0], q2[..., 1], q2[..., 2], q2[..., 3]
+    return np.stack(
+        [
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        ],
+        axis=-1,
+    ).astype(np.float32)
+
+
+def build_camera_matrices_glsl(
+    pos_w: np.ndarray,
+    quat_world_xyzw: np.ndarray,
+    intrinsic_3x3: np.ndarray,
+    width: int,
+    height: int,
+    near: float = 0.05,
+    far: float = 1000.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute column-major GLSL `invView`, `invProj`, `viewProj` float32[16] arrays.
+
+    Matches Isaac Lab's world camera convention (+X forward, +Z up) converted to OpenGL
+    (-Z forward, +Y up) via `q_gl = quat_world * (0.5, -0.5, -0.5, 0.5)`.
+    """
+    q_world_to_gl = np.array([0.5, -0.5, -0.5, 0.5], dtype=np.float32)
+    q_gl = quat_mul_xyzw(np.asarray(quat_world_xyzw, dtype=np.float32), q_world_to_gl)
+    rot_c2w = quat_xyzw_to_rotmat(q_gl)
+
+    inv_view = np.eye(4, dtype=np.float64)
+    inv_view[:3, :3] = rot_c2w.astype(np.float64)
+    inv_view[:3, 3] = np.asarray(pos_w, dtype=np.float64)
+
+    view = np.eye(4, dtype=np.float64)
+    view[:3, :3] = rot_c2w.T.astype(np.float64)
+    view[:3, 3] = -rot_c2w.T.astype(np.float64) @ np.asarray(pos_w, dtype=np.float64)
+
+    fx = float(intrinsic_3x3[0, 0]) if abs(float(intrinsic_3x3[0, 0])) > 1e-5 else float(width)
+    fy = float(intrinsic_3x3[1, 1]) if abs(float(intrinsic_3x3[1, 1])) > 1e-5 else float(height)
+    cx = float(intrinsic_3x3[0, 2]) if float(intrinsic_3x3[0, 2]) > 0.0 else 0.5 * float(width)
+    cy = float(intrinsic_3x3[1, 2]) if float(intrinsic_3x3[1, 2]) > 0.0 else 0.5 * float(height)
+    n = max(float(near), 1e-4)
+    f = max(float(far), n + 1.0)
+
+    proj = np.zeros((4, 4), dtype=np.float64)
+    proj[0, 0] = 2.0 * fx / float(width)
+    proj[0, 2] = 1.0 - 2.0 * cx / float(width)
+    proj[1, 1] = 2.0 * fy / float(height)
+    proj[1, 2] = 2.0 * cy / float(height) - 1.0
+    proj[2, 2] = -(f + n) / (f - n)
+    proj[2, 3] = -(2.0 * f * n) / (f - n)
+    proj[3, 2] = -1.0
+
+    inv_proj = np.linalg.inv(proj)
+    view_proj = proj @ view
+
+    # GLSL mat4 is column-major -> flatten transpose.
+    inv_view16 = np.ascontiguousarray(inv_view.T, dtype=np.float32).ravel()
+    inv_proj16 = np.ascontiguousarray(inv_proj.T, dtype=np.float32).ravel()
+    view_proj16 = np.ascontiguousarray(view_proj.T, dtype=np.float32).ravel()
+    return inv_view16, inv_proj16, view_proj16
+
+
+def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, float, float]]:
+    """Extract UsdLux lights from a USD stage if present; otherwise return empty list."""
+    lights: list[RptLightDesc] = []
+    dome_tint = (0.78, 0.86, 0.98)
+    if stage is None:
+        return lights, dome_tint
+    try:
+        from pxr import Gf, UsdGeom, UsdLux  # type: ignore
+    except Exception:
+        return lights, dome_tint
+
+    xform_cache = UsdGeom.XformCache()
+    for prim in stage.Traverse():
+        if not prim.IsActive():
+            continue
+        type_name = prim.GetTypeName()
+        if "Light" not in type_name:
+            continue
+        api = UsdLux.LightAPI(prim)
+        color_attr = api.GetColorAttr().Get()
+        col = (float(color_attr[0]), float(color_attr[1]), float(color_attr[2])) if color_attr is not None else (1.0, 1.0, 1.0)
+        intensity = float(api.GetIntensityAttr().Get() or 1.0)
+        exposure = float(api.GetExposureAttr().Get() or 0.0)
+        eff_intensity = intensity * (2.0 ** exposure)
+
+        xform = xform_cache.GetLocalToWorldTransform(prim)
+        pos = xform.ExtractTranslation()
+        # USD lights emit along local -Z.
+        dir_vec = xform.TransformDir(Gf.Vec3d(0.0, 0.0, -1.0)).GetNormalized()
+        right_vec = xform.TransformDir(Gf.Vec3d(1.0, 0.0, 0.0)).GetNormalized()
+        up_vec = xform.TransformDir(Gf.Vec3d(0.0, 1.0, 0.0)).GetNormalized()
+
+        ld = RptLightDesc()
+        ld.color[0], ld.color[1], ld.color[2] = col
+        ld.right_vec[0], ld.right_vec[1], ld.right_vec[2], ld.right_vec[3] = (
+            float(right_vec[0]), float(right_vec[1]), float(right_vec[2]), 0.0
+        )
+        ld.up_vec[0], ld.up_vec[1], ld.up_vec[2], ld.up_vec[3] = (
+            float(up_vec[0]), float(up_vec[1]), float(up_vec[2]), 0.0
+        )
+
+        if type_name == "DomeLight":
+            dome_scale = max(0.25, min(eff_intensity * 0.0003 if eff_intensity > 20.0 else eff_intensity * 0.85, 1.15))
+            dome_tint = (col[0] * dome_scale, col[1] * dome_scale, col[2] * dome_scale)
+            ld.type = 4.0
+            ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = 0.0, 0.0, 1.0
+            ld.intensity = dome_scale
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = 0.0, 0.0, 0.0, 1.0
+            lights.append(ld)
+        elif type_name == "DistantLight":
+            angle_deg = float(prim.GetAttribute("inputs:angle").Get() or prim.GetAttribute("angle").Get() or 1.0)
+            ld.type = 0.0
+            # Path tracer distant light stores direction TOWARD the light (-emit_dir).
+            ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = (
+                float(-dir_vec[0]), float(-dir_vec[1]), float(-dir_vec[2])
+            )
+            ld.intensity = max(0.8, min(eff_intensity * 0.0012 if eff_intensity > 50.0 else eff_intensity, 4.5))
+            ld.size_params[0] = math.radians(max(angle_deg, 0.5)) * 0.5
+            ld.size_params[1] = 0.0
+            ld.size_params[2] = 0.0
+            ld.size_params[3] = 1.0
+            lights.append(ld)
+        elif type_name == "SphereLight":
+            radius = float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.25)
+            ld.type = 1.0
+            ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = float(pos[0]), float(pos[1]), float(pos[2])
+            ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, radius, 0.0, 1.0
+            lights.append(ld)
+        elif type_name == "RectLight":
+            w = float(prim.GetAttribute("inputs:width").Get() or prim.GetAttribute("width").Get() or 2.0)
+            h = float(prim.GetAttribute("inputs:height").Get() or prim.GetAttribute("height").Get() or 2.0)
+            ld.type = 2.0
+            ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = float(pos[0]), float(pos[1]), float(pos[2])
+            ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = w, h, 0.0, 1.0
+            lights.append(ld)
+        elif type_name == "DiskLight":
+            radius = float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.5)
+            ld.type = 3.0
+            ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = float(pos[0]), float(pos[1]), float(pos[2])
+            ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, radius, 0.0, 1.0
+            lights.append(ld)
+    return lights, dome_tint
+
+
+def _default_studio_lights() -> tuple[list[RptLightDesc], tuple[float, float, float]]:
+    """Clean physically-based 2-light studio + sky dome for kitless RL environments."""
+    lights: list[RptLightDesc] = []
+
+    # Warm key directional sun (from upper front-right, Z-up).
+    sun_dir = np.array([0.45, -0.55, 0.70], dtype=np.float32)
+    sun_dir /= np.linalg.norm(sun_dir)
+    key = RptLightDesc()
+    key.pos_dir[0], key.pos_dir[1], key.pos_dir[2] = float(sun_dir[0]), float(sun_dir[1]), float(sun_dir[2])
+    key.type = 0.0  # Distant
+    key.color[0], key.color[1], key.color[2] = 1.0, 0.96, 0.90
+    key.intensity = 3.4
+    key.size_params[0], key.size_params[1], key.size_params[2], key.size_params[3] = 0.035, 0.0, 0.0, 1.0
+    lights.append(key)
+
+    # Cool fill directional light from opposite side for soft shadow readability.
+    fill_dir = np.array([-0.60, 0.45, 0.66], dtype=np.float32)
+    fill_dir /= np.linalg.norm(fill_dir)
+    fill = RptLightDesc()
+    fill.pos_dir[0], fill.pos_dir[1], fill.pos_dir[2] = float(fill_dir[0]), float(fill_dir[1]), float(fill_dir[2])
+    fill.type = 0.0
+    fill.color[0], fill.color[1], fill.color[2] = 0.72, 0.84, 1.0
+    fill.intensity = 1.1
+    fill.size_params[0], fill.size_params[1], fill.size_params[2], fill.size_params[3] = 0.12, 0.0, 0.0, 1.0
+    lights.append(fill)
+
+    return lights, (0.72, 0.82, 0.96)
+
+
+# ── Isaac Lab Renderer Implementation (loaded when isaaclab is available) ──
+
+try:
+    import warp as wp
+    from isaaclab.renderers import BaseRenderer, RenderBufferKind, RenderBufferSpec
+    from isaaclab.renderers.camera_render_spec import CameraRenderSpec
+    from isaaclab.renderers.renderer_cfg import RendererCfg
+    from isaaclab.scene_data import REQUIRES_STAGE_AND_MODEL, SceneDataFormat
+    from isaaclab.sim import SimulationContext
+    from isaaclab.utils import configclass
+
+    _ISAACLAB_AVAILABLE = True
+except Exception:
+    _ISAACLAB_AVAILABLE = False
+
+
+if _ISAACLAB_AVAILABLE:
+
+    @configclass
+    class RadeonPathTracerRendererCfg(RendererCfg):
+        """Configuration for the kitless AMD Radeon Vulkan Hardware Path Tracer renderer."""
+
+        class_type: type[RadeonPathTracerRenderer] | str = (
+            "compat.isaaclab_radeon_renderer:RadeonPathTracerRenderer"
+        )
+        """Renderer implementation class."""
+
+        renderer_type: str = "radeon_pathtracer"
+        """Type identifier for Radeon Vulkan path tracer renderer (100% kitless)."""
+
+        launcher_type: ClassVar[str | None] = None
+        """Kitless: requires no Isaac Sim Kit or OVRTX launcher."""
+
+        cloning_contexts: tuple[type | str, ...] = ("isaaclab_newton.cloner:NewtonReplicateContext",)
+        """Clone contexts that populate the shared Newton model across environments."""
+
+        samples_per_frame: int = 2
+        """Path-tracing samples per pixel per render call (2-4 recommended for realtime RL)."""
+
+        max_bounces: int = 4
+        """Maximum indirect path bounces (diffuse + specular GI)."""
+
+        enable_denoise: bool = True
+        """Enable SVGF spatial/temporal denoising + FXAA on Vulkan."""
+
+        exposure: float = 1.0
+        """Linear exposure multiplier before ACES filmic tone mapping."""
+
+        enable_textures: bool = True
+        """Upload mesh textures from Newton model into Vulkan bindless texture array."""
+
+        max_distance: float = 1000.0
+        """Maximum ray distance [m] used as fallback far clip."""
+
+        depth_clipping_behavior: Literal["max", "zero", "none"] = "none"
+        """Background depth sentinel behavior for misses beyond the far plane."""
+
+        create_default_light: bool = True
+        """Use a physically-based 2-light studio + sky dome when no UsdLux lights exist."""
+
+        def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
+            return {
+                RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
+                RenderBufferKind.RGB: RenderBufferSpec(3, wp.uint8),
+                RenderBufferKind.RGB_HDR: RenderBufferSpec(3, wp.float32),
+                RenderBufferKind.ALBEDO: RenderBufferSpec(4, wp.uint8),
+                RenderBufferKind.DEPTH: RenderBufferSpec(1, wp.float32),
+                RenderBufferKind.DISTANCE_TO_CAMERA: RenderBufferSpec(1, wp.float32),
+                RenderBufferKind.DISTANCE_TO_IMAGE_PLANE: RenderBufferSpec(1, wp.float32),
+                RenderBufferKind.NORMALS: RenderBufferSpec(3, wp.float32),
+                RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST: RenderBufferSpec(1, wp.int32),
+            }
+
+
+    @dataclass
+    class _ShapeInstanceRecord:
+        shape_index: int
+        body_index: int
+        local_pos: np.ndarray  # (3,) float32
+        local_quat: np.ndarray  # (4,) float32 xyzw
+        scale_vec: np.ndarray  # (3,) float32 (baked into transform for unit primitives/meshes)
+
+
+    class _RadeonRenderData:
+        """Per-camera state owned by `RadeonPathTracerRenderer`."""
+
+        def __init__(self, spec: CameraRenderSpec) -> None:
+            self.width: int = int(spec.cfg.width)
+            self.height: int = int(spec.cfg.height)
+            spawn = spec.cfg.spawn
+            clip = spawn.clipping_range if spawn is not None else None
+            self.near_clip: float = float(clip[0]) if clip is not None else 0.05
+            self.far_clip: float | None = float(clip[1]) if clip is not None else None
+            self.output_data: dict[str, Any] = {}
+            self.positions_np: np.ndarray | None = None
+            self.orientations_np: np.ndarray | None = None
+            self.intrinsics_np: np.ndarray | None = None
+            self.cos_theta_cache: dict[tuple[float, float, float, float], Any] = {}
+
+
+    class RadeonPathTracerRenderer(BaseRenderer):
+        """Kitless AMD Radeon Vulkan `VK_KHR_ray_query` Path Tracer backend for Isaac Lab v3.0.0."""
+
+        def __init__(self, cfg: RadeonPathTracerRendererCfg) -> None:
+            self.cfg = cfg
+            self._stage: Any = None
+            self.backend: Any = None
+            self._scene_data_provider: Any = None
+            self._transform_mapping: Any = None
+            self._lib: ctypes.CDLL | None = None
+            self._engine: int = 0
+            self._hip: ctypes.CDLL | None = None
+            self._mapped_aovs: dict[tuple[int, int, str], MappedAovHandle] = {}
+            self._scene_uploaded: bool = False
+            self._instances: list[_ShapeInstanceRecord] = []
+            self._shape_local_pos: np.ndarray | None = None
+            self._shape_local_quat: np.ndarray | None = None
+            self._shape_body_idx: np.ndarray | None = None
+            self._shape_scale_mat: np.ndarray | None = None
+            self._last_transforms_ts: int = -1
+            self._last_render_stats: dict[str, float | int] = {}
+
+            from isaaclab_newton.physics import NewtonBackendCfg
+
+            sim = SimulationContext.instance()
+            self.newton_cfg = NewtonBackendCfg(physics_cfg=sim.cfg.physics, device=sim.device)
+            requires_stage, requires_model = REQUIRES_STAGE_AND_MODEL["newton_warp"]
+            sim.requires_usd_stage |= requires_stage
+            sim.requires_newton_model |= requires_model
+
+        def initialize(self) -> None:
+            sim = SimulationContext.instance()
+            self.backend = sim.get_or_create_backend(self.newton_cfg)
+            self._scene_data_provider = sim.get_scene_data_provider()
+            self._transform_mapping = self._scene_data_provider.create_mapping(list(self.backend.model.body_label))
+
+            lib_path, spv, denoise_spv, aa_spv, gi_spv = resolve_engine_artifacts()
+            self._lib = _load_engine_library(lib_path)
+            self._engine = self._lib.rpt_create(
+                str(spv).encode("utf-8"),
+                str(denoise_spv).encode("utf-8") if denoise_spv.exists() else None,
+                str(aa_spv).encode("utf-8") if aa_spv.exists() else None,
+                str(gi_spv).encode("utf-8") if gi_spv.exists() else None,
+            )
+            if not self._engine:
+                raise RuntimeError("rpt_create() failed to initialize Vulkan PathTracerEngine")
+            dev_name = self._lib.rpt_device_name(self._engine).decode("utf-8", errors="replace")
+            logger.info("[RadeonPathTracerRenderer] Initialized kitless Vulkan path tracer on %s", dev_name)
+
+            self._hip = _resolve_hip_library()
+            import torch
+
+            self._hip.hipInit(0)
+            self._hip.hipSetDevice(int(torch.cuda.current_device()))
+
+        @property
+        def visual_material_writer(self):
+            return self.backend.create_visual_material_writer if self.backend is not None else None
+
+        @property
+        def last_render_stats(self) -> dict[str, float | int]:
+            return dict(self._last_render_stats)
+
+        def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
+            return self.cfg.supported_output_types()
+
+        def prepare_cameras(self, stage: Any, spec: CameraRenderSpec) -> None:
+            self._stage = stage
+
+        def prepare_stage(self, stage: Any, num_envs: int) -> None:
+            self._stage = stage
+
+        def create_render_data(self, spec: CameraRenderSpec) -> _RadeonRenderData:
+            return _RadeonRenderData(spec)
+
+        def set_outputs(self, render_data: _RadeonRenderData, output_data: dict[str, Any]) -> None:
+            render_data.output_data = dict(output_data)
+
+        def update_transforms(self) -> None:
+            pass
+
+        def update_geometries(self) -> None:
+            pass
+
+        def update_camera(
+            self,
+            render_data: _RadeonRenderData,
+            positions: Any,
+            orientations: Any,
+            intrinsics: Any,
+        ) -> None:
+            render_data.positions_np = positions.torch.detach().cpu().numpy().astype(np.float32, copy=False)
+            render_data.orientations_np = orientations.torch.detach().cpu().numpy().astype(np.float32, copy=False)
+            render_data.intrinsics_np = intrinsics.torch.detach().cpu().numpy().astype(np.float32, copy=False)
+
+        def update_camera_intrinsics(self, render_data: _RadeonRenderData, intrinsics: Any, parameters: Any) -> None:
+            render_data.intrinsics_np = intrinsics.numpy().astype(np.float32, copy=False)
+            render_data.cos_theta_cache.clear()
+
+        def _ensure_scene_uploaded(self) -> None:
+            if self._scene_uploaded:
+                return
+            import newton
+
+            model = self.backend.model
+            shape_count = int(model.shape_count)
+            shape_types = model.shape_type.numpy()
+            shape_bodies = model.shape_body.numpy()
+            shape_xforms = model.shape_transform.numpy()  # (S, 7): px, py, pz, qx, qy, qz, qw
+            shape_scales = model.shape_scale.numpy()      # (S, 3)
+            shape_flags = model.shape_flags.numpy() if model.shape_flags is not None else None
+            shape_colors = model.shape_color.numpy() if model.shape_color is not None else None
+            shape_sources = model.shape_source
+            body_q = self.backend.state_0.body_q.numpy() if (self.backend.state_0 is not None and model.body_count > 0) else None
+
+            # Upload unique mesh textures (if enabled).
+            tex_rgba_arrays: list[np.ndarray] = []
+            tex_widths: list[int] = []
+            tex_heights: list[int] = []
+            tex_is_srgb: list[int] = []
+            tex_hash_to_id: dict[Any, int] = {}
+            if self.cfg.enable_textures:
+                try:
+                    from newton._src.sensors.warp_raytrace.textures import load_texture, normalize_texture
+                except Exception:
+                    load_texture = normalize_texture = None
+                if load_texture is not None and normalize_texture is not None:
+                    for src in shape_sources:
+                        if isinstance(src, newton.Mesh) and src.texture is not None:
+                            th = getattr(src, "texture_hash", id(src.texture))
+                            if th in tex_hash_to_id:
+                                continue
+                            try:
+                                pix = load_texture(src.texture)
+                                if pix is None:
+                                    continue
+                                pix = normalize_texture(pix, require_channels=True)
+                                rgba_f = np.ascontiguousarray(pix.astype(np.float32) / 255.0)
+                                tex_hash_to_id[th] = len(tex_rgba_arrays)
+                                tex_rgba_arrays.append(rgba_f)
+                                tex_heights.append(int(rgba_f.shape[0]))
+                                tex_widths.append(int(rgba_f.shape[1]))
+                                tex_is_srgb.append(1)
+                            except Exception:
+                                pass
+
+            if tex_rgba_arrays:
+                n_tex = len(tex_rgba_arrays)
+                w_arr = (ctypes.c_uint32 * n_tex)(*tex_widths)
+                h_arr = (ctypes.c_uint32 * n_tex)(*tex_heights)
+                s_arr = (ctypes.c_uint32 * n_tex)(*tex_is_srgb)
+                p_arr = (ctypes.POINTER(ctypes.c_float) * n_tex)(
+                    *[a.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) for a in tex_rgba_arrays]
+                )
+                self._lib.rpt_upload_textures(self._engine, n_tex, w_arr, h_arr, s_arr, p_arr, -1)
+
+            # Deduplicated geometry & material caches (keep numpy backing arrays alive until upload finishes).
+            geom_cache: dict[tuple[Any, ...], tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+            next_geom_key = 100
+            mat_cache: dict[tuple[Any, ...], int] = {}
+            mat_descs: list[RptMaterialDesc] = []
+            mesh_descs: list[RptMeshDesc] = []
+            instances: list[_ShapeInstanceRecord] = []
+            keep_alive: list[np.ndarray] = []
+
+            unit_box = _build_unit_box()
+            unit_sphere = _build_unit_sphere()
+            unit_plane = _build_unit_plane()
+
+            def _get_mat_id(rgb: tuple[float, float, float], roughness: float, metallic: float, tex_id: int) -> int:
+                mkey = (round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3), round(roughness, 3), round(metallic, 3), tex_id)
+                if mkey in mat_cache:
+                    return mat_cache[mkey]
+                mid = len(mat_descs)
+                md = RptMaterialDesc()
+                md.albedo[0], md.albedo[1], md.albedo[2] = float(rgb[0]), float(rgb[1]), float(rgb[2])
+                md.metallic = float(metallic)
+                md.roughness = float(roughness)
+                md.ior = 1.5
+                md.transmission = 0.0
+                md.clearcoat = 0.08 if metallic < 0.5 else 0.0
+                md.emissive[0] = md.emissive[1] = md.emissive[2] = 0.0
+                md.emissive_strength = 0.0
+                md.tex_ids[0] = int(tex_id)
+                md.tex_ids[1] = md.tex_ids[2] = md.tex_ids[3] = -1
+                md.opacity_tex_id = md.emissive_tex_id = md.ao_tex_id = -1
+                md.opacity_flags = 0
+                md.opacity_const = 1.0
+                md.opacity_threshold = 0.5
+                md.bump_factor = 1.0
+                md.ao_strength = 1.0
+                mat_descs.append(md)
+                mat_cache[mkey] = mid
+                return mid
+
+            visible_flag = int(newton.ShapeFlags.VISIBLE)
+            for si in range(shape_count):
+                if shape_flags is not None and (int(shape_flags[si]) & visible_flag) == 0:
+                    continue
+                gtype = int(shape_types[si])
+                sx, sy, sz = float(shape_scales[si, 0]), float(shape_scales[si, 1]), float(shape_scales[si, 2])
+                src = shape_sources[si] if si < len(shape_sources) else None
+                tex_id = -1
+                scale_for_xform = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+
+                if gtype == int(newton.GeoType.BOX):
+                    gkey_id = ("box",)
+                    if gkey_id not in geom_cache:
+                        next_geom_key += 1
+                        geom_cache[gkey_id] = (next_geom_key, *unit_box)
+                    scale_for_xform = np.array([max(abs(sx), 1e-4), max(abs(sy), 1e-4), max(abs(sz), 1e-4)], dtype=np.float32)
+                elif gtype == int(newton.GeoType.SPHERE):
+                    gkey_id = ("sphere",)
+                    if gkey_id not in geom_cache:
+                        next_geom_key += 1
+                        geom_cache[gkey_id] = (next_geom_key, *unit_sphere)
+                    r = max(abs(sx), 1e-4)
+                    scale_for_xform = np.array([r, r, r], dtype=np.float32)
+                elif gtype == int(newton.GeoType.ELLIPSOID):
+                    gkey_id = ("sphere",)
+                    if gkey_id not in geom_cache:
+                        next_geom_key += 1
+                        geom_cache[gkey_id] = (next_geom_key, *unit_sphere)
+                    scale_for_xform = np.array([max(abs(sx), 1e-4), max(abs(sy), 1e-4), max(abs(sz), 1e-4)], dtype=np.float32)
+                elif gtype == int(newton.GeoType.PLANE):
+                    gkey_id = ("plane",)
+                    if gkey_id not in geom_cache:
+                        next_geom_key += 1
+                        geom_cache[gkey_id] = (next_geom_key, *unit_plane)
+                    hx = 0.5 * sx if sx > 1e-4 else 120.0
+                    hy = 0.5 * sy if sy > 1e-4 else 120.0
+                    scale_for_xform = np.array([hx, hy, 1.0], dtype=np.float32)
+                elif gtype == int(newton.GeoType.CYLINDER):
+                    r, h = max(abs(sx), 1e-4), max(abs(sy), 1e-4)
+                    gkey_id = ("cyl", round(r, 5), round(h, 5))
+                    if gkey_id not in geom_cache:
+                        next_geom_key += 1
+                        geom_cache[gkey_id] = (next_geom_key, *_build_cylinder(r, h))
+                elif gtype == int(newton.GeoType.CAPSULE):
+                    r, h = max(abs(sx), 1e-4), max(abs(sy), 1e-4)
+                    gkey_id = ("cap", round(r, 5), round(h, 5))
+                    if gkey_id not in geom_cache:
+                        next_geom_key += 1
+                        geom_cache[gkey_id] = (next_geom_key, *_build_capsule(r, h))
+                elif gtype == int(newton.GeoType.CONE):
+                    r, h = max(abs(sx), 1e-4), max(abs(sy), 1e-4)
+                    gkey_id = ("cone", round(r, 5), round(h, 5))
+                    if gkey_id not in geom_cache:
+                        next_geom_key += 1
+                        geom_cache[gkey_id] = (next_geom_key, *_build_cone(r, h))
+                elif gtype in (int(newton.GeoType.MESH), int(newton.GeoType.CONVEX_MESH), int(newton.GeoType.HFIELD)):
+                    if not isinstance(src, newton.Mesh) or src.vertices is None or src.indices is None:
+                        continue
+                    gkey_id = ("mesh", id(src))
+                    if gkey_id not in geom_cache:
+                        next_geom_key += 1
+                        v_arr = np.ascontiguousarray(src.vertices, dtype=np.float32).reshape(-1, 3)
+                        i_arr = np.ascontiguousarray(src.indices, dtype=np.uint32).reshape(-1)
+                        n_arr = (
+                            np.ascontiguousarray(src.normals, dtype=np.float32).reshape(-1, 3)
+                            if src.normals is not None and len(src.normals) == len(v_arr)
+                            else np.zeros((0, 3), dtype=np.float32)
+                        )
+                        uv_arr = (
+                            np.ascontiguousarray(src.uvs, dtype=np.float32).reshape(-1, 2)
+                            if src.uvs is not None and len(src.uvs) == len(v_arr)
+                            else np.zeros((0, 2), dtype=np.float32)
+                        )
+                        geom_cache[gkey_id] = (next_geom_key, v_arr, n_arr, uv_arr, i_arr)
+                    if src.texture is not None:
+                        th = getattr(src, "texture_hash", id(src.texture))
+                        tex_id = tex_hash_to_id.get(th, -1)
+                    scale_for_xform = np.array([sx, sy, sz], dtype=np.float32)
+                else:
+                    continue
+
+                geom_key, pos_arr, nrm_arr, uv_arr, idx_arr = geom_cache[gkey_id]
+                keep_alive.extend([pos_arr, nrm_arr, uv_arr, idx_arr])
+
+                if shape_colors is not None:
+                    c = shape_colors[si]
+                    rgb = (float(c[0]), float(c[1]), float(c[2]))
+                else:
+                    rgb = (0.55, 0.58, 0.62)
+                if gtype == int(newton.GeoType.PLANE):
+                    # Subtle matte studio floor if Newton left ground plain white/near-white.
+                    if rgb[0] > 0.72 and rgb[1] > 0.72 and rgb[2] > 0.72:
+                        rgb = (0.34, 0.37, 0.42)
+                    roughness, metallic = 0.65, 0.0
+                else:
+                    roughness, metallic = 0.36, 0.12
+                mat_id = _get_mat_id(rgb, roughness, metallic, tex_id)
+
+                body_idx = int(shape_bodies[si])
+                l_pos = shape_xforms[si, :3].astype(np.float32).copy()
+                l_quat = shape_xforms[si, 3:7].astype(np.float32).copy()
+
+                instances.append(
+                    _ShapeInstanceRecord(
+                        shape_index=si,
+                        body_index=body_idx,
+                        local_pos=l_pos,
+                        local_quat=l_quat,
+                        scale_vec=scale_for_xform,
+                    )
+                )
+
+                # Initial world transform = body_q[body_idx] * local_xform * diag(scale)
+                w_pos, w_rot = self._compose_shape_pose(body_q, body_idx, l_pos, l_quat, scale_for_xform)
+
+                md = RptMeshDesc()
+                md.geometry_key = int(geom_key)
+                md.positions = pos_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                md.normals = (
+                    nrm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                    if nrm_arr.size == pos_arr.size
+                    else None
+                )
+                md.uvs = (
+                    uv_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                    if uv_arr.shape[0] == pos_arr.shape[0]
+                    else None
+                )
+                md.uvs1 = None
+                md.display_colors = None
+                md.num_verts = int(pos_arr.shape[0])
+                md.indices = idx_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+                md.num_indices = int(idx_arr.size)
+                md.material_id = int(mat_id)
+                md.material_bound = 1
+                md.prim_id = int(si)
+                md.instance_id = int(body_idx if body_idx >= 0 else si)
+                md.transform[0], md.transform[1], md.transform[2], md.transform[3] = (
+                    float(w_rot[0, 0]), float(w_rot[0, 1]), float(w_rot[0, 2]), float(w_pos[0])
+                )
+                md.transform[4], md.transform[5], md.transform[6], md.transform[7] = (
+                    float(w_rot[1, 0]), float(w_rot[1, 1]), float(w_rot[1, 2]), float(w_pos[1])
+                )
+                md.transform[8], md.transform[9], md.transform[10], md.transform[11] = (
+                    float(w_rot[2, 0]), float(w_rot[2, 1]), float(w_rot[2, 2]), float(w_pos[2])
+                )
+                mesh_descs.append(md)
+
+            if not mat_descs:
+                _get_mat_id((0.6, 0.6, 0.6), 0.5, 0.0, -1)
+
+            lights, dome_tint = _extract_usd_lights(self._stage)
+            if not lights and self.cfg.create_default_light:
+                lights, dome_tint = _default_studio_lights()
+
+            mesh_arr = (RptMeshDesc * len(mesh_descs))(*mesh_descs)
+            mat_arr = (RptMaterialDesc * len(mat_descs))(*mat_descs)
+            light_arr = (RptLightDesc * len(lights))(*lights) if lights else None
+            dome_arr = (ctypes.c_float * 3)(*dome_tint)
+
+            ok = self._lib.rpt_upload_scene(
+                self._engine,
+                len(mesh_descs),
+                mesh_arr,
+                len(mat_descs),
+                mat_arr,
+                len(lights),
+                light_arr,
+                dome_arr,
+            )
+            if ok != 1:
+                raise RuntimeError("rpt_upload_scene() failed")
+
+            self._instances = instances
+            if instances:
+                self._shape_body_idx = np.array([r.body_index for r in instances], dtype=np.int32)
+                self._shape_local_pos = np.stack([r.local_pos for r in instances], axis=0)
+                self._shape_local_quat = np.stack([r.local_quat for r in instances], axis=0)
+                self._shape_scale_mat = np.stack([r.scale_vec for r in instances], axis=0)
+            self._scene_uploaded = True
+
+        @staticmethod
+        def _compose_shape_pose(
+            body_q: np.ndarray | None,
+            body_idx: int,
+            local_pos: np.ndarray,
+            local_quat: np.ndarray,
+            scale_vec: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            if body_q is not None and 0 <= body_idx < len(body_q):
+                bp = body_q[body_idx, :3]
+                bq = body_q[body_idx, 3:7]
+                br = quat_xyzw_to_rotmat(bq)
+                w_pos = bp + br @ local_pos
+                w_quat = quat_mul_xyzw(bq, local_quat)
+                w_rot = quat_xyzw_to_rotmat(w_quat) * scale_vec[None, :]
+            else:
+                w_pos = local_pos
+                w_rot = quat_xyzw_to_rotmat(local_quat) * scale_vec[None, :]
+            return w_pos, w_rot
+
+        def _sync_dynamic_transforms(self) -> None:
+            if not self._instances:
+                return
+            backend, provider = self.backend, self._scene_data_provider
+            poses = SceneDataFormat.Transform()
+            if provider.get_transforms(poses, mapping=self._transform_mapping, count=backend.model.body_count):
+                backend.state_0.body_q = poses.transforms
+
+            ts = int(provider.backend.transforms_timestamp)
+            if ts == self._last_transforms_ts:
+                return
+            self._last_transforms_ts = ts
+
+            body_q = backend.state_0.body_q.numpy() if (backend.state_0 is not None and backend.model.body_count > 0) else None
+            n = len(self._instances)
+            mats = np.empty((n, 3, 4), dtype=np.float32)
+
+            if body_q is not None and len(body_q) > 0:
+                bidx = self._shape_body_idx
+                valid = (bidx >= 0) & (bidx < len(body_q))
+                if np.any(valid):
+                    vb = bidx[valid]
+                    bp = body_q[vb, :3]
+                    bq = body_q[vb, 3:7]
+                    br = quat_xyzw_to_rotmat(bq)
+                    lp = self._shape_local_pos[valid]
+                    lq = self._shape_local_quat[valid]
+                    w_pos = bp + np.einsum("nij,nj->ni", br, lp)
+                    w_quat = quat_mul_xyzw(bq, lq)
+                    w_rot = quat_xyzw_to_rotmat(w_quat) * self._shape_scale_mat[valid, None, :]
+                    mats[valid, :, :3] = w_rot
+                    mats[valid, :, 3] = w_pos
+                if np.any(~valid):
+                    inv = ~valid
+                    w_rot = quat_xyzw_to_rotmat(self._shape_local_quat[inv]) * self._shape_scale_mat[inv, None, :]
+                    mats[inv, :, :3] = w_rot
+                    mats[inv, :, 3] = self._shape_local_pos[inv]
+            else:
+                w_rot = quat_xyzw_to_rotmat(self._shape_local_quat) * self._shape_scale_mat[:, None, :]
+                mats[:, :, :3] = w_rot
+                mats[:, :, 3] = self._shape_local_pos
+
+            flat = np.ascontiguousarray(mats, dtype=np.float32).ravel()
+            ok = self._lib.rpt_update_transforms(
+                self._engine, flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n
+            )
+            if ok != 1:
+                raise RuntimeError("rpt_update_transforms() failed")
+
+        def _get_mapped_aov(self, width: int, height: int, aov_name: str) -> MappedAovHandle:
+            key = (width, height, aov_name)
+            existing = self._mapped_aovs.get(key)
+            if existing is not None and not existing._closed:
+                return existing
+
+            # Close stale resolution handles for the same AOV name.
+            for old_key in [k for k in self._mapped_aovs if k[2] == aov_name and k != key]:
+                self._mapped_aovs.pop(old_key).close()
+
+            fd = ctypes.c_int(-1)
+            alloc_sz = ctypes.c_uint64(0)
+            data_sz = ctypes.c_uint64(0)
+            w = ctypes.c_uint32(0)
+            h = ctypes.c_uint32(0)
+            ok = self._lib.rpt_export_aov_fd(
+                self._engine,
+                aov_name.encode("utf-8"),
+                ctypes.byref(fd),
+                ctypes.byref(alloc_sz),
+                ctypes.byref(data_sz),
+                ctypes.byref(w),
+                ctypes.byref(h),
+            )
+            if ok != 1 or fd.value < 0 or alloc_sz.value == 0 or data_sz.value == 0:
+                raise RuntimeError(f"rpt_export_aov_fd({aov_name!r}) failed (ok={ok}, fd={fd.value})")
+
+            ext_mem = ctypes.c_void_p(0)
+            hdesc = _HipExtMemHandleDesc()
+            hdesc.type = 1  # hipExternalMemoryHandleTypeOpaqueFd
+            hdesc.handle.fd = fd.value
+            hdesc.size = alloc_sz.value
+            hdesc.flags = 0
+            rc_imp = self._hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
+            if rc_imp != 0 or not ext_mem.value:
+                try:
+                    os.close(fd.value)
+                except OSError:
+                    pass
+                raise RuntimeError(f"hipImportExternalMemory({aov_name!r}) failed (rc={rc_imp})")
+
+            dev_ptr = ctypes.c_void_p(0)
+            bdesc = _HipExtMemBufferDesc()
+            bdesc.offset = 0
+            bdesc.size = data_sz.value
+            bdesc.flags = 0
+            rc_map = self._hip.hipExternalMemoryGetMappedBuffer(
+                ctypes.byref(dev_ptr), ext_mem, ctypes.byref(bdesc)
+            )
+            if rc_map != 0 or not dev_ptr.value:
+                self._hip.hipDestroyExternalMemory(ext_mem)
+                raise RuntimeError(f"hipExternalMemoryGetMappedBuffer({aov_name!r}) failed (rc={rc_map})")
+
+            handle = MappedAovHandle(
+                name=aov_name,
+                width=int(w.value),
+                height=int(h.value),
+                data_bytes=int(data_sz.value),
+                alloc_bytes=int(alloc_sz.value),
+                dev_ptr=int(dev_ptr.value),
+                ext_mem=int(ext_mem.value),
+                _hip=self._hip,
+            )
+            self._mapped_aovs[key] = handle
+            return handle
+
+        @staticmethod
+        def _linear_to_srgb_u8(lin_rgb: Any) -> Any:
+            import torch
+
+            c = lin_rgb.float().clamp_(0.0, 1.0)
+            srgb = torch.where(c <= 0.0031308, c * 12.92, 1.055 * torch.pow(c.clamp(min=1e-7), 1.0 / 2.4) - 0.055)
+            return (srgb.clamp_(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8)
+
+        @staticmethod
+        def _get_cos_theta_grid(
+            render_data: _RadeonRenderData,
+            intrinsic_3x3: np.ndarray,
+            device: Any,
+        ) -> Any:
+            import torch
+
+            fx = float(intrinsic_3x3[0, 0]) if abs(float(intrinsic_3x3[0, 0])) > 1e-5 else float(render_data.width)
+            fy = float(intrinsic_3x3[1, 1]) if abs(float(intrinsic_3x3[1, 1])) > 1e-5 else float(render_data.height)
+            cx = float(intrinsic_3x3[0, 2]) if float(intrinsic_3x3[0, 2]) > 0.0 else 0.5 * float(render_data.width)
+            cy = float(intrinsic_3x3[1, 2]) if float(intrinsic_3x3[1, 2]) > 0.0 else 0.5 * float(render_data.height)
+            key = (round(fx, 4), round(fy, 4), round(cx, 4), round(cy, 4))
+            cached = render_data.cos_theta_cache.get(key)
+            if cached is not None:
+                return cached
+            ys = torch.arange(render_data.height, device=device, dtype=torch.float32) + 0.5
+            xs = torch.arange(render_data.width, device=device, dtype=torch.float32) + 0.5
+            dx = (xs[None, :] - cx) / fx
+            dy = (ys[:, None] - cy) / fy
+            cos_theta = torch.rsqrt(1.0 + dx * dx + dy * dy).unsqueeze(-1)
+            render_data.cos_theta_cache[key] = cos_theta
+            return cos_theta
+
+        def render(self, render_data: _RadeonRenderData) -> None:
+            import torch
+
+            self._ensure_scene_uploaded()
+            self._sync_dynamic_transforms()
+
+            if render_data.positions_np is None or render_data.orientations_np is None or render_data.intrinsics_np is None:
+                return
+
+            n_views = int(render_data.positions_np.shape[0])
+            w, h = render_data.width, render_data.height
+            far_clip = render_data.far_clip if render_data.far_clip is not None else float(self.cfg.max_distance)
+            outs = render_data.output_data
+
+            need_color = any(k in outs for k in (str(RenderBufferKind.RGBA), str(RenderBufferKind.RGB), str(RenderBufferKind.RGB_HDR)))
+            need_normal = any(
+                k in outs
+                for k in (
+                    str(RenderBufferKind.NORMALS),
+                    str(RenderBufferKind.DEPTH),
+                    str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE),
+                    str(RenderBufferKind.DISTANCE_TO_CAMERA),
+                )
+            )
+            need_albedo = str(RenderBufferKind.ALBEDO) in outs
+            need_ids = str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST) in outs
+
+            for vi in range(n_views):
+                if n_views > 1:
+                    self._lib.rpt_reset_accumulation(self._engine, 1)
+
+                inv_v, inv_p, vp = build_camera_matrices_glsl(
+                    render_data.positions_np[vi],
+                    render_data.orientations_np[vi],
+                    render_data.intrinsics_np[vi],
+                    w,
+                    h,
+                    near=render_data.near_clip,
+                    far=far_clip,
+                )
+                ok = self._lib.rpt_render_frame(
+                    self._engine,
+                    w,
+                    h,
+                    inv_v.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    inv_p.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    vp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    max(int(self.cfg.samples_per_frame), 1),
+                    max(int(self.cfg.max_bounces), 1),
+                    float(self.cfg.exposure),
+                    1 if self.cfg.enable_denoise else 0,
+                    1,  # z_up
+                    0,  # flip_y=0 -> top-down directly matching PyTorch/Isaac Lab!
+                )
+                if ok != 1:
+                    raise RuntimeError(f"rpt_render_frame() failed for view {vi}")
+
+                # Zero-copy GPU-to-GPU AOV copy directly into Isaac Lab's CameraData.output buffers.
+                if need_color:
+                    color_t = self._get_mapped_aov(w, h, "color").as_torch_tensor()  # (H, W, 4) fp16
+                    if str(RenderBufferKind.RGBA) in outs:
+                        dst_rgba = outs[str(RenderBufferKind.RGBA)].torch
+                        dst_rgba[vi, :, :, :3].copy_(self._linear_to_srgb_u8(color_t[:, :, :3]))
+                        dst_rgba[vi, :, :, 3].fill_(255)
+                    elif str(RenderBufferKind.RGB) in outs:
+                        outs[str(RenderBufferKind.RGB)].torch[vi].copy_(self._linear_to_srgb_u8(color_t[:, :, :3]))
+                    if str(RenderBufferKind.RGB_HDR) in outs:
+                        outs[str(RenderBufferKind.RGB_HDR)].torch[vi].copy_(color_t[:, :, :3].float())
+
+                if need_normal:
+                    nd_t = self._get_mapped_aov(w, h, "normal").as_torch_tensor()  # (H, W, 4) fp32 (nx,ny,nz,ray_dist)
+                    if str(RenderBufferKind.NORMALS) in outs:
+                        outs[str(RenderBufferKind.NORMALS)].torch[vi].copy_(nd_t[:, :, :3])
+
+                    ray_d = nd_t[:, :, 3:4]
+                    is_miss = (ray_d > 5.0e4) | (ray_d > far_clip) | (ray_d <= 0.0)
+                    bg_val = far_clip if self.cfg.depth_clipping_behavior == "max" else 0.0
+                    clean_ray_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d)
+
+                    if str(RenderBufferKind.DISTANCE_TO_CAMERA) in outs:
+                        outs[str(RenderBufferKind.DISTANCE_TO_CAMERA)].torch[vi].copy_(clean_ray_d)
+
+                    if str(RenderBufferKind.DEPTH) in outs or str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE) in outs:
+                        cos_grid = self._get_cos_theta_grid(render_data, render_data.intrinsics_np[vi], ray_d.device)
+                        plane_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d * cos_grid)
+                        if str(RenderBufferKind.DEPTH) in outs:
+                            outs[str(RenderBufferKind.DEPTH)].torch[vi].copy_(plane_d)
+                        if str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE) in outs:
+                            outs[str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE)].torch[vi].copy_(plane_d)
+
+                if need_albedo:
+                    alb_t = self._get_mapped_aov(w, h, "albedo").as_torch_tensor()  # (H, W, 4) fp32
+                    dst_alb = outs[str(RenderBufferKind.ALBEDO)].torch
+                    dst_alb[vi, :, :, :3].copy_(self._linear_to_srgb_u8(alb_t[:, :, :3]))
+                    dst_alb[vi, :, :, 3].fill_(255)
+
+                if need_ids:
+                    ids_t = self._get_mapped_aov(w, h, "ids").as_torch_tensor()  # (H, W, 2) int32 (primId, instId)
+                    outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch[vi].copy_(ids_t[:, :, 0:1])
+
+            torch.cuda.synchronize()
+            last_ms = ctypes.c_double(0.0)
+            blas = ctypes.c_uint64(0)
+            tlas = ctypes.c_uint64(0)
+            tris = ctypes.c_uint32(0)
+            if self._lib.rpt_get_stats(
+                self._engine, ctypes.byref(last_ms), ctypes.byref(blas), ctypes.byref(tlas), ctypes.byref(tris)
+            ):
+                self._last_render_stats = {
+                    "last_render_ms": float(last_ms.value),
+                    "blas_builds": int(blas.value),
+                    "tlas_updates": int(tlas.value),
+                    "triangle_count": int(tris.value),
+                    "num_views": n_views,
+                }
+
+        def read_output(self, render_data: _RadeonRenderData, camera_data: Any) -> None:
+            pass
+
+        def reset(self, render_data: _RadeonRenderData, env_ids: Sequence[int] | None = None) -> None:
+            if self._lib is not None and self._engine:
+                self._lib.rpt_reset_accumulation(self._engine, 1)
+
+        def cleanup(self, render_data: _RadeonRenderData | None) -> None:
+            if render_data is not None:
+                render_data.output_data.clear()
+                render_data.cos_theta_cache.clear()
+
+        def close(self) -> None:
+            while self._mapped_aovs:
+                _, h = self._mapped_aovs.popitem()
+                h.close()
+            if self._lib is not None and self._engine:
+                self._lib.rpt_destroy(self._engine)
+                self._engine = 0
+            self.backend = None
+            self._scene_data_provider = None
+            self._transform_mapping = None
+            self._scene_uploaded = False
+
+
+__all__ = [
+    "RptLightDesc",
+    "RptMaterialDesc",
+    "RptMeshDesc",
+    "build_camera_matrices_glsl",
+    "quat_mul_xyzw",
+    "quat_xyzw_to_rotmat",
+    "resolve_engine_artifacts",
+    *(["RadeonPathTracerRenderer", "RadeonPathTracerRendererCfg"] if _ISAACLAB_AVAILABLE else []),
+]

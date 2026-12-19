@@ -12,6 +12,7 @@ ISAAC_ROOT="${1:-${ISAAC_ROOT:-}}"
 BUILD_DIR="${ISAAC_RADEON_PT_BUILD_DIR:-$ROOT/build/hd-radeon-pathtracer}"
 PLUGIN_DIR="$BUILD_DIR/plugin"
 PLUGIN_SO="$PLUGIN_DIR/libhdRadeonPathTracer.so"
+ENGINE_SO="$PLUGIN_DIR/libradeon_pathtracer_engine.so"
 SHADER_SRC="$ROOT/shaders/radeon-pathtracer.comp"
 DENOISE_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-denoise.comp"
 AA_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-aa.comp"
@@ -70,7 +71,9 @@ fi
 
 need_cpp_build=0
 if [[ ! -f "$PLUGIN_SO" \
+   || ! -f "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp" -nt "$PLUGIN_SO" \
+   || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/oidn_denoiser.hpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/CMakeLists.txt" -nt "$PLUGIN_SO" ]]; then

@@ -157,16 +157,19 @@ inline uint64_t computeGeometryHash(
     const std::vector<float>& normals,
     const std::vector<float>& uvs,
     const std::vector<uint32_t>& indices,
-    bool hasDisplayColors) {
+    bool hasDisplayColors,
+    const std::vector<float>* uvs1 = nullptr) {
     uint64_t h = 14695981039346656037ull;
     h = fnv1aUpdate(h, primId.data(), primId.size());
-    const uint64_t counts[5] = {
-        positions.size(), normals.size(), uvs.size(), indices.size(), hasDisplayColors ? 1ull : 0ull
+    const uint64_t counts[6] = {
+        positions.size(), normals.size(), uvs.size(), indices.size(), hasDisplayColors ? 1ull : 0ull,
+        uvs1 ? uvs1->size() : 0ull
     };
     h = fnv1aUpdate(h, counts, sizeof(counts));
     if (!positions.empty()) h = fnv1aUpdate(h, positions.data(), positions.size() * sizeof(float));
     if (!normals.empty()) h = fnv1aUpdate(h, normals.data(), normals.size() * sizeof(float));
     if (!uvs.empty()) h = fnv1aUpdate(h, uvs.data(), uvs.size() * sizeof(float));
+    if (uvs1 && !uvs1->empty()) h = fnv1aUpdate(h, uvs1->data(), uvs1->size() * sizeof(float));
     if (!indices.empty()) h = fnv1aUpdate(h, indices.data(), indices.size() * sizeof(uint32_t));
     return (h == 0ull) ? 1ull : h;
 }
@@ -438,6 +441,7 @@ struct MeshRecord {
     std::vector<float> positions;
     std::vector<float> normals;
     std::vector<float> uvs;
+    std::vector<float> uvs1;
     std::vector<float> displayColors; // 3 floats per resolved vertex (optional)
     std::vector<uint32_t> indices;
     std::vector<uint32_t> triMaterialSlots; // per-tri index into subsetMaterialIds, or UINT32_MAX
@@ -658,6 +662,8 @@ public:
     std::vector<radeon_pt::TextureInput> textures;
     std::map<std::string, int32_t> textureCache;
     bool texturesDirty = false;
+    std::vector<int32_t> udimTable;
+    bool udimDirty = false;
     int32_t uploadedHdriTexId = -1;
 
     std::atomic<uint64_t> sceneVersion{1};
@@ -722,6 +728,46 @@ public:
         if (it != textureCache.end()) {
             return it->second;
         }
+        // Detect <UDIM> / <udim> multi-tile texture templates (e.g. diffuse.<UDIM>.png -> 1001..1099)
+        size_t udimPos = rawPath.find("<UDIM>");
+        if (udimPos == std::string::npos) udimPos = rawPath.find("<udim>");
+        if (udimPos != std::string::npos) {
+            const std::string prefix = rawPath.substr(0, udimPos);
+            const std::string suffix = rawPath.substr(udimPos + 6);
+            const bool isRemote = (rawPath.find("://") != std::string::npos);
+            std::array<int32_t, 100> tiles;
+            tiles.fill(-1);
+            int loadedCount = 0;
+            const int maxV = isRemote ? 2 : 10;
+            const int maxU = isRemote ? 4 : 10;
+            for (int vTile = 0; vTile < maxV; ++vTile) {
+                for (int uTile = 0; uTile < maxU; ++uTile) {
+                    const int tileNum = 1001 + vTile * 10 + uTile;
+                    const std::string tilePath = prefix + std::to_string(tileNum) + suffix;
+                    if (!isRemote) {
+                        std::error_code ec;
+                        if (!std::filesystem::exists(tilePath, ec)) continue;
+                    }
+                    const int32_t tid = registerTextureLocked(tilePath, isSrgb, flipVertical);
+                    if (tid >= 0) {
+                        tiles[size_t(vTile * 10 + uTile)] = tid;
+                        loadedCount++;
+                    }
+                }
+            }
+            if (loadedCount == 0) {
+                textureCache[key] = -1;
+                return -1;
+            }
+            const int32_t udimSetIdx = static_cast<int32_t>(udimTable.size() / 100u);
+            udimTable.insert(udimTable.end(), tiles.begin(), tiles.end());
+            udimDirty = true;
+            const int32_t encodedId = -(udimSetIdx + 2);
+            std::cerr << "[HdRadeonPathTracer] Loaded UDIM set #" << udimSetIdx
+                      << " (" << loadedCount << " tiles): " << rawPath << "\n";
+            textureCache[key] = encodedId;
+            return encodedId;
+        }
         radeon_pt::TextureInput tex;
         if (!loadTextureHio(rawPath, isSrgb, flipVertical, tex)) {
             textureCache[key] = -1;
@@ -746,7 +792,7 @@ public:
                 const std::string aaSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_AA_SPV", "radeon-pathtracer-aa.comp.spv");
                 const std::string restirGiSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_RESTIR_GI_SPV", "radeon-pathtracer-restir-gi.comp.spv");
                 engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv, restirGiSpv);
-                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v7.1 initialized on: "
+                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v7.2 initialized on: "
                           << engine->deviceName()
                           << " (Preset: " << qualityPreset
                           << ", SPP: " << samplesPerFrame.load()
@@ -806,6 +852,10 @@ public:
             engine->uploadTextures(textures, activeHdriTexId);
             texturesDirty = false;
             uploadedHdriTexId = activeHdriTexId;
+        }
+        if (udimDirty) {
+            engine->uploadUdimTable(udimTable);
+            udimDirty = false;
         }
 
         if (curVer == uploadedVersion) return;
@@ -884,6 +934,7 @@ public:
                     mi.positions = rec.positions;
                     mi.normals = rec.normals;
                     mi.uvs = rec.uvs;
+                    mi.uvs1 = rec.uvs1;
                     mi.indices = rec.indices;
                 }
                 mi.materialId = mId;
@@ -1267,20 +1318,45 @@ public:
                 }
             }
 
-            // UV coordinates: check st, uv, primvars:st, map1
-            static const std::array<TfToken, 4> uvCandidates = {
-                TfToken("st"), TfToken("uv"), TfToken("primvars:st"), TfToken("map1")
+            // Primary UV coordinates: check st, st0, uv, uv0, primvars:st, map1
+            static const std::array<TfToken, 6> uvCandidates = {
+                TfToken("st"), TfToken("st0"), TfToken("uv"), TfToken("uv0"), TfToken("primvars:st"), TfToken("map1")
             };
+            TfToken primaryUvTok;
             for (const TfToken& uvTok : uvCandidates) {
                 VtValue uvVal = GetPrimvar(sceneDelegate, uvTok);
                 if (uvVal.IsHolding<VtVec2fArray>()) {
                     const auto& arr = uvVal.UncheckedGet<VtVec2fArray>();
                     if (!arr.empty()) {
                         _rawUvs = arr;
+                        primaryUvTok = uvTok;
                         geomDirty = true;
                         break;
                     }
                 }
+            }
+
+            // Secondary UV coordinates: check st1, uv1, primvars:st1, map2, UVMap_1, texcoord1
+            static const std::array<TfToken, 6> uv1Candidates = {
+                TfToken("st1"), TfToken("uv1"), TfToken("primvars:st1"), TfToken("map2"), TfToken("UVMap_1"), TfToken("texcoord1")
+            };
+            bool foundUv1 = false;
+            for (const TfToken& uvTok : uv1Candidates) {
+                if (uvTok == primaryUvTok) continue;
+                VtValue uvVal = GetPrimvar(sceneDelegate, uvTok);
+                if (uvVal.IsHolding<VtVec2fArray>()) {
+                    const auto& arr = uvVal.UncheckedGet<VtVec2fArray>();
+                    if (!arr.empty()) {
+                        _rawUvs1 = arr;
+                        foundUv1 = true;
+                        geomDirty = true;
+                        break;
+                    }
+                }
+            }
+            if (!foundUv1 && !_rawUvs1.empty()) {
+                _rawUvs1.clear();
+                geomDirty = true;
             }
 
             // displayColor primvar (constant / vertex / uniform / faceVarying)
@@ -1413,6 +1489,7 @@ private:
         _record.positions.clear();
         _record.normals.clear();
         _record.uvs.clear();
+        _record.uvs1.clear();
         _record.displayColors.clear();
         _record.indices.clear();
 
@@ -1429,6 +1506,8 @@ private:
 
         const bool uvIsVertex = (!_rawUvs.empty() && _rawUvs.size() == numPts);
         const bool uvIsFaceVarying = (!_rawUvs.empty() && !uvIsVertex && fviCount > 0 && _rawUvs.size() == fviCount);
+        const bool uv1IsVertex = (!_rawUvs1.empty() && _rawUvs1.size() == numPts);
+        const bool uv1IsFaceVarying = (!_rawUvs1.empty() && !uv1IsVertex && fviCount > 0 && _rawUvs1.size() == fviCount);
         const bool normIsVertex = (!_rawNormals.empty() && _rawNormals.size() == numPts);
         const bool normIsUniform = (!_rawNormals.empty() && !normIsVertex && numFaces > 0 && _rawNormals.size() == numFaces && hasPrimParams);
         const bool normIsFaceVarying = (!_rawNormals.empty() && !normIsVertex && !normIsUniform && fviCount > 0 && _rawNormals.size() == fviCount);
@@ -1448,6 +1527,19 @@ private:
                 triVal.IsHolding<VtVec2fArray>()) {
                 triUvs = triVal.UncheckedGet<VtVec2fArray>();
                 hasTriUvs = (triUvs.size() == numTris * 3);
+            }
+        }
+
+        VtVec2fArray triUvs1;
+        bool hasTriUvs1 = false;
+        if (uv1IsFaceVarying) {
+            HdMeshUtil util(&_topology, id);
+            VtValue triVal;
+            if (util.ComputeTriangulatedFaceVaryingPrimvar(
+                    _rawUvs1.data(), static_cast<int>(_rawUvs1.size()), HdTypeFloatVec2, &triVal) == HdMeshComputationResult::Success &&
+                triVal.IsHolding<VtVec2fArray>()) {
+                triUvs1 = triVal.UncheckedGet<VtVec2fArray>();
+                hasTriUvs1 = (triUvs1.size() == numTris * 3);
             }
         }
 
@@ -1479,11 +1571,12 @@ private:
 
         const bool hasAnyDisplayColor = dcIsConstant || dcIsVertex || dcIsUniform || hasTriDisplayColors;
 
-        if (hasTriUvs || hasTriNorms || normIsUniform || hasTriDisplayColors || dcIsUniform) {
+        if (hasTriUvs || hasTriUvs1 || hasTriNorms || normIsUniform || hasTriDisplayColors || dcIsUniform) {
             // Unroll triangles to preserve exact face-varying / uniform UVs, normals, and displayColors
             _record.positions.reserve(numTris * 9);
             _record.indices.reserve(numTris * 3);
             if (hasTriUvs || uvIsVertex) _record.uvs.reserve(numTris * 6);
+            if (hasTriUvs1 || uv1IsVertex) _record.uvs1.reserve(numTris * 6);
             if (hasTriNorms || normIsVertex || normIsUniform) _record.normals.reserve(numTris * 9);
             if (hasAnyDisplayColor) _record.displayColors.reserve(numTris * 9);
 
@@ -1507,6 +1600,16 @@ private:
                         const GfVec2f& uv = _rawUvs[vi];
                         _record.uvs.push_back(uv[0]);
                         _record.uvs.push_back(uv[1]);
+                    }
+
+                    if (hasTriUvs1) {
+                        const GfVec2f& uv1 = triUvs1[t * 3 + k];
+                        _record.uvs1.push_back(uv1[0]);
+                        _record.uvs1.push_back(uv1[1]);
+                    } else if (uv1IsVertex) {
+                        const GfVec2f& uv1 = _rawUvs1[vi];
+                        _record.uvs1.push_back(uv1[0]);
+                        _record.uvs1.push_back(uv1[1]);
                     }
 
                     if (hasTriNorms) {
@@ -1564,6 +1667,13 @@ private:
                     _record.uvs.push_back(uv[1]);
                 }
             }
+            if (uv1IsVertex) {
+                _record.uvs1.reserve(numPts * 2);
+                for (const GfVec2f& uv1 : _rawUvs1) {
+                    _record.uvs1.push_back(uv1[0]);
+                    _record.uvs1.push_back(uv1[1]);
+                }
+            }
             if (hasAnyDisplayColor) {
                 _record.displayColors.reserve(numPts * 3);
                 for (size_t v = 0; v < numPts; ++v) {
@@ -1583,13 +1693,14 @@ private:
 
         _record.hasDisplayColor = (!_record.displayColors.empty() && _record.displayColors.size() == _record.positions.size());
         _record.geometryKey = computeGeometryHash(
-            id.GetString(), _record.positions, _record.normals, _record.uvs, _record.indices, _record.hasDisplayColor);
+            id.GetString(), _record.positions, _record.normals, _record.uvs, _record.indices, _record.hasDisplayColor, &_record.uvs1);
     }
 
     HdMeshTopology _topology;
     VtVec3fArray _rawPoints;
     VtVec3fArray _rawNormals;
     VtVec2fArray _rawUvs;
+    VtVec2fArray _rawUvs1;
     VtVec3fArray _rawDisplayColors;
     VtVec3iArray _rawTriIndices;
     VtIntArray _rawPrimParams;
@@ -2057,6 +2168,7 @@ public:
             std::string opacityTexPath;
             std::array<Affine2, 5> slotXforms{};
             std::array<bool, 5> slotUseOmni{false, false, false, false, false};
+            std::array<uint32_t, 7> slotUvSet{0u, 0u, 0u, 0u, 0u, 0u, 0u};
 
             float scalarOpacity = 1.0f;
             bool hasScalarOpacity = false;
@@ -2162,10 +2274,25 @@ public:
 
                 for (const auto& [term, net] : netMap.map) {
                     (void)term;
-                    // Build lookup of UsdUVTexture / file-backed nodes and UsdTransform2d nodes by SdfPath
+                    // Build lookup of nodes, file-backed texture nodes, UV transforms, and UV-set selectors
+                    std::map<SdfPath, const HdMaterialNode*> nodeByPath;
                     std::map<SdfPath, std::string> nodeFilePaths;
                     std::map<SdfPath, Affine2> xformLocal;
+                    std::map<SdfPath, Affine2> texLocalXform;
+                    std::map<SdfPath, uint32_t> nodeUvSet;
+
+                    auto uvSetFromName = [](const std::string& raw) -> uint32_t {
+                        const std::string s = toLowerCopy(raw);
+                        if (s == "st1" || s == "uv1" || s == "primvars:st1" || s == "map2" ||
+                            s == "uvmap_1" || s == "texcoord1" ||
+                            s.find("st1") != std::string::npos || s.find("uv1") != std::string::npos) {
+                            return 1u;
+                        }
+                        return 0u;
+                    };
+
                     for (const HdMaterialNode& node : net.nodes) {
+                        nodeByPath[node.path] = &node;
                         const std::string ident = node.identifier.GetString();
                         if (ident.find("UsdTransform2d") != std::string::npos) {
                             float sc[2] = {1.0f, 1.0f};
@@ -2178,6 +2305,51 @@ public:
                                 else if (k == "rotation") extractFloat(pVal, rot);
                             }
                             xformLocal[node.path] = makeSrtAffine2(sc[0], sc[1], rot, tr[0], tr[1]);
+                        } else if (ident.find("ND_place2d") != std::string::npos) {
+                            float sc[2] = {1.0f, 1.0f};
+                            float tr[2] = {0.0f, 0.0f};
+                            float rot = 0.0f;
+                            for (const auto& [pName, pVal] : node.parameters) {
+                                const std::string k = pName.GetString();
+                                if (k == "scale") extractVec2(pVal, sc);
+                                else if (k == "offset") extractVec2(pVal, tr);
+                                else if (k == "rotate") extractFloat(pVal, rot);
+                            }
+                            // MaterialX place2d divides UV by scale (or multiplies when scale == tiling);
+                            // match standard UV tiling convention for positive scale.
+                            xformLocal[node.path] = makeSrtAffine2(sc[0], sc[1], rot, tr[0], tr[1]);
+                        } else if (ident.find("ND_tiledimage") != std::string::npos) {
+                            float tiling[2] = {1.0f, 1.0f};
+                            float offset[2] = {0.0f, 0.0f};
+                            bool hasTile = false;
+                            for (const auto& [pName, pVal] : node.parameters) {
+                                const std::string k = pName.GetString();
+                                if (k == "uvtiling") { if (extractVec2(pVal, tiling)) hasTile = true; }
+                                else if (k == "uvoffset") { if (extractVec2(pVal, offset)) hasTile = true; }
+                            }
+                            if (hasTile) {
+                                texLocalXform[node.path] = makeSrtAffine2(tiling[0], tiling[1], 0.0f, offset[0], offset[1]);
+                            }
+                        } else if (ident.find("UsdPrimvarReader") != std::string::npos ||
+                                   ident.find("ND_geompropvalue") != std::string::npos) {
+                            for (const auto& [pName, pVal] : node.parameters) {
+                                const std::string k = pName.GetString();
+                                if (k == "varname" || k == "geomprop") {
+                                    std::string vn;
+                                    if (pVal.IsHolding<TfToken>()) vn = pVal.UncheckedGet<TfToken>().GetString();
+                                    else if (pVal.IsHolding<std::string>()) vn = pVal.UncheckedGet<std::string>();
+                                    nodeUvSet[node.path] = uvSetFromName(vn);
+                                }
+                            }
+                        } else if (ident.find("ND_texcoord") != std::string::npos) {
+                            int idx = 0;
+                            for (const auto& [pName, pVal] : node.parameters) {
+                                if (pName.GetString() == "index") {
+                                    float fidx = 0.0f;
+                                    if (extractFloat(pVal, fidx)) idx = static_cast<int>(fidx + 0.5f);
+                                }
+                            }
+                            nodeUvSet[node.path] = (idx >= 1) ? 1u : 0u;
                         }
                         for (const auto& [pName, pVal] : node.parameters) {
                             const std::string k = pName.GetString();
@@ -2190,72 +2362,264 @@ public:
                         }
                     }
 
-                    // Map (downstreamNode, downstreamInputName) -> upstreamNode for UsdTransform2d chain traversal
-                    std::map<std::pair<SdfPath, std::string>, SdfPath> upstreamOf;
+                    // Map (downstreamNode, downstreamInputName) -> (upstreamNode, upstreamOutputName)
+                    struct UpstreamLink {
+                        SdfPath node;
+                        std::string outName;
+                    };
+                    std::map<std::pair<SdfPath, std::string>, UpstreamLink> upstreamLinkOf;
                     for (const HdMaterialRelationship& rel : net.relationships) {
-                        upstreamOf[{rel.outputId, rel.outputName.GetString()}] = rel.inputId;
+                        upstreamLinkOf[{rel.outputId, rel.outputName.GetString()}] = {
+                            rel.inputId, rel.inputName.GetString()
+                        };
                     }
-                    std::map<SdfPath, Affine2> xformComposed;
-                    for (const auto& [tp, localA] : xformLocal) {
-                        Affine2 acc = localA;
-                        SdfPath cur = tp;
-                        for (int depth = 0; depth < 8; ++depth) {
-                            auto uit = upstreamOf.find({cur, "in"});
-                            if (uit == upstreamOf.end()) break;
-                            auto xit = xformLocal.find(uit->second);
-                            if (xit == xformLocal.end()) break;
-                            acc = composeAffine2(acc, xit->second);
-                            cur = uit->second;
+
+                    // Resolve composed UV transform & UV set index (0=st0, 1=st1) upstream of a texture node
+                    auto resolveUvForTexNode = [&](const SdfPath& texNodePath, Affine2& outXform, uint32_t& outUvSet) {
+                        outXform = Affine2{};
+                        auto lit = texLocalXform.find(texNodePath);
+                        if (lit != texLocalXform.end()) outXform = lit->second;
+                        outUvSet = 0u;
+
+                        SdfPath cur = texNodePath;
+                        auto findCoordParent = [&](const SdfPath& p) -> SdfPath {
+                            for (const char* inp : {"st", "texcoord", "in"}) {
+                                auto it = upstreamLinkOf.find({p, inp});
+                                if (it != upstreamLinkOf.end()) return it->second.node;
+                            }
+                            return SdfPath();
+                        };
+                        SdfPath next = findCoordParent(cur);
+                        for (int depth = 0; depth < 8 && !next.IsEmpty(); ++depth) {
+                            auto uvit = nodeUvSet.find(next);
+                            if (uvit != nodeUvSet.end()) {
+                                outUvSet = uvit->second;
+                                break;
+                            }
+                            auto xit = xformLocal.find(next);
+                            if (xit != xformLocal.end()) {
+                                outXform = composeAffine2(outXform, xit->second);
+                            }
+                            cur = next;
+                            next = findCoordParent(cur);
                         }
-                        xformComposed[tp] = acc;
-                    }
-                    auto xformForTexNode = [&](const SdfPath& texNodePath) -> Affine2 {
-                        auto uit = upstreamOf.find({texNodePath, "st"});
-                        if (uit == upstreamOf.end()) return Affine2{};
-                        auto xit = xformComposed.find(uit->second);
-                        return (xit != xformComposed.end()) ? xit->second : Affine2{};
                     };
 
-                    // Follow UsdUVTexture -> UsdPreviewSurface relationships
                     auto channelFromOutputName = [](const std::string& inName, int fallback) -> int {
-                        if (inName == "r" || inName == "x") return 0;
-                        if (inName == "g" || inName == "y") return 1;
-                        if (inName == "b" || inName == "z") return 2;
-                        if (inName == "a" || inName == "w") return 3;
+                        if (inName == "r" || inName == "x" || inName == "outx" || inName == "outr") return 0;
+                        if (inName == "g" || inName == "y" || inName == "outy" || inName == "outg") return 1;
+                        if (inName == "b" || inName == "z" || inName == "outz" || inName == "outb") return 2;
+                        if (inName == "a" || inName == "w" || inName == "outw" || inName == "outa") return 3;
                         return fallback;
                     };
-                    for (const HdMaterialRelationship& rel : net.relationships) {
-                        auto fit = nodeFilePaths.find(rel.inputId);
-                        if (fit == nodeFilePaths.end()) continue;
-                        const std::string outName = rel.outputName.GetString();
-                        const std::string inName = rel.inputName.GetString();
-                        int slot = -1;
-                        if (outName == "diffuseColor" || outName == "base_color" || outName == "albedo") {
-                            albedoTexPath = fit->second;
-                            slot = 0;
-                        } else if (outName == "normal" || outName == "normalmap") {
-                            normalTexPath = fit->second;
-                            slot = 1;
-                        } else if (outName == "roughness" || outName == "reflection_roughness") {
-                            roughnessTexPath = fit->second;
-                            roughChannel = channelFromOutputName(inName, 1);
-                            slot = 2;
-                        } else if (outName == "metallic" || outName == "metalness") {
-                            metallicTexPath = fit->second;
-                            metalChannel = channelFromOutputName(inName, 2);
-                            slot = 3;
-                        } else if (outName == "opacity") {
-                            opacityTexPath = fit->second;
-                            slot = 4;
-                        } else if (outName == "emissiveColor" || outName == "emissive_color" || outName == "emission_color") {
-                            emissiveTexPath = fit->second;
-                        } else if (outName == "occlusion" || outName == "ambientOcclusion" || outName == "ao") {
-                            aoTexPath = fit->second;
-                            aoChannel = channelFromOutputName(inName, 0);
+
+                    // Multi-hop MaterialX / USD graph tracer: resolves texture node, extracted channel,
+                    // normalmap scale, and optional constant RGB/scalar multiplier along intermediate ops.
+                    struct ResolvedTexChain {
+                        bool found = false;
+                        SdfPath texNode;
+                        std::string filePath;
+                        int channel = -1;
+                        float normalScale = 1.0f;
+                        bool hasMulRgb = false;
+                        float mulRgb[3] = {1.0f, 1.0f, 1.0f};
+                        bool hasMulScalar = false;
+                        float mulScalar = 1.0f;
+                    };
+                    auto traceUpstreamTex = [&](const SdfPath& startNode, const std::string& startOutName) -> ResolvedTexChain {
+                        ResolvedTexChain res{};
+                        SdfPath cur = startNode;
+                        std::string curOut = startOutName;
+                        for (int depth = 0; depth < 8 && !cur.IsEmpty(); ++depth) {
+                            auto fit = nodeFilePaths.find(cur);
+                            if (fit != nodeFilePaths.end()) {
+                                res.found = true;
+                                res.texNode = cur;
+                                res.filePath = fit->second;
+                                if (res.channel < 0) {
+                                    const int ch = channelFromOutputName(curOut, -1);
+                                    if (ch >= 0) res.channel = ch;
+                                }
+                                return res;
+                            }
+                            auto nit = nodeByPath.find(cur);
+                            if (nit == nodeByPath.end() || !nit->second) break;
+                            const HdMaterialNode& nd = *nit->second;
+                            const std::string ident = nd.identifier.GetString();
+
+                            if (ident.find("ND_normalmap") != std::string::npos) {
+                                float sc = 1.0f;
+                                for (const auto& [pn, pv] : nd.parameters) {
+                                    if (pn.GetString() == "scale") {
+                                        if (extractFloat(pv, sc)) res.normalScale *= sc;
+                                    }
+                                }
+                                auto it = upstreamLinkOf.find({cur, "in"});
+                                if (it == upstreamLinkOf.end()) break;
+                                cur = it->second.node;
+                                curOut = it->second.outName;
+                                continue;
+                            }
+                            if (ident.find("ND_separate") != std::string::npos ||
+                                ident.find("ND_extract") != std::string::npos) {
+                                const int ch = channelFromOutputName(curOut, -1);
+                                if (ch >= 0) res.channel = ch;
+                                for (const auto& [pn, pv] : nd.parameters) {
+                                    if (pn.GetString() == "index") {
+                                        float fidx = 0.0f;
+                                        if (extractFloat(pv, fidx)) res.channel = std::clamp(int(fidx + 0.5f), 0, 3);
+                                    }
+                                }
+                                auto it = upstreamLinkOf.find({cur, "in"});
+                                if (it == upstreamLinkOf.end()) break;
+                                cur = it->second.node;
+                                curOut = it->second.outName;
+                                continue;
+                            }
+                            if (ident.find("ND_multiply") != std::string::npos) {
+                                auto it1 = upstreamLinkOf.find({cur, "in1"});
+                                auto it2 = upstreamLinkOf.find({cur, "in2"});
+                                const bool has1 = (it1 != upstreamLinkOf.end());
+                                const bool has2 = (it2 != upstreamLinkOf.end());
+                                const std::string constKey = has1 ? "in2" : "in1";
+                                for (const auto& [pn, pv] : nd.parameters) {
+                                    if (pn.GetString() == constKey) {
+                                        float v3[3] = {1.0f, 1.0f, 1.0f};
+                                        float vf = 1.0f;
+                                        if (extractVec3(pv, v3)) {
+                                            res.mulRgb[0] *= v3[0];
+                                            res.mulRgb[1] *= v3[1];
+                                            res.mulRgb[2] *= v3[2];
+                                            res.hasMulRgb = true;
+                                        } else if (extractFloat(pv, vf)) {
+                                            res.mulScalar *= vf;
+                                            res.hasMulScalar = true;
+                                        }
+                                    }
+                                }
+                                if (has1) { cur = it1->second.node; curOut = it1->second.outName; continue; }
+                                if (has2) { cur = it2->second.node; curOut = it2->second.outName; continue; }
+                                break;
+                            }
+                            if (ident.find("ND_mix") != std::string::npos) {
+                                auto itFg = upstreamLinkOf.find({cur, "fg"});
+                                auto itBg = upstreamLinkOf.find({cur, "bg"});
+                                if (itFg != upstreamLinkOf.end()) { cur = itFg->second.node; curOut = itFg->second.outName; continue; }
+                                if (itBg != upstreamLinkOf.end()) { cur = itBg->second.node; curOut = itBg->second.outName; continue; }
+                                break;
+                            }
+                            if (ident.find("ND_convert") != std::string::npos ||
+                                ident.find("ND_swizzle") != std::string::npos ||
+                                ident.find("ND_range") != std::string::npos ||
+                                ident.find("ND_remap") != std::string::npos ||
+                                ident.find("ND_luminance") != std::string::npos) {
+                                auto it = upstreamLinkOf.find({cur, "in"});
+                                if (it == upstreamLinkOf.end()) break;
+                                cur = it->second.node;
+                                curOut = it->second.outName;
+                                continue;
+                            }
+                            break;
                         }
-                        if (slot >= 0) {
-                            slotXforms[slot] = xformForTexNode(rel.inputId);
-                            slotUseOmni[slot] = false;
+                        return res;
+                    };
+
+                    auto isUtilityNodeIdent = [](const std::string& ident) -> bool {
+                        return ident.find("UsdUVTexture") != std::string::npos ||
+                               ident.find("UsdTransform2d") != std::string::npos ||
+                               ident.find("UsdPrimvarReader") != std::string::npos ||
+                               ident.find("ND_image") != std::string::npos ||
+                               ident.find("ND_tiledimage") != std::string::npos ||
+                               ident.find("ND_place2d") != std::string::npos ||
+                               ident.find("ND_texcoord") != std::string::npos ||
+                               ident.find("ND_geompropvalue") != std::string::npos ||
+                               ident.find("ND_normalmap") != std::string::npos ||
+                               ident.find("ND_separate") != std::string::npos ||
+                               ident.find("ND_extract") != std::string::npos ||
+                               ident.find("ND_multiply") != std::string::npos ||
+                               ident.find("ND_mix") != std::string::npos ||
+                               ident.find("ND_convert") != std::string::npos ||
+                               ident.find("ND_swizzle") != std::string::npos ||
+                               ident.find("ND_range") != std::string::npos ||
+                               ident.find("ND_remap") != std::string::npos ||
+                               ident.find("ND_luminance") != std::string::npos;
+                    };
+
+                    // Follow surface-shader input connections (both direct UsdUVTexture and multi-hop MaterialX chains)
+                    for (const HdMaterialRelationship& rel : net.relationships) {
+                        auto dstIt = nodeByPath.find(rel.outputId);
+                        if (dstIt != nodeByPath.end() && dstIt->second &&
+                            isUtilityNodeIdent(dstIt->second->identifier.GetString())) {
+                            continue;
+                        }
+                        const ResolvedTexChain chain = traceUpstreamTex(rel.inputId, rel.inputName.GetString());
+                        if (!chain.found) continue;
+                        const std::string outName = rel.outputName.GetString();
+                        int slot = -1;
+                        int uvSlot = -1;
+                        if (outName == "diffuseColor" || outName == "base_color" || outName == "albedo") {
+                            albedoTexPath = chain.filePath;
+                            if (chain.hasMulRgb) {
+                                diffuseTint[0] *= chain.mulRgb[0];
+                                diffuseTint[1] *= chain.mulRgb[1];
+                                diffuseTint[2] *= chain.mulRgb[2];
+                                hasDiffuseTint = true;
+                            }
+                            if (chain.hasMulScalar) {
+                                albedoBrightness *= chain.mulScalar;
+                            }
+                            slot = 0;
+                            uvSlot = 0;
+                        } else if (outName == "normal" || outName == "normalmap" || outName == "geometry_normal") {
+                            normalTexPath = chain.filePath;
+                            bumpFactor *= chain.normalScale;
+                            slot = 1;
+                            uvSlot = 1;
+                        } else if (outName == "roughness" || outName == "reflection_roughness" ||
+                                   outName == "specular_roughness") {
+                            roughnessTexPath = chain.filePath;
+                            roughChannel = (chain.channel >= 0) ? chain.channel : channelFromOutputName(rel.inputName.GetString(), 1);
+                            if (chain.hasMulScalar) roughTexInfluence *= chain.mulScalar;
+                            slot = 2;
+                            uvSlot = 2;
+                        } else if (outName == "metallic" || outName == "metalness" || outName == "base_metalness") {
+                            metallicTexPath = chain.filePath;
+                            metalChannel = (chain.channel >= 0) ? chain.channel : channelFromOutputName(rel.inputName.GetString(), 2);
+                            if (chain.hasMulScalar) metalTexInfluence *= chain.mulScalar;
+                            slot = 3;
+                            uvSlot = 3;
+                        } else if (outName == "opacity" || outName == "geometry_opacity") {
+                            opacityTexPath = chain.filePath;
+                            slot = 4;
+                            uvSlot = 4;
+                        } else if (outName == "emissiveColor" || outName == "emissive_color" || outName == "emission_color") {
+                            emissiveTexPath = chain.filePath;
+                            if (chain.hasMulRgb) {
+                                mat.emissiveStrength[0] = chain.mulRgb[0];
+                                mat.emissiveStrength[1] = chain.mulRgb[1];
+                                mat.emissiveStrength[2] = chain.mulRgb[2];
+                                if (mat.emissiveStrength[3] <= 0.0f) mat.emissiveStrength[3] = 1.0f;
+                            }
+                            if (chain.hasMulScalar) {
+                                mat.emissiveStrength[3] = std::max(mat.emissiveStrength[3], 1.0f) * chain.mulScalar;
+                            }
+                            uvSlot = 5;
+                        } else if (outName == "occlusion" || outName == "ambientOcclusion" || outName == "ao") {
+                            aoTexPath = chain.filePath;
+                            aoChannel = (chain.channel >= 0) ? chain.channel : channelFromOutputName(rel.inputName.GetString(), 0);
+                            uvSlot = 6;
+                        }
+                        if (slot >= 0 || uvSlot >= 0) {
+                            Affine2 xf{};
+                            uint32_t uvs = 0u;
+                            resolveUvForTexNode(chain.texNode, xf, uvs);
+                            if (slot >= 0) {
+                                slotXforms[slot] = xf;
+                                slotUseOmni[slot] = false;
+                            }
+                            if (uvSlot >= 0) {
+                                slotUvSet[uvSlot] = uvs;
+                            }
                         }
                     }
 
@@ -2275,8 +2639,7 @@ public:
                     };
                     for (const HdMaterialNode& node : net.nodes) {
                         const std::string ident = node.identifier.GetString();
-                        if (ident.find("UsdUVTexture") != std::string::npos ||
-                            ident.find("UsdTransform2d") != std::string::npos) {
+                        if (isUtilityNodeIdent(ident)) {
                             continue;
                         }
                         if (ident.find("OmniGlass") != std::string::npos ||
@@ -2367,7 +2730,7 @@ public:
                                 extractBool(pVal, flipTangentU);
                             } else if (k == "flip_tangent_v") {
                                 extractBool(pVal, flipTangentV);
-                            } else if (k == "thin_walled") {
+                            } else if (k == "thin_walled" || k == "geometry_thin_walled") {
                                 extractBool(pVal, thinWalled);
                             } else if (k == "glass_color" || k == "absorption_color" || k == "transmission_color") {
                                 extractVec3(pVal, mat.glassTintPad);
@@ -2375,9 +2738,9 @@ public:
                                     mat.roughnessIorTrans[2] = 1.0f;
                                     hasExplicitTransmission = true;
                                 }
-                            } else if (k == "base") {
+                            } else if (k == "base" || k == "base_weight") {
                                 extractFloat(pVal, baseWeight);
-                            } else if (k == "metallic" || k == "metallic_constant" || k == "metalness") {
+                            } else if (k == "metallic" || k == "metallic_constant" || k == "metalness" || k == "base_metalness") {
                                 extractFloat(pVal, mat.albedoMetallic[3]);
                             } else if (k == "roughness" || k == "reflection_roughness_constant" ||
                                        k == "frosting_roughness" || k == "specular_reflection_roughness" ||
@@ -2439,7 +2802,8 @@ public:
                                 } else if (extractFloat(pVal, rScalar)) {
                                     sssRadius = rScalar;
                                 }
-                            } else if (k == "subsurface_anisotropy" || k == "subsurface_scattering_anisotropy") {
+                            } else if (k == "subsurface_anisotropy" || k == "subsurface_scattering_anisotropy" ||
+                                       k == "subsurface_scatter_anisotropy") {
                                 extractFloat(pVal, sssAnisotropy);
                             } else if (k == "sheen" || k == "sheen_weight" || k == "fuzz_weight") {
                                 extractFloat(pVal, sheenWeight);
@@ -2458,7 +2822,8 @@ public:
                                         mat.emissiveStrength[3] = 1.0f;
                                     }
                                 }
-                            } else if (k == "emissive_intensity" || k == "emission_intensity") {
+                            } else if (k == "emissive_intensity" || k == "emission_intensity" ||
+                                       k == "emission_luminance") {
                                 extractFloat(pVal, mat.emissiveStrength[3]);
                             }
                         }
@@ -2510,11 +2875,14 @@ public:
             mat.extraParams[1] = 1.0f;
             mat.extraParams[2] = static_cast<float>(std::clamp(aoChannel, 0, 3));
 
-            // Pack normal bump factor & flags into GpuMaterialData
+            // Pack normal bump factor, tangent flips, thinWalled, and per-slot UV set bits (bits 7..13)
             mat.glassTintPad[3] = std::max(0.0f, bumpFactor);
             if (flipTangentU) mat.opacityFlags |= 16u;
             if (flipTangentV) mat.opacityFlags |= 32u;
             if (thinWalled) mat.opacityFlags |= 64u;
+            for (int s = 0; s < 7; ++s) {
+                if (slotUvSet[s] != 0u) mat.opacityFlags |= (128u << static_cast<uint32_t>(s));
+            }
 
             // Resolve UV transforms for OmniPBR slots & pack all 5 slots + aux scalars into GpuMaterialData::uvXform
             if (omniXformSet) {
@@ -2619,7 +2987,7 @@ public:
                     mat.texIds[0] = param->registerTextureLocked(
                         albedoTexPath, /*isSrgb=*/!isLinearHdrExtension(albedoTexPath), /*flipVertical=*/true);
                     // In OmniPBR, diffuse_texture replaces diffuse_color_constant (constant is fallback only).
-                    if (mat.texIds[0] >= 0 && (!authoredDiffuse || diffuseFromOmniConstant)) {
+                    if (mat.texIds[0] != -1 && (!authoredDiffuse || diffuseFromOmniConstant)) {
                         mat.albedoMetallic[0] = 1.0f;
                         mat.albedoMetallic[1] = 1.0f;
                         mat.albedoMetallic[2] = 1.0f;
@@ -2645,14 +3013,14 @@ public:
                 if (!opacityTexPath.empty()) {
                     mat.opacityTexId = param->registerTextureLocked(
                         opacityTexPath, /*isSrgb=*/false, /*flipVertical=*/true);
-                    if (mat.opacityTexId < 0 && !omniEnableOpacity && previewOpacityThreshold <= 0.0f) {
+                    if (mat.opacityTexId == -1 && !omniEnableOpacity && previewOpacityThreshold <= 0.0f) {
                         mat.opacityFlags &= ~1u;
                     }
                 }
                 if (!emissiveTexPath.empty()) {
                     mat.extraTexIds[0] = param->registerTextureLocked(
                         emissiveTexPath, /*isSrgb=*/!isLinearHdrExtension(emissiveTexPath), /*flipVertical=*/true);
-                    if (mat.extraTexIds[0] >= 0 &&
+                    if (mat.extraTexIds[0] != -1 &&
                         (mat.emissiveStrength[0] + mat.emissiveStrength[1] + mat.emissiveStrength[2]) <= 1e-4f) {
                         mat.emissiveStrength[0] = 1.0f;
                         mat.emissiveStrength[1] = 1.0f;
@@ -2664,7 +3032,7 @@ public:
                     mat.extraTexIds[1] = param->registerTextureLocked(
                         aoTexPath, /*isSrgb=*/false, /*flipVertical=*/true);
                 }
-                if (authoredDiffuse || mat.texIds[0] >= 0) {
+                if (authoredDiffuse || mat.texIds[0] != -1) {
                     mat.opacityFlags |= 8u; // hasAuthoredDiffuse: do not tint by mesh displayColor
                 }
                 param->materials[id] = mat;

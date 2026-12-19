@@ -81,14 +81,16 @@ public:
 
         // OIDNDeviceType: DEFAULT=0, CPU=1, SYCL=2, CUDA=3, HIP=4
         auto selfTestDevice = [&](void* dev, float& maxDiffOut) -> bool {
-            // Verify the backend does not corrupt a noiseless 64x64 grey gradient
-            // (guards against upstream OIDN HIP CK kernel races on some ROCm/gfx1101 builds).
+            // Verify the backend does not corrupt a noiseless 64x64 grey field and is
+            // deterministic across two consecutive runs (guards against upstream OIDN 2.5.x
+            // RDNA3/gfx1101 ck_conv_wmma non-deterministic kernel corruption on ROCm 7).
             maxDiffOut = -1.0f;
             constexpr uint32_t kW = 64u, kH = 64u;
             constexpr size_t kN = size_t(kW) * size_t(kH);
             constexpr size_t kBytes = kN * 3u * sizeof(float);
             std::vector<float> inImg(kN * 3u, 0.5f);
-            std::vector<float> outImg(kN * 3u, 0.0f);
+            std::vector<float> outImg1(kN * 3u, 0.0f);
+            std::vector<float> outImg2(kN * 3u, 0.0f);
             void* bIn = pNewBuffer_(dev, kBytes);
             void* bOut = pNewBuffer_(dev, kBytes);
             void* flt = pNewFilter_(dev, "RT");
@@ -103,18 +105,27 @@ public:
                 pExecuteFilter_(flt);
                 const char* errMsg = nullptr;
                 if (pGetDeviceError_(dev, &errMsg) == 0) {
-                    pReadBuffer_(bOut, 0, kBytes, outImg.data());
-                    float maxDiff = 0.0f;
-                    for (size_t i = 0; i < outImg.size(); ++i) {
-                        const float d = std::abs(outImg[i] - 0.5f);
-                        if (!std::isfinite(outImg[i])) {
-                            maxDiff = 999.0f;
-                            break;
+                    pReadBuffer_(bOut, 0, kBytes, outImg1.data());
+                    pExecuteFilter_(flt);
+                    if (pGetDeviceError_(dev, &errMsg) == 0) {
+                        pReadBuffer_(bOut, 0, kBytes, outImg2.data());
+                        float maxDiff = 0.0f;
+                        float maxRunDelta = 0.0f;
+                        for (size_t i = 0; i < outImg1.size(); ++i) {
+                            if (!std::isfinite(outImg1[i]) || !std::isfinite(outImg2[i])) {
+                                maxDiff = 999.0f;
+                                break;
+                            }
+                            const float d1 = std::abs(outImg1[i] - 0.5f);
+                            const float d2 = std::abs(outImg2[i] - 0.5f);
+                            const float dr = std::abs(outImg1[i] - outImg2[i]);
+                            if (d1 > maxDiff) maxDiff = d1;
+                            if (d2 > maxDiff) maxDiff = d2;
+                            if (dr > maxRunDelta) maxRunDelta = dr;
                         }
-                        if (d > maxDiff) maxDiff = d;
+                        maxDiffOut = std::max(maxDiff, maxRunDelta);
+                        pass = (maxDiff < 0.05f && maxRunDelta < 1e-3f);
                     }
-                    maxDiffOut = maxDiff;
-                    pass = (maxDiff < 0.05f);
                 }
             }
             if (flt) pReleaseFilter_(flt);
@@ -181,13 +192,21 @@ public:
 
         // Default to CPU backend: probing OIDN HIP dlopens libOpenImageDenoise_device_hip.so
         // (linked to system ROCm libamdhip64.so), which can collide with PyTorch's bundled ROCm
-        // libhsa-runtime64.so inside Isaac Sim and suffers from upstream OIDN 2.5.x gfx1101 HIP
-        // kernel numerical corruption (maxDiff > 1.3 on constant 0.5 grey). Users on verified
-        // ROCm/OIDN builds can explicitly opt in with ISAAC_RADEON_OIDN_BACKEND=hip.
+        // libhsa-runtime64.so inside Isaac Sim and suffers from upstream OIDN 2.5.x RDNA3/gfx1101
+        // ck_conv_wmma non-deterministic corruption (maxDiff 0.45..3.98 on constant 0.5 grey).
+        // Users on RDNA2 (ck_conv_dl) or fixed ROCm/OIDN builds can opt in with
+        // ISAAC_RADEON_OIDN_BACKEND=auto|hip (guarded by the 2-run determinism self-test).
         const char* envBackend = std::getenv("ISAAC_RADEON_OIDN_BACKEND");
         const std::string backendPref = envBackend ? std::string(envBackend) : std::string("cpu");
-        const bool wantHip = (backendPref == "hip" || backendPref == "HIP" || backendPref == "hip-unsafe");
+        const bool wantHip = (backendPref == "hip" || backendPref == "HIP" ||
+                              backendPref == "auto" || backendPref == "hip-unsafe");
         const bool forceHipUnsafe = (backendPref == "hip-unsafe");
+        if (const char* envQual = std::getenv("ISAAC_RADEON_OIDN_QUALITY")) {
+            std::string q(envQual);
+            if (q == "fast" || q == "4") qualityOverride_ = 4;
+            else if (q == "balanced" || q == "5") qualityOverride_ = 5;
+            else if (q == "high" || q == "6") qualityOverride_ = 6;
+        }
 
         bool ok = false;
         if (preferHip && wantHip) {
@@ -235,7 +254,7 @@ public:
         }
 
         const size_t bytes4 = size_t(width) * size_t(height) * 4u * sizeof(float);
-        const int targetQuality = highQuality ? 6 : 4; // OIDN_QUALITY_HIGH=6, FAST=4
+        const int targetQuality = (qualityOverride_ > 0) ? qualityOverride_ : (highQuality ? 6 : 4); // HIGH=6, BALANCED=5, FAST=4
 
         if (width != cachedW_ || height != cachedH_ || targetQuality != cachedQuality_) {
             releaseBuffers();
@@ -340,6 +359,7 @@ private:
     uint32_t cachedW_ = 0;
     uint32_t cachedH_ = 0;
     int cachedQuality_ = -1;
+    int qualityOverride_ = -1;
     bool initAttempted_ = false;
     bool ready_ = false;
     std::string backendName_;

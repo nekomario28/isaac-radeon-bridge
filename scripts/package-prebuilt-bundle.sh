@@ -93,6 +93,9 @@ if [[ -n "$FROM_DOCKER" ]]; then
     if [[ -f "$PT_PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv" ]]; then
       cp -a "$PT_PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv" "$STAGE/build/hd-radeon-pathtracer/plugin/"
     fi
+    if [[ -f "$PT_PLUGIN_DIR/libradeon_pathtracer_engine.so" ]]; then
+      cp -a "$PT_PLUGIN_DIR/libradeon_pathtracer_engine.so" "$STAGE/build/hd-radeon-pathtracer/plugin/"
+    fi
     PT_STATUS="plugin"
   elif docker cp "$cid:/opt/isaac-radeon-bridge/build/hd-radeon-pathtracer/plugin" "$STAGE/build/hd-radeon-pathtracer/plugin" >/dev/null 2>&1; then
     PT_STATUS="plugin"
@@ -123,6 +126,9 @@ else
     fi
     if [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-restir-gi.comp.spv" ]]; then
       cp -a "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-restir-gi.comp.spv" "$STAGE/build/hd-radeon-pathtracer/plugin/"
+    fi
+    if [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" ]]; then
+      cp -a "$ROOT/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" "$STAGE/build/hd-radeon-pathtracer/plugin/"
     fi
     PT_STATUS="plugin"
   fi

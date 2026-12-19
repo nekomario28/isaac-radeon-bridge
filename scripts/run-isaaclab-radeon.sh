@@ -33,9 +33,12 @@ usage() {
 Usage:
   ./scripts/run-isaaclab-radeon.sh --bootstrap
   ./scripts/run-isaaclab-radeon.sh --verify
+  ./scripts/run-isaaclab-radeon.sh --verify-vision
+  ./scripts/run-isaaclab-radeon.sh --verify-pathtracer
   ./scripts/run-isaaclab-radeon.sh list_envs
   ./scripts/run-isaaclab-radeon.sh train [train.py args...]
   ./scripts/run-isaaclab-radeon.sh zero_agent [zero_agent.py args...]
+  ./scripts/run-isaaclab-radeon.sh python [script.py args...]
 EOF
 }
 
@@ -68,6 +71,7 @@ bootstrap_isaaclab() {
     "trimesh>=4.6.8" "scipy>=1.11.0" "psutil" "tqdm>=4.67.1" "rich" \
     "tensorboard" "h5py>=3.15.0" "tensordict" "filelock" "lazy_loader>=0.4" \
     "packaging" "gitpython" "requests" "pyyaml" "toml" "pillow>=12.3.0" \
+    "pytetwild[all]>=0.3.0,<0.4" \
     "pyglet>=2.1.6,<3" "onnx>=1.18.0" "numba>=0.63.1"
 
   uv pip install --python "$ISAACLAB_VENV/bin/python" --no-deps \
@@ -121,6 +125,10 @@ ensure_ready() {
       *) export PYTHONPATH="$ROOT/compat/isaaclab-radeon-site${PYTHONPATH:+:$PYTHONPATH}" ;;
     esac
   fi
+  case ":${PYTHONPATH:-}:" in
+    *":$ROOT:"*) ;;
+    *) export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$ROOT" ;;
+  esac
 }
 
 cmd="${1:-}"
@@ -175,6 +183,15 @@ PY
     ensure_ready
     "$ISAACLAB_VENV/bin/python" "$ROOT/scripts/probe-isaaclab-vision-and-graph.py"
     echo "ISAACLAB_RADEON_VISION_VERIFY=PASS"
+    ;;
+  --verify-pathtracer)
+    ensure_ready
+    "$ISAACLAB_VENV/bin/python" "$ROOT/scripts/probe-isaaclab-radeon-pathtracer-renderer.py" "$@"
+    echo "ISAACLAB_RADEON_PATHTRACER_VERIFY=PASS"
+    ;;
+  python)
+    ensure_ready
+    exec "$ISAACLAB_VENV/bin/python" "$@"
     ;;
   list_envs)
     ensure_ready

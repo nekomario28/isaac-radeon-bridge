@@ -301,6 +301,8 @@ def test_showcase_assets_and_readme_links_valid() -> None:
         "radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png",
         "radeon-pathtracer-mdl-advanced-rx7800xt.png",
         "radeon-pathtracer-v5-warehouse-24lights-2spp.png",
+        "radeon-pathtracer-v72-materialx-udim-rx7800xt.png",
+        "isaaclab-radeon-pathtracer-renderer-rx7800xt.png",
     ):
         png_path = ROOT / "docs" / "assets" / png_name
         assert png_path.exists(), f"Missing {png_path}"
@@ -403,6 +405,160 @@ def test_isaaclab_radeon_sitecustomize_hooks(monkeypatch) -> None:
 
     monkeypatch.setenv("ISAAC_RADEON_CAMERA_FALLBACK", "0")
     assert fake_bu.get_default_renderer_cfg() == "rtx_default"
+
+    # 3. ISAAC_RADEON_RENDERER=pathtracer routes both backend_utils and MultiBackendRendererCfg
+    class _FakeRadeonPtCfg:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    fake_pt_mod = types.ModuleType("compat.isaaclab_radeon_renderer")
+    fake_pt_mod.RadeonPathTracerRendererCfg = _FakeRadeonPtCfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "compat.isaaclab_radeon_renderer", fake_pt_mod)
+    monkeypatch.setenv("ISAAC_RADEON_CAMERA_FALLBACK", "1")
+    monkeypatch.setenv("ISAAC_RADEON_RENDERER", "pathtracer")
+    monkeypatch.setenv("ISAAC_RADEON_PT_SPP", "4")
+    monkeypatch.setenv("ISAAC_RADEON_PT_BOUNCES", "6")
+    monkeypatch.setenv("ISAAC_RADEON_PT_DENOISE", "1")
+
+    pt_cfg = fake_bu.get_default_renderer_cfg()
+    assert isinstance(pt_cfg, _FakeRadeonPtCfg)
+    assert pt_cfg.kwargs == {"samples_per_frame": 4, "max_bounces": 6, "enable_denoise": True}
+
+    class _FakeMultiBackend:
+        def __init__(self):
+            self.default = "newton_default"
+
+    fake_presets = types.SimpleNamespace(MultiBackendRendererCfg=_FakeMultiBackend)
+    sc._patch_task_presets(fake_presets)
+    inst = fake_presets.MultiBackendRendererCfg()
+    assert isinstance(inst.default, _FakeRadeonPtCfg)
+
+    monkeypatch.setenv("ISAAC_RADEON_RENDERER", "newton")
+    inst2 = fake_presets.MultiBackendRendererCfg()
+    assert inst2.default == "newton_default"
+
+
+def test_pathtracer_v72_materialx_udim_pingpong_and_capi() -> None:
+    hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+    assert "uv1Buf_" in hdr
+    assert "udimTableBuf_" in hdr
+    assert "uploadUdimTable(" in hdr
+    assert "updateInstanceTransforms(" in hdr
+    assert "std::array<VkDescriptorSet, 2> descriptorSets_" in hdr
+    assert "std::array<VkDescriptorSet, 2> giSpatialSets_" in hdr
+    assert "std::array<VkDescriptorSet, 4> denoiseSets_" in hdr
+    assert "temporalParity_" in hdr
+
+    glsl = (ROOT / "shaders" / "radeon-pathtracer.comp").read_text(encoding="utf-8")
+    assert "Uv1Buf" in glsl
+    assert "UdimTableBuf" in glsl
+    assert "resolveTexId(" in glsl
+    assert "sampleSlotTexMip(" in glsl
+
+    denoise_glsl = (ROOT / "shaders" / "radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+    assert "hasDiffuseEnergy" in denoise_glsl
+    assert "runSpecFilter" in denoise_glsl
+
+    cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    assert "<UDIM>" in cpp
+    assert "ND_tiledimage" in cpp
+    assert "ND_place2d" in cpp
+    assert "ND_texcoord" in cpp
+    assert "ND_normalmap" in cpp
+    assert "ND_separate" in cpp
+    assert "ND_multiply" in cpp
+    assert 'TfToken("st1")' in cpp
+
+    oidn = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
+    assert "ISAAC_RADEON_OIDN_QUALITY" in oidn
+    assert "maxRunDelta" in oidn
+
+    capi = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
+    for sym in (
+        "rpt_create",
+        "rpt_destroy",
+        "rpt_upload_textures",
+        "rpt_upload_udim_table",
+        "rpt_upload_scene",
+        "rpt_update_transforms",
+        "rpt_reset_accumulation",
+        "rpt_render_frame",
+        "rpt_export_aov_fd",
+        "rpt_get_stats",
+    ):
+        assert sym in capi
+
+    cmake = (ROOT / "plugins" / "hdRadeonPathTracer" / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "radeon_pathtracer_engine" in cmake
+    pkg_sh = (ROOT / "scripts" / "package-prebuilt-bundle.sh").read_text(encoding="utf-8")
+    assert "libradeon_pathtracer_engine.so" in pkg_sh
+    assert (ROOT / "scripts" / "probe-radeon-pathtracer-v72-materialx-udim-1080p.py").exists()
+    assert (ROOT / "scripts" / "probe-isaaclab-radeon-pathtracer-renderer.py").exists()
+
+
+def test_isaaclab_radeon_renderer_math_and_primitives() -> None:
+    import numpy as np
+
+    from compat.isaaclab_radeon_renderer import (
+        RptLightDesc,
+        RptMaterialDesc,
+        RptMeshDesc,
+        _build_capsule,
+        _build_cone,
+        _build_cylinder,
+        _build_unit_box,
+        _build_unit_plane,
+        _build_unit_sphere,
+        build_camera_matrices_glsl,
+    )
+
+    # Struct definitions match C ABI
+    assert RptMeshDesc._fields_[0][0] == "geometry_key"
+    assert RptMaterialDesc._fields_[0][0] == "albedo"
+    assert RptLightDesc._fields_[0][0] == "pos_dir"
+
+    # Primitive builders emit valid geometry with unit normals and in-bounds triangle indices
+    for pos, nrm, uvs, idx in (
+        _build_unit_box(),
+        _build_unit_plane(),
+        _build_unit_sphere(),
+        _build_cylinder(0.25, 0.5),
+        _build_capsule(0.2, 0.4),
+        _build_cone(0.3, 0.6),
+    ):
+        assert pos.ndim == 2 and pos.shape[1] == 3 and len(pos) >= 4
+        assert nrm.shape == pos.shape
+        assert uvs.shape == (len(pos), 2)
+        assert idx.ndim == 1 and len(idx) % 3 == 0 and int(idx.max()) < len(pos)
+        n_lens = np.linalg.norm(nrm, axis=-1)
+        assert np.allclose(n_lens, 1.0, atol=1e-4)
+
+    # Camera math: identity world quat (+X forward, +Z up) at (-5, 0, 2) maps center pixel to +X
+    w, h = 160, 120
+    K = np.array([[100.0, 0.0, 80.0], [0.0, 100.0, 60.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    inv_v16, inv_p16, vp16 = build_camera_matrices_glsl(
+        np.array([-5.0, 0.0, 2.0], dtype=np.float32),
+        np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        K,
+        w,
+        h,
+    )
+    inv_v = inv_v16.reshape(4, 4).T
+    inv_p = inv_p16.reshape(4, 4).T
+    vp = vp16.reshape(4, 4).T
+
+    # Unproject center pixel (ndc = 0, 0)
+    p_near = inv_p @ np.array([0.0, 0.0, -1.0, 1.0])
+    p_mid = inv_p @ np.array([0.0, 0.0, 0.0, 1.0])
+    v_dir = (p_mid[:3] / p_mid[3]) - (p_near[:3] / p_near[3])
+    v_dir /= np.linalg.norm(v_dir)
+    w_dir = inv_v[:3, :3] @ v_dir
+    assert np.allclose(w_dir, [1.0, 0.0, 0.0], atol=1e-4), w_dir
+
+    # World point (0, 0, 2) directly 5m in front of camera projects to ndc (0, 0)
+    clip = vp @ np.array([0.0, 0.0, 2.0, 1.0])
+    ndc = clip[:3] / clip[3]
+    assert abs(ndc[0]) < 1e-4 and abs(ndc[1]) < 1e-4 and -1.0 < ndc[2] < 1.0
 
 
 def test_docker_overlay_workflow_has_concurrency_guard() -> None:

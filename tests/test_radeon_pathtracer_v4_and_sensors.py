@@ -25,7 +25,7 @@ class TestHdRadeonPathTracerV4Contracts(unittest.TestCase):
 
         self.assertIn("GL_EXT_nonuniform_qualifier", pt)
         self.assertIn("uniform sampler2D uTextures[512]", pt)
-        self.assertIn("textureLod(uTextures[nonuniformEXT(texId)]", pt)
+        self.assertIn("textureLod(uTextures[nonuniformEXT(tid)]", pt)
         self.assertIn("mat4 prevViewProj;", pt)
         self.assertIn("vec4 dofParams;", pt)
         self.assertIn("buffer LightCdfBuf", pt)

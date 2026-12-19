@@ -223,6 +223,16 @@ layout(std430, binding = 33, set = 0) writeonly buffer CurGiReservoirsBuf {
     vec4 curGiReservoirs[];
 };
 
+// Secondary UV set (st1 / uv1 / map2) per vertex (binding 34; valid when (inst.flags & 4u) != 0)
+layout(std430, binding = 34, set = 0) readonly buffer Uv1Buf {
+    vec2 uvs1[];
+};
+
+// UDIM multi-tile lookup table: 100 entries per UDIM set (vTile * 10 + uTile -> bindless texId, -1 = missing)
+layout(std430, binding = 35, set = 0) readonly buffer UdimTableBuf {
+    int udimTiles[];
+};
+
 const float PI = 3.14159265359;
 const float INV_PI = 0.31830988618;
 const float EPS = 1e-4;
@@ -272,11 +282,28 @@ float computeGiJacobian(vec3 x_src, vec3 x_dst, vec3 x_s, vec3 n_s) {
     return clamp(jac, 0.1, 3.0);
 }
 
-// ── Hardware Trilinear Bindless VkImage Texture Sampling (HioImage) ──────────
+// ── Hardware Trilinear Bindless VkImage Texture Sampling (HioImage + UDIM + Multi-UV) ──
+int resolveTexId(int texId, inout vec2 uv) {
+    if (texId >= 0) return texId;
+    if (texId <= -2) {
+        uint udimIdx = uint(-(texId + 2));
+        int uTile = int(floor(uv.x));
+        int vTile = int(floor(uv.y));
+        if (uTile < 0 || uTile >= 10 || vTile < 0 || vTile >= 10) return -1;
+        uint lutIdx = udimIdx * 100u + uint(vTile * 10 + uTile);
+        int resolved = (lutIdx < uint(udimTiles.length())) ? udimTiles[lutIdx] : -1;
+        uv = fract(uv);
+        return resolved;
+    }
+    return -1;
+}
+
 vec4 sampleTex2DMip(int texId, vec2 uv, bool clampV, float lod) {
-    if (texId < 0 || texId >= uCam.hdriParams.y || texId >= 512) return vec4(1.0);
-    vec2 sUv = clampV ? vec2(uv.x, clamp(uv.y, 0.0, 1.0)) : uv;
-    return textureLod(uTextures[nonuniformEXT(texId)], sUv, max(lod, 0.0));
+    vec2 sUv = uv;
+    int tid = resolveTexId(texId, sUv);
+    if (tid < 0 || tid >= uCam.hdriParams.y || tid >= 512) return vec4(1.0);
+    if (clampV) sUv.y = clamp(sUv.y, 0.0, 1.0);
+    return textureLod(uTextures[nonuniformEXT(tid)], sUv, max(lod, 0.0));
 }
 
 vec4 sampleTex2D(int texId, vec2 uv, bool clampV) {
@@ -294,6 +321,29 @@ float uvXformScale(uint matId, int slot) {
     vec2 a = materials[matId].uvXform[i].xy;
     vec2 b = materials[matId].uvXform[i + 1].xy;
     return sqrt(max(abs(a.x * b.y - a.y * b.x), 1e-6));
+}
+
+vec4 sampleSlotTexMip(
+    int rawTexId,
+    uint matId,
+    int xformSlot,
+    vec2 uvPrimary,
+    vec2 uvSecondary,
+    uint uvSetMaskBit,
+    float uvFootprint,
+    float bounceLodBias,
+    out float outLod) {
+    vec2 baseUv = ((materials[matId].opacityFlags & uvSetMaskBit) != 0u) ? uvSecondary : uvPrimary;
+    vec2 sUv = applyUvXform(matId, xformSlot, baseUv);
+    int tid = resolveTexId(rawTexId, sUv);
+    if (tid < 0 || tid >= uCam.hdriParams.y || tid >= 512) {
+        outLod = 0.0;
+        return vec4(1.0);
+    }
+    uvec4 tm = texMeta[tid];
+    float xScale = uvXformScale(matId, xformSlot);
+    outLod = log2(max(uvFootprint * xScale * float(max(tm.y, tm.z)), 1.0)) + bounceLodBias;
+    return textureLod(uTextures[nonuniformEXT(tid)], sUv, max(outLod, 0.0));
 }
 
 float opacityMono(vec4 t, uint mode) {
@@ -325,8 +375,12 @@ bool checkCandidateAlpha(uint instIdx, uint primIdx, vec2 bary) {
 
     float alphaVal = materials[matId].opacityConst;
     int opTexId = materials[matId].opacityTexId;
-    if (opTexId >= 0) {
-        vec2 opUv = applyUvXform(matId, 4, uv);
+    if (opTexId != -1) {
+        vec2 opBaseUv = uv;
+        if ((opFlags & 2048u) != 0u && (instances[instIdx].flags & 4u) != 0u) {
+            opBaseUv = uvs1[i0] * w0 + uvs1[i1] * bary.x + uvs1[i2] * bary.y;
+        }
+        vec2 opUv = applyUvXform(matId, 4, opBaseUv);
         alphaVal = opacityMono(sampleTex2D(opTexId, opUv, false), (opFlags >> 1u) & 3u);
     }
     return alphaVal >= materials[matId].opacityThreshold;
@@ -1807,6 +1861,11 @@ void main() {
             vec2 uv1 = vec2(v1.w, n1.w);
             vec2 uv2 = vec2(v2.w, n2.w);
             vec2 uv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
+            bool hasUv1 = ((inst.flags & 4u) != 0u);
+            vec2 uvSec0 = hasUv1 ? uvs1[i0] : uv0;
+            vec2 uvSec1 = hasUv1 ? uvs1[i1] : uv1;
+            vec2 uvSec2 = hasUv1 ? uvs1[i2] : uv2;
+            vec2 uvSec = hasUv1 ? (uvSec0 * w0 + uvSec1 * bary.x + uvSec2 * bary.y) : uv;
 
             mat3 normalMat = transpose(mat3(
                 inst.normalRow0.xyz,
@@ -1872,12 +1931,10 @@ void main() {
             float uvFootprint = coneDiam * sqrt(max(triUvArea, 1e-10) / triWorldArea);
             float bounceLodBias = (bounce > 0u) ? (minBounceRoughness * 3.5) : 0.0;
 
-            // Sample bound 2D UV textures with per-slot UsdTransform2d / OmniPBR UV scale & mip LOD
-            if (mTexIds.x >= 0) {
-                uvec4 tm0 = texMeta[mTexIds.x];
-                float xformScale0 = uvXformScale(matId, 0);
-                float lod0 = log2(max(uvFootprint * xformScale0 * float(max(tm0.y, tm0.z)), 1.0)) + bounceLodBias;
-                vec3 texRgb = sampleTex2DMip(mTexIds.x, applyUvXform(matId, 0, uv), false, lod0).rgb;
+            // Sample bound 2D UV textures with per-slot UsdTransform2d / OmniPBR / MaterialX UV set, UDIM, & mip LOD
+            if (mTexIds.x != -1) {
+                float lod0 = 0.0;
+                vec3 texRgb = sampleSlotTexMip(mTexIds.x, matId, 0, uv, uvSec, 128u, uvFootprint, bounceLodBias, lod0).rgb;
                 float albBright = materials[matId].uvXform[0].w;
                 float albAdd = materials[matId].uvXform[1].w;
                 float albDesat = materials[matId].uvXform[2].w;
@@ -1888,21 +1945,17 @@ void main() {
                 }
                 albedo *= texRgb;
             }
-            if (mTexIds.z >= 0) {
-                uvec4 tm2 = texMeta[mTexIds.z];
-                float xformScale2 = uvXformScale(matId, 2);
-                float lod2 = log2(max(uvFootprint * xformScale2 * float(max(tm2.y, tm2.z)), 1.0)) + bounceLodBias;
-                vec4 rt = sampleTex2DMip(mTexIds.z, applyUvXform(matId, 2, uv), false, lod2);
+            if (mTexIds.z != -1) {
+                float lod2 = 0.0;
+                vec4 rt = sampleSlotTexMip(mTexIds.z, matId, 2, uv, uvSec, 512u, uvFootprint, bounceLodBias, lod2);
                 int rCh = int(materials[matId].uvXform[5].w + 0.5);
                 float rSample = (rCh == 0) ? rt.r : ((rCh == 1) ? rt.g : ((rCh == 2) ? rt.b : rt.a));
                 float rInfl = clamp(materials[matId].uvXform[4].w, 0.0, 1.0);
                 roughness = clamp(mix(roughness, rSample, rInfl), 0.02, 1.0);
             }
-            if (mTexIds.w >= 0) {
-                uvec4 tm3 = texMeta[mTexIds.w];
-                float xformScale3 = uvXformScale(matId, 3);
-                float lod3 = log2(max(uvFootprint * xformScale3 * float(max(tm3.y, tm3.z)), 1.0)) + bounceLodBias;
-                vec4 mt = sampleTex2DMip(mTexIds.w, applyUvXform(matId, 3, uv), false, lod3);
+            if (mTexIds.w != -1) {
+                float lod3 = 0.0;
+                vec4 mt = sampleSlotTexMip(mTexIds.w, matId, 3, uv, uvSec, 1024u, uvFootprint, bounceLodBias, lod3);
                 int mCh = int(materials[matId].uvXform[7].w + 0.5);
                 float mSample = (mCh == 0) ? mt.r : ((mCh == 1) ? mt.g : ((mCh == 2) ? mt.b : mt.a));
                 float mInfl = clamp(materials[matId].uvXform[6].w, 0.0, 1.0);
@@ -1911,11 +1964,9 @@ void main() {
             ivec4 mExtraTex = materials[matId].extraTexIds;
             vec4 mExtraParams = materials[matId].extraParams;
             float surfAo = 1.0;
-            if (mExtraTex.y >= 0) {
-                uvec4 tmAo = texMeta[mExtraTex.y];
-                float xformScaleAo = uvXformScale(matId, 0);
-                float lodAo = log2(max(uvFootprint * xformScaleAo * float(max(tmAo.y, tmAo.z)), 1.0)) + bounceLodBias;
-                vec4 aoSample = sampleTex2DMip(mExtraTex.y, applyUvXform(matId, 0, uv), false, lodAo);
+            if (mExtraTex.y != -1) {
+                float lodAo = 0.0;
+                vec4 aoSample = sampleSlotTexMip(mExtraTex.y, matId, 0, uv, uvSec, 8192u, uvFootprint, bounceLodBias, lodAo);
                 int aoCh = int(mExtraParams.z + 0.5);
                 float aoVal = (aoCh == 0) ? aoSample.r : ((aoCh == 1) ? aoSample.g : ((aoCh == 2) ? aoSample.b : aoSample.a));
                 surfAo = mix(1.0, clamp(aoVal, 0.0, 1.0), clamp(mExtraParams.x, 0.0, 1.0));
@@ -1931,14 +1982,15 @@ void main() {
             float bumpFactor = materials[matId].glassTintPad.w;
             vec4 mAniso = materials[matId].anisoParams;
             float anisotropy = clamp(mAniso.x, -0.98, 0.98);
-            bool needTangentFrame = (mTexIds.y >= 0 && bumpFactor > 1e-4) || (abs(anisotropy) > 1e-3);
+            bool needTangentFrame = (mTexIds.y != -1 && bumpFactor > 1e-4) || (abs(anisotropy) > 1e-3);
             vec3 surfT, surfB;
             if (needTangentFrame) {
-                // Build triangle tangent-bitangent frame from UV derivatives
-                int uvSlot = (mTexIds.y >= 0) ? 1 : 0;
-                vec2 tuv0 = applyUvXform(matId, uvSlot, uv0);
-                vec2 tuv1 = applyUvXform(matId, uvSlot, uv1);
-                vec2 tuv2 = applyUvXform(matId, uvSlot, uv2);
+                // Build triangle tangent-bitangent frame from active UV set derivatives
+                int uvSlot = (mTexIds.y != -1) ? 1 : 0;
+                bool tanUseSec = (mTexIds.y != -1) ? ((mOpFlags & 256u) != 0u) : ((mOpFlags & 128u) != 0u);
+                vec2 tuv0 = applyUvXform(matId, uvSlot, tanUseSec ? uvSec0 : uv0);
+                vec2 tuv1 = applyUvXform(matId, uvSlot, tanUseSec ? uvSec1 : uv1);
+                vec2 tuv2 = applyUvXform(matId, uvSlot, tanUseSec ? uvSec2 : uv2);
                 vec2 duv1 = tuv1 - tuv0;
                 vec2 duv2 = tuv2 - tuv0;
                 float det = duv1.x * duv2.y - duv1.y * duv2.x;
@@ -1959,11 +2011,9 @@ void main() {
                 }
                 if ((mOpFlags & 16u) != 0u) surfT = -surfT;
                 if ((mOpFlags & 32u) != 0u) surfB = -surfB;
-                if (mTexIds.y >= 0 && bumpFactor > 1e-4) {
-                    uvec4 tm1 = texMeta[mTexIds.y];
-                    float xformScale1 = uvXformScale(matId, 1);
-                    float lod1 = log2(max(uvFootprint * xformScale1 * float(max(tm1.y, tm1.z)), 1.0)) + bounceLodBias;
-                    vec3 mapN = sampleTex2DMip(mTexIds.y, applyUvXform(matId, 1, uv), false, lod1).xyz * 2.0 - 1.0;
+                if (mTexIds.y != -1 && bumpFactor > 1e-4) {
+                    float lod1 = 0.0;
+                    vec3 mapN = sampleSlotTexMip(mTexIds.y, matId, 1, uv, uvSec, 256u, uvFootprint, bounceLodBias, lod1).xyz * 2.0 - 1.0;
                     // True Toksvig normal-length variance Specular AA (prevents fine-weave moire without softening flat tiles)
                     float mapNLen = clamp(length(mapN), 0.15, 1.0);
                     float tokVar = clamp((1.0 - mapNLen) / mapNLen, 0.0, 0.18);
@@ -2035,11 +2085,9 @@ void main() {
             vec4 mEmissive = materials[matId].emissiveStrength;
             if (mEmissive.a > 0.0) {
                 vec3 emRgb = mEmissive.rgb;
-                if (mExtraTex.x >= 0) {
-                    uvec4 tmEm = texMeta[mExtraTex.x];
-                    float xformScaleEm = uvXformScale(matId, 0);
-                    float lodEm = log2(max(uvFootprint * xformScaleEm * float(max(tmEm.y, tmEm.z)), 1.0)) + bounceLodBias;
-                    vec3 emTex = sampleTex2DMip(mExtraTex.x, applyUvXform(matId, 0, uv), false, lodEm).rgb;
+                if (mExtraTex.x != -1) {
+                    float lodEm = 0.0;
+                    vec3 emTex = sampleSlotTexMip(mExtraTex.x, matId, 0, uv, uvSec, 4096u, uvFootprint, bounceLodBias, lodEm).rgb;
                     emRgb *= emTex;
                 }
                 vec3 em = emRgb * mEmissive.a;
@@ -2647,9 +2695,9 @@ void main() {
         bool prevWasSky = prevND.w > 5e4;
         bool curIsSky = frameNormalDist.w > 5e4;
 
-        vec4 prevD = diffAccum[pixelIdx];
-        vec4 prevS = specAccum[pixelIdx];
-        vec4 prevM = moments[pixelIdx];
+        vec4 prevD = prevDiffAccum[pixelIdx];
+        vec4 prevS = prevSpecAccum[pixelIdx];
+        vec4 prevM = prevMoments[pixelIdx];
         if (!prevWasSky && !curIsSky) {
             float baseDiffLen = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevD.a, 2.0) : prevD.a;
             float baseSpecLen = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevS.a, 2.0) : prevS.a;

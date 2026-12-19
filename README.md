@@ -12,7 +12,11 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 | ![TurtleBot3 Lime CAD USD rendered live in Isaac Sim 6.0.1 on RX 7800 XT](docs/assets/radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png) | ![Anisotropic metal, backlit SSS, dual-lobe clearcoat, and Charlie sheen on RX 7800 XT](docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png) |
 
 <details>
-<summary>More live RX 7800 XT renders (Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
+<summary>More live RX 7800 XT renders (v7.2 MaterialX/Multi-UV/UDIM, Kitless Isaac Lab Vulkan Path Tracer, Multi-Cam RL, Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
+
+| `HdRadeonPathTracer v7.2` (MaterialX Graph · Multi-UV `st0`/`st1` · `<UDIM>` 4-Tile) | Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (Zero-Copy Vulkan→HIP 4-AOV) |
+|---|---|
+| ![MaterialX multi-hop node graph, Multi-UV st0/st1 OpenPBR, and UDIM 4-tile lookup on RX 7800 XT](docs/assets/radeon-pathtracer-v72-materialx-udim-rx7800xt.png) | ![Kitless Isaac Lab v3.0.0 RadeonPathTracerRenderer 4-AOV showcase on RX 7800 XT](docs/assets/isaaclab-radeon-pathtracer-renderer-rx7800xt.png) |
 
 | Multi-Camera Zero-Copy Vision-RL (`4 cams × 5 AOVs`, `5/5` ptr match, ROCm CNN) | 16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`convexDecomposition` vs concave `triangleMesh`) |
 |---|---|
@@ -83,11 +87,11 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 
 | Subsystem | Status | Implementation |
 |---|---|---|
-| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query` v7.1): Vulkan↔OpenGL zero-copy `GetResource()` (`580 FPS` converged / `0.61 GB` idle VRAM @ 720p), 5-AOV Vulkan→HIP/ZLUDA zero-copy `OPAQUE_FD` export, NRD-style Split Diffuse/Specular 5-pass SVGF + Virtual Motion Vectors + FXAA 3.11 + OIDN 2.x, quality presets (`fast`/`balanced`/`high`/`ultra`), bounded spatiotemporal ReSTIR-DI (512-light CDF) & Spatiotemporal ReSTIR-GI with Bitterli Eq. 49 Pairwise-MIS Spatial Reuse (Jacobian + `rayQuery` visibility + G-buffer rejection), Emissive Mesh Light NEE, `CylinderLight`/`PortalLight`, Emissive/AO texture maps, per-instance object motion vectors, bindless `VkImage` `sampler2D`, Ortho/DoF, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs, OmniPBR/OmniSurface/MaterialX BSDFs |
+| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query` v7.2) + standalone zero-USD C ABI (`libradeon_pathtracer_engine.so`): double-buffered ping-pong zero-copy `GetResource()` (**`25.0 ms` / `580 MRays/s`** @ 1080p 2 SPP & **`37.0 ms` / `785 MRays/s`** @ 1080p 4 SPP 12-light+glass; `573 FPS` converged / `0.61 GB` idle VRAM @ 720p), 5-AOV Vulkan→HIP/ZLUDA zero-copy `OPAQUE_FD` export, MaterialX multi-hop node graphs (`StandardSurface`/`OpenPBR`, `ND_tiledimage`/`ND_place2d`/`ND_multiply`/`ND_normalmap`/`ND_separate`), Multi-UV (`st0`/`st1`), `<UDIM>` multi-tile textures, NRD-style Split Diffuse/Specular 5-pass SVGF + Virtual Motion Vectors + FXAA 3.11 + OIDN 2.x (2-run determinism guard + quality selector), bounded spatiotemporal ReSTIR-DI (512-light CDF) & ReSTIR-GI with Bitterli Eq. 49 Pairwise-MIS Spatial Reuse, Emissive Mesh Light NEE, `CylinderLight`/`PortalLight`, Ortho/DoF, `BasisCurves`/`Points`, `UsdSkel`, 8 AOVs |
 | **Rasterizer & Shadows** | Supported | OpenUSD Hydra Storm + 2048×2048 Soft-PCF shadow maps + Session-Layer photometric normalization (`--storm`) |
 | **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, full GPU mesh-to-mesh collisions (`convexDecomposition` / `triangleMesh` / SDF) & 16-env GPU mesh-manipulation RL (`1,740 env-steps/s`), `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Kit `carb.cudainterop`, Newton GPU cloth/MPM/CUDA Graph |
 | **Sensors, Replicator & ROS 2** | Supported | Official C++ `isaacsim.ros2.bridge`, Vulkan Ray-Query Camera/LiDAR routing, reusable zero-copy multi-camera `HdRadeonPathTracer` → ROCm PyTorch tensor bridge (`4 cams × 5 AOVs`), `RadeonCamera` & `RadeonReplicatorAnnotator` AOVs, ROS 2 Rolling `dma-buf` zero-copy IPC, Nav2 & MoveIt 2 |
-| **Isaac Lab v3.0.0 RL** | Supported | Native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`rsl_rl`, `skrl`, `rl_games`, `stable-baselines3`) with **hardware CUDA Graph replay ON by default** (**`11.61×` sim speedup** via ZLUDA Patch `0012`) and automatic `NewtonWarpRendererCfg` camera fallback |
+| **Isaac Lab v3.0.0 RL** | Supported | Native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`rsl_rl`, `skrl`, `rl_games`, `stable-baselines3`) with **hardware CUDA Graph replay ON by default** (**`302,811 steps/s`** @ 8,192-env Cartpole, 9/9 live task matrix including Rough Go2/ANYmal-D, G1 Humanoid, Shadow Hand, Coupled MJWarp+VBD Soft/Cable/Cloth via ZLUDA Patch `0012`) plus both `NewtonWarpRendererCfg` (default) and native kitless Vulkan **`RadeonPathTracerRendererCfg`** (`ISAAC_RADEON_RENDERER=pathtracer`) |
 | **NVIDIA OptiX / `omni.hydra.rtx` / DLSS / TensorRT / NVENC** | Unsupported | Replaced by Vulkan/Hydra equivalents above; never spoofed |
 
 ---

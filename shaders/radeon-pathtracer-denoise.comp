@@ -124,8 +124,9 @@ void main() {
     if (isSky) {
         vec3 skyRgb = cEmit.rgb;
         outDiff[idx] = isLastPass ? vec4(skyRgb, 1.0) : vec4(0.0);
-        outSpec[idx] = vec4(0.0);
-        if (isLastPass && !skipOutHalf) {
+        if (!isLastPass) {
+            outSpec[idx] = vec4(0.0);
+        } else if (!skipOutHalf) {
             vec3 tm = acesToneMap(skyRgb * max(uPush.exposure, 0.01));
             outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
         }
@@ -256,7 +257,7 @@ void main() {
         if (abs(dzdx) > max(0.06 * z0, 0.04)) dzdx = 0.0;
         if (abs(dzdy) > max(0.06 * z0, 0.04)) dzdy = 0.0;
 
-        // 3x3 Gaussian-filtered variance (SVGF eq. 5) for both Diffuse & Specular
+        // 3x3 Gaussian-filtered variance (SVGF eq. 5) — only fetch active channel(s)
         float gDiffVar = diffVar0;
         float gSpecVar = specVar0;
         if (!isFirstPass) {
@@ -268,13 +269,14 @@ void main() {
                     int sx = clamp(int(gid.x) + vx, 0, int(uPush.width) - 1);
                     uint vIdx = uint(sy) * uPush.width + uint(sx);
                     float kw = g3[vx + 1] * g3[vy + 1];
-                    dvSum += max(inDiff[vIdx].a, 0.0) * kw;
-                    svSum += max(inSpec[vIdx].a, 0.0) * kw;
+                    if (hasDiffuseEnergy) dvSum += max(inDiff[vIdx].a, 0.0) * kw;
+                    if (runSpecFilter) svSum += max(inSpec[vIdx].a, 0.0) * kw;
                     vW += kw;
                 }
             }
-            gDiffVar = dvSum / max(vW, 1e-4);
-            gSpecVar = svSum / max(vW, 1e-4);
+            float invVW = 1.0 / max(vW, 1e-4);
+            if (hasDiffuseEnergy) gDiffVar = dvSum * invVW;
+            if (runSpecFilter) gSpecVar = svSum * invVW;
         }
 
         float diffStd = sqrt(max(gDiffVar, 0.0));
@@ -323,6 +325,7 @@ void main() {
                 float snLen = length(sND.xyz);
                 vec3 sn = (snLen > 1e-4) ? (sND.xyz / snLen) : n0;
                 float nDot = max(dot(n0, sn), 0.0);
+                if (nDot < 1e-3) continue;
 
                 float zExpected = z0 + dzdx * float(ox) + dzdy * float(oy);
                 float dzPlane = abs(sND.w - zExpected) / sigmaPlane;
@@ -330,42 +333,40 @@ void main() {
                 float wBase = kx * ky * wZ;
                 if (wBase < 1e-6) continue;
 
-                vec4 sSA = gbufSpecAlbedo[sIdx];
-                bool sIsGlass = (sSA.a < -0.5);
+                float sMet = gbufSpecAlbedo[sIdx].a;
+                bool sIsGlass = (sMet < -0.5);
 
                 // 1. Diffuse irradiance tap (no albedo edge-stop -> razor-sharp textures!)
-                if (hasDiffuseEnergy && !sIsGlass && sSA.a < 0.995) {
-                    vec3 tapD = (dx == 0 && dy == 0) ? centerDiff : inDiff[sIdx].rgb;
+                if (hasDiffuseEnergy && !sIsGlass && sMet < 0.995) {
+                    vec4 dTap = (dx == 0 && dy == 0) ? vec4(centerDiff, diffVar0) : inDiff[sIdx];
                     float wND = pow(nDot, 64.0);
-                    float dL = abs(dL0 - luma(tapD)) / sigmaLDiff;
+                    float dL = abs(dL0 - luma(dTap.rgb)) / sigmaLDiff;
                     float wLD = exp(-dL);
                     float wd = wBase * wND * wLD;
-                    dSum += tapD * wd;
+                    dSum += dTap.rgb * wd;
                     dWSum += wd;
-                    float tapVarD = (dx == 0 && dy == 0) ? diffVar0 : max(inDiff[sIdx].a, 0.0);
-                    dVarW2Sum += wd * wd * tapVarD;
+                    dVarW2Sum += wd * wd * max(dTap.a, 0.0);
                 }
 
                 // 2. Specular lobe-aware tap
                 if (runSpecFilter && (sIsGlass == isGlass) && abs(dx) <= specRad && abs(dy) <= specRad) {
-                    vec3 tapS = (dx == 0 && dy == 0) ? centerSpec : inSpec[sIdx].rgb;
+                    vec4 sTap = (dx == 0 && dy == 0) ? vec4(centerSpec, specVar0) : inSpec[sIdx];
                     float sr = clamp(gbufAlbedo[sIdx].a, 0.0, 1.0);
                     float dr = abs(r0 - sr);
                     float wR = exp(-dr * dr * 72.0);
-                    float dm = abs(m0 - clamp(sSA.a, 0.0, 1.0));
+                    float dm = abs(m0 - clamp(sMet, 0.0, 1.0));
                     float wM = exp(-dm * dm * 24.0);
                     // Hit-distance edge stopping prevents distant ceiling reflections bleeding into sharp contact reflections
                     float sHitDist = max(emitGbuf[sIdx].a, 0.0);
                     float dHit = abs(hitDist0 - sHitDist) / max(0.35 * max(hitDist0, sHitDist), 0.15);
                     float wHit = exp(-min(dHit * dHit, 12.0) * (1.0 - r0) * 0.5);
                     float wNS = pow(nDot, specNormalPow);
-                    float sL = abs(sL0 - luma(tapS)) / sigmaLSpec;
+                    float sL = abs(sL0 - luma(sTap.rgb)) / sigmaLSpec;
                     float wLS = exp(-sL);
                     float ws = wBase * wNS * wR * wM * wHit * wLS;
-                    sSum += tapS * ws;
+                    sSum += sTap.rgb * ws;
                     sWSum += ws;
-                    float tapVarS = (dx == 0 && dy == 0) ? specVar0 : max(inSpec[sIdx].a, 0.0);
-                    sVarW2Sum += ws * ws * tapVarS;
+                    sVarW2Sum += ws * ws * max(sTap.a, 0.0);
                 }
             }
         }
@@ -390,7 +391,6 @@ void main() {
         vec3 specAlb = max(cSA.rgb, vec3(0.0));
         vec3 finalRgb = max(outDiffCol * diffAlb + outSpecCol * specAlb + cEmit.rgb, vec3(0.0));
         outDiff[idx] = vec4(finalRgb, 1.0);
-        outSpec[idx] = vec4(outSpecCol, outSpecVar);
 
         if (!skipOutHalf) {
             vec3 exposed = finalRgb * max(uPush.exposure, 0.01);

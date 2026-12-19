@@ -125,3 +125,42 @@ add_custom_command(
         "${RADEON_PT_RESTIR_GI_SPV_PATH}"
         "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-restir-gi.comp.spv"
 )
+
+# Standalone zero-USD / zero-Kit C ABI library for direct Isaac Lab v3.0.0 integration
+add_library(
+    radeon_pathtracer_engine
+    SHARED
+        radeon_pathtracer_capi.cpp
+)
+
+target_compile_options(
+    radeon_pathtracer_engine
+    PRIVATE
+        -O3
+        -Wall
+        -Wextra
+        -Wno-missing-field-initializers
+)
+
+target_include_directories(
+    radeon_pathtracer_engine
+    PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}"
+        "${ISAAC_RADEON_REPO_ROOT}/_deps/Vulkan-Headers/include"
+)
+
+target_link_libraries(
+    radeon_pathtracer_engine
+    PRIVATE
+        "-Wl,-l:libvulkan.so.1"
+        dl
+        pthread
+        "-Wl,-z,defs"
+)
+
+set_target_properties(
+    radeon_pathtracer_engine
+    PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugin"
+        SKIP_BUILD_RPATH TRUE
+)

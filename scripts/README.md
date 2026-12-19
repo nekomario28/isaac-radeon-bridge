@@ -98,6 +98,8 @@ Important shared helpers include:
 - `probe-zluda-physx-mesh-collisions.py` — live 6-case GPU-PhysX 5 mesh-to-mesh & primitive-vs-trimesh collision probe under ZLUDA (`convexHull`, `convexDecomposition`, `triangleMesh`, SDF, and 36-body concave bowl drop).
 - `probe-physx-mesh-manipulation-rl.py` — live 16-env vectorized GPU-PhysX 5 complex-mesh manipulation RL training loop (`convexDecomposition` tori pushed inside concave `triangleMesh` trays via `omni.physics.tensors` GPU views + PyTorch ROCm REINFORCE policy + `HdRadeonPathTracer v7.1` showcase capture).
 - `probe-isaaclab-vision-and-graph.py` — live Isaac Lab Vision RL (`NewtonWarpRenderer`, `use_cuda_graph=True`), default-renderer fallback check, and Warp/PyTorch CUDA Graph capture probe.
+- `probe-isaaclab-radeon-pathtracer-renderer.py` — live RX 7800 XT verification of the native kitless `RadeonPathTracerRenderer` backend in Isaac Lab v3.0.0 (`ISAAC_RADEON_RENDERER=pathtracer`, zero-BLAS-rebuild dynamic TLAS sync, 5-AOV Vulkan → HIP zero-copy PyTorch output).
+- `probe-radeon-pathtracer-v72-materialx-udim-1080p.py` — live RX 7800 XT verification of `HdRadeonPathTracer v7.2` MaterialX multi-hop node graphs, Multi-UV (`st0` + `st1`), `<UDIM>` multi-tile bindless lookup, and 1920×1080 12-light + glass ping-pong throughput.
 - `probe-radeon-pathtracer-multicam-zerocopy-rl.py` — live 4-camera × 5-AOV zero-copy `HdRadeonPathTracer v7.1` → ROCm HIP → PyTorch `cuda:0` Vision-RL CNN training probe via `compat/radeon_pathtracer_tensor_bridge.py`.
 
 ## Current ray/LiDAR & transport progression
