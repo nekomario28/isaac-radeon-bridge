@@ -100,14 +100,14 @@ async def main():
 
         reading = JointStateSensor("/World/Robot").get_sensor_reading()
         out["joint_reading_valid"] = bool(reading.is_valid)
-        compat_path = Path(__file__).resolve().parent / "jointstate_binding_compat.py"
+        compat_path = Path(__file__).resolve().parents[1] / "jointstate_binding_compat.py"
         compat_spec = importlib.util.spec_from_file_location("mixed_jointstate_binding_compat", compat_path)
         if compat_spec is None or compat_spec.loader is None:
             raise RuntimeError("failed to load JointState binding compatibility helper")
         compat_module = importlib.util.module_from_spec(compat_spec)
         compat_spec.loader.exec_module(compat_module)
         provider_plugin = (
-            Path(__file__).resolve().parents[1]
+            Path(__file__).resolve().parents[2]
             / "extensions/isaac.radeon.primdata.cpu/bin/libisaac.radeon.primdata.cpu.plugin.so"
         )
         snapshot, binding_mode, _ = compat_module.JointStateBindingCompat(provider_plugin).snapshot(

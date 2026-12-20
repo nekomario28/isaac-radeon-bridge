@@ -9,10 +9,20 @@ For interactive Radeon daily use on `main`, prefer the top-level official-parity
 ```text
 ../install.sh [--with-rocm-torch] [--isaac-root DIR]
 docker-isaac.sh [isaac-sim.sh | isaac-python ...]
-setup-radeon-env.sh [--doctor | --install-deps | --bootstrap | --install-rocm-torch]
-run-isaaclab-radeon.sh [--bootstrap | --verify | train ...]
+setup-radeon-env.sh [--doctor | --report | --install-deps | --bootstrap | --install-rocm-torch]
+run-radeon-regression-suite.sh [--offline | --quick | --full | --only G1,G2 | --list]
+run-isaaclab-radeon.sh [--bootstrap | --verify | --verify-pathtracer | train ...]
 run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]
 ```
+
+### One-command integrated regression runner
+
+Use `scripts/run-radeon-regression-suite.sh` to validate both offline static/unit/ZLUDA contracts and live AMD Radeon hardware gates in one command with structured JSON receipts bound to the exact `HEAD` SHA and GPU identity:
+
+- `./scripts/run-radeon-regression-suite.sh --offline` — zero-GPU static audit (`static-audit.sh`), offline `pytest`, ZLUDA patch-series verification, and doctor JSON check (~8 s).
+- `./scripts/run-radeon-regression-suite.sh --quick` — `--offline` + core RX 7800 XT hardware gates (`kitless-pathtracer`, `isaaclab-cuda-graph`, `physx-mesh-collisions`, `pathtracer-v72`).
+- `./scripts/run-radeon-regression-suite.sh --full` — `--quick` + `official-compat`, `storm-visual-fidelity`, `pathtracer-restir-gi`, and `pathtracer-multicam-rl`.
+- `./scripts/run-radeon-regression-suite.sh --list` / `--only <gate1,gate2>` / `--json-summary <path>`.
 
 Prefer these for current manual milestone validation:
 
@@ -115,9 +125,11 @@ Important shared helpers include:
 
 The reusable native backends live under `tools/` and the Kit-side adapters under `experiments/sensory_lite/`; these gates are not merely subprocess benchmarks.
 
-## Diagnostic / reproducibility helpers
+## Diagnostic / reproducibility helpers & `scripts/legacy/`
 
 Files named `patch-*`, early `probe-*`, `repair-*`, old Storm launch variants, and older provider-pipeline helpers record concrete compatibility investigations. Some are still invoked by workflows or build preparation; others are retained to explain/reproduce earlier fixes.
+
+Zero-reference superseded one-shot probes (early bundled-ROS 2 subscriber probes, early Storm/P17 experiments, and `run-provider-pipeline.sh`) have been moved cleanly into **`scripts/legacy/`** (23 files, preserved with relative-root paths intact and syntax-checked by `static-audit.sh`) to keep top-level `scripts/` focused on active entry points and CI gates.
 
 They should be treated as **diagnostic implementation artifacts**, not as the preferred user-facing command surface.
 

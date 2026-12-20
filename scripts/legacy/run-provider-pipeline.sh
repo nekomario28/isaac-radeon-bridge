@@ -9,7 +9,7 @@ OUT="${3:-results/provider-pipeline-v18}"
   echo "usage: $0 /path/to/isaac-sim [usd-dev-root] [out-dir]" >&2
   exit 2
 }
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [[ -z "$USD_DEV" ]]; then
   USD_DEV="$ROOT/_deps/usd-release"
 fi

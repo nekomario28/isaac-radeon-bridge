@@ -41,6 +41,7 @@ OFFICIAL_SCRIPTS = [
     "scripts/verify-ros2-rolling-colcon-docker.sh",
     "scripts/benchmark-ros2-rolling-zerocopy-e2e.sh",
     "scripts/run-isaaclab-radeon.sh",
+    "scripts/run-radeon-regression-suite.sh",
     "scripts/verify-zluda-upstream-patch-series.sh",
     "scripts/package-prebuilt-bundle.sh",
     "scripts/install-prebuilt-bundle.sh",
@@ -549,5 +550,71 @@ def test_compatibility_check_report_and_json_output() -> None:
     tmpl = (REPO / ".github/ISSUE_TEMPLATE/hardware_report.yml").read_text(encoding="utf-8")
     assert "./isaac-sim.compatibility_check.sh --report" in tmpl
     assert "id: doctor_report" in tmpl
+
+
+def test_integrated_regression_suite_cli_and_receipt(tmp_path: Path) -> None:
+    import json
+
+    runner = str(REPO / "scripts/run-radeon-regression-suite.sh")
+
+    listed = subprocess.run(["bash", runner, "--list"], capture_output=True, text=True, check=True)
+    for gate in (
+        "static-audit",
+        "pytest",
+        "zluda-patches",
+        "doctor-json",
+        "kitless-pathtracer",
+        "isaaclab-cuda-graph",
+        "physx-mesh-collisions",
+        "pathtracer-v72",
+        "official-compat",
+        "storm-visual-fidelity",
+    ):
+        assert gate in listed.stdout
+
+    plan_offline = subprocess.run(
+        ["bash", runner, "--offline", "--dry-run"], capture_output=True, text=True, check=True
+    )
+    assert "RADEON_REGRESSION_SUITE_PLAN=OK count=4" in plan_offline.stdout
+
+    plan_quick = subprocess.run(
+        ["bash", runner, "--quick", "--dry-run"], capture_output=True, text=True, check=True
+    )
+    assert "RADEON_REGRESSION_SUITE_PLAN=OK count=8" in plan_quick.stdout
+
+    plan_full = subprocess.run(
+        ["bash", runner, "--full", "--dry-run"], capture_output=True, text=True, check=True
+    )
+    assert "RADEON_REGRESSION_SUITE_PLAN=OK count=12" in plan_full.stdout
+
+    bad = subprocess.run(["bash", runner, "--only", "nonexistent-gate"], capture_output=True, text=True)
+    assert bad.returncode == 2
+
+    summary_path = tmp_path / "receipt.json"
+    run_one = subprocess.run(
+        [
+            "bash",
+            runner,
+            "--only",
+            "doctor-json",
+            "--log-dir",
+            str(tmp_path / "logs"),
+            "--json-summary",
+            str(summary_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "RADEON_REGRESSION_SUITE=PASS" in run_one.stdout
+    receipt = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert receipt["overall"] == "PASS"
+    assert receipt["passed"] == 1
+    assert receipt["failed"] == 0
+    assert len(receipt["gates"]) == 1
+    assert receipt["gates"][0]["name"] == "doctor-json"
+    assert receipt["gates"][0]["marker_matched"] is True
+    assert len(receipt["git_sha"]) >= 7
+
 
 

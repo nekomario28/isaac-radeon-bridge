@@ -45,7 +45,7 @@ async def main() -> None:
         os.environ.get(
             "ISAAC_RADEON_P12_USD",
             str(
-                Path(__file__).resolve().parents[1]
+                Path(__file__).resolve().parents[2]
                 / "results/p12/imported/dual_scorpion_left.proxy/dual_scorpion_left.proxy.usda"
             ),
         )

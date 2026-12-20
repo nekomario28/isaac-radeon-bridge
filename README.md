@@ -170,11 +170,16 @@ All figures below were measured directly on an AMD Radeon RX 7800 XT (RADV NAVI3
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Full hardware receipts & capability boundaries
 - [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
-Offline verification (no GPU required):
+One-command verification (offline or live AMD Radeon hardware):
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider tests/
-PYTHONDONTWRITEBYTECODE=1 bash scripts/static-audit.sh
-./scripts/verify-zluda-upstream-patch-series.sh
+# Zero-GPU offline/static/unit/ZLUDA patch-series gates (~8s)
+./scripts/run-radeon-regression-suite.sh --offline
+
+# Offline + core live Radeon hardware gates (Kitless PathTracer, Isaac Lab CUDA Graph, GPU PhysX mesh, PathTracer v7.2)
+./scripts/run-radeon-regression-suite.sh --quick
+
+# Full suite (adds Official Compat, Storm Visual Fidelity, ReSTIR-GI Spatial, Multi-Cam Zero-Copy RL)
+./scripts/run-radeon-regression-suite.sh --full --json-summary /tmp/radeon-receipt.json
 ```
 
 ## License
