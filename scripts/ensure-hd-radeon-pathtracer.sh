@@ -73,9 +73,12 @@ need_cpp_build=0
 if [[ ! -f "$PLUGIN_SO" \
    || ! -f "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp" -nt "$PLUGIN_SO" \
+   || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$PLUGIN_SO" \
+   || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/oidn_denoiser.hpp" -nt "$PLUGIN_SO" \
+   || "$ROOT/plugins/hdRadeonPathTracer/oidn_denoiser.hpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/CMakeLists.txt" -nt "$PLUGIN_SO" ]]; then
   need_cpp_build=1
 fi

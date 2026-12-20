@@ -4438,6 +4438,14 @@ private:
     HdResourceRegistrySharedPtr _resourceRegistry;
 };
 
+extern "C" __attribute__((visibility("default"))) uint64_t hdRadeonPathTracerAovGeneration(void) {
+    std::lock_guard<std::mutex> gLk(gActiveParamMutex);
+    auto* param = gActiveRenderParam;
+    if (!param) return 0u;
+    std::lock_guard<std::mutex> pLk(param->mutex);
+    return param->engine ? param->engine->renderTargetGeneration() : 0u;
+}
+
 extern "C" __attribute__((visibility("default"))) int hdRadeonPathTracerExportAovFd(
     const char* aovName,
     int* outFd,

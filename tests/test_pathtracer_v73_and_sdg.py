@@ -549,6 +549,213 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("if (!eng || (light_count > 0u && !lights_in)) return 0;", capi_cpp)
         self.assertIn("__atomic_compare_exchange_n(slot", shim_cpp)
 
+    def test_rdna4_rdna35_unified_memory_and_p22_two_process_contracts(self) -> None:
+        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        self.assertIn("allocRes == VK_ERROR_OUT_OF_DEVICE_MEMORY && bonus != 0", vk_hpp)
+        self.assertIn("vkDestroyBuffer(device_, b.buffer, nullptr);", vk_hpp)
+
+        ros2_sh = (REPO_ROOT / "scripts/verify-ros2-rolling-colcon-docker.sh").read_text(encoding="utf-8")
+        self.assertIn("ROS2_ROLLING_TWO_PROCESS_BUFFER_BACKEND_ROUNDTRIP=PASS", ros2_sh)
+        self.assertIn("ROS2_ROLLING_P21_RETIRE_LOAN_REJECTION=PASS", ros2_sh)
+        self.assertIn("concrete->retire_loan(desc_msg->token)", ros2_sh)
+
+        # Verify RDNA4 + RDNA3.5 (Strix Halo, Strix Point, Krackan Point) classification
+        cmd = (
+            f"source {REPO_ROOT / 'scripts/common-env.sh'} && "
+            "for id in 7550 7551 7552 7590 1586 150e 1114 13c0; do "
+            "  printf '%s=%s\\n' \"$id\" \"$(isaac_radeon_classify_pci_device \"$id\")\"; "
+            "done"
+        )
+        res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=True)
+        out = res.stdout
+        self.assertIn("7550=1|RDNA4|gfx1201|", out)
+        self.assertIn("7551=1|RDNA4|gfx1201|", out)
+        self.assertIn("7552=1|RDNA4|gfx1201|", out)
+        self.assertIn("7590=1|RDNA4|gfx1200|", out)
+        self.assertIn("1586=2|RDNA3.5|gfx1151|", out)
+        self.assertIn("150e=2|RDNA3.5|gfx1150|", out)
+        self.assertIn("1114=2|RDNA3.5|gfx1152|", out)
+        self.assertIn("13c0=3|RDNA2_IGPU|gfx1036|", out)
+
+    def test_capi_header_python_ctypes_parity(self) -> None:
+        """Canonical C header radeon_pathtracer_capi.h must match Python ctypes bindings in name and arity."""
+        import ast
+        import re
+
+        header_text = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h").read_text(encoding="utf-8")
+        capi_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
+        self.assertIn('#include "radeon_pathtracer_capi.h"', capi_cpp)
+
+        # Extract every extern "C" `rpt_*` prototype from the canonical header
+        header_sigs: dict[str, int] = {}
+        proto_re = re.compile(r"\b(?:void\*?|int|uint32_t|uint64_t|const\s+char\*)\s+(rpt_[a-z0-9_]+)\s*\(([^;]*?)\);", re.S)
+        for m in proto_re.finditer(header_text):
+            fn_name = m.group(1)
+            params_raw = " ".join(m.group(2).split())
+            if not params_raw or params_raw == "void":
+                header_sigs[fn_name] = 0
+            else:
+                header_sigs[fn_name] = len([p for p in params_raw.split(",") if p.strip()])
+        self.assertGreaterEqual(len(header_sigs), 18, f"expected >= 18 rpt_* prototypes, found {len(header_sigs)}")
+        for required in ("rpt_abi_version", "rpt_struct_sizes", "rpt_aov_generation", "rpt_upload_scene", "rpt_get_stats_v2"):
+            self.assertIn(required, header_sigs)
+
+        # Parse Python `_load_engine_library()` AST to extract every `lib.rpt_*.argtypes = [...]` list length
+        renderer_src = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
+        tree = ast.parse(renderer_src)
+        py_arities: dict[str, int] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                tgt = node.targets[0]
+                if (
+                    isinstance(tgt, ast.Attribute)
+                    and tgt.attr == "argtypes"
+                    and isinstance(tgt.value, ast.Attribute)
+                    and tgt.value.attr.startswith("rpt_")
+                    and isinstance(node.value, ast.List)
+                ):
+                    py_arities[tgt.value.attr] = len(node.value.elts)
+
+        self.assertEqual(set(py_arities.keys()), set(header_sigs.keys()))
+        for fn_name, expected_argc in header_sigs.items():
+            self.assertEqual(
+                py_arities[fn_name],
+                expected_argc,
+                f"C/Python ABI arity mismatch on {fn_name}: C header={expected_argc}, Python ctypes={py_arities[fn_name]}",
+            )
+
+    def test_single_authority_hip_importer_and_aov_generation_contracts(self) -> None:
+        """hipImportExternalMemory must live in ONE canonical Python authority and close FDs unconditionally."""
+        import fcntl
+        import os
+        from unittest import mock
+
+        from compat.radeon_pathtracer_tensor_bridge import import_external_memory_aov_fd
+
+        # Enforce single-authority HIP importer across compat/ and scripts/
+        callers: list[str] = []
+        for root_dir in (REPO_ROOT / "compat", REPO_ROOT / "scripts"):
+            for py_path in sorted(root_dir.rglob("*.py")):
+                if "hipImportExternalMemory" in py_path.read_text(encoding="utf-8"):
+                    callers.append(str(py_path.relative_to(REPO_ROOT)))
+        self.assertEqual(callers, ["compat/radeon_pathtracer_tensor_bridge.py"])
+
+        # Enforce monotonic C++ renderTargetGen_ exposure on both C ABI and Hydra paths
+        hydra_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        renderer_py = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
+        self.assertIn("hdRadeonPathTracerAovGeneration", hydra_cpp)
+        self.assertIn("rpt_aov_generation", renderer_py)
+        self.assertIn("rpt_struct_sizes", renderer_py)
+
+        # Success path: FD closed, generation recorded, context manager closes HIP handles
+        r_fd, w_fd = os.pipe()
+        os.close(w_fd)
+        fake_hip = mock.MagicMock()
+
+        def _ok_imp(out_ext, _hdesc):
+            out_ext._obj.value = 0x1111
+            return 0
+
+        def _ok_map(out_ptr, _ext, _bdesc):
+            out_ptr._obj.value = 0x2222
+            return 0
+
+        fake_hip.hipImportExternalMemory.side_effect = _ok_imp
+        fake_hip.hipExternalMemoryGetMappedBuffer.side_effect = _ok_map
+
+        with import_external_memory_aov_fd(
+            fake_hip,
+            aov_name="color",
+            fd=r_fd,
+            alloc_bytes=4096,
+            data_bytes=2048,
+            width=16,
+            height=16,
+            generation=42,
+        ) as handle:
+            with self.assertRaises(OSError):
+                fcntl.fcntl(r_fd, fcntl.F_GETFD)
+            self.assertEqual(handle.generation, 42)
+            self.assertFalse(handle._closed)
+        self.assertTrue(handle._closed)
+        fake_hip.hipFree.assert_called_once()
+        fake_hip.hipDestroyExternalMemory.assert_called_once()
+
+        # Partial failure path: hipExternalMemoryGetMappedBuffer failure cleans up ext_mem & closes FD
+        r_fd2, w_fd2 = os.pipe()
+        os.close(w_fd2)
+        fake_hip2 = mock.MagicMock()
+        fake_hip2.hipImportExternalMemory.side_effect = _ok_imp
+        fake_hip2.hipExternalMemoryGetMappedBuffer.return_value = 99
+        with self.assertRaises(RuntimeError):
+            import_external_memory_aov_fd(
+                fake_hip2,
+                aov_name="depth",
+                fd=r_fd2,
+                alloc_bytes=4096,
+                data_bytes=2048,
+                width=16,
+                height=16,
+                generation=7,
+            )
+        with self.assertRaises(OSError):
+            fcntl.fcntl(r_fd2, fcntl.F_GETFD)
+        fake_hip2.hipDestroyExternalMemory.assert_called_once()
+
+    def test_centralized_radeon_config_and_jsonl_decision_trace(self) -> None:
+        """radeon_config must sanitize malformed/non-finite inputs and emit opt-in JSONL traces."""
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        from compat.python.radeon_config import (
+            load_pathtracer_env_overrides,
+            parse_env_bool,
+            parse_env_choice,
+            parse_env_float,
+            parse_env_int,
+            trace_event,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            trace_path = Path(td) / "trace.jsonl"
+            with mock.patch.dict(os.environ, {"ISAAC_RADEON_TRACE_LOG": str(trace_path)}, clear=False):
+                env = {
+                    "ISAAC_RADEON_PT_SPP": "999",
+                    "ISAAC_RADEON_PT_BOUNCES": "garbage",
+                    "ISAAC_RADEON_PT_DENOISE": "false",
+                    "ISAAC_RADEON_PT_RENDER_SCALE": "nan",
+                }
+                overrides = load_pathtracer_env_overrides(env)
+                self.assertEqual(overrides["samples_per_frame"], 64)
+                self.assertNotIn("max_bounces", overrides)
+                self.assertIs(overrides["enable_denoise"], False)
+                self.assertNotIn("render_scale", overrides)
+
+                self.assertEqual(parse_env_choice("MODE", "auto", ("auto", "cpu", "hip"), env={"MODE": "bad"}), "auto")
+                self.assertIs(parse_env_bool("FLAG", True, env={"FLAG": "maybe"}), True)
+                self.assertEqual(parse_env_int("N", 5, min_value=1, max_value=10, env={"N": "-3"}), 1)
+                self.assertAlmostEqual(
+                    float(parse_env_float("S", 1.0, min_value=0.5, max_value=1.0, env={"S": "0.2"}) or 0.0), 0.5
+                )
+                trace_event("TEST", "marker", ok=True)
+
+            lines = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            actions = {entry["action"] for entry in lines}
+            self.assertIn("env_clamped_int", actions)
+            self.assertIn("env_invalid_int", actions)
+            self.assertIn("env_nonfinite_float", actions)
+            self.assertIn("env_invalid_choice", actions)
+            self.assertIn("env_invalid_bool", actions)
+            self.assertIn("marker", actions)
+
+            # Opt-in guarantee: when ISAAC_RADEON_TRACE_LOG is unset, no file is created
+            absent_path = Path(td) / "should_not_exist.jsonl"
+            with mock.patch.dict(os.environ, {"ISAAC_RADEON_TRACE_LOG": ""}, clear=False):
+                trace_event("TEST", "noop")
+            self.assertFalse(absent_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

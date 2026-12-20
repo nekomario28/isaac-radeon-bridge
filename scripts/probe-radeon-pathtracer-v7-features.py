@@ -39,167 +39,49 @@ def _extract_bytes(buf: object, buf_size: int) -> bytes:
     return ctypes.string_at(ptr, buf_size) if ptr else b""
 
 
-class _HipExtMemWin32(ctypes.Structure):
-    _fields_ = [("handle", ctypes.c_void_p), ("name", ctypes.c_void_p)]
-
-
-class _HipExtMemHandleUnion(ctypes.Union):
-    _fields_ = [("fd", ctypes.c_int), ("win32", _HipExtMemWin32), ("nvSciBufObject", ctypes.c_void_p)]
-
-
-class _HipExtMemHandleDesc(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_int),       # hipExternalMemoryHandleTypeOpaqueFd = 1
-        ("handle", _HipExtMemHandleUnion),
-        ("size", ctypes.c_ulonglong),
-        ("flags", ctypes.c_uint),
-        ("reserved", ctypes.c_uint * 16),
-    ]
-
-
-class _HipExtMemBufferDesc(ctypes.Structure):
-    _fields_ = [
-        ("offset", ctypes.c_ulonglong),
-        ("size", ctypes.c_ulonglong),
-        ("flags", ctypes.c_uint),
-        ("reserved", ctypes.c_uint * 16),
-    ]
-
-
 def _verify_vulkan_hip_zero_copy_aovs(plugin_so_path: Path) -> dict[str, object]:
-    """Import all 5 Vulkan AOV buffers into ROCm HIP via OPAQUE_FD zero-copy."""
+    """Import all 5 Vulkan AOV buffers into ROCm HIP via the single canonical tensor bridge."""
     import numpy as np
 
-    pt_lib = ctypes.CDLL(str(plugin_so_path))
-    export_fn = pt_lib.hdRadeonPathTracerExportAovFd
-    export_fn.argtypes = [
-        ctypes.c_char_p,
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_uint32),
-        ctypes.POINTER(ctypes.c_uint32),
-    ]
-    export_fn.restype = ctypes.c_int
-
-    hip_path = None
-    try:
-        with open("/proc/self/maps", "r", encoding="utf-8") as mf:
-            for line in mf:
-                parts = line.strip().split()
-                if parts and "libamdhip64.so" in parts[-1] and os.path.exists(parts[-1]):
-                    hip_path = parts[-1]
-                    break
-    except OSError:
-        pass
-    if hip_path is None:
-        try:
-            import _rocm_sdk_core  # type: ignore
-
-            cand = Path(_rocm_sdk_core.__file__).resolve().parent / "lib" / "libamdhip64.so.7"
-            if cand.exists():
-                hip_path = str(cand)
-        except Exception:
-            pass
-    if hip_path is None:
-        hip_path = "/opt/rocm/lib/libamdhip64.so" if os.path.exists("/opt/rocm/lib/libamdhip64.so") else "libamdhip64.so"
-    hip = ctypes.CDLL(hip_path)
-    hip.hipInit.argtypes = [ctypes.c_uint]
-    hip.hipInit.restype = ctypes.c_int
-    hip.hipSetDevice.argtypes = [ctypes.c_int]
-    hip.hipSetDevice.restype = ctypes.c_int
-    hip.hipImportExternalMemory.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(_HipExtMemHandleDesc)]
-    hip.hipImportExternalMemory.restype = ctypes.c_int
-    hip.hipExternalMemoryGetMappedBuffer.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.c_void_p,
-        ctypes.POINTER(_HipExtMemBufferDesc),
-    ]
-    hip.hipExternalMemoryGetMappedBuffer.restype = ctypes.c_int
-    hip.hipDestroyExternalMemory.argtypes = [ctypes.c_void_p]
-    hip.hipDestroyExternalMemory.restype = ctypes.c_int
-    hip.hipFree.argtypes = [ctypes.c_void_p]
-    hip.hipFree.restype = ctypes.c_int
-    hip.hipMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    hip.hipMemcpy.restype = ctypes.c_int
-
-    hip.hipInit(0)
-    hip.hipSetDevice(0)
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from compat.radeon_pathtracer_tensor_bridge import RadeonPathTracerTensorBridge
 
     aovs = ["color", "depth", "normal", "albedo", "ids"]
     results: dict[str, object] = {}
     all_ok = True
-    for name in aovs:
-        fd = ctypes.c_int(-1)
-        alloc_sz = ctypes.c_uint64(0)
-        data_sz = ctypes.c_uint64(0)
-        w = ctypes.c_uint32(0)
-        h = ctypes.c_uint32(0)
-        ok = export_fn(
-            name.encode("utf-8"),
-            ctypes.byref(fd),
-            ctypes.byref(alloc_sz),
-            ctypes.byref(data_sz),
-            ctypes.byref(w),
-            ctypes.byref(h),
-        )
-        if ok != 1 or fd.value < 0 or alloc_sz.value == 0 or data_sz.value == 0:
-            results[name] = {"pass": False, "error": "export_failed"}
-            all_ok = False
-            continue
-
-        ext_mem = ctypes.c_void_p(0)
-        hdesc = _HipExtMemHandleDesc()
-        hdesc.type = 1
-        hdesc.handle.fd = fd.value
-        hdesc.size = alloc_sz.value
-        hdesc.flags = 0
-        rc_imp = hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
-        if rc_imp != 0 or not ext_mem.value:
+    with RadeonPathTracerTensorBridge(plugin_path=plugin_so_path) as bridge:
+        hip = bridge._hip
+        hip.hipMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        hip.hipMemcpy.restype = ctypes.c_int
+        for name in aovs:
             try:
-                os.close(fd.value)
-            except OSError:
-                pass
-            results[name] = {"pass": False, "error": f"hipImportExternalMemory={rc_imp}"}
-            all_ok = False
-            continue
-
-        dev_ptr = ctypes.c_void_p(0)
-        bdesc = _HipExtMemBufferDesc()
-        bdesc.offset = 0
-        bdesc.size = data_sz.value
-        bdesc.flags = 0
-        rc_map = hip.hipExternalMemoryGetMappedBuffer(ctypes.byref(dev_ptr), ext_mem, ctypes.byref(bdesc))
-        if rc_map != 0 or not dev_ptr.value:
-            hip.hipDestroyExternalMemory(ext_mem)
-            results[name] = {"pass": False, "error": f"hipExternalMemoryGetMappedBuffer={rc_map}"}
-            all_ok = False
-            continue
-
-        sample_bytes = int(data_sz.value)
-        host_buf = (ctypes.c_ubyte * sample_bytes)()
-        # hipMemcpyDeviceToHost = 2
-        rc_cp = hip.hipMemcpy(ctypes.byref(host_buf), dev_ptr, sample_bytes, 2)
-        hip.hipFree(dev_ptr)
-        hip.hipDestroyExternalMemory(ext_mem)
-
-        raw = np.frombuffer(host_buf, dtype=np.uint8)
-        if name == "ids":
-            id_vals = np.frombuffer(host_buf, dtype=np.int32)
-            # Valid geometry hits have primId >= 0 (sky pixels are -1)
-            nonzero = int(np.count_nonzero(id_vals >= 0))
-        else:
-            nonzero = int(np.count_nonzero(raw))
-        aov_ok = (rc_cp == 0) and (nonzero > 0)
-        results[name] = {
-            "pass": aov_ok,
-            "width": int(w.value),
-            "height": int(h.value),
-            "data_bytes": int(data_sz.value),
-            "nonzero_sample_bytes": nonzero,
-        }
-        if not aov_ok:
-            all_ok = False
+                with bridge.map_aov(name) as handle:
+                    sample_bytes = int(handle.data_bytes)
+                    host_buf = (ctypes.c_ubyte * sample_bytes)()
+                    # hipMemcpyDeviceToHost = 2
+                    rc_cp = hip.hipMemcpy(ctypes.byref(host_buf), ctypes.c_void_p(handle.dev_ptr), sample_bytes, 2)
+                    raw = np.frombuffer(host_buf, dtype=np.uint8)
+                    if name == "ids":
+                        id_vals = np.frombuffer(host_buf, dtype=np.int32)
+                        # Valid geometry hits have primId >= 0 (sky pixels are -1)
+                        nonzero = int(np.count_nonzero(id_vals >= 0))
+                    else:
+                        nonzero = int(np.count_nonzero(raw))
+                    aov_ok = (rc_cp == 0) and (nonzero > 0)
+                    results[name] = {
+                        "pass": aov_ok,
+                        "width": int(handle.width),
+                        "height": int(handle.height),
+                        "data_bytes": int(handle.data_bytes),
+                        "nonzero_sample_bytes": nonzero,
+                    }
+                    if not aov_ok:
+                        all_ok = False
+            except Exception as exc:
+                results[name] = {"pass": False, "error": str(exc)}
+                all_ok = False
 
     return {"all_pass": all_ok, "aovs": results}
 

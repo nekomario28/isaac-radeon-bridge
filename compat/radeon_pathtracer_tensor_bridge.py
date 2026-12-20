@@ -17,6 +17,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+try:
+    from compat.python.radeon_config import trace_event as _trace_event
+except Exception:
+    def _trace_event(layer: str, action: str, **fields: object) -> None:
+        return None
+
 
 class _HipExtMemWin32(ctypes.Structure):
     _fields_ = [("handle", ctypes.c_void_p), ("name", ctypes.c_void_p)]
@@ -86,6 +92,7 @@ class MappedAovHandle:
     dev_ptr: int
     ext_mem: int
     _hip: ctypes.CDLL
+    generation: int = 0
     _closed: bool = False
 
     def as_torch_tensor(self):
@@ -105,6 +112,14 @@ class MappedAovHandle:
         tensor = torch.as_tensor(view, device="cuda")
         return tensor
 
+    def to_cpu_numpy(self):
+        """Safe GPU-clone-first CPU readback avoiding ROCm KFD SDMA faults on external memory."""
+        import torch
+
+        t = self.as_torch_tensor().detach().clone()
+        torch.cuda.synchronize()
+        return t.cpu().numpy()
+
     def close(self) -> None:
         if self._closed:
             return
@@ -115,12 +130,105 @@ class MappedAovHandle:
         if self.ext_mem:
             self._hip.hipDestroyExternalMemory(ctypes.c_void_p(self.ext_mem))
             self.ext_mem = 0
+        _trace_event("HIP_INTEROP", "close_aov_handle", aov=self.name, generation=self.generation)
+
+    def __enter__(self) -> "MappedAovHandle":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
     def __del__(self) -> None:
         try:
             self.close()
         except Exception:
             pass
+
+
+def import_external_memory_aov_fd(
+    hip: ctypes.CDLL,
+    *,
+    aov_name: str,
+    fd: int,
+    alloc_bytes: int,
+    data_bytes: int,
+    width: int,
+    height: int,
+    generation: int = 0,
+) -> MappedAovHandle:
+    """Single canonical authority for importing a Vulkan OPAQUE_FD into ROCm HIP.
+
+    Always closes `fd` immediately after `hipImportExternalMemory` (both on success and
+    on error) to prevent Linux EMFILE descriptor leaks, and tears down `ext_mem` if
+    `hipExternalMemoryGetMappedBuffer` fails.
+    """
+    if aov_name not in AOV_SPECS:
+        try:
+            if fd >= 0:
+                os.close(fd)
+        except OSError:
+            pass
+        raise ValueError(f"Unsupported AOV {aov_name!r}; expected one of {sorted(AOV_SPECS)}")
+    if fd < 0 or alloc_bytes <= 0 or data_bytes <= 0:
+        try:
+            if fd >= 0:
+                os.close(fd)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"Invalid exported AOV FD parameters for {aov_name!r} "
+            f"(fd={fd}, alloc_bytes={alloc_bytes}, data_bytes={data_bytes})"
+        )
+
+    ext_mem = ctypes.c_void_p(0)
+    hdesc = _HipExtMemHandleDesc()
+    hdesc.type = 1  # hipExternalMemoryHandleTypeOpaqueFd
+    hdesc.handle.fd = int(fd)
+    hdesc.size = int(alloc_bytes)
+    hdesc.flags = 0
+    try:
+        rc_imp = hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
+    finally:
+        try:
+            os.close(int(fd))
+        except OSError:
+            pass
+    if rc_imp != 0 or not ext_mem.value:
+        _trace_event("HIP_INTEROP", "import_failed", aov=aov_name, rc=int(rc_imp), generation=int(generation))
+        raise RuntimeError(f"hipImportExternalMemory({aov_name!r}) failed with rc={rc_imp}")
+
+    dev_ptr = ctypes.c_void_p(0)
+    bdesc = _HipExtMemBufferDesc()
+    bdesc.offset = 0
+    bdesc.size = int(data_bytes)
+    bdesc.flags = 0
+    rc_map = hip.hipExternalMemoryGetMappedBuffer(ctypes.byref(dev_ptr), ext_mem, ctypes.byref(bdesc))
+    if rc_map != 0 or not dev_ptr.value:
+        hip.hipDestroyExternalMemory(ext_mem)
+        _trace_event("HIP_INTEROP", "map_failed", aov=aov_name, rc=int(rc_map), generation=int(generation))
+        raise RuntimeError(f"hipExternalMemoryGetMappedBuffer({aov_name!r}) failed with rc={rc_map}")
+
+    _trace_event(
+        "HIP_INTEROP",
+        "import_aov_fd",
+        aov=aov_name,
+        width=int(width),
+        height=int(height),
+        data_bytes=int(data_bytes),
+        alloc_bytes=int(alloc_bytes),
+        generation=int(generation),
+    )
+    return MappedAovHandle(
+        name=aov_name,
+        width=int(width),
+        height=int(height),
+        data_bytes=int(data_bytes),
+        alloc_bytes=int(alloc_bytes),
+        dev_ptr=int(dev_ptr.value),
+        ext_mem=int(ext_mem.value),
+        _hip=hip,
+        generation=int(generation),
+    )
 
 
 def _find_loaded_library(substring: str) -> str | None:
@@ -198,6 +306,9 @@ def _resolve_pathtracer_library(plugin_path: str | Path | None = None) -> ctypes
         ctypes.POINTER(ctypes.c_uint32),
     ]
     fn.restype = ctypes.c_int
+    if hasattr(pt_lib, "hdRadeonPathTracerAovGeneration"):
+        pt_lib.hdRadeonPathTracerAovGeneration.argtypes = []
+        pt_lib.hdRadeonPathTracerAovGeneration.restype = ctypes.c_uint64
     return pt_lib
 
 
@@ -210,6 +321,10 @@ class RadeonPathTracerTensorBridge:
         self._hip.hipInit(0)
         self._hip.hipSetDevice(int(hip_device))
         self._handles: list[MappedAovHandle] = []
+
+    def current_aov_generation(self) -> int:
+        gen_fn = getattr(self._pt, "hdRadeonPathTracerAovGeneration", None)
+        return int(gen_fn()) if callable(gen_fn) else 0
 
     def map_aov(self, aov_name: str) -> MappedAovHandle:
         if aov_name not in AOV_SPECS:
@@ -228,49 +343,24 @@ class RadeonPathTracerTensorBridge:
             ctypes.byref(h),
         )
         if ok != 1 or fd.value < 0 or alloc_sz.value == 0 or data_sz.value == 0:
+            if fd.value >= 0:
+                try:
+                    os.close(fd.value)
+                except OSError:
+                    pass
             raise RuntimeError(
                 f"hdRadeonPathTracerExportAovFd({aov_name!r}) failed (ok={ok}, fd={fd.value})"
             )
 
-        ext_mem = ctypes.c_void_p(0)
-        hdesc = _HipExtMemHandleDesc()
-        hdesc.type = 1  # hipExternalMemoryHandleTypeOpaqueFd
-        hdesc.handle.fd = fd.value
-        hdesc.size = alloc_sz.value
-        hdesc.flags = 0
-        try:
-            rc_imp = self._hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
-        finally:
-            try:
-                os.close(fd.value)
-            except OSError:
-                pass
-        if rc_imp != 0 or not ext_mem.value:
-            raise RuntimeError(f"hipImportExternalMemory({aov_name!r}) failed with rc={rc_imp}")
-
-        dev_ptr = ctypes.c_void_p(0)
-        bdesc = _HipExtMemBufferDesc()
-        bdesc.offset = 0
-        bdesc.size = data_sz.value
-        bdesc.flags = 0
-        rc_map = self._hip.hipExternalMemoryGetMappedBuffer(
-            ctypes.byref(dev_ptr), ext_mem, ctypes.byref(bdesc)
-        )
-        if rc_map != 0 or not dev_ptr.value:
-            self._hip.hipDestroyExternalMemory(ext_mem)
-            raise RuntimeError(
-                f"hipExternalMemoryGetMappedBuffer({aov_name!r}) failed with rc={rc_map}"
-            )
-
-        handle = MappedAovHandle(
-            name=aov_name,
+        handle = import_external_memory_aov_fd(
+            self._hip,
+            aov_name=aov_name,
+            fd=fd.value,
+            alloc_bytes=int(alloc_sz.value),
+            data_bytes=int(data_sz.value),
             width=int(w.value),
             height=int(h.value),
-            data_bytes=int(data_sz.value),
-            alloc_bytes=int(alloc_sz.value),
-            dev_ptr=int(dev_ptr.value),
-            ext_mem=int(ext_mem.value),
-            _hip=self._hip,
+            generation=self.current_aov_generation(),
         )
         self._handles.append(handle)
         return handle

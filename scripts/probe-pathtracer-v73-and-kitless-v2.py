@@ -42,9 +42,8 @@ from compat.isaaclab_radeon_renderer import (
 )
 from compat.radeon_pathtracer_tensor_bridge import (
     MappedAovHandle,
-    _HipExtMemBufferDesc,
-    _HipExtMemHandleDesc,
     _resolve_hip_library,
+    import_external_memory_aov_fd,
 )
 from compat.radeon_replicator_annotators import (
     BACKEND_ID,
@@ -139,32 +138,16 @@ def _export_aov(lib, engine, hip, name: str) -> MappedAovHandle:
     )
     if ok != 1 or fd.value < 0:
         raise RuntimeError(f"rpt_export_aov_fd({name}) failed")
-    ext_mem = ctypes.c_void_p(0)
-    hdesc = _HipExtMemHandleDesc()
-    hdesc.type = 1
-    hdesc.handle.fd = fd.value
-    hdesc.size = alloc_sz.value
-    hdesc.flags = 0
-    if hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc)) != 0:
-        os.close(fd.value)
-        raise RuntimeError(f"hipImportExternalMemory({name}) failed")
-    dev_ptr = ctypes.c_void_p(0)
-    bdesc = _HipExtMemBufferDesc()
-    bdesc.offset = 0
-    bdesc.size = data_sz.value
-    bdesc.flags = 0
-    if hip.hipExternalMemoryGetMappedBuffer(ctypes.byref(dev_ptr), ext_mem, ctypes.byref(bdesc)) != 0:
-        hip.hipDestroyExternalMemory(ext_mem)
-        raise RuntimeError(f"hipExternalMemoryGetMappedBuffer({name}) failed")
-    return MappedAovHandle(
-        name=name,
+    gen = int(lib.rpt_aov_generation(engine)) if hasattr(lib, "rpt_aov_generation") else 0
+    return import_external_memory_aov_fd(
+        hip,
+        aov_name=name,
+        fd=fd.value,
+        alloc_bytes=int(alloc_sz.value),
+        data_bytes=int(data_sz.value),
         width=int(w.value),
         height=int(h.value),
-        data_bytes=int(data_sz.value),
-        alloc_bytes=int(alloc_sz.value),
-        dev_ptr=int(dev_ptr.value),
-        ext_mem=int(ext_mem.value),
-        _hip=hip,
+        generation=gen,
     )
 
 

@@ -7,6 +7,20 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT, RDNA2 APU & Hosted CI receipts on `main` (2026-12-21 — Upstream ZLUDA 10/10 PRs + OIDN `#312`, Hosted P22 Two-Process Qualification, Multi-Gen Unified Memory, & Structural Bug-Prevention Architecture)
+
+- **Upstream Submissions Completed (`compat/zluda-upstream-master-prs/`, `docs/ZLUDA_UPSTREAM_PATCHES.md`)**:
+  - All **10/10** PR-eligible `vosen/ZLUDA` `master` patches are now submitted upstream: **2 merged** (`#707`, `#713`) and **8 open `MERGEABLE`** (`#711`, `#712`, `#716`, `#720`, `#721`, `#723` stream-ordered mempools, `#724` external semaphore interop, `#725` graph mem alloc/free + capture deps + `AUTO_FREE_ON_LAUNCH` race guard).
+  - Filed upstream Intel OIDN issue [`RenderKit/oidn#312`](https://github.com/RenderKit/oidn/issues/312) documenting RDNA3 (`gfx1101`) `ck_conv_wmma` non-deterministic corruption vs clean RDNA2 (`gfx1036`) `ck_conv_dl`.
+- **Hosted P22 `rosidl::BufferBackend` & Multi-Gen Radeon Hardening (`docs/CURRENT_P22_FRONTIER.md`, `docs/HARDWARE_COMPATIBILITY_MATRIX.md`, `scripts/verify-ros2-rolling-colcon-docker.sh`, `plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp`, `scripts/common-env.sh`)**:
+  - Hosted pinned ROS 2 Rolling provenance workflow (`.github/workflows/p22-rolling-rootfs-provenance.yml`, run [`50641441327`](https://github.com/nekomario28/isaac-radeon-bridge/actions/runs/50641441327)) is **SUCCESS**; `verify-ros2-rolling-colcon-docker.sh` now validates true `fork()` two-process `rosidl::BufferBackend` `AF_UNIX` `SCM_RIGHTS` + `SO_PEERCRED` byte-exact roundtrip and P21 `retire_loan()` stale-token rejection in Hosted CI.
+  - Added RDNA4 (`7552` RX 9070 GRE) and RDNA3.5 Krackan Point (`1114` `gfx1152`) PCI IDs, `makeBuffer()` `VK_ERROR_OUT_OF_DEVICE_MEMORY` unified-memory GTT fallback, and verified live on RDNA2 APU (`1002:13c0`, `RADV RAPHAEL_MENDOCINO`, `is_igpu=1`, auto `render_scale=0.50`, `aov_gen=1`, `render_ms=2.80`, `fd_delta=0`).
+- **Structural Bug-Prevention Architecture (`plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h`, `compat/python/radeon_config.py`, `compat/radeon_pathtracer_tensor_bridge.py`, `compat/isaaclab_radeon_renderer.py`, `docs/research/ARCHITECTURAL_HARDENING_AND_GHOST_COMPARISON.md`)**:
+  - Eliminated cross-language ABI drift with canonical `radeon_pathtracer_capi.h` + load-time `rpt_abi_version()` / `rpt_struct_sizes()` handshake + offline header↔ctypes parity test.
+  - Exposed C++ `PathTracerEngine::renderTargetGen_` via `rpt_aov_generation()` and `hdRadeonPathTracerAovGeneration()` so Python/HIP external-memory caches key on exact Vulkan reallocation generations instead of tuple heuristics.
+  - Consolidated all Python `hipImportExternalMemory` / `hipExternalMemoryGetMappedBuffer` callers into one canonical `import_external_memory_aov_fd()` authority with unconditional FD close and `MappedAovHandle.to_cpu_numpy()` safe readback.
+  - Centralized typed `ISAAC_RADEON_*` env parsing and opt-in zero-overhead JSONL decision tracing (`ISAAC_RADEON_TRACE_LOG`) in `compat/python/radeon_config.py`.
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-20, `v0.7.12` — Phase 6–10: `HdRadeonPathTracer v7.3`, Kitless Renderer v2, 8/8 Replicator SDG Annotators, P22 DMA-BUF Two-Process IPC, Nav2 Closed-Loop, & 15-Gate Regression Runner + Receipt Guard)
 
 - **`HdRadeonPathTracer v7.3` & Kitless `RadeonPathTracerRenderer v2` (`plugins/hdRadeonPathTracer/`, `shaders/radeon-pathtracer-aa.comp`, `compat/isaaclab_radeon_renderer.py`, `compat/radeon_replicator_annotators.py`, `scripts/probe-pathtracer-v73-and-kitless-v2.py`)**:

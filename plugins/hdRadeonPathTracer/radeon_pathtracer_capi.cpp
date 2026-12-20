@@ -6,6 +6,7 @@
 // integration with NVIDIA Isaac Lab v3.0.0 (`RadeonPathTracerRenderer`) and
 // zero-copy Vulkan -> ROCm HIP -> PyTorch/Warp GPU tensor export.
 
+#include "radeon_pathtracer_capi.h"
 #include "radeon_pathtracer_vk.hpp"
 
 #include <cstdint>
@@ -17,56 +18,67 @@
 
 namespace {
 
-struct RptMeshDesc {
-    uint64_t geometry_key;
-    const float* positions;   // 3 * num_verts
-    const float* normals;     // 3 * num_verts (nullable)
-    const float* uvs;         // 2 * num_verts (nullable)
-    const float* uvs1;        // 2 * num_verts (nullable)
-    const float* display_colors; // 3 * num_verts (nullable)
-    uint32_t num_verts;
-    const uint32_t* indices;  // num_indices
-    uint32_t num_indices;
-    uint32_t material_id;
-    int32_t material_bound;
-    int32_t prim_id;
-    int32_t instance_id;
-    float transform[12];      // row-major 3x4
-};
+radeon_pt::GpuMaterialData convertMaterialDesc(const RptMaterialDesc& md) {
+    radeon_pt::GpuMaterialData gm{};
+    gm.albedoMetallic[0] = md.albedo[0];
+    gm.albedoMetallic[1] = md.albedo[1];
+    gm.albedoMetallic[2] = md.albedo[2];
+    gm.albedoMetallic[3] = md.metallic;
+    gm.roughnessIorTrans[0] = md.roughness;
+    gm.roughnessIorTrans[1] = md.ior > 0.5f ? md.ior : 1.5f;
+    gm.roughnessIorTrans[2] = md.transmission;
+    gm.roughnessIorTrans[3] = md.clearcoat;
+    gm.emissiveStrength[0] = md.emissive[0];
+    gm.emissiveStrength[1] = md.emissive[1];
+    gm.emissiveStrength[2] = md.emissive[2];
+    gm.emissiveStrength[3] = md.emissive_strength;
+    gm.glassTintPad[3] = md.bump_factor > 0.0f ? md.bump_factor : 1.0f;
+    for (int t = 0; t < 4; ++t) gm.texIds[t] = md.tex_ids[t];
+    gm.opacityTexId = md.opacity_tex_id;
+    gm.opacityConst = md.opacity_const > 0.0f ? md.opacity_const : 1.0f;
+    gm.opacityThreshold = md.opacity_threshold > 0.0f ? md.opacity_threshold : 0.5f;
+    gm.opacityFlags = md.opacity_flags;
+    gm.extraTexIds[0] = md.emissive_tex_id;
+    gm.extraTexIds[1] = md.ao_tex_id;
+    gm.extraParams[0] = md.ao_strength;
+    return gm;
+}
 
-struct RptMaterialDesc {
-    float albedo[3];
-    float metallic;
-    float roughness;
-    float ior;
-    float transmission;
-    float clearcoat;
-    float emissive[3];
-    float emissive_strength;
-    int32_t tex_ids[4];       // albedo, normal, roughness, metallic (-1=none, <=-2=UDIM)
-    int32_t opacity_tex_id;
-    int32_t emissive_tex_id;
-    int32_t ao_tex_id;
-    uint32_t opacity_flags;
-    float opacity_const;
-    float opacity_threshold;
-    float bump_factor;
-    float ao_strength;
-};
-
-struct RptLightDesc {
-    float pos_dir[3];
-    float type;               // 0=Distant, 1=Sphere, 2=Rect, 3=Disk, 4=Dome, 5=Cylinder, 6=Portal
-    float color[3];
-    float intensity;
-    float size_params[4];     // radius/width, height, coneHalfAngleRad, enabled
-    float right_vec[4];       // xyz + coneSoftness
-    float up_vec[4];
-};
+radeon_pt::GpuLightData convertLightDesc(const RptLightDesc& ld) {
+    radeon_pt::GpuLightData gl{};
+    gl.posDirType[0] = ld.pos_dir[0];
+    gl.posDirType[1] = ld.pos_dir[1];
+    gl.posDirType[2] = ld.pos_dir[2];
+    gl.posDirType[3] = ld.type;
+    gl.colorIntensity[0] = ld.color[0];
+    gl.colorIntensity[1] = ld.color[1];
+    gl.colorIntensity[2] = ld.color[2];
+    gl.colorIntensity[3] = ld.intensity;
+    std::memcpy(gl.sizeParams, ld.size_params, sizeof(gl.sizeParams));
+    std::memcpy(gl.rightVec, ld.right_vec, sizeof(gl.rightVec));
+    std::memcpy(gl.upVec, ld.up_vec, sizeof(gl.upVec));
+    return gl;
+}
 
 } // namespace
 
 extern "C" {
+
+uint32_t rpt_abi_version(void) {
+    return RPT_ABI_VERSION;
+}
+
+int rpt_struct_sizes(uint64_t* out_mesh_bytes, uint64_t* out_material_bytes, uint64_t* out_light_bytes) {
+    if (out_mesh_bytes) *out_mesh_bytes = static_cast<uint64_t>(sizeof(RptMeshDesc));
+    if (out_material_bytes) *out_material_bytes = static_cast<uint64_t>(sizeof(RptMaterialDesc));
+    if (out_light_bytes) *out_light_bytes = static_cast<uint64_t>(sizeof(RptLightDesc));
+    return 1;
+}
+
+uint64_t rpt_aov_generation(void* handle) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    return eng ? eng->renderTargetGeneration() : 0u;
+}
 
 void* rpt_create(
     const char* spv_path,
@@ -202,49 +214,13 @@ int rpt_upload_scene(
         std::vector<radeon_pt::GpuMaterialData> mats;
         mats.reserve(mat_count);
         for (uint32_t i = 0; i < mat_count; ++i) {
-            const RptMaterialDesc& md = mats_in[i];
-            radeon_pt::GpuMaterialData gm{};
-            gm.albedoMetallic[0] = md.albedo[0];
-            gm.albedoMetallic[1] = md.albedo[1];
-            gm.albedoMetallic[2] = md.albedo[2];
-            gm.albedoMetallic[3] = md.metallic;
-            gm.roughnessIorTrans[0] = md.roughness;
-            gm.roughnessIorTrans[1] = md.ior > 0.5f ? md.ior : 1.5f;
-            gm.roughnessIorTrans[2] = md.transmission;
-            gm.roughnessIorTrans[3] = md.clearcoat;
-            gm.emissiveStrength[0] = md.emissive[0];
-            gm.emissiveStrength[1] = md.emissive[1];
-            gm.emissiveStrength[2] = md.emissive[2];
-            gm.emissiveStrength[3] = md.emissive_strength;
-            gm.glassTintPad[3] = md.bump_factor > 0.0f ? md.bump_factor : 1.0f;
-            for (int t = 0; t < 4; ++t) gm.texIds[t] = md.tex_ids[t];
-            gm.opacityTexId = md.opacity_tex_id;
-            gm.opacityConst = md.opacity_const > 0.0f ? md.opacity_const : 1.0f;
-            gm.opacityThreshold = md.opacity_threshold > 0.0f ? md.opacity_threshold : 0.5f;
-            gm.opacityFlags = md.opacity_flags;
-            gm.extraTexIds[0] = md.emissive_tex_id;
-            gm.extraTexIds[1] = md.ao_tex_id;
-            gm.extraParams[0] = md.ao_strength;
-            mats.push_back(gm);
+            mats.push_back(convertMaterialDesc(mats_in[i]));
         }
 
         std::vector<radeon_pt::GpuLightData> lights;
         lights.reserve(light_count);
         for (uint32_t i = 0; i < light_count; ++i) {
-            const RptLightDesc& ld = lights_in[i];
-            radeon_pt::GpuLightData gl{};
-            gl.posDirType[0] = ld.pos_dir[0];
-            gl.posDirType[1] = ld.pos_dir[1];
-            gl.posDirType[2] = ld.pos_dir[2];
-            gl.posDirType[3] = ld.type;
-            gl.colorIntensity[0] = ld.color[0];
-            gl.colorIntensity[1] = ld.color[1];
-            gl.colorIntensity[2] = ld.color[2];
-            gl.colorIntensity[3] = ld.intensity;
-            std::memcpy(gl.sizeParams, ld.size_params, sizeof(gl.sizeParams));
-            std::memcpy(gl.rightVec, ld.right_vec, sizeof(gl.rightVec));
-            std::memcpy(gl.upVec, ld.up_vec, sizeof(gl.upVec));
-            lights.push_back(gl);
+            lights.push_back(convertLightDesc(lights_in[i]));
         }
 
         std::array<float, 3> dome = {0.85f, 0.90f, 1.0f};
@@ -280,30 +256,7 @@ int rpt_update_materials(
         std::vector<radeon_pt::GpuMaterialData> mats;
         mats.reserve(mat_count);
         for (uint32_t i = 0; i < mat_count; ++i) {
-            const RptMaterialDesc& md = mats_in[i];
-            radeon_pt::GpuMaterialData gm{};
-            gm.albedoMetallic[0] = md.albedo[0];
-            gm.albedoMetallic[1] = md.albedo[1];
-            gm.albedoMetallic[2] = md.albedo[2];
-            gm.albedoMetallic[3] = md.metallic;
-            gm.roughnessIorTrans[0] = md.roughness;
-            gm.roughnessIorTrans[1] = md.ior > 0.5f ? md.ior : 1.5f;
-            gm.roughnessIorTrans[2] = md.transmission;
-            gm.roughnessIorTrans[3] = md.clearcoat;
-            gm.emissiveStrength[0] = md.emissive[0];
-            gm.emissiveStrength[1] = md.emissive[1];
-            gm.emissiveStrength[2] = md.emissive[2];
-            gm.emissiveStrength[3] = md.emissive_strength;
-            gm.glassTintPad[3] = md.bump_factor > 0.0f ? md.bump_factor : 1.0f;
-            for (int t = 0; t < 4; ++t) gm.texIds[t] = md.tex_ids[t];
-            gm.opacityTexId = md.opacity_tex_id;
-            gm.opacityConst = md.opacity_const > 0.0f ? md.opacity_const : 1.0f;
-            gm.opacityThreshold = md.opacity_threshold > 0.0f ? md.opacity_threshold : 0.5f;
-            gm.opacityFlags = md.opacity_flags;
-            gm.extraTexIds[0] = md.emissive_tex_id;
-            gm.extraTexIds[1] = md.ao_tex_id;
-            gm.extraParams[0] = md.ao_strength;
-            mats.push_back(gm);
+            mats.push_back(convertMaterialDesc(mats_in[i]));
         }
         return eng->updateMaterials(mats) ? 1 : 0;
     } catch (const std::exception& e) {
@@ -324,20 +277,7 @@ int rpt_update_lights(
         std::vector<radeon_pt::GpuLightData> lights;
         lights.reserve(light_count);
         for (uint32_t i = 0; i < light_count; ++i) {
-            const RptLightDesc& ld = lights_in[i];
-            radeon_pt::GpuLightData gl{};
-            gl.posDirType[0] = ld.pos_dir[0];
-            gl.posDirType[1] = ld.pos_dir[1];
-            gl.posDirType[2] = ld.pos_dir[2];
-            gl.posDirType[3] = ld.type;
-            gl.colorIntensity[0] = ld.color[0];
-            gl.colorIntensity[1] = ld.color[1];
-            gl.colorIntensity[2] = ld.color[2];
-            gl.colorIntensity[3] = ld.intensity;
-            std::memcpy(gl.sizeParams, ld.size_params, sizeof(gl.sizeParams));
-            std::memcpy(gl.rightVec, ld.right_vec, sizeof(gl.rightVec));
-            std::memcpy(gl.upVec, ld.up_vec, sizeof(gl.upVec));
-            lights.push_back(gl);
+            lights.push_back(convertLightDesc(lights_in[i]));
         }
         std::array<float, 3> dome = {0.85f, 0.90f, 1.0f};
         if (dome_tint3) {

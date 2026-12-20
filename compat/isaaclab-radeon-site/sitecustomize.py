@@ -37,6 +37,38 @@ import sys
 from pathlib import Path
 
 
+def _load_pathtracer_env_overrides() -> dict[str, object]:
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.append(repo_root)
+    try:
+        from compat.python.radeon_config import load_pathtracer_env_overrides
+
+        return load_pathtracer_env_overrides()
+    except Exception:
+        kwargs: dict[str, object] = {}
+        if "ISAAC_RADEON_PT_SPP" in os.environ:
+            try:
+                kwargs["samples_per_frame"] = max(1, int(os.environ["ISAAC_RADEON_PT_SPP"]))
+            except ValueError:
+                pass
+        if "ISAAC_RADEON_PT_BOUNCES" in os.environ:
+            try:
+                kwargs["max_bounces"] = max(1, int(os.environ["ISAAC_RADEON_PT_BOUNCES"]))
+            except ValueError:
+                pass
+        if "ISAAC_RADEON_PT_DENOISE" in os.environ:
+            kwargs["enable_denoise"] = os.environ["ISAAC_RADEON_PT_DENOISE"] != "0"
+        if "ISAAC_RADEON_PT_RENDER_SCALE" in os.environ:
+            try:
+                sc = float(os.environ["ISAAC_RADEON_PT_RENDER_SCALE"])
+                if math.isfinite(sc):
+                    kwargs["render_scale"] = max(0.5, min(1.0, sc))
+            except ValueError:
+                pass
+        return kwargs
+
+
 def _make_radeon_pathtracer_cfg():
     repo_root = str(Path(__file__).resolve().parents[2])
     if repo_root not in sys.path:
@@ -45,27 +77,7 @@ def _make_radeon_pathtracer_cfg():
     cfg_cls = getattr(pt_mod, "RadeonPathTracerRendererCfg", None)
     if cfg_cls is None:
         return None
-    kwargs: dict[str, object] = {}
-    if "ISAAC_RADEON_PT_SPP" in os.environ:
-        try:
-            kwargs["samples_per_frame"] = max(1, int(os.environ["ISAAC_RADEON_PT_SPP"]))
-        except ValueError:
-            pass
-    if "ISAAC_RADEON_PT_BOUNCES" in os.environ:
-        try:
-            kwargs["max_bounces"] = max(1, int(os.environ["ISAAC_RADEON_PT_BOUNCES"]))
-        except ValueError:
-            pass
-    if "ISAAC_RADEON_PT_DENOISE" in os.environ:
-        kwargs["enable_denoise"] = os.environ["ISAAC_RADEON_PT_DENOISE"] != "0"
-    if "ISAAC_RADEON_PT_RENDER_SCALE" in os.environ:
-        try:
-            sc = float(os.environ["ISAAC_RADEON_PT_RENDER_SCALE"])
-            if math.isfinite(sc):
-                kwargs["render_scale"] = max(0.5, min(1.0, sc))
-        except ValueError:
-            pass
-    return cfg_cls(**kwargs)
+    return cfg_cls(**_load_pathtracer_env_overrides())
 
 
 def _want_radeon_pathtracer() -> bool:

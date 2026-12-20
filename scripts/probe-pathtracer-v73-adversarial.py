@@ -32,7 +32,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from compat.isaaclab_radeon_renderer import (
-    RadeonPathTracerRendererCfg,
     RptLightDesc,
     RptMaterialDesc,
     RptMeshDesc,
@@ -41,10 +40,8 @@ from compat.isaaclab_radeon_renderer import (
     resolve_engine_artifacts,
 )
 from compat.radeon_pathtracer_tensor_bridge import (
-    MappedAovHandle,
-    _HipExtMemBufferDesc,
-    _HipExtMemHandleDesc,
     _resolve_hip_library,
+    import_external_memory_aov_fd,
 )
 
 
@@ -103,37 +100,21 @@ def _export_import_read_close(lib, eng, hip, aov_name: str) -> tuple[int, int, f
     assert ok == 1 and fd.value >= 0 and alloc_sz.value > 0 and data_sz.value > 0, (
         f"rpt_export_aov_fd({aov_name}) failed: ok={ok} fd={fd.value}"
     )
-    ext = ctypes.c_void_p(0)
-    hd = _HipExtMemHandleDesc()
-    hd.type = 1
-    hd.handle.fd = fd.value
-    hd.size = alloc_sz.value
-    hd.flags = 0
-    try:
-        rc = hip.hipImportExternalMemory(ctypes.byref(ext), ctypes.byref(hd))
-    finally:
-        try:
-            os.close(fd.value)
-        except OSError:
-            pass
-    assert rc == 0 and ext.value, f"hipImportExternalMemory({aov_name}) rc={rc}"
-    dp = ctypes.c_void_p(0)
-    bd = _HipExtMemBufferDesc()
-    bd.offset = 0
-    bd.size = data_sz.value
-    bd.flags = 0
-    rc2 = hip.hipExternalMemoryGetMappedBuffer(ctypes.byref(dp), ext, ctypes.byref(bd))
-    assert rc2 == 0 and dp.value, f"hipExternalMemoryGetMappedBuffer({aov_name}) rc={rc2}"
-    h = MappedAovHandle(
-        aov_name, int(ew.value), int(eh.value), int(data_sz.value), int(alloc_sz.value), int(dp.value), int(ext.value), hip
-    )
-    try:
+    gen = int(lib.rpt_aov_generation(eng)) if hasattr(lib, "rpt_aov_generation") else 0
+    with import_external_memory_aov_fd(
+        hip,
+        aov_name=aov_name,
+        fd=fd.value,
+        alloc_bytes=int(alloc_sz.value),
+        data_bytes=int(data_sz.value),
+        width=int(ew.value),
+        height=int(eh.value),
+        generation=gen,
+    ) as h:
         t = h.as_torch_tensor().float().clone()
         torch.cuda.synchronize()
         assert torch.isfinite(t).all(), f"Non-finite values in AOV {aov_name}"
         mean_v = float(t.mean().item())
-    finally:
-        h.close()
     return int(ew.value), int(eh.value), mean_v
 
 
@@ -151,6 +132,10 @@ def run_capi_adversarial() -> dict:
     _keep, md, mat, light = _make_basic_scene()
 
     try:
+        # 0. Structural ABI handshake & monotonic AOV generation contract
+        assert int(lib.rpt_abi_version()) == 3, f"unexpected rpt_abi_version: {lib.rpt_abi_version()}"
+        assert int(lib.rpt_aov_generation(eng)) == 0, "fresh engine must start at aov_generation == 0"
+
         # 1. Degenerate/invalid inputs must fail closed cleanly (no crash)
         ok_unready = lib.rpt_render_frame(eng, 64, 64, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)
         assert ok_unready == 0, f"unready render should fail closed: {ok_unready}"
@@ -217,10 +202,14 @@ def run_capi_adversarial() -> dict:
             (640, 360, 0.67),
             (640, 360, 1.0),
         ]
+        prev_gen = int(lib.rpt_aov_generation(eng))
         for w, h, sc in test_matrix:
             lib.rpt_set_render_scale(eng, ctypes.c_float(sc))
             ok_r = lib.rpt_render_frame(eng, w, h, eye_p, eye_p, eye_p, 1, 2, ctypes.c_float(1.0), 1, 1, 0)
             assert ok_r == 1, f"render failed at {w}x{h} scale={sc}"
+            cur_gen = int(lib.rpt_aov_generation(eng))
+            assert cur_gen >= prev_gen and cur_gen > 0, f"non-monotonic aov_generation: {prev_gen} -> {cur_gen}"
+            prev_gen = cur_gen
             for aov in ("color", "depth", "normal", "albedo", "ids"):
                 ew, eh, _ = _export_import_read_close(lib, eng, hip, aov)
                 if aov == "color":
@@ -299,6 +288,8 @@ def run_kitless_renderer_adversarial() -> dict:
         "instance_id_segmentation_fast",
         "semantic_segmentation",
     ]
+    from compat.isaaclab_radeon_renderer import RadeonPathTracerRendererCfg
+
     sc.tiled_camera.renderer_cfg = RadeonPathTracerRendererCfg(
         samples_per_frame=2,
         max_bounces=2,

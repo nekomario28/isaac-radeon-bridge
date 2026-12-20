@@ -32,15 +32,22 @@ import numpy as np
 
 from compat.radeon_pathtracer_tensor_bridge import (
     MappedAovHandle,
-    _HipExtMemBufferDesc,
-    _HipExtMemHandleDesc,
     _resolve_hip_library,
+    import_external_memory_aov_fd,
 )
+
+try:
+    from compat.python.radeon_config import trace_event as _trace_event
+except Exception:
+    def _trace_event(layer: str, action: str, **fields: object) -> None:
+        return None
 
 if TYPE_CHECKING:
     import warp as wp
 
 logger = logging.getLogger(__name__)
+
+RPT_EXPECTED_ABI_VERSION = 3
 
 
 # ── C ABI Struct Definitions (matching plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp) ──
@@ -124,6 +131,37 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
             "Build it with `./scripts/ensure-hd-radeon-pathtracer.sh /path/to/isaacsim`."
         )
     lib = ctypes.CDLL(str(lib_path))
+
+    if hasattr(lib, "rpt_abi_version"):
+        lib.rpt_abi_version.argtypes = []
+        lib.rpt_abi_version.restype = ctypes.c_uint32
+        abi_ver = int(lib.rpt_abi_version())
+        if abi_ver != RPT_EXPECTED_ABI_VERSION:
+            raise RuntimeError(
+                f"libradeon_pathtracer_engine.so ABI mismatch: library reports v{abi_ver}, "
+                f"Python expects v{RPT_EXPECTED_ABI_VERSION}. Rebuild with ./scripts/ensure-hd-radeon-pathtracer.sh."
+            )
+
+    if hasattr(lib, "rpt_struct_sizes"):
+        lib.rpt_struct_sizes.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.rpt_struct_sizes.restype = ctypes.c_int
+        c_mesh_sz, c_mat_sz, c_light_sz = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
+        ok_sz = int(lib.rpt_struct_sizes(ctypes.byref(c_mesh_sz), ctypes.byref(c_mat_sz), ctypes.byref(c_light_sz)))
+        expected_sizes = (ctypes.sizeof(RptMeshDesc), ctypes.sizeof(RptMaterialDesc), ctypes.sizeof(RptLightDesc))
+        actual_sizes = (int(c_mesh_sz.value), int(c_mat_sz.value), int(c_light_sz.value))
+        if ok_sz != 1 or actual_sizes != expected_sizes:
+            raise RuntimeError(
+                f"libradeon_pathtracer_engine.so struct layout drift: C++={actual_sizes} vs Python={expected_sizes}"
+            )
+        _trace_event("PT_CAPI", "abi_handshake_ok", abi_version=RPT_EXPECTED_ABI_VERSION, struct_sizes=str(actual_sizes))
+
+    if hasattr(lib, "rpt_aov_generation"):
+        lib.rpt_aov_generation.argtypes = [ctypes.c_void_p]
+        lib.rpt_aov_generation.restype = ctypes.c_uint64
 
     lib.rpt_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
     lib.rpt_create.restype = ctypes.c_void_p
@@ -1033,7 +1071,7 @@ if _ISAACLAB_AVAILABLE:
             self._lib: ctypes.CDLL | None = None
             self._engine: int = 0
             self._hip: ctypes.CDLL | None = None
-            self._mapped_aovs: dict[tuple[int, int, str, int], MappedAovHandle] = {}
+            self._mapped_aovs: dict[tuple[Any, ...], MappedAovHandle] = {}
             self._scene_uploaded: bool = False
             self._instances: list[_ShapeInstanceRecord] = []
             self._shape_local_pos: np.ndarray | None = None
@@ -1820,14 +1858,21 @@ if _ISAACLAB_AVAILABLE:
                 raise RuntimeError("rpt_update_transforms() failed")
 
         def _get_mapped_aov(self, width: int, height: int, aov_name: str) -> MappedAovHandle:
-            scale_key = int(round(float(self.cfg.render_scale) * 10000.0))
-            key = (width, height, aov_name, scale_key)
+            gen_fn = getattr(self._lib, "rpt_aov_generation", None)
+            aov_gen = int(gen_fn(self._engine)) if callable(gen_fn) else 0
+            if aov_gen > 0:
+                key: tuple[Any, ...] = ("gen", aov_name, aov_gen)
+                aov_idx = 1
+            else:
+                scale_key = int(round(float(self.cfg.render_scale) * 10000.0))
+                key = (width, height, aov_name, scale_key)
+                aov_idx = 2
             existing = self._mapped_aovs.get(key)
             if existing is not None and not existing._closed:
                 return existing
 
-            # Close stale resolution/scale handles for the same AOV name after GPU sync.
-            stale_keys = [k for k in self._mapped_aovs if k[2] == aov_name and k != key]
+            # Close stale handles for the same AOV name whenever C++ renderTargetGen_ advances.
+            stale_keys = [k for k in self._mapped_aovs if (len(k) > aov_idx and k[aov_idx] == aov_name and k != key)]
             if stale_keys:
                 try:
                     import torch
@@ -1854,45 +1899,22 @@ if _ISAACLAB_AVAILABLE:
                 ctypes.byref(h),
             )
             if ok != 1 or fd.value < 0 or alloc_sz.value == 0 or data_sz.value == 0:
+                if fd.value >= 0:
+                    try:
+                        os.close(fd.value)
+                    except OSError:
+                        pass
                 raise RuntimeError(f"rpt_export_aov_fd({aov_name!r}) failed (ok={ok}, fd={fd.value})")
 
-            ext_mem = ctypes.c_void_p(0)
-            hdesc = _HipExtMemHandleDesc()
-            hdesc.type = 1  # hipExternalMemoryHandleTypeOpaqueFd
-            hdesc.handle.fd = fd.value
-            hdesc.size = alloc_sz.value
-            hdesc.flags = 0
-            try:
-                rc_imp = self._hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
-            finally:
-                try:
-                    os.close(fd.value)
-                except OSError:
-                    pass
-            if rc_imp != 0 or not ext_mem.value:
-                raise RuntimeError(f"hipImportExternalMemory({aov_name!r}) failed (rc={rc_imp})")
-
-            dev_ptr = ctypes.c_void_p(0)
-            bdesc = _HipExtMemBufferDesc()
-            bdesc.offset = 0
-            bdesc.size = data_sz.value
-            bdesc.flags = 0
-            rc_map = self._hip.hipExternalMemoryGetMappedBuffer(
-                ctypes.byref(dev_ptr), ext_mem, ctypes.byref(bdesc)
-            )
-            if rc_map != 0 or not dev_ptr.value:
-                self._hip.hipDestroyExternalMemory(ext_mem)
-                raise RuntimeError(f"hipExternalMemoryGetMappedBuffer({aov_name!r}) failed (rc={rc_map})")
-
-            handle = MappedAovHandle(
-                name=aov_name,
+            handle = import_external_memory_aov_fd(
+                self._hip,
+                aov_name=aov_name,
+                fd=fd.value,
+                alloc_bytes=int(alloc_sz.value),
+                data_bytes=int(data_sz.value),
                 width=int(w.value),
                 height=int(h.value),
-                data_bytes=int(data_sz.value),
-                alloc_bytes=int(alloc_sz.value),
-                dev_ptr=int(dev_ptr.value),
-                ext_mem=int(ext_mem.value),
-                _hip=self._hip,
+                generation=aov_gen,
             )
             self._mapped_aovs[key] = handle
             return handle

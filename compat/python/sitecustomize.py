@@ -28,6 +28,15 @@ import os
 import sys
 from typing import Any
 
+try:
+    from radeon_config import trace_event as _trace_event
+except Exception:
+    try:
+        from compat.python.radeon_config import trace_event as _trace_event
+    except Exception:
+        def _trace_event(layer: str, action: str, **fields: Any) -> None:
+            return None
+
 if os.environ.get("ISAAC_RADEON_SENSOR_COMPAT", "0") == "1" or os.environ.get("ISAAC_RADEON_REPLICATOR_COMPAT", "0") == "1":
     try:
         from isaac_radeon_sensors import _META_FINDER
@@ -88,6 +97,7 @@ class _RocmTorchFinder(importlib.abc.MetaPathFinder):
                 _preload_system_libdrm()
                 if self._rocm_dir not in sys.path:
                     sys.path.append(self._rocm_dir)
+                _trace_event("ROCM_TORCH", "redirect_import", module=fullname, rocm_dir=self._rocm_dir)
                 return spec
         finally:
             self._active = False
@@ -118,6 +128,7 @@ class _SimulationAppLoaderWrapper(importlib.abc.Loader):
             cfg = getattr(sim_cls, "DEFAULT_LAUNCHER_CONFIG", None)
             if isinstance(cfg, dict) and cfg.get("multi_gpu") is True:
                 cfg["multi_gpu"] = False
+                _trace_event("SINGLE_GPU", "default_multi_gpu_disabled", module=getattr(module, "__name__", ""))
         if _ROCM_TORCH_DIR and sim_cls is not None:
             orig_init = getattr(sim_cls, "__init__", None)
             if callable(orig_init) and not getattr(orig_init, "_isaac_radeon_rocm_torch_wrapped", False):
