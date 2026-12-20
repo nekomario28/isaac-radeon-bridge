@@ -241,6 +241,196 @@ def _apply_newton_radeon_compat() -> bool:
     return False
 
 
+class _NewtonFabricToUsdBridge:
+    """Mirrors live Newton GPU body poses into the USD Session Layer when UsdImaging drives Hydra.
+
+    `isaacsim.physics.newton` writes dynamic rigid-body transforms (`body_q`) only to Fabric
+    (`omni:fabric:worldMatrix`). When `/app/useFabricSceneDelegate=false` (default on the Radeon
+    compatibility lane so UsdImaging feeds full MDL/MaterialX/UsdSkel/HdGeomSubset scenes to
+    `HdRadeonPathTracer` and `HdStormRendererPlugin`), this bridge mirrors only the active dynamic
+    Newton bodies into the stage's Session Layer while playing and cleanly strips those Session
+    Layer overrides on STOP/CLOSE (never mutating source USD layers).
+    """
+
+    def __init__(self) -> None:
+        self._cache_key: tuple[int, int] | None = None
+        self._last_step_id: tuple[int, int] | None = None
+        self._entries: list[tuple[int, str, str, object, object]] = []
+        self._body_idx_by_path: dict[str, int] = {}
+        self._touched_paths: list[str] = []
+        self._touched_set: set[str] = set()
+
+    def reset(self) -> None:
+        self._cache_key = None
+        self._last_step_id = None
+        self._entries.clear()
+        self._body_idx_by_path.clear()
+        self._touched_paths.clear()
+        self._touched_set.clear()
+
+    def restore(self, stage) -> int:
+        """Remove Session-Layer transform overrides written during Play so Stop resets cleanly."""
+        if not self._touched_paths:
+            self.reset()
+            return 0
+        restored = 0
+        if stage is not None:
+            try:
+                sess = stage.GetSessionLayer()
+                if sess is not None:
+                    for path in reversed(self._touched_paths):
+                        pspec = sess.GetPrimAtPath(path)
+                        if pspec is None:
+                            continue
+                        changed = False
+                        for prop_name in ("xformOp:transform", "xformOpOrder"):
+                            if prop_name in pspec.properties:
+                                del pspec.properties[prop_name]
+                                changed = True
+                        if changed:
+                            restored += 1
+                        if (
+                            not pspec.properties
+                            and not pspec.nameChildren
+                            and pspec.nameParent is not None
+                            and pspec.name in pspec.nameParent.nameChildren
+                        ):
+                            del pspec.nameParent.nameChildren[pspec.name]
+            except Exception:
+                pass
+        self.reset()
+        return restored
+
+    def _build_cache(self, stage, model) -> None:
+        from pxr import Gf, Usd, UsdGeom
+
+        self._entries.clear()
+        self._body_idx_by_path.clear()
+        labels = list(getattr(model, "body_label", None) or ())
+        for idx, raw_path in enumerate(labels):
+            pstr = str(raw_path)
+            if pstr:
+                self._body_idx_by_path[pstr] = idx
+
+        xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+        for idx, raw_path in enumerate(labels):
+            pstr = str(raw_path)
+            if not pstr:
+                continue
+            prim = stage.GetPrimAtPath(pstr)
+            if not prim or not prim.IsValid() or not prim.IsA(UsdGeom.Xformable):
+                continue
+            xf = UsdGeom.Xformable(prim)
+            local_m = xf.GetLocalTransformation(Usd.TimeCode.Default())
+            scale_vec = Gf.Transform(local_m).GetScale()
+            scale_m = Gf.Matrix4d(1.0)
+            scale_m.SetScale(scale_vec)
+            parent = prim.GetParent()
+            parent_path = str(parent.GetPath()) if parent and parent.IsValid() else ""
+            if parent_path and parent_path not in self._body_idx_by_path and parent_path != "/":
+                parent_world_inv = xform_cache.GetLocalToWorldTransform(parent).GetInverse()
+            else:
+                parent_world_inv = Gf.Matrix4d(1.0)
+            self._entries.append((idx, pstr, parent_path, scale_m, parent_world_inv))
+
+    def sync(self, stage, newton_stage=None) -> bool:
+        if stage is None or os.environ.get("ISAAC_RADEON_DISABLE_NEWTON_USD_SYNC", "0") == "1":
+            return False
+        try:
+            import carb.settings
+
+            if bool(carb.settings.get_settings().get("/app/useFabricSceneDelegate")):
+                return False
+        except Exception:
+            pass
+
+        ns = newton_stage
+        if ns is None:
+            try:
+                import isaacsim.physics.newton.impl.extension as newton_ext
+
+                ns = getattr(newton_ext, "_newton_stage", None)
+            except Exception:
+                return False
+
+        if ns is None or not getattr(ns, "initialized", False) or not getattr(ns, "playing", False):
+            return False
+        model = getattr(ns, "model", None)
+        state = getattr(ns, "state_0", None)
+        body_q_arr = getattr(state, "body_q", None) if state is not None else None
+        if model is None or body_q_arr is None:
+            return False
+
+        step_count = int(getattr(ns, "simulation_step_count", 0))
+        step_id = (id(model), step_count)
+        if step_id == self._last_step_id:
+            return False
+
+        cache_key = (id(stage), id(model))
+        if cache_key != self._cache_key:
+            self._build_cache(stage, model)
+            self._cache_key = cache_key
+
+        if not self._entries:
+            self._last_step_id = step_id
+            return False
+
+        body_q = body_q_arr.numpy()
+        n_bodies = int(len(body_q))
+        if n_bodies == 0:
+            return False
+
+        from pxr import Gf, Sdf, Usd
+
+        world_mats: dict[int, object] = {}
+        for idx, _pstr, _ppath, _sm, _pinv in self._entries:
+            if idx >= n_bodies:
+                continue
+            q = body_q[idx]
+            px, py, pz, qx, qy, qz, qw = (
+                float(q[0]),
+                float(q[1]),
+                float(q[2]),
+                float(q[3]),
+                float(q[4]),
+                float(q[5]),
+                float(q[6]),
+            )
+            rot = Gf.Rotation(Gf.Quatd(qw, qx, qy, qz))
+            world_mats[idx] = Gf.Matrix4d(rot, Gf.Vec3d(px, py, pz))
+
+        sess = stage.GetSessionLayer()
+        updated = False
+        with Usd.EditContext(stage, sess):
+            for idx, pstr, parent_path, scale_m, static_parent_inv in self._entries:
+                wmat = world_mats.get(idx)
+                if wmat is None:
+                    continue
+                prim = stage.GetPrimAtPath(pstr)
+                if not prim or not prim.IsValid():
+                    continue
+                p_idx = self._body_idx_by_path.get(parent_path)
+                if p_idx is not None and p_idx in world_mats:
+                    parent_inv = world_mats[p_idx].GetInverse()
+                else:
+                    parent_inv = static_parent_inv
+                local_mat = scale_m * wmat * parent_inv
+                if pstr not in self._touched_set:
+                    self._touched_set.add(pstr)
+                    self._touched_paths.append(pstr)
+                    prim.CreateAttribute("xformOpOrder", Sdf.ValueTypeNames.TokenArray, False).Set(
+                        ["xformOp:transform"]
+                    )
+                xattr = prim.GetAttribute("xformOp:transform")
+                if not xattr or not xattr.IsValid():
+                    xattr = prim.CreateAttribute("xformOp:transform", Sdf.ValueTypeNames.Matrix4d, False)
+                xattr.Set(local_mat)
+                updated = True
+
+        self._last_step_id = step_id
+        return updated
+
+
 class RadeonStageAutoRouteExtension(omni.ext.IExt):
     def on_startup(self, _ext_id: str) -> None:
         self._stage_sub = None
@@ -252,6 +442,7 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         self._storm_light_tick = 0
         self._router = RadeonOgSensorRouter()
         self._skel_bridge = _FsdUsdSkelBridge()
+        self._newton_usd_bridge = _NewtonFabricToUsdBridge()
         self._playing = False
 
         if os.environ.get("ISAAC_RADEON_DISABLE_AUTOROUTE", "0") == "1":
@@ -299,6 +490,11 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
     def on_shutdown(self) -> None:
         self._router.stop()
         self._skel_bridge.reset()
+        try:
+            ctx = omni.usd.get_context()
+            self._newton_usd_bridge.restore(ctx.get_stage() if ctx is not None else None)
+        except Exception:
+            self._newton_usd_bridge.reset()
         self._stage_sub = None
         self._timeline_sub = None
         self._update_sub = None
@@ -314,9 +510,12 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
             self._playing = False
             self._router.stop()
             self._skel_bridge.reset()
+            ctx = omni.usd.get_context()
+            self._newton_usd_bridge.restore(ctx.get_stage() if ctx is not None else None)
             return
         if event.type in (opened, loaded):
             self._skel_bridge.reset()
+            self._newton_usd_bridge.reset()
             self._storm_light_dirty = True
             asyncio.ensure_future(self._route_current_stage_async())
 
@@ -337,6 +536,8 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
             self._playing = False
             if event.type == stop_ev:
                 self._router.stop()
+                ctx = omni.usd.get_context()
+                self._newton_usd_bridge.restore(ctx.get_stage() if ctx is not None else None)
         elif event.type == time_ev:
             try:
                 ctx = omni.usd.get_context()
@@ -366,8 +567,10 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
             if stage is not None and tl is not None:
                 if self._skel_bridge._has_skel or self._skel_bridge._stage_id != id(stage):
                     self._skel_bridge.sync(stage, float(tl.get_current_time()))
-                if self._playing and self._router._active and tl.is_playing():
-                    self._router.step(stage, float(tl.get_current_time()))
+                if self._playing and tl.is_playing():
+                    self._newton_usd_bridge.sync(stage)
+                    if self._router._active:
+                        self._router.step(stage, float(tl.get_current_time()))
         except Exception as exc:
             carb.log_warn(f"[isaac.radeon.stage.autoroute] sensor publish tick warning: {exc}")
 

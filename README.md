@@ -12,7 +12,11 @@ Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 | ![TurtleBot3 Lime CAD USD rendered live in Isaac Sim 6.0.1 on RX 7800 XT](docs/assets/radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png) | ![Anisotropic metal, backlit SSS, dual-lobe clearcoat, and Charlie sheen on RX 7800 XT](docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png) |
 
 <details>
-<summary>More live RX 7800 XT renders (v7.2 MaterialX/Multi-UV/UDIM, Kitless Isaac Lab Vulkan Path Tracer, Multi-Cam RL, Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
+<summary>More live RX 7800 XT renders (Omniverse Warehouse MDL Path Tracing, v7.2 MaterialX/Multi-UV/UDIM, Kitless Isaac Lab Vulkan Path Tracer, Multi-Cam RL, Textured HDRI Lab, Animated 2-SPP, Studio Optics, Robotics Lab, Multi-Physics & Storm Shadows)</summary>
+
+| Official Omniverse `full_warehouse.usd` (`3,471` MDL / `131` S3 textures / `141` BLASes, `~55 FPS` @ `realtime`) | Official Omniverse `small_warehouse_digital_twin.usd` (`100` MDL / `125` S3 textures / `117` BLASes, `~46 FPS` @ `realtime`) |
+|---|---|
+| ![Official Omniverse full_warehouse.usd path-traced with MDL textures on RX 7800 XT](docs/assets/radeon-pathtracer-full-warehouse-mdl-rx7800xt.png) | ![Official Omniverse small_warehouse_digital_twin.usd path-traced with MDL textures on RX 7800 XT](docs/assets/radeon-pathtracer-digital-twin-warehouse-rx7800xt.png) |
 
 | `HdRadeonPathTracer v7.2` (MaterialX Graph · Multi-UV `st0`/`st1` · `<UDIM>` 4-Tile) | Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (Zero-Copy Vulkan→HIP 4-AOV) |
 |---|---|
@@ -67,7 +71,7 @@ cd isaac-radeon-bridge
 cd ~/isaacsim
 ./isaac-sim.sh                                                   # Full GUI Editor (Radeon Path Tracer ON; --storm for raster)
 ./python.sh standalone_examples/api/isaacsim.core.experimental.api/add_cubes.py
-./isaac-sim.newton.sh                                            # Full GUI Editor with Newton GPU Physics
+./isaac-sim.newton.sh --radeon-pathtracer                        # Full GUI Editor with Newton GPU Physics + Vulkan Path Tracer (`--storm` for raster)
 source setup_python_env.sh                                       # Enable plain `python my_script.py` in this shell
 
 # Or launch from any directory:
@@ -87,7 +91,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 
 | Subsystem | Status | Implementation |
 |---|---|---|
-| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query` v7.3) + standalone zero-USD C ABI v4 (`libradeon_pathtracer_engine.so`): **1080p Catmull-Rom + RCAS spatial upscaling (`~100–104 FPS`, `1.91–1.95×` over native)**, **`33.6%` RADV Vulkan BLAS compaction**, **`0.81 ms` deformable/UsdSkel BLAS refit**, double-buffered ping-pong zero-copy `GetResource()`, 5-AOV Vulkan→HIP/ZLUDA zero-copy `OPAQUE_FD` export with fail-closed PCI BDF coherence & monotonic AOV generations, MaterialX multi-hop node graphs (`StandardSurface`/`OpenPBR`, `ND_tiledimage`/`ND_place2d`/`ND_multiply`/`ND_normalmap`/`ND_separate`), Multi-UV (`st0`/`st1`), `<UDIM>` multi-tile textures, NRD-style Split Diffuse/Specular 5-pass SVGF + Virtual Motion Vectors + FXAA 3.11 + OIDN 2.x (trace-resolution scratch + 2-run determinism guard + quality selector), bounded spatiotemporal ReSTIR-DI (512-light CDF) & ReSTIR-GI with Bitterli Eq. 49 Pairwise-MIS Spatial Reuse, Emissive Mesh Light NEE, `CylinderLight`/`PortalLight`, Ortho/DoF, `BasisCurves`/`Points`, **8/8 AMD-native Replicator SDG annotators** |
+| **Hardware Path Tracing** | Supported | Clean-room Hydra delegate (`HdRadeonRendererPlugin`, Vulkan `VK_KHR_ray_query` v7.3) + standalone zero-USD C ABI v4 (`libradeon_pathtracer_engine.so`): **1080p Catmull-Rom + RCAS spatial upscaling (`~100–104 FPS`, `1.91–1.95×` over native)**, **Omniverse Warehouse MDL/UE4/OmniPBR/OmniGlass direct extraction (`full_warehouse.usd` `~55 FPS` / `small_warehouse_digital_twin.usd` `~46 FPS` @ `realtime`) with `1024` bindless texture slots, stage-switch texture reclamation & 64-bit content-hash BLAS deduplication**, **`33.6%` RADV Vulkan BLAS compaction**, **`0.81 ms` deformable/UsdSkel BLAS refit**, double-buffered ping-pong zero-copy `GetResource()`, 5-AOV Vulkan→HIP/ZLUDA zero-copy `OPAQUE_FD` export with fail-closed PCI BDF coherence & monotonic AOV generations, MaterialX multi-hop node graphs (`StandardSurface`/`OpenPBR`, `ND_tiledimage`/`ND_place2d`/`ND_multiply`/`ND_normalmap`/`ND_separate`), Multi-UV (`st0`/`st1`), `<UDIM>` multi-tile textures, NRD-style Split Diffuse/Specular 5-pass SVGF + Virtual Motion Vectors + FXAA 3.11 + OIDN 2.x (trace-resolution scratch + 2-run determinism guard + quality selector), bounded spatiotemporal ReSTIR-DI (512-light CDF) & ReSTIR-GI with Bitterli Eq. 49 Pairwise-MIS Spatial Reuse, Emissive Mesh Light NEE, `CylinderLight`/`PortalLight`, Ortho/DoF, `BasisCurves`/`Points`, **8/8 AMD-native Replicator SDG annotators** |
 | **Rasterizer & Shadows** | Supported | OpenUSD Hydra Storm + 2048×2048 Soft-PCF shadow maps + Session-Layer photometric normalization (`--storm`) |
 | **GPU-PhysX & Newton** | Supported | 485/485 stock PhysX 5 GPU kernels, 50/50 `libPhysXGpu_64.so` symbols, **6/6 PhysX 5 GPU (ZLUDA) vs CPU 1-to-1 trajectory/contact-force parity + bit-exact (`0.0` drift) GPU determinism**, full GPU mesh-to-mesh collisions (`convexDecomposition` / `triangleMesh` / SDF) & 16-env GPU mesh-manipulation RL (`1,740 env-steps/s`), `omni.physx.tensors` (`ArticulationView` / `RigidContactView`), Kit `carb.cudainterop`, Newton GPU cloth/MPM/CUDA Graph |
 | **Sensors, Replicator & ROS 2** | Supported | Official C++ `isaacsim.ros2.bridge`, Vulkan Ray-Query Camera/LiDAR routing, reusable zero-copy multi-camera `HdRadeonPathTracer` → ROCm PyTorch tensor bridge (`4 cams × 5 AOVs`), `RadeonCamera` & `RadeonReplicatorAnnotator` AOVs, ROS 2 Rolling `dma-buf` zero-copy IPC, Nav2 & MoveIt 2 |

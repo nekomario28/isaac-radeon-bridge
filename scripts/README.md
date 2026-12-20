@@ -23,6 +23,7 @@ Use `scripts/run-radeon-regression-suite.sh` to validate both offline static/uni
 - `./scripts/run-radeon-regression-suite.sh --quick` — `--offline` + core RX 7800 XT hardware gates (`kitless-pathtracer`, `pathtracer-v73-kitless-v2`, `pathtracer-v73-adversarial`, `isaaclab-cuda-graph`, `physx-mesh-collisions`, `physx-gpu-cpu-parity`, `pathtracer-v72`; `11` gates).
 - `./scripts/run-radeon-regression-suite.sh --full` — `--quick` + `official-compat`, `storm-visual-fidelity`, `pathtracer-restir-gi`, `pathtracer-multicam-rl`, `p22-two-process-ipc`, and `nav2-closed-loop` (`17` gates).
 - `./scripts/run-radeon-regression-suite.sh --list` / `--only <gate1,gate2>` / `--json-summary <path>` / `--check-baseline` (enforces `scripts/check-regression-receipt.py` against `ci/rx7800xt-regression-baseline.json`).
+- `./python.sh -B scripts/probe-warehouse-mdl-pathtracer.py` — live RX 7800 XT Omniverse S3 warehouse MDL/texture path-tracing (`full_warehouse.usd` + `small_warehouse_digital_twin.usd`) + Newton GPU visual drop & Reset-on-Stop verification probe (network-backed S3 USD assets; run manually alongside `--quick`/`--full`).
 
 Prefer these for current manual milestone validation:
 

@@ -1453,6 +1453,18 @@ public:
         return engine.get();
     }
 
+    void maybeReclaimTexturesOnEmptySceneLocked() {
+        if (!meshes.empty() || !materials.empty() || !lights.empty()) return;
+        if (!inFlightTextures.empty()) return;
+        if (textures.empty() && textureCache.empty() && udimTable.empty() && uploadedHdriTexId < 0) return;
+        textures.clear();
+        textureCache.clear();
+        udimTable.clear();
+        uploadedHdriTexId = -1;
+        texturesDirty = true;
+        udimDirty = true;
+    }
+
     void syncSceneToGpuLocked() {
         const uint64_t curVer = sceneVersion.load();
         if (curVer == uploadedVersion && !texturesDirty) return;
@@ -2279,6 +2291,7 @@ public:
         if (param) {
             std::lock_guard<std::mutex> lock(param->mutex);
             param->meshes.erase(GetId());
+            param->maybeReclaimTexturesOnEmptySceneLocked();
             param->sceneVersion.fetch_add(1);
         }
     }
@@ -2657,6 +2670,7 @@ public:
         if (param) {
             std::lock_guard<std::mutex> lock(param->mutex);
             param->meshes.erase(GetId());
+            param->maybeReclaimTexturesOnEmptySceneLocked();
             param->sceneVersion.fetch_add(1);
         }
     }
@@ -2911,6 +2925,7 @@ public:
         if (param) {
             std::lock_guard<std::mutex> lock(param->mutex);
             param->meshes.erase(GetId());
+            param->maybeReclaimTexturesOnEmptySceneLocked();
             param->sceneVersion.fetch_add(1);
         }
     }
@@ -4250,6 +4265,7 @@ public:
         if (param) {
             std::lock_guard<std::mutex> lock(param->mutex);
             param->materials.erase(GetId());
+            param->maybeReclaimTexturesOnEmptySceneLocked();
             param->sceneVersion.fetch_add(1);
         }
     }
@@ -4345,6 +4361,7 @@ public:
         if (param) {
             std::lock_guard<std::mutex> lock(param->mutex);
             param->lights.erase(GetId());
+            param->maybeReclaimTexturesOnEmptySceneLocked();
             param->sceneVersion.fetch_add(1);
         }
     }

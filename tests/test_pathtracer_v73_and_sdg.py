@@ -1046,10 +1046,318 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn('exts."isaacsim.physics.newton".capture_graph_physics_step = false', newton_kit)
         self.assertIn("def _apply_newton_radeon_compat()", autoroute_py)
         self.assertIn("cfg.use_cuda_graph = False", autoroute_py)
+        self.assertIn("class _NewtonFabricToUsdBridge:", autoroute_py)
+        self.assertIn("self._newton_usd_bridge.sync(stage)", autoroute_py)
+        self.assertIn("self._newton_usd_bridge.restore(", autoroute_py)
         # _on_update must check HdStormRendererPlugin before calling stage.Traverse()
         upd_idx = autoroute_py.index("def _on_update(")
-        upd_body = autoroute_py[upd_idx : upd_idx + 900]
+        upd_body = autoroute_py[upd_idx : upd_idx + 1100]
         self.assertLess(upd_body.index("HdStormRendererPlugin"), upd_body.index("stage.Traverse()"))
+
+        # 8) Stage-switch texture reclamation must run from every Rprim/Material/Light Finalize path
+        self.assertIn("void maybeReclaimTexturesOnEmptySceneLocked()", hydra_cpp)
+        self.assertGreaterEqual(hydra_cpp.count("param->maybeReclaimTexturesOnEmptySceneLocked();"), 5)
+
+    def test_newton_fabric_to_usd_bridge_behavior_and_session_restore(self) -> None:
+        import os
+        import types
+        from unittest import mock
+
+        # Load extension module in isolation using lightweight omni/carb/pxr fakes.
+        fake_omni = types.ModuleType("omni")
+        fake_omni_ext = types.ModuleType("omni.ext")
+        fake_omni_ext.IExt = object
+        fake_omni_kit = types.ModuleType("omni.kit")
+        fake_omni_kit_app = types.ModuleType("omni.kit.app")
+        fake_omni_tl = types.ModuleType("omni.timeline")
+        fake_omni_usd = types.ModuleType("omni.usd")
+        fake_omni.ext = fake_omni_ext
+        fake_omni.kit = fake_omni_kit
+        fake_omni_kit.app = fake_omni_kit_app
+        fake_omni.timeline = fake_omni_tl
+        fake_omni.usd = fake_omni_usd
+        fake_carb = types.ModuleType("carb")
+        fake_carb_settings = types.ModuleType("carb.settings")
+        fsd_state = {"val": False}
+
+        class _FakeSettings:
+            def get(self, key: str):
+                if key == "/app/useFabricSceneDelegate":
+                    return fsd_state["val"]
+                return None
+
+            def set(self, _k: str, _v: object) -> None:
+                pass
+
+        fake_carb_settings.get_settings = lambda: _FakeSettings()
+        fake_carb.settings = fake_carb_settings
+        fake_carb.log_info = lambda *_a, **_kw: None
+        fake_carb.log_warn = lambda *_a, **_kw: None
+
+        # Minimal row-vector 4x4 matrix math matching pxr.Gf conventions (t in row 3).
+        class _Vec3d(tuple):
+            def __new__(cls, x=0.0, y=0.0, z=0.0):
+                return super().__new__(cls, (float(x), float(y), float(z)))
+
+        class _Quatd:
+            def __init__(self, real: float, i: float, j: float, k: float) -> None:
+                self.r, self.i, self.j, self.k = float(real), float(i), float(j), float(k)
+
+        class _Rotation:
+            def __init__(self, q: _Quatd) -> None:
+                self.q = q
+
+        class _Matrix4d:
+            def __init__(self, *args) -> None:
+                if len(args) == 1 and isinstance(args[0], (int, float)):
+                    v = float(args[0])
+                    self.m = [[v if r == c else 0.0 for c in range(4)] for r in range(4)]
+                elif len(args) == 1 and isinstance(args[0], list):
+                    self.m = [list(row) for row in args[0]]
+                elif len(args) == 2 and isinstance(args[0], _Rotation):
+                    q = args[0].q
+                    t = args[1]
+                    w, x, y, z = q.r, q.i, q.j, q.k
+                    self.m = [
+                        [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 0.0],
+                        [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w), 0.0],
+                        [2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y), 0.0],
+                        [t[0], t[1], t[2], 1.0],
+                    ]
+                else:
+                    self.m = [[1.0 if r == c else 0.0 for c in range(4)] for r in range(4)]
+
+            def SetScale(self, s: _Vec3d) -> None:
+                self.m = [
+                    [s[0], 0.0, 0.0, 0.0],
+                    [0.0, s[1], 0.0, 0.0],
+                    [0.0, 0.0, s[2], 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]
+
+            def GetInverse(self) -> "_Matrix4d":
+                # Pure rigid-body inverse suffices for test (R^T and -t * R^T)
+                rT = [[self.m[c][r] for c in range(3)] for r in range(3)]
+                tx, ty, tz = self.m[3][0], self.m[3][1], self.m[3][2]
+                it = [
+                    -(tx * rT[0][c] + ty * rT[1][c] + tz * rT[2][c])
+                    for c in range(3)
+                ]
+                return _Matrix4d([
+                    [rT[0][0], rT[0][1], rT[0][2], 0.0],
+                    [rT[1][0], rT[1][1], rT[1][2], 0.0],
+                    [rT[2][0], rT[2][1], rT[2][2], 0.0],
+                    [it[0], it[1], it[2], 1.0],
+                ])
+
+            def __mul__(self, other: "_Matrix4d") -> "_Matrix4d":
+                out = [[0.0] * 4 for _ in range(4)]
+                for r in range(4):
+                    for c in range(4):
+                        out[r][c] = sum(self.m[r][k] * other.m[k][c] for k in range(4))
+                return _Matrix4d(out)
+
+        class _Transform:
+            def __init__(self, mat: _Matrix4d) -> None:
+                self._mat = mat
+
+            def GetScale(self) -> _Vec3d:
+                return _Vec3d(self._mat.m[0][0], self._mat.m[1][1], self._mat.m[2][2])
+
+        class _PrimSpec:
+            def __init__(self, name: str, parent=None) -> None:
+                self.name = name
+                self.nameParent = parent
+                self.properties: dict[str, object] = {}
+                self.nameChildren: dict[str, "_PrimSpec"] = {}
+
+        class _SessionLayer:
+            def __init__(self) -> None:
+                self.root = _PrimSpec("")
+
+            def ensure_prim(self, path: str) -> _PrimSpec:
+                cur = self.root
+                for seg in [p for p in path.split("/") if p]:
+                    if seg not in cur.nameChildren:
+                        cur.nameChildren[seg] = _PrimSpec(seg, cur)
+                    cur = cur.nameChildren[seg]
+                return cur
+
+            def GetPrimAtPath(self, path: str):
+                cur = self.root
+                for seg in [p for p in path.split("/") if p]:
+                    cur = cur.nameChildren.get(seg)
+                    if cur is None:
+                        return None
+                return cur
+
+        class _Attr:
+            def __init__(self, prim, name: str) -> None:
+                self._prim = prim
+                self._name = name
+
+            def IsValid(self) -> bool:
+                return True
+
+            def Set(self, val) -> None:
+                if self._prim._stage._edit_layer is self._prim._stage._sess:
+                    ps = self._prim._stage._sess.ensure_prim(self._prim._path)
+                    ps.properties[self._name] = val
+                else:
+                    self._prim._authored[self._name] = val
+
+        class _Prim:
+            def __init__(self, stage, path: str, local_m: _Matrix4d, world_m: _Matrix4d, parent=None) -> None:
+                self._stage = stage
+                self._path = path
+                self._local_m = local_m
+                self._world_m = world_m
+                self._parent = parent
+                self._authored: dict[str, object] = {}
+
+            def IsValid(self) -> bool:
+                return True
+
+            def IsA(self, _cls) -> bool:
+                return True
+
+            def GetPath(self) -> str:
+                return self._path
+
+            def GetParent(self):
+                return self._parent
+
+            def CreateAttribute(self, name: str, _vtype, _custom: bool):
+                return _Attr(self, name)
+
+            def GetAttribute(self, name: str):
+                return _Attr(self, name)
+
+        class _Stage:
+            def __init__(self) -> None:
+                self._sess = _SessionLayer()
+                self._edit_layer = None
+                self._prims: dict[str, _Prim] = {}
+
+            def GetSessionLayer(self):
+                return self._sess
+
+            def GetPrimAtPath(self, path: str):
+                return self._prims.get(path)
+
+        class _EditContext:
+            def __init__(self, stage: _Stage, layer) -> None:
+                self._stage = stage
+                self._layer = layer
+                self._prev = None
+
+            def __enter__(self):
+                self._prev = self._stage._edit_layer
+                self._stage._edit_layer = self._layer
+
+            def __exit__(self, *_exc):
+                self._stage._edit_layer = self._prev
+
+        class _Xformable:
+            def __init__(self, prim: _Prim) -> None:
+                self._prim = prim
+
+            def GetLocalTransformation(self, _tc):
+                return self._prim._local_m
+
+        class _XformCache:
+            def __init__(self, _tc) -> None:
+                pass
+
+            def GetLocalToWorldTransform(self, prim: _Prim):
+                return prim._world_m
+
+        fake_pxr = types.ModuleType("pxr")
+        fake_gf = types.SimpleNamespace(Vec3d=_Vec3d, Quatd=_Quatd, Rotation=_Rotation, Matrix4d=_Matrix4d, Transform=_Transform)
+        fake_sdf = types.SimpleNamespace(ValueTypeNames=types.SimpleNamespace(TokenArray="TokenArray", Matrix4d="Matrix4d"))
+        fake_usd = types.SimpleNamespace(TimeCode=types.SimpleNamespace(Default=lambda: 0.0), EditContext=_EditContext)
+        fake_usdgeom = types.SimpleNamespace(Xformable=_Xformable, XformCache=_XformCache)
+        fake_pxr.Gf = fake_gf
+        fake_pxr.Sdf = fake_sdf
+        fake_pxr.Usd = fake_usd
+        fake_pxr.UsdGeom = fake_usdgeom
+
+        fake_pkg = types.ModuleType("isaac_radeon_stage_autoroute")
+        fake_router_mod = types.ModuleType("isaac_radeon_stage_autoroute.ros2_og_router")
+        fake_router_mod.RadeonOgSensorRouter = object
+
+        ext_path = REPO_ROOT / "extensions/isaac.radeon.stage.autoroute/isaac_radeon_stage_autoroute/extension.py"
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "omni": fake_omni,
+                "omni.ext": fake_omni_ext,
+                "omni.kit": fake_omni_kit,
+                "omni.kit.app": fake_omni_kit_app,
+                "omni.timeline": fake_omni_tl,
+                "omni.usd": fake_omni_usd,
+                "carb": fake_carb,
+                "carb.settings": fake_carb_settings,
+                "pxr": fake_pxr,
+                "isaac_radeon_stage_autoroute": fake_pkg,
+                "isaac_radeon_stage_autoroute.ros2_og_router": fake_router_mod,
+            },
+        ):
+            spec = importlib.util.spec_from_file_location("isaac_radeon_stage_autoroute.extension", ext_path)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            stage = _Stage()
+            world_p = _Prim(stage, "/World", _Matrix4d(1.0), _Matrix4d(_Rotation(_Quatd(1, 0, 0, 0)), _Vec3d(10, 0, 0)))
+            cube_local = _Matrix4d(1.0)
+            cube_local.SetScale(_Vec3d(2.0, 2.0, 2.0))
+            cube_p = _Prim(stage, "/World/DropCube", cube_local, cube_local, parent=world_p)
+            stage._prims["/World"] = world_p
+            stage._prims["/World/DropCube"] = cube_p
+
+            class _FakeBodyQ:
+                def __init__(self, rows) -> None:
+                    self._rows = rows
+
+                def numpy(self):
+                    return self._rows
+
+            ns = types.SimpleNamespace(
+                initialized=True,
+                playing=True,
+                simulation_step_count=1,
+                model=types.SimpleNamespace(body_label=["/World/DropCube"]),
+                state_0=types.SimpleNamespace(body_q=_FakeBodyQ([[10.5, 1.0, 0.2, 0.0, 0.0, 0.0, 1.0]])),
+            )
+
+            bridge = mod._NewtonFabricToUsdBridge()
+            # 1) Sync writes scaled local transform relative to parent (/World at x=10 -> local x=0.5) into Session Layer only
+            self.assertTrue(bridge.sync(stage, newton_stage=ns))
+            pspec = stage.GetSessionLayer().GetPrimAtPath("/World/DropCube")
+            self.assertIsNotNone(pspec)
+            self.assertEqual(pspec.properties["xformOpOrder"], ["xformOp:transform"])
+            mat = pspec.properties["xformOp:transform"]
+            self.assertAlmostEqual(mat.m[0][0], 2.0, places=5)
+            self.assertAlmostEqual(mat.m[3][0], 0.5, places=5)
+            self.assertAlmostEqual(mat.m[3][1], 1.0, places=5)
+            self.assertAlmostEqual(mat.m[3][2], 0.2, places=5)
+            self.assertEqual(cube_p._authored, {})
+
+            # 2) Same step_count is a fast no-op
+            self.assertFalse(bridge.sync(stage, newton_stage=ns))
+
+            # 3) FSD enabled or env opt-out skips sync cleanly
+            ns.simulation_step_count = 2
+            fsd_state["val"] = True
+            self.assertFalse(bridge.sync(stage, newton_stage=ns))
+            fsd_state["val"] = False
+            with mock.patch.dict(os.environ, {"ISAAC_RADEON_DISABLE_NEWTON_USD_SYNC": "1"}):
+                self.assertFalse(bridge.sync(stage, newton_stage=ns))
+
+            # 4) restore() removes Session-Layer overrides and prunes empty Session-Layer prim specs cleanly
+            self.assertEqual(bridge.restore(stage), 1)
+            self.assertIsNone(stage.GetSessionLayer().GetPrimAtPath("/World/DropCube"))
 
 
 if __name__ == "__main__":
