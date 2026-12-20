@@ -1,6 +1,14 @@
-# Current P22 frontier — repaired FD alias / Hosted requalification blocked
+# Current P22 frontier — Hosted CI unblocked & `rosidl::BufferBackend` two-process qualified
 
-Updated 2026-12-08. P22 local Linux Vulkan external-memory, DMA-BUF/DRM timeline loan, and same-allocation OPAQUE_FD↔DMA_BUF parity primitives are verified on `main`; two-process ROS `rosidl::BufferBackend` endpoint matching remains open future work.
+Updated 2026-12-20. P22 local Linux Vulkan external-memory, DMA-BUF/DRM timeline loan, same-allocation `OPAQUE_FD`↔`DMA_BUF` parity, Hosted pinned ROS 2 Rolling provenance, and Hosted two-process `rosidl::BufferBackend` (`pluginlib` + `AF_UNIX` `SCM_RIGHTS` + `SO_PEERCRED` + P21 `retire_loan()`) verification are all passing on `main`.
+
+## 2026-12-20 Hosted CI & RX 7800 XT Requalification Receipts
+
+- **Hosted pinned ROS 2 Rolling provenance** (`.github/workflows/p22-rolling-rootfs-provenance.yml`, `ubuntu-24.04`, run [`50641441327`](https://github.com/nekomario28/isaac-radeon-bridge/actions/runs/50641441327) on `f83e887`): **SUCCESS** (`PASS_P22_LIFECYCLE_CLASSIFIER_REGRESSIONS`, `PASS_P22_PINNED_ROLLING_PROVENANCE`, `ros@sha256:812a4b6ab03877842545398d99cf15dc25a01ff8065e8c1e117cd3750c7ca5c8`, `ros-rolling-rmw-fastrtps-cpp=9.5.2-1resolute.20260811.210112`). The earlier 2026-09-04 Hosted pre-start outage is no longer present.
+- **Hosted `rosidl::BufferBackend` Colcon & Pluginlib qualification** (`.github/workflows/ci.yml` -> `scripts/verify-ros2-rolling-colcon-docker.sh`, `ubuntu-latest` / `ros:rolling-ros-base`): builds all 3 split packages (`vulkan_buffer_backend_msgs`, `vulkan_buffer`, `vulkan_buffer_backend`), verifies `pluginlib::ClassLoader<rosidl::BufferBackend>` discovery, remote-peer `nullptr` CPU DDS fallback, **true two-process (`fork()`) `AF_UNIX` `SCM_RIGHTS` + `SO_PEERCRED` byte-exact `memfd` roundtrip** (`ROS2_ROLLING_TWO_PROCESS_BUFFER_BACKEND_ROUNDTRIP=PASS`), and **P21 `retire_loan()` stale-token rejection** (`ROS2_ROLLING_P21_RETIRE_LOAN_REJECTION=PASS`).
+- **Live RX 7800 XT P22 Phase 2 same-allocation parity** (`scripts/run-p22-phase2-same-allocation.sh` on `f83e887`): **`PASS_P22_PHASE2_SAME_ALLOCATION_PARITY`**, **`GO_REAL_ROSIDL_BUFFER_BACKEND`**, `missing_or_false=[]`, `device_wait_idle_zero=true`, `point_exact=true`, `meta_exact=true`, `failure_recovery_safe=true`.
+- **Live RX 7800 XT P22 two-process Vulkan DMA-BUF IPC** (`scripts/run-p22-two-process-ipc.sh`, included in `16/16` `--full` regression suite): **`PASS`** (`0 B` payload on wire, `4,096/4,096` bit-exact points, timeline semaphore `1->2`).
+- **Remaining boundary (explicitly not yet claimed)**: end-to-end two-process live `rmw_fastrtps_cpp` DDS wire publish/subscribe of real GPU `DMA_BUF` frames between two ROS 2 Rolling processes on a self-hosted RX 7800 XT runner (the historical Gate A/B diagnostic branch `diag/p22-backend-endpoint-match-control` below remains archived reference).
 
 ## Authority
 

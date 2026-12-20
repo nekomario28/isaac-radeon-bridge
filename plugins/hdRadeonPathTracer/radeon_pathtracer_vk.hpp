@@ -2549,7 +2549,21 @@ private:
         ai.pNext = devAddr ? &flags : nullptr;
         ai.allocationSize = req.size;
         ai.memoryTypeIndex = mt;
-        check(vkAllocateMemory(device_, &ai, nullptr, &b.memory), "vkAllocateMemory");
+        VkResult allocRes = vkAllocateMemory(device_, &ai, nullptr, &b.memory);
+        if (allocRes == VK_ERROR_OUT_OF_DEVICE_MEMORY && bonus != 0) {
+            uint32_t fallbackMt = memoryType(req.memoryTypeBits, required, preferred, 0);
+            if (fallbackMt != mt) {
+                mt = fallbackMt;
+                b.properties = memProps_.memoryTypes[mt].propertyFlags;
+                ai.memoryTypeIndex = mt;
+                allocRes = vkAllocateMemory(device_, &ai, nullptr, &b.memory);
+            }
+        }
+        if (allocRes != VK_SUCCESS) {
+            vkDestroyBuffer(device_, b.buffer, nullptr);
+            b.buffer = VK_NULL_HANDLE;
+            check(allocRes, "vkAllocateMemory");
+        }
         check(vkBindBufferMemory(device_, b.buffer, b.memory, 0), "vkBindBufferMemory");
         if (map) {
             check(vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");

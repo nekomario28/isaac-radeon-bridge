@@ -108,7 +108,7 @@ isaac_radeon_classify_pci_device() {
   case "$dev_hex" in
     7551)
       echo "1|RDNA4|gfx1201||Radeon AI PRO R9700 (32 GB, Navi 48)" ;;
-    7550)
+    7550|7552)
       echo "1|RDNA4|gfx1201||RX 9070 / 9070 XT / 9070 GRE (Navi 48)" ;;
     7590)
       echo "1|RDNA4|gfx1200||RX 9060 / 9060 XT (Navi 44)" ;;
@@ -128,6 +128,8 @@ isaac_radeon_classify_pci_device() {
       echo "2|RDNA3.5|gfx1151||Radeon 8060S / Strix Halo" ;;
     150e)
       echo "2|RDNA3.5|gfx1150||Radeon 890M / Strix Point" ;;
+    1114)
+      echo "2|RDNA3.5|gfx1152||Radeon 860M/840M / Krackan Point" ;;
     15bf|15c8)
       echo "2|RDNA3_APU|gfx1103|11.0.0|Radeon 780M/760M APU" ;;
     13c0|164e|1681|1638)
