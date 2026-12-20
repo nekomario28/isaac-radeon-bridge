@@ -42,6 +42,7 @@ from compat.isaaclab_radeon_renderer import (
 from compat.radeon_pathtracer_tensor_bridge import (
     _resolve_hip_library,
     import_external_memory_aov_fd,
+    verify_vulkan_hip_device_coherence,
 )
 
 
@@ -132,9 +133,25 @@ def run_capi_adversarial() -> dict:
     _keep, md, mat, light = _make_basic_scene()
 
     try:
-        # 0. Structural ABI handshake & monotonic AOV generation contract
-        assert int(lib.rpt_abi_version()) == 3, f"unexpected rpt_abi_version: {lib.rpt_abi_version()}"
+        # 0. Structural ABI handshake, Vulkan<->HIP PCI BDF coherence & monotonic AOV generation contract
+        assert int(lib.rpt_abi_version()) == 4, f"unexpected rpt_abi_version: {lib.rpt_abi_version()}"
         assert int(lib.rpt_aov_generation(eng)) == 0, "fresh engine must start at aov_generation == 0"
+        vk_name = lib.rpt_device_name(eng).decode("utf-8", errors="replace")
+        vk_bdf = lib.rpt_device_pci_bus_id(eng).decode("utf-8", errors="replace").strip().lower()
+        assert vk_bdf, f"rpt_device_pci_bus_id returned empty string for {vk_name}"
+        verified_vk, verified_hip = verify_vulkan_hip_device_coherence(
+            hip, vk_bdf, hip_device=0, vk_device_name=vk_name, require_bdf=True
+        )
+        assert verified_vk == verified_hip == vk_bdf, f"unexpected BDF tuple: {(verified_vk, verified_hip)}"
+        # Deliberate wrong-GPU BDF must fail closed before external-memory import
+        mismatch_caught = False
+        try:
+            verify_vulkan_hip_device_coherence(
+                hip, "0000:ff:00.0", hip_device=0, vk_device_name="SyntheticWrongGpu", require_bdf=True
+            )
+        except RuntimeError as exc:
+            mismatch_caught = "PCI BDF mismatch" in str(exc)
+        assert mismatch_caught, "verify_vulkan_hip_device_coherence failed to reject mismatched PCI BDF"
 
         # 1. Degenerate/invalid inputs must fail closed cleanly (no crash)
         ok_unready = lib.rpt_render_frame(eng, 64, 64, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)

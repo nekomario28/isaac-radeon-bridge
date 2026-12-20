@@ -106,6 +106,11 @@ const char* rpt_device_name(void* handle) {
     return eng ? eng->deviceName().c_str() : "";
 }
 
+const char* rpt_device_pci_bus_id(void* handle) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    return eng ? eng->devicePciBusId().c_str() : "";
+}
+
 int rpt_upload_textures(
     void* handle,
     uint32_t count,

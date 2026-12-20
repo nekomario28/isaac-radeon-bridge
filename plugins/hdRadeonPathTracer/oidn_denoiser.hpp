@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "radeon_trace.h"
+
 #include <dlfcn.h>
 
 #include <cmath>
@@ -152,6 +154,17 @@ public:
                     std::cerr << "[HdRadeonPathTracer] OIDN " << label
                               << " failed numerical self-test (maxDiff=" << maxDiff
                               << "); falling back to OIDN CPU\n";
+                    if (isaac_radeon_trace_path()) {
+                        char escLbl[128], extra[256];
+                        isaac_radeon_json_escape(label.c_str(), escLbl, sizeof(escLbl));
+                        std::snprintf(
+                            extra,
+                            sizeof(extra),
+                            "\"backend\":\"%s\",\"max_diff\":%.6f,\"fallback\":\"CPU\"",
+                            escLbl,
+                            static_cast<double>(maxDiff));
+                        isaac_radeon_trace_event("OIDN", "hip_selftest_failed", extra);
+                    }
                     pReleaseDevice_(dev);
                     return false;
                 }
@@ -233,6 +246,17 @@ public:
         ready_ = true;
         std::cerr << "[HdRadeonPathTracer] Intel OIDN 2.x AI Denoiser initialized on: "
                   << backendName_ << "\n";
+        if (isaac_radeon_trace_path()) {
+            char escBk[128], extra[256];
+            isaac_radeon_json_escape(backendName_.c_str(), escBk, sizeof(escBk));
+            std::snprintf(
+                extra,
+                sizeof(extra),
+                "\"backend\":\"%s\",\"quality_override\":%d",
+                escBk,
+                qualityOverride_);
+            isaac_radeon_trace_event("OIDN", "init_ok", extra);
+        }
         return true;
     }
 

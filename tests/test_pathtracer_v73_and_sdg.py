@@ -235,7 +235,7 @@ class TestKitlessV2AndV73Contracts(unittest.TestCase):
 
         # Bug #1 & #7 guards: Kit Hydra renderScale env/preset sync + scalingActive + depth zero-copy safety.
         hydra_cpp = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
-        self.assertIn('std::getenv("ISAAC_RADEON_PT_RENDER_SCALE")', hydra_cpp)
+        self.assertIn('isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE"', hydra_cpp)
         self.assertIn("engine->setRenderScale(renderScale.load());", hydra_cpp)
         self.assertIn("(engine->renderScale() >= 0.999f)", hydra_cpp)
 
@@ -275,8 +275,17 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
                     return 1
 
                 fake_pt.hdRadeonPathTracerExportAovFd.side_effect = _export_fn
+                fake_pt.hdRadeonPathTracerDevicePciBusId.return_value = b"0000:03:00.0"
 
                 fake_hip = mock.MagicMock()
+
+                def _bdf_fn(buf, _size, _dev):
+                    ctypes.memmove(buf, b"0000:03:00.0\x00", 13)
+                    return 0
+
+                def _name_fn(buf, _size, _dev):
+                    ctypes.memmove(buf, b"AMD Radeon RX 7800 XT\x00", 22)
+                    return 0
 
                 def _import_fn(p_ext, _p_desc):
                     p_ext._obj.value = 0x1234 if import_rc == 0 else 0
@@ -286,6 +295,8 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
                     p_dev._obj.value = 0x5678
                     return 0
 
+                fake_hip.hipDeviceGetPCIBusId.side_effect = _bdf_fn
+                fake_hip.hipDeviceGetName.side_effect = _name_fn
                 fake_hip.hipImportExternalMemory.side_effect = _import_fn
                 fake_hip.hipExternalMemoryGetMappedBuffer.side_effect = _map_fn
 
@@ -750,11 +761,144 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
             self.assertIn("env_invalid_bool", actions)
             self.assertIn("marker", actions)
 
-            # Opt-in guarantee: when ISAAC_RADEON_TRACE_LOG is unset, no file is created
+            # Opt-in guarantee: when ISAAC_RADEON_TRACE_LOG and ISAAC_RADEON_COMPAT_TRACE are unset, no file is created
             absent_path = Path(td) / "should_not_exist.jsonl"
-            with mock.patch.dict(os.environ, {"ISAAC_RADEON_TRACE_LOG": ""}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"ISAAC_RADEON_TRACE_LOG": "", "ISAAC_RADEON_COMPAT_TRACE": ""},
+                clear=False,
+            ):
                 trace_event("TEST", "noop")
             self.assertFalse(absent_path.exists())
+
+            # Legacy alias ISAAC_RADEON_COMPAT_TRACE works when ISAAC_RADEON_TRACE_LOG is unset
+            legacy_path = Path(td) / "legacy-trace.jsonl"
+            with mock.patch.dict(
+                os.environ,
+                {"ISAAC_RADEON_TRACE_LOG": "", "ISAAC_RADEON_COMPAT_TRACE": str(legacy_path)},
+                clear=False,
+            ):
+                trace_event("TEST", "legacy_alias_ok")
+            legacy_lines = [json.loads(line) for line in legacy_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(legacy_lines), 1)
+            self.assertEqual(legacy_lines[0]["action"], "legacy_alias_ok")
+
+    def test_vulkan_hip_pci_bdf_coherence_unified_trace_and_docker_heredoc(self) -> None:
+        """Fail-closed Vulkan<->HIP PCI BDF coherence gate, unified C/C++/Py trace, ENV_CATALOG, and Docker heredoc."""
+        import ctypes
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        from compat.python.radeon_config import ENV_CATALOG
+        from compat.radeon_pathtracer_tensor_bridge import (
+            RadeonPathTracerTensorBridge,
+            verify_vulkan_hip_device_coherence,
+        )
+
+        # 1. ENV_CATALOG must document canonical keys
+        for key in (
+            "ISAAC_RADEON_TRACE_LOG",
+            "ISAAC_RADEON_COMPAT_TRACE",
+            "ISAAC_RADEON_PT_RENDER_SCALE",
+            "ISAAC_RADEON_OIDN_BACKEND",
+            "ISAAC_RADEON_DISABLE_ROCM_TORCH",
+        ):
+            self.assertIn(key, ENV_CATALOG)
+
+        # 2. Verify fail-closed PCI BDF coherence across match, mismatch, missing, and malformed inputs
+        def _make_fake_hip(bdf: bytes | None, rc: int = 0, name: bytes = b"AMD Radeon Graphics"):
+            fake_hip = mock.MagicMock()
+
+            def _get_bdf(buf, _size, _dev):
+                if rc == 0 and bdf is not None:
+                    raw = bdf + b"\x00"
+                    ctypes.memmove(buf, raw, len(raw))
+                return rc
+
+            def _get_name(buf, _size, _dev):
+                raw = name + b"\x00"
+                ctypes.memmove(buf, raw, len(raw))
+                return 0
+
+            fake_hip.hipDeviceGetPCIBusId.side_effect = _get_bdf
+            fake_hip.hipDeviceGetName.side_effect = _get_name
+            return fake_hip
+
+        with tempfile.TemporaryDirectory() as td:
+            trace_path = Path(td) / "bdf-trace.jsonl"
+            with mock.patch.dict(os.environ, {"ISAAC_RADEON_TRACE_LOG": str(trace_path)}, clear=False):
+                # Matching RX 7800 XT BDF succeeds (case-insensitive normalization)
+                hip_7800 = _make_fake_hip(b"0000:03:00.0", name=b"AMD Radeon RX 7800 XT")
+                vk_b, hip_b = verify_vulkan_hip_device_coherence(
+                    hip_7800, "0000:03:00.0", hip_device=0, vk_device_name="AMD Radeon RX 7800 XT"
+                )
+                self.assertEqual((vk_b, hip_b), ("0000:03:00.0", "0000:03:00.0"))
+
+                # Cross-GPU mismatch (RX 7800 XT Vulkan vs RDNA2 APU HIP) must fail closed
+                hip_apu = _make_fake_hip(b"0000:73:00.0", name=b"AMD Radeon Graphics")
+                with self.assertRaises(RuntimeError) as ctx:
+                    verify_vulkan_hip_device_coherence(
+                        hip_apu, "0000:03:00.0", hip_device=0, vk_device_name="AMD Radeon RX 7800 XT"
+                    )
+                self.assertIn("0000:03:00.0", str(ctx.exception))
+                self.assertIn("0000:73:00.0", str(ctx.exception))
+
+                # Missing / malformed Vulkan or HIP BDF must fail closed
+                with self.assertRaises(RuntimeError):
+                    verify_vulkan_hip_device_coherence(hip_7800, "", hip_device=0)
+                with self.assertRaises(RuntimeError):
+                    verify_vulkan_hip_device_coherence(hip_7800, "not-a-bdf", hip_device=0)
+                with self.assertRaises(RuntimeError):
+                    verify_vulkan_hip_device_coherence(_make_fake_hip(None, rc=101), "0000:03:00.0", hip_device=0)
+                with self.assertRaises(RuntimeError):
+                    verify_vulkan_hip_device_coherence(_make_fake_hip(b"bad:bdf"), "0000:03:00.0", hip_device=0)
+
+                # RadeonPathTracerTensorBridge.map_aov must reject mismatch BEFORE calling export FD
+                fake_pt = mock.MagicMock()
+                fake_pt.hdRadeonPathTracerDevicePciBusId.return_value = b"0000:03:00.0"
+                with (
+                    mock.patch("compat.radeon_pathtracer_tensor_bridge._resolve_pathtracer_library", return_value=fake_pt),
+                    mock.patch("compat.radeon_pathtracer_tensor_bridge._resolve_hip_library", return_value=hip_apu),
+                ):
+                    bridge = RadeonPathTracerTensorBridge()
+                    with self.assertRaises(RuntimeError):
+                        bridge.map_aov("color")
+                    fake_pt.hdRadeonPathTracerExportAovFd.assert_not_called()
+
+            events = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            actions = {ev["action"] for ev in events}
+            self.assertIn("device_bdf_verified", actions)
+            self.assertIn("device_bdf_mismatch", actions)
+            self.assertIn("device_bdf_missing", actions)
+            self.assertIn("device_bdf_malformed", actions)
+
+        # 3. Structural wiring guards: unified C/C++ headers, ABI v4, PCI BDF exports, and quoted Docker heredoc
+        capi_h = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h").read_text(encoding="utf-8")
+        self.assertIn("#define RPT_ABI_VERSION 4u", capi_h)
+        self.assertIn("rpt_device_pci_bus_id", capi_h)
+
+        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        self.assertIn('#include "radeon_env.hpp"', vk_hpp)
+        self.assertIn("VK_EXT_PCI_BUS_INFO_EXTENSION_NAME", vk_hpp)
+        self.assertIn("isaac_radeon_trace_event", vk_hpp)
+
+        oidn_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/oidn_denoiser.hpp").read_text(encoding="utf-8")
+        self.assertIn('#include "radeon_trace.h"', oidn_hpp)
+        self.assertIn("hip_selftest_failed", oidn_hpp)
+
+        hydra_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        self.assertIn("hdRadeonPathTracerDevicePciBusId", hydra_cpp)
+        self.assertIn("isaac_radeon::envFloat", hydra_cpp)
+
+        shim_c = (REPO_ROOT / "compat/zluda-radv-uuid-shim.c").read_text(encoding="utf-8")
+        self.assertIn('#include "radeon_trace.h"', shim_c)
+        self.assertIn("isaac_radeon_trace_event", shim_c)
+
+        ros2_sh = (REPO_ROOT / "scripts/verify-ros2-rolling-colcon-docker.sh").read_text(encoding="utf-8")
+        self.assertIn("<<'DOCKER_EOF'", ros2_sh)
+        self.assertNotIn("bash -lc '", ros2_sh)
 
 
 if __name__ == "__main__":

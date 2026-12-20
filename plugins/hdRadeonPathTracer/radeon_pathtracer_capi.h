@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define RPT_ABI_VERSION 3u
+#define RPT_ABI_VERSION 4u
 
 typedef struct RptMeshDesc {
     uint64_t geometry_key;
@@ -74,6 +74,7 @@ void* rpt_create(
     const char* restir_gi_spv_path);
 void rpt_destroy(void* handle);
 const char* rpt_device_name(void* handle);
+const char* rpt_device_pci_bus_id(void* handle);
 
 int rpt_upload_textures(
     void* handle,

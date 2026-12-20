@@ -13,6 +13,7 @@
 #pragma once
 
 #include "oidn_denoiser.hpp"
+#include "radeon_env.hpp"
 
 #include <vulkan/vulkan.h>
 
@@ -217,6 +218,7 @@ public:
     PathTracerEngine& operator=(const PathTracerEngine&) = delete;
 
     const std::string& deviceName() const { return deviceName_; }
+    const std::string& devicePciBusId() const { return devicePciBusId_; }
     const RenderStats& stats() const { return stats_; }
     bool extMemFdSupported() const { return extMemFdSupported_; }
     uint64_t renderTargetGeneration() const { return renderTargetGen_; }
@@ -1843,6 +1845,7 @@ private:
     uint32_t queueFamily_ = UINT32_MAX;
     VkPhysicalDeviceMemoryProperties memProps_{};
     std::string deviceName_;
+    std::string devicePciBusId_;
 
     PFN_vkCreateAccelerationStructureKHR createAS_ = nullptr;
     PFN_vkDestroyAccelerationStructureKHR destroyAS_ = nullptr;
@@ -3652,6 +3655,7 @@ private:
 
         int bestScore = -1;
         bool bestHasExtMemFd = false;
+        bool bestHasPciBusInfo = false;
         for (auto p : ps) {
             VkPhysicalDeviceProperties pr{};
             vkGetPhysicalDeviceProperties(p, &pr);
@@ -3659,12 +3663,13 @@ private:
             vkEnumerateDeviceExtensionProperties(p, nullptr, &ec, nullptr);
             std::vector<VkExtensionProperties> eps(ec);
             vkEnumerateDeviceExtensionProperties(p, nullptr, &ec, eps.data());
-            bool hasAS = false, hasRQ = false, hasDHO = false, hasExtMemFd = false;
+            bool hasAS = false, hasRQ = false, hasDHO = false, hasExtMemFd = false, hasPciBusInfo = false;
             for (const auto& e : eps) {
                 if (std::strcmp(e.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) hasAS = true;
                 if (std::strcmp(e.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) hasRQ = true;
                 if (std::strcmp(e.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) hasDHO = true;
                 if (std::strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) hasExtMemFd = true;
+                if (std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) hasPciBusInfo = true;
             }
             if (!hasAS || !hasRQ || !hasDHO) continue;
 
@@ -3687,10 +3692,28 @@ private:
                 deviceName_ = pr.deviceName;
                 isIntegratedApu_ = (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
                 bestHasExtMemFd = hasExtMemFd;
+                bestHasPciBusInfo = hasPciBusInfo;
             }
         }
         if (!physical_) {
             throw std::runtime_error("no Vulkan physical device with VK_KHR_ray_query found");
+        }
+        if (bestHasPciBusInfo) {
+            VkPhysicalDevicePCIBusInfoPropertiesEXT pciInfo{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            props2.pNext = &pciInfo;
+            vkGetPhysicalDeviceProperties2(physical_, &props2);
+            char bdf[32];
+            std::snprintf(
+                bdf,
+                sizeof(bdf),
+                "%04x:%02x:%02x.%x",
+                pciInfo.pciDomain & 0xFFFFu,
+                pciInfo.pciBus & 0xFFu,
+                pciInfo.pciDevice & 0xFFu,
+                pciInfo.pciFunction & 0xFu);
+            devicePciBusId_ = bdf;
         }
         stats_.deviceName = deviceName_;
         stats_.isIntegratedGpu = isIntegratedApu_;
@@ -3923,33 +3946,30 @@ private:
         if (const char* dm = std::getenv("ISAAC_RADEON_PT_DENOISER")) {
             if (*dm) denoiserMode_ = dm;
         }
-        if (const char* tm = std::getenv("ISAAC_RADEON_PT_TEMPORAL")) {
-            temporalEnabled_ = (std::atoi(tm) != 0);
-        }
-        if (const char* rs = std::getenv("ISAAC_RADEON_PT_RESTIR")) {
-            restirEnabled_ = (std::atoi(rs) != 0);
-        }
-        if (const char* rgi = std::getenv("ISAAC_RADEON_PT_RESTIR_GI")) {
-            restirGiEnabled_ = (std::atoi(rgi) != 0);
-        }
-        if (const char* rgis = std::getenv("ISAAC_RADEON_PT_RESTIR_GI_SPATIAL")) {
-            restirGiSpatialEnabled_ = (std::atoi(rgis) != 0);
-        }
-        if (const char* fx = std::getenv("ISAAC_RADEON_PT_FXAA")) {
-            fxaaEnabled_ = (std::atoi(fx) != 0);
-        }
-        if (const char* sc = std::getenv("ISAAC_RADEON_PT_RENDER_SCALE")) {
-            if (*sc) {
-                char* end = nullptr;
-                const float parsed = std::strtof(sc, &end);
-                if (end != sc && std::isfinite(parsed)) {
-                    renderScale_ = std::clamp(parsed, 0.5f, 1.0f);
-                }
-            }
-        }
+        temporalEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_TEMPORAL", temporalEnabled_, "PT_VK");
+        restirEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR", restirEnabled_, "PT_VK");
+        restirGiEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR_GI", restirGiEnabled_, "PT_VK");
+        restirGiSpatialEnabled_ =
+            isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR_GI_SPATIAL", restirGiSpatialEnabled_, "PT_VK");
+        fxaaEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_FXAA", fxaaEnabled_, "PT_VK");
+        renderScale_ = isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE", renderScale_, 0.5f, 1.0f, "PT_VK");
         stats_.renderScale = renderScale_;
-        if (const char* bc = std::getenv("ISAAC_RADEON_PT_BLAS_COMPACTION")) {
-            blasCompactionEnabled_ = (std::atoi(bc) != 0);
+        blasCompactionEnabled_ =
+            isaac_radeon::envBool("ISAAC_RADEON_PT_BLAS_COMPACTION", blasCompactionEnabled_, "PT_VK");
+        if (isaac_radeon_trace_path()) {
+            char escDev[192], escBdf[48], extra[512];
+            isaac_radeon_json_escape(deviceName_.c_str(), escDev, sizeof(escDev));
+            isaac_radeon_json_escape(devicePciBusId_.c_str(), escBdf, sizeof(escBdf));
+            std::snprintf(
+                extra,
+                sizeof(extra),
+                "\"device\":\"%s\",\"pci_bus_id\":\"%s\",\"is_igpu\":%s,\"ext_mem_fd\":%s,\"render_scale\":%.3f",
+                escDev,
+                escBdf,
+                isIntegratedApu_ ? "true" : "false",
+                extMemFdSupported_ ? "true" : "false",
+                static_cast<double>(renderScale_));
+            isaac_radeon_trace_event("PT_VK", "device_selected", extra);
         }
         if (denoiserMode_ != "atrous" && denoiserMode_ != "off") {
             const bool preferHip = (denoiserMode_ != "oidn-cpu");

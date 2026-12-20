@@ -16,21 +16,33 @@ During Waves 1–3 of adversarial testing on AMD Radeon RX 7800 XT (`gfx1101`) a
 
 ## 2. Structural Defenses Implemented in `isaac-radeon-bridge`
 
-Rather than adding more point patches, four structural invariants now prevent these entire bug classes by construction:
+Rather than adding more point patches, seven structural invariants now prevent these entire bug classes by construction:
 
-1. **Canonical C ABI Header + Load-Time Handshake (`plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h`)**
-   - Single `extern "C"` source of truth for `RptMeshDesc`, `RptMaterialDesc`, `RptLightDesc`, `RPT_ABI_VERSION`, and every `rpt_*` symbol.
-   - `rpt_abi_version()` and `rpt_struct_sizes()` are verified automatically inside `_load_engine_library()` in `compat/isaaclab_radeon_renderer.py`: any C++/Python ABI or struct padding drift fails closed immediately at load time instead of corrupting memory at runtime.
+1. **Canonical C ABI Header + Mandatory Load-Time Handshake (`plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h`, ABI v4)**
+   - Single `extern "C"` source of truth for `RptMeshDesc`, `RptMaterialDesc`, `RptLightDesc`, `RPT_ABI_VERSION` (`4u`), and every `rpt_*` symbol (including `rpt_device_pci_bus_id`).
+   - `rpt_abi_version()` and `rpt_struct_sizes()` are unconditionally required and verified inside `_load_engine_library()` in `compat/isaaclab_radeon_renderer.py`: any missing symbol, ABI version mismatch, or struct padding drift fails closed immediately at load time instead of corrupting memory at runtime.
    - Deterministic offline pytest (`tests/test_pathtracer_v73_and_sdg.py`) parses `radeon_pathtracer_capi.h` and enforces 100% function-name and parameter-arity parity with Python `ctypes` bindings before any GPU run.
-2. **Single-Authority Monotonic AOV Generation Token (`renderTargetGen_` → `rpt_aov_generation` / `hdRadeonPathTracerAovGeneration`)**
+2. **Fail-Closed Vulkan ↔ HIP Physical-Device PCI BDF Coherence Gate (`VK_EXT_pci_bus_info` ↔ `hipDeviceGetPCIBusId`)**
+   - `PathTracerEngine::init()` queries `VkPhysicalDevicePCIBusInfoPropertiesEXT` on the selected Vulkan physical device and exports canonical `dddd:bb:dd.f` via `rpt_device_pci_bus_id()` (standalone C ABI) and `hdRadeonPathTracerDevicePciBusId()` (Hydra plugin).
+   - `verify_vulkan_hip_device_coherence()` in `compat/radeon_pathtracer_tensor_bridge.py` compares Vulkan's PCI BDF against ROCm's `hipDeviceGetPCIBusId()` **before** any `VK_KHR_external_memory_fd` OPAQUE_FD export or `hipImportExternalMemory` call (both in `RadeonPathTracerTensorBridge.map_aov()` and `RadeonPathTracerRenderer.initialize()`).
+   - Fails closed on missing, malformed, or mismatched PCI BDFs (e.g. RX 7800 XT `0000:03:00.0` vs Ryzen iGPU `0000:73:00.0`), emitting `device_bdf_mismatch` / `device_bdf_missing` / `device_bdf_malformed` JSONL trace events and naming both devices plus exact remediation instead of opaque `hipImportExternalMemory rc=2` crashes.
+3. **Single-Authority Monotonic AOV Generation Token (`renderTargetGen_` → `rpt_aov_generation` / `hdRadeonPathTracerAovGeneration`)**
    - Reuses `PathTracerEngine::renderTargetGen_` (already incremented on every `ensureRenderTargets()` reallocation in `radeon_pathtracer_vk.hpp`) instead of guessing staleness from Python `(width, height, scale)` tuples.
    - `RadeonPathTracerRenderer._get_mapped_aov()` keys cached HIP external-memory mappings directly by `(aov_name, aov_generation)`, making stale Vulkan-buffer UAF structurally impossible across resizes, render-scale changes, batch/single transitions, or resets.
-3. **Single-Authority HIP External-Memory Importer & Safe Readback (`compat/radeon_pathtracer_tensor_bridge.py`)**
+4. **Single-Authority HIP External-Memory Importer & Safe Readback (`compat/radeon_pathtracer_tensor_bridge.py`)**
    - `import_external_memory_aov_fd()` is the **sole** Python caller of `hipImportExternalMemory` / `hipExternalMemoryGetMappedBuffer` across the entire repository (enforced by automated pytest guard).
    - Unconditionally closes the exported POSIX FD in `finally:` (both success and failure paths), cleans up `ext_mem` on partial mapping failure, supports `with ... as h:` RAII context management, and provides `MappedAovHandle.to_cpu_numpy()` (GPU-clone before D2H to avoid ROCm KFD SDMA faults).
-4. **Centralized Typed Config & Opt-In JSONL Decision Trace (`compat/python/radeon_config.py`)**
-   - One typed parser (`parse_env_bool`, `parse_env_int`, `parse_env_float`, `parse_env_choice`, `load_pathtracer_env_overrides`) with strict `math.isfinite` rejection and range clamping.
-   - Zero-overhead opt-in chronological JSONL trace (`ISAAC_RADEON_TRACE_LOG=/path/to/trace.jsonl`) recording layer, action, raw vs effective values, invalid/clamped env overrides, ABI handshakes, and HIP external-memory import/close lifecycle events.
+5. **Unified Cross-Language Chronological JSONL Decision Trace (`compat/radeon_trace.h` + `compat/python/radeon_config.py`)**
+   - One opt-in trace variable (`ISAAC_RADEON_TRACE_LOG=/path/to/trace.jsonl`, with legacy alias `ISAAC_RADEON_COMPAT_TRACE`) spans all three language layers:
+     - **C shim** (`compat/zluda-radv-uuid-shim.c`, layer `SHIM`)
+     - **C++ Vulkan/Hydra/OIDN** (`radeon_pathtracer_vk.hpp` layer `PT_VK`, `hdRadeonPathTracer.cpp` layer `PT_HYDRA`, `oidn_denoiser.hpp` layer `OIDN`)
+     - **Python** (`radeon_config.py`, `isaaclab_radeon_renderer.py`, `radeon_pathtracer_tensor_bridge.py`, `sitecustomize.py`, layers `ENV`/`PT_ENV`/`PT_CAPI`/`HIP_INTEROP`/`ROCM_TORCH`/`SINGLE_GPU`)
+   - Uses atomic `O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC` writes with JSON escaping in C/C++ and zero I/O when unset.
+6. **Cross-Language Typed Env Parsing & Canonical `ENV_CATALOG` (`compat/radeon_env.hpp` + `compat/python/radeon_config.py`)**
+   - Replaces raw `std::atoi`/`std::strtof` in `radeon_pathtracer_vk.hpp` and `hdRadeonPathTracer.cpp` with fail-closed `isaac_radeon::envBool`/`envInt`/`envFloat`, matching Python's `parse_env_*` finite-float validation, clamping, and invalid-input tracing.
+   - `ENV_CATALOG` in `compat/python/radeon_config.py` provides one machine-inspectable registry of supported `ISAAC_RADEON_*` switches and bounds.
+7. **Quoted-Heredoc Docker Verification (`scripts/verify-ros2-rolling-colcon-docker.sh`)**
+   - Replaced outer `bash -lc '...'` single-quote shell embedding with `docker run --rm -i ... bash -s <<'DOCKER_EOF'` (guarded by pytest), structurally eliminating inner C++ single-quote escaping bugs.
 
 ## 3. Clean-Room Architectural Comparison with Project Ghost (`Void-Compute/AMD-Ghost-Enviroment`)
 

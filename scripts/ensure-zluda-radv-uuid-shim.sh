@@ -17,8 +17,8 @@ command -v "$CC_BIN" >/dev/null 2>&1 || {
 }
 
 mkdir -p "$OUT_DIR"
-if [[ ! -f "$OUT" || "$SRC" -nt "$OUT" ]]; then
-  "$CC_BIN" -shared -fPIC -O2 -Wall -Wextra -Werror "$SRC" -o "$OUT" -ldl
+if [[ ! -f "$OUT" || "$SRC" -nt "$OUT" || "$ROOT/compat/radeon_trace.h" -nt "$OUT" ]]; then
+  "$CC_BIN" -shared -fPIC -O2 -Wall -Wextra -Werror -I"$ROOT/compat" "$SRC" -o "$OUT" -ldl
 fi
 
 printf '%s\n' "$OUT"

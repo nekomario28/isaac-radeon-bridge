@@ -4399,33 +4399,20 @@ private:
                 _renderParam->applyQualityPreset(envPreset);
             }
         }
-        if (const char* envScale = std::getenv("ISAAC_RADEON_PT_RENDER_SCALE")) {
-            if (*envScale) {
-                char* end = nullptr;
-                const float parsed = std::strtof(envScale, &end);
-                if (end != envScale && std::isfinite(parsed)) {
-                    _renderParam->renderScale.store(std::clamp(parsed, 0.5f, 1.0f));
-                }
-            }
-        }
-        if (const char* envSpp = std::getenv("ISAAC_RADEON_PT_SPP_PER_FRAME")) {
-            _renderParam->samplesPerFrame.store(std::clamp(std::atoi(envSpp), 1, 64));
-        }
-        if (const char* envMax = std::getenv("ISAAC_RADEON_PT_MAX_SAMPLES")) {
-            _renderParam->maxSamples.store(std::clamp(std::atoi(envMax), 1, 4096));
-        }
-        if (const char* envBounces = std::getenv("ISAAC_RADEON_PT_MAX_BOUNCES")) {
-            _renderParam->maxBounces.store(std::clamp(std::atoi(envBounces), 1, 10));
-        }
-        if (const char* envDenoise = std::getenv("ISAAC_RADEON_PT_DENOISE")) {
-            _renderParam->denoiseEnabled.store(std::atoi(envDenoise) != 0);
-        }
-        if (const char* envLog = std::getenv("ISAAC_RADEON_PT_LOG_STATS")) {
-            _renderParam->logStats.store(std::atoi(envLog) != 0);
-        }
-        if (const char* envZc = std::getenv("ISAAC_RADEON_PT_ZEROCOPY")) {
-            _renderParam->zeroCopyEnabled.store(std::atoi(envZc) != 0);
-        }
+        _renderParam->renderScale.store(
+            isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE", _renderParam->renderScale.load(), 0.5f, 1.0f, "PT_HYDRA"));
+        _renderParam->samplesPerFrame.store(
+            isaac_radeon::envInt("ISAAC_RADEON_PT_SPP_PER_FRAME", _renderParam->samplesPerFrame.load(), 1, 64, "PT_HYDRA"));
+        _renderParam->maxSamples.store(
+            isaac_radeon::envInt("ISAAC_RADEON_PT_MAX_SAMPLES", _renderParam->maxSamples.load(), 1, 4096, "PT_HYDRA"));
+        _renderParam->maxBounces.store(
+            isaac_radeon::envInt("ISAAC_RADEON_PT_MAX_BOUNCES", _renderParam->maxBounces.load(), 1, 10, "PT_HYDRA"));
+        _renderParam->denoiseEnabled.store(
+            isaac_radeon::envBool("ISAAC_RADEON_PT_DENOISE", _renderParam->denoiseEnabled.load(), "PT_HYDRA"));
+        _renderParam->logStats.store(
+            isaac_radeon::envBool("ISAAC_RADEON_PT_LOG_STATS", _renderParam->logStats.load(), "PT_HYDRA"));
+        _renderParam->zeroCopyEnabled.store(
+            isaac_radeon::envBool("ISAAC_RADEON_PT_ZEROCOPY", _renderParam->zeroCopyEnabled.load(), "PT_HYDRA"));
         if (const char* envUp = std::getenv("ISAAC_RADEON_PT_UP_AXIS")) {
             const std::string s = toLowerCopy(envUp);
             if (s == "y") _renderParam->stageUpAxis.store(0);
@@ -4444,6 +4431,16 @@ extern "C" __attribute__((visibility("default"))) uint64_t hdRadeonPathTracerAov
     if (!param) return 0u;
     std::lock_guard<std::mutex> pLk(param->mutex);
     return param->engine ? param->engine->renderTargetGeneration() : 0u;
+}
+
+extern "C" __attribute__((visibility("default"))) const char* hdRadeonPathTracerDevicePciBusId(void) {
+    static thread_local std::string cachedBdf;
+    std::lock_guard<std::mutex> gLk(gActiveParamMutex);
+    auto* param = gActiveRenderParam;
+    if (!param) return "";
+    std::lock_guard<std::mutex> pLk(param->mutex);
+    cachedBdf = param->engine ? param->engine->devicePciBusId() : std::string();
+    return cachedBdf.c_str();
 }
 
 extern "C" __attribute__((visibility("default"))) int hdRadeonPathTracerExportAovFd(

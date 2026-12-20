@@ -16,7 +16,7 @@ def _compile(tmp_path: pathlib.Path, name: str, source: str) -> pathlib.Path:
     out = tmp_path / f"lib{name}.so"
     src.write_text(source)
     subprocess.run(
-        ["cc", "-shared", "-fPIC", "-O2", str(src), "-o", str(out), "-ldl"],
+        ["cc", "-shared", "-fPIC", "-O2", f"-I{ROOT / 'compat'}", str(src), "-o", str(out), "-ldl"],
         check=True,
     )
     return out
@@ -166,4 +166,15 @@ def test_compat_trace_records_real_and_served_uuids(tmp_path, monkeypatch):
     assert records[1]["action"] == "passthrough_pci_mismatch"
     assert records[1]["real_uuid"] == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     assert records[1]["served_uuid"] == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+    # Also verify canonical ISAAC_RADEON_TRACE_LOG takes precedence over legacy ISAAC_RADEON_COMPAT_TRACE
+    unified_trace = tmp_path / "unified-trace.jsonl"
+    monkeypatch.setenv("ISAAC_RADEON_TRACE_LOG", str(unified_trace))
+    monkeypatch.setenv("ISAAC_RADEON_ZLUDA_PCI_BUS_ID", "0000:03:00.0")
+    assert lib.hipDeviceGetUuid(ctypes.byref(uuid), 0) == 0
+    unified_records = [json.loads(line) for line in unified_trace.read_text().splitlines()]
+    assert len(unified_records) == 1
+    assert unified_records[0]["layer"] == "SHIM"
+    assert unified_records[0]["action"] == "rewritten"
+    assert unified_records[0]["pci_bus_id"] == "0000:03:00.0"
 

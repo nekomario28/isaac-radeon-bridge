@@ -10,6 +10,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "radeon_trace.h"
+
 typedef struct
 {
     char bytes[16];
@@ -50,9 +52,9 @@ static void format_uuid_hex(const unsigned char bytes[16], char out[37])
 }
 
 /*
- * Optional chronological audit trail (inspired by multi-layer Real->Served
- * trace discipline). Enabled only when ISAAC_RADEON_COMPAT_TRACE is set to a
- * writable path; zero I/O when unset.
+ * Optional chronological audit trail (unified across C shim, C++ PathTracer,
+ * and Python layers). Enabled when ISAAC_RADEON_TRACE_LOG (or legacy alias
+ * ISAAC_RADEON_COMPAT_TRACE) is set to a writable path; zero I/O when unset.
  */
 static void emit_trace_event(
     const char* action,
@@ -63,49 +65,34 @@ static void emit_trace_event(
     const char* real_uuid,
     const char* served_uuid)
 {
-    const char* trace_path = getenv("ISAAC_RADEON_COMPAT_TRACE");
+    const char* trace_path = isaac_radeon_trace_path();
     if (!trace_path || !trace_path[0])
     {
         return;
     }
 
-    struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
-    {
-        ts.tv_sec = 0;
-        ts.tv_nsec = 0;
-    }
+    char esc_pci[64], esc_exp[64], esc_real[64], esc_srv[64], extra[512];
+    isaac_radeon_json_escape(pci_bus_id ? pci_bus_id : "", esc_pci, sizeof(esc_pci));
+    isaac_radeon_json_escape(expected_pci ? expected_pci : "", esc_exp, sizeof(esc_exp));
+    isaac_radeon_json_escape(real_uuid ? real_uuid : "", esc_real, sizeof(esc_real));
+    isaac_radeon_json_escape(served_uuid ? served_uuid : "", esc_srv, sizeof(esc_srv));
 
-    char line[512];
     const int len = snprintf(
-        line,
-        sizeof(line),
-        "{\"layer\":\"SHIM\",\"ts\":%lld.%09ld,\"pid\":%ld,\"fn\":\"hipDeviceGetUuid\","
-        "\"device\":%d,\"hip_result\":%d,\"action\":\"%s\",\"pci_bus_id\":\"%s\","
-        "\"expected_pci\":\"%s\",\"real_uuid\":\"%s\",\"served_uuid\":\"%s\"}\n",
-        (long long)ts.tv_sec,
-        ts.tv_nsec,
-        (long)getpid(),
+        extra,
+        sizeof(extra),
+        "\"fn\":\"hipDeviceGetUuid\",\"device\":%d,\"hip_result\":%d,"
+        "\"pci_bus_id\":\"%s\",\"expected_pci\":\"%s\",\"real_uuid\":\"%s\",\"served_uuid\":\"%s\"",
         (int)device,
         (int)hip_result,
-        action ? action : "",
-        pci_bus_id ? pci_bus_id : "",
-        expected_pci ? expected_pci : "",
-        real_uuid ? real_uuid : "",
-        served_uuid ? served_uuid : "");
-    if (len <= 0 || (size_t)len >= sizeof(line))
+        esc_pci,
+        esc_exp,
+        esc_real,
+        esc_srv);
+    if (len <= 0 || (size_t)len >= sizeof(extra))
     {
         return;
     }
-
-    const int fd = open(trace_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0)
-    {
-        return;
-    }
-    const ssize_t written = write(fd, line, (size_t)len);
-    (void)written;
-    close(fd);
+    isaac_radeon_trace_event("SHIM", action ? action : "", extra);
 }
 
 static void resolve_real_hip(void)

@@ -51,6 +51,7 @@ target_include_directories(
     hdRadeonPathTracer
     PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}"
+        "${ISAAC_RADEON_REPO_ROOT}/compat"
         "${ISAAC_RADEON_REPO_ROOT}/_deps/Vulkan-Headers/include"
         "${USD_DEV_ROOT}/include"
         "${PY_INCLUDE_DIR}"
@@ -146,6 +147,7 @@ target_include_directories(
     radeon_pathtracer_engine
     PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}"
+        "${ISAAC_RADEON_REPO_ROOT}/compat"
         "${ISAAC_RADEON_REPO_ROOT}/_deps/Vulkan-Headers/include"
 )
 

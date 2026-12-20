@@ -22,9 +22,18 @@ from typing import Any, Collection, Mapping
 _TRACE_LOCK = threading.Lock()
 
 
+def resolve_trace_log_path(env: Mapping[str, str] | None = None) -> str:
+    """Resolve unified trace log path (`ISAAC_RADEON_TRACE_LOG` or legacy `ISAAC_RADEON_COMPAT_TRACE`)."""
+    src = os.environ if env is None else env
+    primary = src.get("ISAAC_RADEON_TRACE_LOG", "").strip()
+    if primary:
+        return primary
+    return src.get("ISAAC_RADEON_COMPAT_TRACE", "").strip()
+
+
 def trace_event(layer: str, action: str, **fields: Any) -> None:
-    """Append one structured JSONL event when `ISAAC_RADEON_TRACE_LOG` is set."""
-    log_path = os.environ.get("ISAAC_RADEON_TRACE_LOG", "").strip()
+    """Append one structured JSONL event when `ISAAC_RADEON_TRACE_LOG` (or `ISAAC_RADEON_COMPAT_TRACE`) is set."""
+    log_path = resolve_trace_log_path()
     if not log_path:
         return
     record: dict[str, Any] = {
@@ -173,11 +182,35 @@ def load_pathtracer_env_overrides(env: Mapping[str, str] | None = None) -> dict[
     return kwargs
 
 
+ENV_CATALOG: dict[str, dict[str, Any]] = {
+    "ISAAC_RADEON_TRACE_LOG": {"type": "path", "default": "", "layer": "ALL", "desc": "Unified opt-in chronological JSONL trace across C, C++, and Python."},
+    "ISAAC_RADEON_COMPAT_TRACE": {"type": "path", "default": "", "layer": "SHIM", "desc": "Legacy alias for ISAAC_RADEON_TRACE_LOG."},
+    "ISAAC_RADEON_VK_DEVICE": {"type": "str", "default": "auto", "layer": "GPU_SELECT", "desc": "Explicit Vulkan vendor:device override for MESA_VK_DEVICE_SELECT."},
+    "ISAAC_RADEON_PT_RENDER_SCALE": {"type": "float", "default": 1.0, "min": 0.5, "max": 1.0, "layer": "PT_ENV", "desc": "Internal ray-trace resolution scale (0.50-1.00)."},
+    "ISAAC_RADEON_PT_SPP": {"type": "int", "default": 2, "min": 1, "max": 64, "layer": "PT_ENV", "desc": "Kitless PathTracer samples per frame."},
+    "ISAAC_RADEON_PT_SPP_PER_FRAME": {"type": "int", "default": 2, "min": 1, "max": 64, "layer": "PT_HYDRA", "desc": "Hydra PathTracer samples per frame."},
+    "ISAAC_RADEON_PT_BOUNCES": {"type": "int", "default": 4, "min": 1, "max": 10, "layer": "PT_ENV", "desc": "Kitless PathTracer max path bounces."},
+    "ISAAC_RADEON_PT_MAX_BOUNCES": {"type": "int", "default": 4, "min": 1, "max": 10, "layer": "PT_HYDRA", "desc": "Hydra PathTracer max path bounces."},
+    "ISAAC_RADEON_PT_DENOISE": {"type": "bool", "default": True, "layer": "PT_ENV", "desc": "Enable AI/spatial denoising."},
+    "ISAAC_RADEON_PT_BLAS_COMPACTION": {"type": "bool", "default": True, "layer": "PT_VK", "desc": "Enable Vulkan BLAS compaction."},
+    "ISAAC_RADEON_OIDN_BACKEND": {"type": "choice", "default": "cpu", "choices": ("cpu", "auto", "hip", "hip-unsafe"), "layer": "OIDN", "desc": "OIDN backend selection (CPU default avoids RDNA3 WMMA bug)."},
+    "ISAAC_RADEON_OIDN_QUALITY": {"type": "choice", "default": "balanced", "choices": ("fast", "balanced", "high"), "layer": "OIDN", "desc": "OIDN filter quality override."},
+    "ISAAC_RADEON_RENDERER": {"type": "choice", "default": "newton", "choices": ("newton", "pathtracer"), "layer": "ISAACLAB", "desc": "Isaac Lab kitless camera renderer selection."},
+    "ISAAC_RADEON_CAMERA_FALLBACK": {"type": "bool", "default": True, "layer": "ISAACLAB", "desc": "Kill switch for Isaac Lab camera renderer fallback."},
+    "ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL": {"type": "bool", "default": False, "layer": "ISAACLAB", "desc": "Toggle CUDA 12.4 conditional graph workaround for MuJoCo Warp."},
+    "ISAAC_RADEON_DISABLE_ROCM_TORCH": {"type": "bool", "default": False, "layer": "ROCM_TORCH", "desc": "Kill switch disabling native ROCm PyTorch sitecustomize redirect."},
+    "ISAAC_RADEON_SINGLE_GPU_DEFAULT": {"type": "bool", "default": False, "layer": "SINGLE_GPU", "desc": "Default SimulationApp multi_gpu=False unless ISAAC_RADEON_ALLOW_MULTI_GPU=1."},
+    "ISAAC_RADEON_DISABLE_GLINTEROP_SEMAPHORE_FIX": {"type": "bool", "default": False, "layer": "STORM_SHIM", "desc": "Kill switch for OpenGL semaphore interop guard in pxr-storm-shadow-shim."},
+}
+
+
 __all__ = [
+    "ENV_CATALOG",
     "load_pathtracer_env_overrides",
     "parse_env_bool",
     "parse_env_choice",
     "parse_env_float",
     "parse_env_int",
+    "resolve_trace_log_path",
     "trace_event",
 ]

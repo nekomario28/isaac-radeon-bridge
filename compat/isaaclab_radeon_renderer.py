@@ -34,6 +34,7 @@ from compat.radeon_pathtracer_tensor_bridge import (
     MappedAovHandle,
     _resolve_hip_library,
     import_external_memory_aov_fd,
+    verify_vulkan_hip_device_coherence,
 )
 
 try:
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-RPT_EXPECTED_ABI_VERSION = 3
+RPT_EXPECTED_ABI_VERSION = 4
 
 
 # ── C ABI Struct Definitions (matching plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp) ──
@@ -132,36 +133,38 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
         )
     lib = ctypes.CDLL(str(lib_path))
 
-    if hasattr(lib, "rpt_abi_version"):
-        lib.rpt_abi_version.argtypes = []
-        lib.rpt_abi_version.restype = ctypes.c_uint32
-        abi_ver = int(lib.rpt_abi_version())
-        if abi_ver != RPT_EXPECTED_ABI_VERSION:
-            raise RuntimeError(
-                f"libradeon_pathtracer_engine.so ABI mismatch: library reports v{abi_ver}, "
-                f"Python expects v{RPT_EXPECTED_ABI_VERSION}. Rebuild with ./scripts/ensure-hd-radeon-pathtracer.sh."
-            )
+    if not hasattr(lib, "rpt_abi_version") or not hasattr(lib, "rpt_struct_sizes"):
+        raise RuntimeError(
+            "libradeon_pathtracer_engine.so missing required ABI handshake symbols "
+            "(rpt_abi_version / rpt_struct_sizes). Rebuild with ./scripts/ensure-hd-radeon-pathtracer.sh."
+        )
+    lib.rpt_abi_version.argtypes = []
+    lib.rpt_abi_version.restype = ctypes.c_uint32
+    abi_ver = int(lib.rpt_abi_version())
+    if abi_ver != RPT_EXPECTED_ABI_VERSION:
+        raise RuntimeError(
+            f"libradeon_pathtracer_engine.so ABI mismatch: library reports v{abi_ver}, "
+            f"Python expects v{RPT_EXPECTED_ABI_VERSION}. Rebuild with ./scripts/ensure-hd-radeon-pathtracer.sh."
+        )
 
-    if hasattr(lib, "rpt_struct_sizes"):
-        lib.rpt_struct_sizes.argtypes = [
-            ctypes.POINTER(ctypes.c_uint64),
-            ctypes.POINTER(ctypes.c_uint64),
-            ctypes.POINTER(ctypes.c_uint64),
-        ]
-        lib.rpt_struct_sizes.restype = ctypes.c_int
-        c_mesh_sz, c_mat_sz, c_light_sz = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
-        ok_sz = int(lib.rpt_struct_sizes(ctypes.byref(c_mesh_sz), ctypes.byref(c_mat_sz), ctypes.byref(c_light_sz)))
-        expected_sizes = (ctypes.sizeof(RptMeshDesc), ctypes.sizeof(RptMaterialDesc), ctypes.sizeof(RptLightDesc))
-        actual_sizes = (int(c_mesh_sz.value), int(c_mat_sz.value), int(c_light_sz.value))
-        if ok_sz != 1 or actual_sizes != expected_sizes:
-            raise RuntimeError(
-                f"libradeon_pathtracer_engine.so struct layout drift: C++={actual_sizes} vs Python={expected_sizes}"
-            )
-        _trace_event("PT_CAPI", "abi_handshake_ok", abi_version=RPT_EXPECTED_ABI_VERSION, struct_sizes=str(actual_sizes))
+    lib.rpt_struct_sizes.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.rpt_struct_sizes.restype = ctypes.c_int
+    c_mesh_sz, c_mat_sz, c_light_sz = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
+    ok_sz = int(lib.rpt_struct_sizes(ctypes.byref(c_mesh_sz), ctypes.byref(c_mat_sz), ctypes.byref(c_light_sz)))
+    expected_sizes = (ctypes.sizeof(RptMeshDesc), ctypes.sizeof(RptMaterialDesc), ctypes.sizeof(RptLightDesc))
+    actual_sizes = (int(c_mesh_sz.value), int(c_mat_sz.value), int(c_light_sz.value))
+    if ok_sz != 1 or actual_sizes != expected_sizes:
+        raise RuntimeError(
+            f"libradeon_pathtracer_engine.so struct layout drift: C++={actual_sizes} vs Python={expected_sizes}"
+        )
+    _trace_event("PT_CAPI", "abi_handshake_ok", abi_version=RPT_EXPECTED_ABI_VERSION, struct_sizes=str(actual_sizes))
 
-    if hasattr(lib, "rpt_aov_generation"):
-        lib.rpt_aov_generation.argtypes = [ctypes.c_void_p]
-        lib.rpt_aov_generation.restype = ctypes.c_uint64
+    lib.rpt_aov_generation.argtypes = [ctypes.c_void_p]
+    lib.rpt_aov_generation.restype = ctypes.c_uint64
 
     lib.rpt_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
     lib.rpt_create.restype = ctypes.c_void_p
@@ -171,6 +174,9 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
 
     lib.rpt_device_name.argtypes = [ctypes.c_void_p]
     lib.rpt_device_name.restype = ctypes.c_char_p
+
+    lib.rpt_device_pci_bus_id.argtypes = [ctypes.c_void_p]
+    lib.rpt_device_pci_bus_id.restype = ctypes.c_char_p
 
     lib.rpt_upload_textures.argtypes = [
         ctypes.c_void_p,
@@ -1113,13 +1119,23 @@ if _ISAACLAB_AVAILABLE:
             if not self._engine:
                 raise RuntimeError("rpt_create() failed to initialize Vulkan PathTracerEngine")
             dev_name = self._lib.rpt_device_name(self._engine).decode("utf-8", errors="replace")
-            logger.info("[RadeonPathTracerRenderer] Initialized kitless Vulkan path tracer on %s", dev_name)
+            vk_bdf = self._lib.rpt_device_pci_bus_id(self._engine).decode("utf-8", errors="replace").strip().lower()
+            logger.info("[RadeonPathTracerRenderer] Initialized kitless Vulkan path tracer on %s (PCI %s)", dev_name, vk_bdf)
 
             self._hip = _resolve_hip_library()
             import torch
 
+            hip_dev = int(torch.cuda.current_device())
             self._hip.hipInit(0)
-            self._hip.hipSetDevice(int(torch.cuda.current_device()))
+            self._hip.hipSetDevice(hip_dev)
+            verify_vulkan_hip_device_coherence(
+                self._hip,
+                vk_bdf,
+                hip_device=hip_dev,
+                vk_device_name=dev_name,
+                require_bdf=True,
+            )
+            self._vk_pci_bus_id = vk_bdf
             if hasattr(self._lib, "rpt_set_render_scale"):
                 self._lib.rpt_set_render_scale(self._engine, ctypes.c_float(float(self.cfg.render_scale)))
 

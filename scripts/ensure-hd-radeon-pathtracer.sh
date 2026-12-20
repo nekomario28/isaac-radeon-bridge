@@ -75,6 +75,10 @@ if [[ ! -f "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp" -nt "$ENGINE_SO" \
+   || "$ROOT/compat/radeon_trace.h" -nt "$PLUGIN_SO" \
+   || "$ROOT/compat/radeon_trace.h" -nt "$ENGINE_SO" \
+   || "$ROOT/compat/radeon_env.hpp" -nt "$PLUGIN_SO" \
+   || "$ROOT/compat/radeon_env.hpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/oidn_denoiser.hpp" -nt "$PLUGIN_SO" \

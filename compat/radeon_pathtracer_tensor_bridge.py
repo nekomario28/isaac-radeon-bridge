@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+
+_PCI_BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
 
 try:
     from compat.python.radeon_config import trace_event as _trace_event
@@ -280,7 +283,136 @@ def _resolve_hip_library() -> ctypes.CDLL:
     hip.hipDestroyExternalMemory.restype = ctypes.c_int
     hip.hipFree.argtypes = [ctypes.c_void_p]
     hip.hipFree.restype = ctypes.c_int
+    if hasattr(hip, "hipGetDevice"):
+        hip.hipGetDevice.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        hip.hipGetDevice.restype = ctypes.c_int
+    if hasattr(hip, "hipDeviceGetPCIBusId"):
+        hip.hipDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        hip.hipDeviceGetPCIBusId.restype = ctypes.c_int
+    if hasattr(hip, "hipDeviceGetName"):
+        hip.hipDeviceGetName.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        hip.hipDeviceGetName.restype = ctypes.c_int
     return hip
+
+
+def verify_vulkan_hip_device_coherence(
+    hip: ctypes.CDLL,
+    vk_pci_bus_id: str,
+    *,
+    hip_device: int | None = None,
+    vk_device_name: str = "",
+    require_bdf: bool = True,
+) -> tuple[str, str]:
+    """Fail closed before OPAQUE_FD import if Vulkan and HIP target different physical GPUs.
+
+    Compares hardware-canonical PCI Bus/Device/Function strings (`dddd:bb:dd.f`)
+    exposed by Vulkan `VK_EXT_pci_bus_info` and ROCm `hipDeviceGetPCIBusId`,
+    turning opaque cross-GPU `hipImportExternalMemory rc=2` failures into an
+    immediate actionable diagnostic naming both devices.
+    """
+    vk_bdf = (vk_pci_bus_id or "").strip().lower()
+    if not vk_bdf:
+        if require_bdf:
+            _trace_event("HIP_INTEROP", "device_bdf_missing", side="vulkan", vk_device=vk_device_name)
+            raise RuntimeError(
+                f"Vulkan PCI BDF unavailable for {vk_device_name or 'unknown'!r} "
+                "(VK_EXT_pci_bus_info missing or empty); refusing external-memory import."
+            )
+        return ("", "")
+    if not _PCI_BDF_RE.match(vk_bdf):
+        _trace_event("HIP_INTEROP", "device_bdf_malformed", side="vulkan", vk_device=vk_device_name, value=vk_bdf)
+        raise RuntimeError(f"Malformed Vulkan PCI BDF {vk_bdf!r}; expected canonical dddd:bb:dd.f")
+
+    get_bdf = getattr(hip, "hipDeviceGetPCIBusId", None)
+    if not callable(get_bdf):
+        if require_bdf:
+            _trace_event("HIP_INTEROP", "device_bdf_missing", side="hip", vk_pci_bus_id=vk_bdf)
+            raise RuntimeError(
+                "ROCm HIP runtime lacks hipDeviceGetPCIBusId; refusing unverified external-memory import."
+            )
+        return (vk_bdf, "")
+
+    if hip_device is None:
+        dev_idx = ctypes.c_int(0)
+        get_dev = getattr(hip, "hipGetDevice", None)
+        if callable(get_dev):
+            if int(get_dev(ctypes.byref(dev_idx))) != 0:
+                dev_idx = ctypes.c_int(0)
+        resolved_dev = int(dev_idx.value)
+    else:
+        resolved_dev = int(hip_device)
+
+    bdf_buf = ctypes.create_string_buffer(64)
+    rc_bdf = int(get_bdf(bdf_buf, 64, resolved_dev))
+    if rc_bdf != 0:
+        if require_bdf:
+            _trace_event(
+                "HIP_INTEROP",
+                "device_bdf_missing",
+                side="hip",
+                hip_device=resolved_dev,
+                rc=rc_bdf,
+                vk_pci_bus_id=vk_bdf,
+            )
+            raise RuntimeError(
+                f"hipDeviceGetPCIBusId(device={resolved_dev}) failed with rc={rc_bdf}; "
+                "refusing unverified Vulkan->HIP external-memory import."
+            )
+        return (vk_bdf, "")
+    hip_bdf = bdf_buf.value.decode("utf-8", errors="replace").strip().lower()
+    if not hip_bdf:
+        if require_bdf:
+            _trace_event("HIP_INTEROP", "device_bdf_missing", side="hip", hip_device=resolved_dev, vk_pci_bus_id=vk_bdf)
+            raise RuntimeError(
+                f"hipDeviceGetPCIBusId(device={resolved_dev}) returned empty string; "
+                "refusing unverified Vulkan->HIP external-memory import."
+            )
+        return (vk_bdf, "")
+    if not _PCI_BDF_RE.match(hip_bdf):
+        _trace_event(
+            "HIP_INTEROP",
+            "device_bdf_malformed",
+            side="hip",
+            hip_device=resolved_dev,
+            value=hip_bdf,
+            vk_pci_bus_id=vk_bdf,
+        )
+        raise RuntimeError(f"Malformed HIP PCI BDF {hip_bdf!r} for device {resolved_dev}; expected dddd:bb:dd.f")
+
+    hip_name = ""
+    get_name = getattr(hip, "hipDeviceGetName", None)
+    if callable(get_name):
+        name_buf = ctypes.create_string_buffer(128)
+        if int(get_name(name_buf, 128, resolved_dev)) == 0:
+            hip_name = name_buf.value.decode("utf-8", errors="replace").strip()
+
+    if vk_bdf != hip_bdf:
+        _trace_event(
+            "HIP_INTEROP",
+            "device_bdf_mismatch",
+            vk_device=vk_device_name,
+            vk_pci_bus_id=vk_bdf,
+            hip_device=resolved_dev,
+            hip_name=hip_name,
+            hip_pci_bus_id=hip_bdf,
+        )
+        raise RuntimeError(
+            f"Vulkan/HIP GPU PCI BDF mismatch before external-memory import: "
+            f"Vulkan={vk_device_name or 'unknown'!r} ({vk_bdf}) != "
+            f"HIP[{resolved_dev}]={hip_name or 'unknown'!r} ({hip_bdf}). "
+            "Align MESA_VK_DEVICE_SELECT, HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES, "
+            "and preload system libdrm (/usr/lib/libdrm.so.2:/usr/lib/libdrm_amdgpu.so.1) before importing torch."
+        )
+
+    _trace_event(
+        "HIP_INTEROP",
+        "device_bdf_verified",
+        vk_device=vk_device_name,
+        hip_device=resolved_dev,
+        hip_name=hip_name,
+        pci_bus_id=vk_bdf,
+    )
+    return (vk_bdf, hip_bdf)
 
 
 def _resolve_pathtracer_library(plugin_path: str | Path | None = None) -> ctypes.CDLL:
@@ -309,6 +441,9 @@ def _resolve_pathtracer_library(plugin_path: str | Path | None = None) -> ctypes
     if hasattr(pt_lib, "hdRadeonPathTracerAovGeneration"):
         pt_lib.hdRadeonPathTracerAovGeneration.argtypes = []
         pt_lib.hdRadeonPathTracerAovGeneration.restype = ctypes.c_uint64
+    if hasattr(pt_lib, "hdRadeonPathTracerDevicePciBusId"):
+        pt_lib.hdRadeonPathTracerDevicePciBusId.argtypes = []
+        pt_lib.hdRadeonPathTracerDevicePciBusId.restype = ctypes.c_char_p
     return pt_lib
 
 
@@ -318,17 +453,39 @@ class RadeonPathTracerTensorBridge:
     def __init__(self, plugin_path: str | Path | None = None, hip_device: int = 0) -> None:
         self._pt = _resolve_pathtracer_library(plugin_path)
         self._hip = _resolve_hip_library()
+        self._hip_device = int(hip_device)
         self._hip.hipInit(0)
-        self._hip.hipSetDevice(int(hip_device))
+        self._hip.hipSetDevice(self._hip_device)
+        self._bdf_verified = False
         self._handles: list[MappedAovHandle] = []
 
     def current_aov_generation(self) -> int:
         gen_fn = getattr(self._pt, "hdRadeonPathTracerAovGeneration", None)
         return int(gen_fn()) if callable(gen_fn) else 0
 
+    def current_vulkan_pci_bus_id(self) -> str:
+        bdf_fn = getattr(self._pt, "hdRadeonPathTracerDevicePciBusId", None)
+        if not callable(bdf_fn):
+            return ""
+        raw = bdf_fn()
+        if isinstance(raw, (bytes, bytearray)):
+            return raw.decode("utf-8", errors="replace").strip().lower()
+        if isinstance(raw, str):
+            return raw.strip().lower()
+        return ""
+
     def map_aov(self, aov_name: str) -> MappedAovHandle:
         if aov_name not in AOV_SPECS:
             raise ValueError(f"Unsupported AOV {aov_name!r}; expected one of {sorted(AOV_SPECS)}")
+        if not self._bdf_verified:
+            vk_bdf = self.current_vulkan_pci_bus_id()
+            verify_vulkan_hip_device_coherence(
+                self._hip,
+                vk_bdf,
+                hip_device=self._hip_device,
+                require_bdf=True,
+            )
+            self._bdf_verified = True
         fd = ctypes.c_int(-1)
         alloc_sz = ctypes.c_uint64(0)
         data_sz = ctypes.c_uint64(0)

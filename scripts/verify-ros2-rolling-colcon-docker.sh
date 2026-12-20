@@ -15,7 +15,7 @@ command -v docker >/dev/null 2>&1 || {
   exit 2
 }
 
-docker run --rm -v "$ROOT/ros2/packages:/ws/src/packages:ro" "$IMAGE" bash -lc '
+docker run --rm -i -v "$ROOT/ros2/packages:/ws/src/packages:ro" "$IMAGE" bash -s <<'DOCKER_EOF'
 set -e
 apt-get update -qq
 apt-get install -y -qq \
@@ -200,4 +200,4 @@ g++ -std=c++20 /tmp/verify_plugin.cpp \
   -lvulkan_buffer_backend -lclass_loader -lament_index_cpp -lrcpputils -lrcutils -ltinyxml2 -lconsole_bridge \
   -o /tmp/verify_plugin
 /tmp/verify_plugin
-'
+DOCKER_EOF
