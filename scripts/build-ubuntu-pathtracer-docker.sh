@@ -95,7 +95,14 @@ docker run --rm \
       -Wl,--as-needed \
       -Wl,-l:libvulkan.so.1 -ldl -lpthread -Wl,-z,defs \
       -o /out/libhdRadeonPathTracer.so
+    g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared \
+      -Wall -Wextra -Wno-missing-field-initializers \
+      -I/src/plugin \
+      -I/deps/vk-include \
+      /src/plugin/radeon_pathtracer_capi.cpp \
+      -Wl,-l:libvulkan.so.1 -ldl -lpthread -Wl,-z,defs \
+      -o /out/libradeon_pathtracer_engine.so
   '
 
 echo "UBUNTU_PATHTRACER_BUILT=$OUT_REAL"
-readelf -d "$OUT_REAL/libhdRadeonPathTracer.so" | grep -E "NEEDED|RPATH|RUNPATH"
+readelf -d "$OUT_REAL/libhdRadeonPathTracer.so" "$OUT_REAL/libradeon_pathtracer_engine.so" | grep -E "File:|NEEDED|RPATH|RUNPATH"
