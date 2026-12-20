@@ -7,6 +7,21 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT, RDNA2 APU & Docker receipts on `main` (2026-12-21, `v0.7.12` Release Candidate — 17/17 Full Regression + Visual Shader/OIDN Fixes + 6/6 PhysX 5 GPU-vs-CPU Parity + C/C++/Py Trace & ABI v4 BDF Coherence)
+
+- **Full 17-Gate Integrated Regression Suite (`./scripts/run-radeon-regression-suite.sh --full --check-baseline`)**: **17/17 PASS** in `369 s` (`failed=0`, `skipped=0`, `REGRESSION_RECEIPT_GUARD` `errors=[]`), covering all 4 offline gates (`static-audit`, `pytest`, `zluda-patches` 13 legacy + 10 `master`, `doctor-json`) and all 13 live RX 7800 XT hardware gates (`kitless-pathtracer`, `pathtracer-v73-kitless-v2`, `pathtracer-v73-adversarial`, `isaaclab-cuda-graph`, `physx-mesh-collisions`, `physx-gpu-cpu-parity`, `pathtracer-v72`, `official-compat`, `storm-visual-fidelity`, `pathtracer-restir-gi`, `pathtracer-multicam-rl`, `p22-two-process-ipc`, `nav2-closed-loop`).
+- **PhysX 5 GPU (ZLUDA) vs CPU 1-to-1 Parity & Determinism (`scripts/probe-physx-gpu-vs-cpu-parity.py`, gate `physx-gpu-cpu-parity`)**: **6/6 PASS** (`cuda:0` via Warp/ZLUDA vs local host `cpu`; explicitly not an NVIDIA GPU reference):
+  - `ballistics_and_bounce`: max pos error `2e-6 m`, apex error `0.0 m` (`0.8524 m`);
+  - `friction_sliding`: max pos error `6.4e-5 m`, final `x` error `4e-5 m`;
+  - `stacked_boxes_and_contacts` (4-box stack): max box error `0.000458 m`, vertical contact force `39.323 N` vs CPU `39.249 N` (`0.188%` rel err; expected `39.240 N`);
+  - `articulation_drive_and_pendulum`: `q0` RMSE `0.000121 rad`, `q1` RMSE `0.011003 rad`, max joint error `0.024939 rad`;
+  - `mesh_convex_decomp_vs_trimesh`: final `z` error `1e-5 m`, radial error `2e-5 m`, early free-fall RMSE `0.0 m`;
+  - `gpu_determinism_repeat` (2 fresh GPU subprocesses): max joint diff `0.0 rad`, max vel diff `0.0 rad/s`.
+- **Rendering / Shader / OIDN Visual Defect Fixes & Live PNG Verification (`shaders/radeon-pathtracer*.comp`, `plugins/hdRadeonPathTracer/`)**:
+  - Clamped Catmull-Rom + RCAS taps to per-tile trace bounds and fixed `enableAa == 0` scaled upscale (`TILED_2X2_SCALED_SEAM_AND_FXAA_OFF_VERIFY=PASS`, visually verified zero cross-tile bleed on 2×2 `0.67`-scaled PNGs), fixed OIDN trace-resolution staging/scratch + NaN sanitization (1080p `@0.67` glass/chrome & MaterialX/Multi-UV/UDIM PNGs visually verified clean), added `sanitizeRadiance()` across all 4 shader stages, and fixed ReSTIR-GI first-moment accumulation (`RESTIR_GI_SPATIAL_BENCH` 8/8 PASS, `-66.0%` HF noise vs MC, `+8.50 dB` PSNR, `0.0` light leak).
+- **Unified C/C++/Python Trace, Typed Env Hygiene, ABI v4 PCI BDF Coherence, & ZLUDA Patch `0013` (`compat/radeon_trace.h`, `compat/radeon_env.hpp`, `compat/python/radeon_config.py`, `compat/zluda-upstream-patches/0013-*`)**:
+  - Verified live on RDNA2 APU (`1002:13c0`, `0000:73:00.0`, `LIVE_RDNA2_APU_VERIFY=PASS`, `cross_gpu_rejected=True`) and ROS 2 Rolling Docker (`ROS2_ROLLING_TWO_PROCESS_BUFFER_BACKEND_ROUNDTRIP=PASS`, `ROS2_ROLLING_P21_RETIRE_LOAN_REJECTION=PASS`, `ROS2_ROLLING_COLCON_PLUGINLIB_ROUNDTRIP=PASS`).
+
 ### Fresh RX 7800 XT, RDNA2 APU & Hosted CI receipts on `main` (2026-12-21 — Upstream ZLUDA 10/10 PRs + OIDN `#312`, Hosted P22 Two-Process Qualification, Multi-Gen Unified Memory, & Structural Bug-Prevention Architecture)
 
 - **Upstream Submissions Completed (`compat/zluda-upstream-master-prs/`, `docs/ZLUDA_UPSTREAM_PATCHES.md`)**:

@@ -22,8 +22,8 @@ PATCHES=("$PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
 MASTER_PATCHES=("$MASTER_PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
 shopt -u nullglob
 
-if [[ "${#PATCHES[@]}" -ne 12 ]]; then
-  echo "Expected 12 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
+if [[ "${#PATCHES[@]}" -ne 13 ]]; then
+  echo "Expected 13 upstream ZLUDA patches in $PATCH_DIR, found ${#PATCHES[@]}" >&2
   exit 1
 fi
 
@@ -51,14 +51,14 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 # 1. Verify independent patches apply cleanly against clean upstream HEAD.
-for i in 0 1 2 4; do
+for i in 0 1 2 4 12; do
   p="${PATCHES[$i]}"
   solo="$TMP/solo-$i"
   git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$solo"
   git -C "$solo" apply --whitespace=error --check "$p"
 done
 
-# 2. Verify 0001..0012 applied sequentially match the monolithic patch byte-for-byte.
+# 2. Verify 0001..0013 applied sequentially match the monolithic patch byte-for-byte.
 seq_dir="$TMP/seq"
 ref_dir="$TMP/ref"
 git -c advice.detachedHead=false clone --quiet "$ZLUDA_SRC" "$seq_dir"
@@ -69,6 +69,7 @@ done
 git -C "$ref_dir" apply --whitespace=error "$MONO_PATCH"
 
 for rel in \
+  llvm_zluda/build.rs \
   ptx/src/pass/llvm/emit.rs \
   ptx/src/pass/replace_instructions_with_functions.rs \
   zluda/src/impl/device.rs \
@@ -86,4 +87,4 @@ do
   }
 done
 
-echo "ZLUDA_PATCH_SERIES_VERIFY=PASS count=${#PATCHES[@]} master_staged=${#MASTER_PATCHES[@]} standalone_checked=4 whitespace_clean=true byte_exact_with_monolith=true"
+echo "ZLUDA_PATCH_SERIES_VERIFY=PASS count=${#PATCHES[@]} master_staged=${#MASTER_PATCHES[@]} standalone_checked=5 whitespace_clean=true byte_exact_with_monolith=true"

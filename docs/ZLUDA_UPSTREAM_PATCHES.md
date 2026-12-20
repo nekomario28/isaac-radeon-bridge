@@ -1,8 +1,8 @@
 # Upstream-Ready ZLUDA Patch Series
 
-Rather than maintaining an opaque binary fork, every ZLUDA change required to run NVIDIA Isaac Sim 6.0.1 (**485/485 PhysX 5 GPU kernels**, **50/50 `libPhysXGpu_64.so` driver symbols**, full PhysX 5 GPU mesh-to-mesh collisions including `convexDecomposition` & SDF, `omni.physx.tensors`, Newton & MuJoCo-Warp hardware CUDA Graphs, Isaac Lab v3.0.0, and Vulkan ↔ CUDA/HIP zero-copy external interop) is maintained as **12 atomic `git format-patch` commits** under [`compat/zluda-upstream-patches/`](../compat/zluda-upstream-patches/).
+Rather than maintaining an opaque binary fork, every ZLUDA change required to run NVIDIA Isaac Sim 6.0.1 (**485/485 PhysX 5 GPU kernels**, **50/50 `libPhysXGpu_64.so` driver symbols**, full PhysX 5 GPU mesh-to-mesh collisions including `convexDecomposition` & SDF, `omni.physx.tensors`, Newton & MuJoCo-Warp hardware CUDA Graphs, Isaac Lab v3.0.0, and Vulkan ↔ CUDA/HIP zero-copy external interop) is maintained as **13 atomic `git format-patch` commits** under [`compat/zluda-upstream-patches/`](../compat/zluda-upstream-patches/).
 
-Applying `0001`–`0012` sequentially onto `vosen/ZLUDA` `v7-preview.3` (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`) produces a source tree byte-for-byte identical to [`compat/zluda-v7-preview.3-physx-sm-selection.patch`](../compat/zluda-v7-preview.3-physx-sm-selection.patch).
+Applying `0001`–`0013` sequentially onto `vosen/ZLUDA` `v7-preview.3` (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`) produces a source tree byte-for-byte identical to [`compat/zluda-v7-preview.3-physx-sm-selection.patch`](../compat/zluda-v7-preview.3-physx-sm-selection.patch).
 
 ## Patch Series (`v7-preview.3` Base)
 
@@ -20,6 +20,7 @@ Applying `0001`–`0012` sequentially onto `vosen/ZLUDA` `v7-preview.3` (`af8a3b
 | **10** | [`0010-ptx-zero-initialize-scalar-vector-local-allocas.patch`](../compat/zluda-upstream-patches/0010-ptx-zero-initialize-scalar-vector-local-allocas.patch) | Zero-initialize scalar/vector `StateSpace::Local` (converted `.reg`) allocas + bump cache key `"builtin-regzero"` (fixes LLVM 21 `noundef`/`poison` UB across `shfl.sync` and audited warp intrinsics deleting PhysX warp-cooperative guards; unlocks 6/6 GPU PhysX mesh-to-mesh collisions: `convexDecomposition` vs `triangleMesh`, SDF vs SDF, 36-body concave bowl) |
 | **11** | [`0011-zluda-wire-graph-mem-alloc-free-nodes-and-capture-de.patch`](../compat/zluda-upstream-patches/0011-zluda-wire-graph-mem-alloc-free-nodes-and-capture-de.patch) | Wire `cuGraphMemAllocNodeGetParams`, `cuGraphMemFreeNodeGetParams`, and `cuStreamUpdateCaptureDependencies{,_ptsz}` to ROCm HIP (Isaac Lab / Warp async graph capture) |
 | **12** | [`0012-zluda-guard-graph-auto-free-on-launch-race.patch`](../compat/zluda-upstream-patches/0012-zluda-guard-graph-auto-free-on-launch-race.patch) | Guard ROCm HIP `hipGraphInstantiateFlagAutoFreeOnLaunch` async use-after-free race on back-to-back graph launches containing `MemAllocNode`/`MemFreeNode` pairs (fixes MuJoCo-Warp CUDA Graph replay GPU page fault; **`11.61×`** Cartpole speedup `2,693 -> 31,266 env-steps/s`, `0.0 MB` VRAM delta) |
+| **13** | [`0013-llvm-zluda-support-cargo-1.100-out-dir-layout.patch`](../compat/zluda-upstream-patches/0013-llvm-zluda-support-cargo-1.100-out-dir-layout.patch) | Walk `OUT_DIR` ancestors to `build/` in `llvm_zluda/build.rs` (fixes `Unknown build profile: build` panic on Rust/Cargo `1.100+` while keeping Cargo `<= 1.99` compatibility) |
 
 ## Applying & Verifying
 

@@ -1,0 +1,51 @@
+From 4962eec0e1b9b7d91cef220382eb9cbc550020e4 Mon Sep 17 00:00:00 2001
+From: isaac-radeon-bridge <isaac-radeon-bridge@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:06:14 +0900
+Subject: [PATCH 13/13] llvm_zluda: support Cargo 1.100+ nested OUT_DIR
+ build-dir layout
+
+Cargo 1.100+ changed OUT_DIR from target/<profile>/build/<pkg>-<hash>/out
+to target/<profile>/build/<pkg>/<hash>/out, causing the fixed 3-pop heuristic
+in try_get_build_profile_name() to read "build" and panic.
+
+Walk up ancestors to the "build" directory component and inspect its parent
+so both Cargo <= 1.99 and Cargo >= 1.100 resolve the exact build profile.
+---
+ llvm_zluda/build.rs | 20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/llvm_zluda/build.rs b/llvm_zluda/build.rs
+index a7dddf9..f351161 100644
+--- a/llvm_zluda/build.rs
++++ b/llvm_zluda/build.rs
+@@ -120,14 +120,20 @@ fn try_use_ninja(cmake: &mut Config) {
+ // being useful, see here: https://github.com/rust-lang/cargo/issues/11054
+ fn try_get_build_profile_name() -> String {
+     let mut path = PathBuf::from(env::var("OUT_DIR").unwrap());
+-    path.pop();
+-    path.pop();
+-    path.pop();
+-    let name = path.file_name().unwrap().to_str().unwrap();
+-    if !["debug", "dev-llvm", "release", "release-lto"].contains(&name) {
+-        panic!("Unknown build profile: {}", name);
++    while path.pop() {
++        if path.file_name().and_then(|n| n.to_str()) == Some("build") {
++            path.pop();
++            let name = path.file_name().unwrap().to_str().unwrap();
++            if !["debug", "dev-llvm", "release", "release-lto"].contains(&name) {
++                panic!("Unknown build profile: {}", name);
++            }
++            return name.to_string();
++        }
+     }
+-    name.to_string()
++    panic!(
++        "Unknown build profile from OUT_DIR: {}",
++        env::var("OUT_DIR").unwrap_or_default()
++    );
+ }
+ 
+ fn get_llvm_build_path(llvm_build_dir: &PathBuf, cmake_profile: &str) -> PathBuf {
+-- 
+2.56.1
+

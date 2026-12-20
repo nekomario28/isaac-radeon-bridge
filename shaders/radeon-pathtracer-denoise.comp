@@ -79,7 +79,16 @@ float luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
+vec3 sanitizeRadiance(vec3 x) {
+    return vec3(
+        (isnan(x.r) || isinf(x.r)) ? 0.0 : clamp(x.r, 0.0, 65504.0),
+        (isnan(x.g) || isinf(x.g)) ? 0.0 : clamp(x.g, 0.0, 65504.0),
+        (isnan(x.b) || isinf(x.b)) ? 0.0 : clamp(x.b, 0.0, 65504.0)
+    );
+}
+
 vec3 acesToneMap(vec3 x) {
+    x = sanitizeRadiance(x);
     const float a = 2.51;
     const float b = 0.03;
     const float c = 2.43;
@@ -95,9 +104,9 @@ vec3 computeDemodFactor(vec4 ar) {
 
 float maxSpecFilterStep(float rough, bool isGlass) {
     if (isGlass || rough < 0.045) return 0.0;
-    if (rough < 0.14) return 2.0;
-    if (rough < 0.28) return 4.0;
-    if (rough < 0.48) return 8.0;
+    if (rough < 0.07) return 2.0;
+    if (rough < 0.16) return 4.0;
+    if (rough < 0.32) return 8.0;
     return 16.0;
 }
 
@@ -304,7 +313,8 @@ void main() {
         float specLobeScale = smoothstep(0.04, 0.24, r0) * mix(0.45, 1.0, hitDistFactor);
         float specNormalPow = mix(220.0, 48.0, clamp(r0, 0.0, 1.0));
         float roughSigmaScale = mix(1.45, 2.85, smoothstep(0.08, 0.45, r0));
-        float sigmaLSpec = max((0.08 + roughSigmaScale * specStd + 0.16 * sL0) * mix(0.55, 1.25, specLobeScale), 0.07);
+        float specHistBoost = isFirstPass ? mix(1.50, 1.0, clamp((specHistLen - 1.0) / 10.0, 0.0, 1.0)) : 1.0;
+        float sigmaLSpec = max((0.08 + roughSigmaScale * specStd + 0.16 * sL0) * mix(0.55, 1.25, specLobeScale) * specHistBoost, 0.07);
 
         vec3 dSum = vec3(0.0);
         float dWSum = 0.0;

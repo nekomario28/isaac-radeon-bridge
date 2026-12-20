@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import subprocess
 import sys
 import unittest
@@ -899,6 +900,105 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         ros2_sh = (REPO_ROOT / "scripts/verify-ros2-rolling-colcon-docker.sh").read_text(encoding="utf-8")
         self.assertIn("<<'DOCKER_EOF'", ros2_sh)
         self.assertNotIn("bash -lc '", ros2_sh)
+
+    def test_shader_nan_sanitization_upscale_tile_clamp_and_restir_gi_moments(self) -> None:
+        for shader_name in (
+            "radeon-pathtracer.comp",
+            "radeon-pathtracer-denoise.comp",
+            "radeon-pathtracer-aa.comp",
+            "radeon-pathtracer-restir-gi.comp",
+        ):
+            src = (REPO_ROOT / "shaders" / shader_name).read_text(encoding="utf-8")
+            self.assertIn("vec3 sanitizeRadiance(vec3 x)", src, f"missing NaN/Inf guard in {shader_name}")
+            self.assertIn("x = sanitizeRadiance(x);", src, f"acesToneMap not sanitized in {shader_name}")
+
+        aa_src = (REPO_ROOT / "shaders/radeon-pathtracer-aa.comp").read_text(encoding="utf-8")
+        self.assertIn("uint srcTw = (uPush.tileW > 0u) ? uPush.tileW : uPush.width;", aa_src)
+        self.assertIn("if (uPush.enableAa == 0u)", aa_src)
+
+        rgi_src = (REPO_ROOT / "shaders/radeon-pathtracer-restir-gi.comp").read_text(encoding="utf-8")
+        self.assertIn("float oldVar = max(mom.y - mom.x * mom.x, 0.0);", rgi_src)
+        self.assertIn("float newM1 = max(mom.x + dl, 0.0);", rgi_src)
+        self.assertNotIn("float newM1 = max(mom.x + alphaD * dl, 0.0);", rgi_src)
+
+    def test_oidn_scaled_checkpoint_stability_and_cpp_env_hygiene(self) -> None:
+        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        oidn_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/oidn_denoiser.hpp").read_text(encoding="utf-8")
+        hydra_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        env_hpp = (REPO_ROOT / "compat/radeon_env.hpp").read_text(encoding="utf-8")
+
+        # OIDN must run at traceW x traceH (never thrash ensureRenderTargets) and never run into a void without CPU color output
+        self.assertIn("const bool hasCpuColorDst =", vk_hpp)
+        self.assertIn("oidnOutScratch_.resize(nTracePix * 4u);", vk_hpp)
+        self.assertIn("sampleLinearBilinear(linearSrc, x, y, rgb);", vk_hpp)
+        self.assertIn("auto sanitizeTexel =", vk_hpp)
+        self.assertNotIn("std::getenv(", vk_hpp)
+
+        # All C++ enum env vars must go through typed isaac_radeon::envChoice
+        self.assertIn("inline std::string envChoice(", env_hpp)
+        self.assertIn("isaac_radeon::envChoice(", vk_hpp)
+        self.assertIn("isaac_radeon::envChoice(", oidn_hpp)
+        self.assertIn("isaac_radeon::envChoice(", hydra_cpp)
+        self.assertNotIn("std::getenv(", oidn_hpp)
+
+    def test_physx_gpu_vs_cpu_parity_evaluator_contracts(self) -> None:
+        import importlib.util
+
+        probe_path = REPO_ROOT / "scripts/probe-physx-gpu-vs-cpu-parity.py"
+        spec = importlib.util.spec_from_file_location("probe_physx_parity", probe_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Passing 1-to-1 parity across all 5 physics scenarios + determinism repeat
+        ball_cpu = {
+            "positions": [[0.025 * i, 0.0, max(0.25, 2.0 - 0.03 * i)] for i in range(90)],
+            "freefall_analytic_err_m": 0.005,
+            "bounce_apex_z": 0.92,
+        }
+        ball_gpu = {
+            "positions": [[0.025 * i + 0.002, 0.0, max(0.25, 2.0 - 0.03 * i) + 0.001] for i in range(90)],
+            "freefall_analytic_err_m": 0.006,
+            "bounce_apex_z": 0.915,
+        }
+        self.assertTrue(mod.evaluate_scenario_parity("ballistics_and_bounce", ball_gpu, ball_cpu)["passed"])
+
+        # Fail-closed when GPU diverges from CPU or contains NaN
+        ball_bad = dict(ball_gpu, bounce_apex_z=0.40)
+        self.assertFalse(mod.evaluate_scenario_parity("ballistics_and_bounce", ball_bad, ball_cpu)["passed"])
+        ball_nan = dict(ball_gpu, bounce_apex_z=float("nan"))
+        self.assertFalse(mod.evaluate_scenario_parity("ballistics_and_bounce", ball_nan, ball_cpu)["passed"])
+
+        # Friction sliding parity & fail-closed divergence
+        slide_cpu = {
+            "positions": [[1.14 * (i / 119.0), 0.0, 0.25] for i in range(120)],
+            "analytic_stop_x_m": 1.1468,
+            "final_speed_mps": 0.001,
+        }
+        self.assertTrue(mod.evaluate_scenario_parity("friction_sliding", slide_cpu, slide_cpu)["passed"])
+        slide_bad = dict(slide_cpu, positions=[[2.0 * (i / 119.0), 0.0, 0.25] for i in range(120)])
+        self.assertFalse(mod.evaluate_scenario_parity("friction_sliding", slide_bad, slide_cpu)["passed"])
+
+        # Stacked boxes contact force parity & collapse rejection
+        stack_ok = {
+            "final_box_positions": [[0.0, 0.0, 0.2 + 0.4 * i] for i in range(4)],
+            "bottom_contact_force_n": 39.2,
+            "expected_stack_weight_n": 39.24,
+        }
+        self.assertTrue(mod.evaluate_scenario_parity("stacked_boxes_and_contacts", stack_ok, stack_ok)["passed"])
+        stack_bad_force = dict(stack_ok, bottom_contact_force_n=10.0)
+        self.assertFalse(mod.evaluate_scenario_parity("stacked_boxes_and_contacts", stack_bad_force, stack_ok)["passed"])
+
+        # Articulation drive & GPU determinism repeat
+        art_ok = {
+            "target_q0_rad": 0.75,
+            "dof_positions": [[0.75 * (i / 119.0), 0.2 * math.sin(i * 0.05)] for i in range(120)],
+            "dof_velocities": [[0.0, 0.01] for _ in range(120)],
+        }
+        self.assertTrue(mod.evaluate_scenario_parity("articulation_drive_and_pendulum", art_ok, art_ok)["passed"])
+        self.assertTrue(mod.evaluate_gpu_determinism(art_ok, art_ok)["passed"])
+        art_nondet = dict(art_ok, dof_positions=[[0.75 * (i / 119.0) + 0.01, 0.0] for i in range(120)])
+        self.assertFalse(mod.evaluate_gpu_determinism(art_ok, art_nondet)["passed"])
 
 
 if __name__ == "__main__":

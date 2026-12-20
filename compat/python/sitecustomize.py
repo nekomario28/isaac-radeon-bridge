@@ -29,15 +29,29 @@ import sys
 from typing import Any
 
 try:
-    from radeon_config import trace_event as _trace_event
+    from radeon_config import parse_env_bool as _parse_env_bool, trace_event as _trace_event
 except Exception:
     try:
-        from compat.python.radeon_config import trace_event as _trace_event
+        from compat.python.radeon_config import parse_env_bool as _parse_env_bool, trace_event as _trace_event
     except Exception:
         def _trace_event(layer: str, action: str, **fields: Any) -> None:
             return None
 
-if os.environ.get("ISAAC_RADEON_SENSOR_COMPAT", "0") == "1" or os.environ.get("ISAAC_RADEON_REPLICATOR_COMPAT", "0") == "1":
+        def _parse_env_bool(name: str, default: bool, *, trace_layer: str = "ENV") -> bool:
+            raw = os.environ.get(name)
+            if raw is None or raw.strip() == "":
+                return bool(default)
+            norm = raw.strip().lower()
+            if norm in ("1", "true", "yes", "on"):
+                return True
+            if norm in ("0", "false", "no", "off"):
+                return False
+            return bool(default)
+
+
+if _parse_env_bool("ISAAC_RADEON_SENSOR_COMPAT", False, trace_layer="SENSORS") or _parse_env_bool(
+    "ISAAC_RADEON_REPLICATOR_COMPAT", False, trace_layer="SENSORS"
+):
     try:
         from isaac_radeon_sensors import _META_FINDER
 
@@ -60,7 +74,7 @@ _SYSTEM_LIBDRM_PRELOADED = False
 
 
 def _active_rocm_torch_dir() -> str:
-    if os.environ.get("ISAAC_RADEON_DISABLE_ROCM_TORCH", "0") == "1":
+    if _parse_env_bool("ISAAC_RADEON_DISABLE_ROCM_TORCH", False, trace_layer="ROCM_TORCH"):
         return ""
     candidate = os.environ.get("ISAAC_RADEON_ROCM_TORCH_DIR", "").strip()
     if candidate and os.path.isdir(candidate):
@@ -104,10 +118,9 @@ class _RocmTorchFinder(importlib.abc.MetaPathFinder):
         return None
 
 
-_SINGLE_GPU_ENABLED = (
-    os.environ.get("ISAAC_RADEON_SINGLE_GPU_DEFAULT", "0") == "1"
-    and os.environ.get("ISAAC_RADEON_ALLOW_MULTI_GPU", "0") != "1"
-)
+_SINGLE_GPU_ENABLED = _parse_env_bool(
+    "ISAAC_RADEON_SINGLE_GPU_DEFAULT", False, trace_layer="SINGLE_GPU"
+) and not _parse_env_bool("ISAAC_RADEON_ALLOW_MULTI_GPU", False, trace_layer="SINGLE_GPU")
 _ROCM_TORCH_DIR = _active_rocm_torch_dir()
 
 

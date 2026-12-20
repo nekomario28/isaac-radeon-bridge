@@ -19,9 +19,9 @@ run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]
 
 Use `scripts/run-radeon-regression-suite.sh` to validate both offline static/unit/ZLUDA contracts and live AMD Radeon hardware gates in one command with structured JSON receipts bound to the exact `HEAD` SHA and GPU identity:
 
-- `./scripts/run-radeon-regression-suite.sh --offline` — zero-GPU static audit (`static-audit.sh`), offline `pytest`, ZLUDA patch-series verification (legacy 12 + staged `master` 10), and doctor JSON check (`4` gates, ~8 s).
-- `./scripts/run-radeon-regression-suite.sh --quick` — `--offline` + core RX 7800 XT hardware gates (`kitless-pathtracer`, `pathtracer-v73-kitless-v2`, `isaaclab-cuda-graph`, `physx-mesh-collisions`, `pathtracer-v72`; `9` gates).
-- `./scripts/run-radeon-regression-suite.sh --full` — `--quick` + `official-compat`, `storm-visual-fidelity`, `pathtracer-restir-gi`, `pathtracer-multicam-rl`, `p22-two-process-ipc`, and `nav2-closed-loop` (`15` gates).
+- `./scripts/run-radeon-regression-suite.sh --offline` — zero-GPU static audit (`static-audit.sh`), offline `pytest`, ZLUDA patch-series verification (legacy 13 + staged `master` 10), and doctor JSON check (`4` gates, ~15 s).
+- `./scripts/run-radeon-regression-suite.sh --quick` — `--offline` + core RX 7800 XT hardware gates (`kitless-pathtracer`, `pathtracer-v73-kitless-v2`, `pathtracer-v73-adversarial`, `isaaclab-cuda-graph`, `physx-mesh-collisions`, `physx-gpu-cpu-parity`, `pathtracer-v72`; `11` gates).
+- `./scripts/run-radeon-regression-suite.sh --full` — `--quick` + `official-compat`, `storm-visual-fidelity`, `pathtracer-restir-gi`, `pathtracer-multicam-rl`, `p22-two-process-ipc`, and `nav2-closed-loop` (`17` gates).
 - `./scripts/run-radeon-regression-suite.sh --list` / `--only <gate1,gate2>` / `--json-summary <path>` / `--check-baseline` (enforces `scripts/check-regression-receipt.py` against `ci/rx7800xt-regression-baseline.json`).
 
 Prefer these for current manual milestone validation:

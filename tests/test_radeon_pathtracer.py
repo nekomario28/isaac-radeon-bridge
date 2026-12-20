@@ -315,8 +315,9 @@ def test_showcase_assets_and_readme_links_valid() -> None:
 def test_zluda_upstream_nine_patch_series_complete() -> None:
     patch_dir = ROOT / "compat" / "zluda-upstream-patches"
     patches = sorted(p.name for p in patch_dir.glob("00*.patch"))
-    assert len(patches) == 12
+    assert len(patches) == 13
     assert "0012-zluda-guard-graph-auto-free-on-launch-race.patch" in patches
+    assert "0013-llvm-zluda-support-cargo-1.100-out-dir-layout.patch" in patches
     assert (patch_dir / "README.md").exists()
     zluda_doc = (ROOT / "docs" / "ZLUDA_UPSTREAM_PATCHES.md").read_text(encoding="utf-8")
     for name in patches:

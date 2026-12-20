@@ -107,8 +107,16 @@ float luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
+vec3 sanitizeRadiance(vec3 x) {
+    return vec3(
+        (isnan(x.r) || isinf(x.r)) ? 0.0 : clamp(x.r, 0.0, 65504.0),
+        (isnan(x.g) || isinf(x.g)) ? 0.0 : clamp(x.g, 0.0, 65504.0),
+        (isnan(x.b) || isinf(x.b)) ? 0.0 : clamp(x.b, 0.0, 65504.0)
+    );
+}
+
 vec3 acesToneMap(vec3 x) {
-    x = max(x, vec3(0.0));
+    x = sanitizeRadiance(x);
     const float a = 2.51;
     const float b = 0.03;
     const float c = 2.43;
@@ -406,13 +414,20 @@ void main() {
         vec3 newDiff = max(dAcc.rgb + alphaD * deltaGi, vec3(0.0));
         diffAccum[idx] = vec4(newDiff, dAcc.a);
 
-        // Update diffuse moments consistently with the lower-variance spatially reused irradiance
+        // Update diffuse moments consistently with the lower-variance spatially reused irradiance.
+        // Note: `newDiff = max(dAcc.rgb + alphaD * deltaGi, 0)` already includes the `alphaD` factor,
+        // so `dl = newDiffLum - oldDiffLum` must not be multiplied by `alphaD` a second time.
         vec4 mom = moments[idx];
         float oldDiffLum = luma(dAcc.rgb);
         float newDiffLum = luma(newDiff);
         float dl = newDiffLum - oldDiffLum;
-        float newM1 = max(mom.x + alphaD * dl, 0.0);
-        float newM2 = max(mom.y + alphaD * (newDiffLum * newDiffLum - oldDiffLum * oldDiffLum), newM1 * newM1);
+        float oldVar = max(mom.y - mom.x * mom.x, 0.0);
+        float newM1 = max(mom.x + dl, 0.0);
+        float newM2 = max(oldVar + newM1 * newM1, newM1 * newM1);
+        if (isnan(newM1) || isinf(newM1) || isnan(newM2) || isinf(newM2)) {
+            newM1 = newDiffLum;
+            newM2 = newDiffLum * newDiffLum;
+        }
         moments[idx] = vec4(newM1, newM2, mom.z, mom.w);
 
         // Update accumPixels using exact frame weight (1.0 on frameIdx==0, 1/(frameIdx+1) on static accumulation)

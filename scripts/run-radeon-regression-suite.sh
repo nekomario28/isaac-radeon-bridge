@@ -29,7 +29,7 @@ Profiles:
   --offline             Run zero-GPU offline/static/unit/patch/doctor gates (~8s).
   --quick               Run --offline + core real-Radeon hardware gates (default):
                         kitless-pathtracer, pathtracer-v73-kitless-v2, pathtracer-v73-adversarial,
-                        isaaclab-cuda-graph, physx-mesh-collisions, pathtracer-v72.
+                        isaaclab-cuda-graph, physx-mesh-collisions, physx-gpu-cpu-parity, pathtracer-v72.
   --full                Run --quick + extended hardware gates:
                         official-compat, storm-visual-fidelity, pathtracer-restir-gi,
                         pathtracer-multicam-rl, p22-two-process-ipc, nav2-closed-loop.
@@ -123,6 +123,7 @@ GATES=(
   "pathtracer-v73-adversarial${TAB}quick${TAB}PATHTRACER_V73_ADVERSARIAL=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" python \"$ROOT/scripts/probe-pathtracer-v73-adversarial.py\""
   "isaaclab-cuda-graph${TAB}quick${TAB}ISAACLAB_RADEON_VERIFY=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" --verify"
   "physx-mesh-collisions${TAB}quick${TAB}PHYSX_MESH_SUITE=.*\"all_pass\": true${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-zluda-physx-mesh-collisions.py\""
+  "physx-gpu-cpu-parity${TAB}quick${TAB}PHYSX_GPU_CPU_PARITY=.*\"all_pass\": true${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-physx-gpu-vs-cpu-parity.py\""
   "pathtracer-v72${TAB}quick${TAB}\"status\": \"PASS\"${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-radeon-pathtracer-v72-materialx-udim-1080p.py\""
   "official-compat${TAB}full${TAB}OFFICIAL_COMPAT_SUITE=.*\"all_pass\":true${TAB}bash \"$ROOT/scripts/probe-official-compat-suite.sh\""
   "storm-visual-fidelity${TAB}full${TAB}RADEON_VISUAL_FIDELITY=.*\"all_pass\": true${TAB}bash \"$ROOT/scripts/run-radeon-visual-fidelity.sh\""

@@ -528,6 +528,9 @@ public:
                         float r = envT.rgba32f[pi + 0];
                         float g = envT.rgba32f[pi + 1];
                         float b = envT.rgba32f[pi + 2];
+                        r = std::isfinite(r) ? std::clamp(r, 0.0f, 65504.0f) : 0.0f;
+                        g = std::isfinite(g) ? std::clamp(g, 0.0f, 65504.0f) : 0.0f;
+                        b = std::isfinite(b) ? std::clamp(b, 0.0f, 65504.0f) : 0.0f;
                         if (envT.isSrgb) {
                             auto s2l = [](float c) {
                                 c = std::clamp(c, 0.0f, 1.0f);
@@ -1271,14 +1274,17 @@ public:
         // while keeping fast GPU-packed Float16 ACES + Vulkan A-Trous for interactive & progressive frames!
         const bool isConvergedFrame = (targetMaxSamples > 0u && nextAccumSamples >= targetMaxSamples);
         const bool isOidnCheckpoint = isConvergedFrame || (nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
-        const bool useOidn = allowOidn && (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
+        const bool hasCpuColorDst = (outHalfRgba4 != nullptr) || (outRgba8 != nullptr) || (outLinearRgba4 != nullptr);
+        const bool useOidn = allowOidn && hasCpuColorDst &&
+            (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
         const bool useAtrous = enableDenoise && !useOidn && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
 
         // Catmull-Rom + RCAS upscaler outputs full-res FP16 color into halfOutBuf_.
-        // Only raw FP32 linear color readback (outLinearRgba4) or OIDN requires native trace resolution;
-        // auxiliary CPU AOVs (depth, normal, albedo, primId, instanceId) nearest-upsample cleanly below.
+        // Keep trace resolution stable across OIDN checkpoints (run OIDN at traceW x traceH
+        // and smoothly upsample into CPU color outputs) so hitting 64 SPP never wipes accumulated
+        // samples or thrashes renderTargetGen_!
         const bool scalingActive = (renderScale_ < 0.999f) && (activeNumViews_ <= 1u) &&
-            !useOidn && (aaPipeline_ != VK_NULL_HANDLE) && (outLinearRgba4 == nullptr);
+            (aaPipeline_ != VK_NULL_HANDLE) && (outLinearRgba4 == nullptr);
         const uint32_t traceW = scalingActive
             ? std::max<uint32_t>(16u, static_cast<uint32_t>(std::lround(float(width) * renderScale_)) & ~1u)
             : width;
@@ -1288,7 +1294,7 @@ public:
 
         ensureRenderTargets(traceW, traceH, width, height);
 
-        const bool useFxaa = scalingActive ||
+        const bool useFxaa = (!useOidn && scalingActive) ||
             (fxaaEnabled_ && !useOidn && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u));
         const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ && (apertureRadius <= 1e-6f);
         const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
@@ -1567,8 +1573,11 @@ public:
         submitCmd();
 
         const size_t nPix = size_t(width) * size_t(height);
+        const size_t nTracePix = size_t(traceW) * size_t(traceH);
+        const bool traceMatchesOut = (traceW == width) && (traceH == height);
         auto acesTonemapScalar = [](float x) -> float {
-            x = std::max(x, 0.0f);
+            if (!std::isfinite(x) || x <= 0.0f) return 0.0f;
+            x = std::min(x, 65504.0f);
             constexpr float a = 2.51f, b = 0.03f, c = 2.43f, d = 0.59f, e = 0.14f;
             return std::clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
         };
@@ -1608,9 +1617,9 @@ public:
             invalidate(stageColorBuf_);
             invalidate(stageAlbedoBuf_);
             invalidate(stageNormalBuf_);
-            oidnOutScratch_.resize(nPix * 4u);
+            oidnOutScratch_.resize(nTracePix * 4u);
             oidnRan = oidn_.denoiseRgba4(
-                width, height,
+                traceW, traceH,
                 static_cast<const float*>(stageColorBuf_.mapped),
                 static_cast<const float*>(stageAlbedoBuf_.mapped),
                 static_cast<const float*>(stageNormalBuf_.mapped),
@@ -1622,6 +1631,37 @@ public:
             linearSrc = static_cast<const float*>(stageColorBuf_.mapped);
         }
 
+        auto sampleLinearBilinear = [&](const float* src, uint32_t x, uint32_t y, float outRgb[3]) {
+            if (traceMatchesOut) {
+                const size_t idx = (size_t(y) * size_t(width) + size_t(x)) * 4u;
+                outRgb[0] = src[idx + 0];
+                outRgb[1] = src[idx + 1];
+                outRgb[2] = src[idx + 2];
+                return;
+            }
+            const float u = (float(x) + 0.5f) * (float(traceW) / float(width)) - 0.5f;
+            const float v = (float(y) + 0.5f) * (float(traceH) / float(height)) - 0.5f;
+            const float cu = std::clamp(u, 0.0f, float(traceW - 1u));
+            const float cv = std::clamp(v, 0.0f, float(traceH - 1u));
+            const uint32_t x0 = static_cast<uint32_t>(std::floor(cu));
+            const uint32_t y0 = static_cast<uint32_t>(std::floor(cv));
+            const uint32_t x1 = std::min(x0 + 1u, traceW - 1u);
+            const uint32_t y1 = std::min(y0 + 1u, traceH - 1u);
+            const float fx = cu - float(x0);
+            const float fy = cv - float(y0);
+            const float w00 = (1.0f - fx) * (1.0f - fy);
+            const float w10 = fx * (1.0f - fy);
+            const float w01 = (1.0f - fx) * fy;
+            const float w11 = fx * fy;
+            const size_t i00 = (size_t(y0) * size_t(traceW) + size_t(x0)) * 4u;
+            const size_t i10 = (size_t(y0) * size_t(traceW) + size_t(x1)) * 4u;
+            const size_t i01 = (size_t(y1) * size_t(traceW) + size_t(x0)) * 4u;
+            const size_t i11 = (size_t(y1) * size_t(traceW) + size_t(x1)) * 4u;
+            for (int c = 0; c < 3; ++c) {
+                outRgb[c] = src[i00 + c] * w00 + src[i10 + c] * w10 + src[i01 + c] * w01 + src[i11 + c] * w11;
+            }
+        };
+
         const float effExp = std::max(exposure, 0.01f);
         if (outOidnRan) *outOidnRan = oidnRan;
         if (outHalfRgba4 && (!skipCpuColorReadback || useOidn)) {
@@ -1630,29 +1670,44 @@ public:
                 std::memcpy(outHalfRgba4, stageHalfBuf_.mapped, nPix * 4u * sizeof(uint16_t));
             } else if (linearSrc) {
                 constexpr uint16_t kHalfOne = 0x3C00u;
-                for (size_t i = 0; i < nPix; ++i) {
-                    outHalfRgba4[i * 4 + 0] = floatToHalfBits(acesTonemapScalar(linearSrc[i * 4 + 0] * effExp));
-                    outHalfRgba4[i * 4 + 1] = floatToHalfBits(acesTonemapScalar(linearSrc[i * 4 + 1] * effExp));
-                    outHalfRgba4[i * 4 + 2] = floatToHalfBits(acesTonemapScalar(linearSrc[i * 4 + 2] * effExp));
-                    outHalfRgba4[i * 4 + 3] = kHalfOne;
+                for (uint32_t y = 0; y < height; ++y) {
+                    for (uint32_t x = 0; x < width; ++x) {
+                        float rgb[3];
+                        sampleLinearBilinear(linearSrc, x, y, rgb);
+                        const size_t i = size_t(y) * size_t(width) + size_t(x);
+                        outHalfRgba4[i * 4 + 0] = floatToHalfBits(acesTonemapScalar(rgb[0] * effExp));
+                        outHalfRgba4[i * 4 + 1] = floatToHalfBits(acesTonemapScalar(rgb[1] * effExp));
+                        outHalfRgba4[i * 4 + 2] = floatToHalfBits(acesTonemapScalar(rgb[2] * effExp));
+                        outHalfRgba4[i * 4 + 3] = kHalfOne;
+                    }
                 }
             }
         }
         if (outLinearRgba4 && linearSrc) {
-            for (size_t i = 0; i < nPix; ++i) {
-                outLinearRgba4[i * 4 + 0] = acesTonemapScalar(linearSrc[i * 4 + 0] * effExp);
-                outLinearRgba4[i * 4 + 1] = acesTonemapScalar(linearSrc[i * 4 + 1] * effExp);
-                outLinearRgba4[i * 4 + 2] = acesTonemapScalar(linearSrc[i * 4 + 2] * effExp);
-                outLinearRgba4[i * 4 + 3] = 1.0f;
+            for (uint32_t y = 0; y < height; ++y) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    float rgb[3];
+                    sampleLinearBilinear(linearSrc, x, y, rgb);
+                    const size_t i = size_t(y) * size_t(width) + size_t(x);
+                    outLinearRgba4[i * 4 + 0] = acesTonemapScalar(rgb[0] * effExp);
+                    outLinearRgba4[i * 4 + 1] = acesTonemapScalar(rgb[1] * effExp);
+                    outLinearRgba4[i * 4 + 2] = acesTonemapScalar(rgb[2] * effExp);
+                    outLinearRgba4[i * 4 + 3] = 1.0f;
+                }
             }
         }
         if (outRgba8) {
             if (linearSrc) {
-                for (size_t i = 0; i < nPix; ++i) {
-                    outRgba8[i * 4 + 0] = linToSrgbByte(acesTonemapScalar(linearSrc[i * 4 + 0] * effExp));
-                    outRgba8[i * 4 + 1] = linToSrgbByte(acesTonemapScalar(linearSrc[i * 4 + 1] * effExp));
-                    outRgba8[i * 4 + 2] = linToSrgbByte(acesTonemapScalar(linearSrc[i * 4 + 2] * effExp));
-                    outRgba8[i * 4 + 3] = 255u;
+                for (uint32_t y = 0; y < height; ++y) {
+                    for (uint32_t x = 0; x < width; ++x) {
+                        float rgb[3];
+                        sampleLinearBilinear(linearSrc, x, y, rgb);
+                        const size_t i = size_t(y) * size_t(width) + size_t(x);
+                        outRgba8[i * 4 + 0] = linToSrgbByte(acesTonemapScalar(rgb[0] * effExp));
+                        outRgba8[i * 4 + 1] = linToSrgbByte(acesTonemapScalar(rgb[1] * effExp));
+                        outRgba8[i * 4 + 2] = linToSrgbByte(acesTonemapScalar(rgb[2] * effExp));
+                        outRgba8[i * 4 + 3] = 255u;
+                    }
                 }
             } else if (needHalfCopy) {
                 invalidate(stageHalfBuf_);
@@ -1665,7 +1720,6 @@ public:
                 }
             }
         }
-        const bool traceMatchesOut = (traceW == width) && (traceH == height);
         auto srcIdxForOut = [&](uint32_t x, uint32_t y) -> size_t {
             const uint32_t sx = (x * traceW) / width;
             const uint32_t sy = (y * traceH) / height;
@@ -3216,18 +3270,24 @@ private:
             return static_cast<uint8_t>(std::clamp(c * 255.0f + 0.5f, 0.0f, 255.0f));
         };
 
+        auto sanitizeTexel = [](float v, float lo, float hi) -> float {
+            return std::isfinite(v) ? std::clamp(v, lo, hi) : 0.0f;
+        };
+
         std::vector<float> baseLin(expected, 1.0f);
         bool needsFp16 = isHdri;
         if (t.rgba32f.size() == expected) {
             if (t.isSrgb) {
                 for (size_t p = 0; p < size_t(w) * size_t(h); ++p) {
-                    baseLin[p * 4 + 0] = srgbToLin(t.rgba32f[p * 4 + 0]);
-                    baseLin[p * 4 + 1] = srgbToLin(t.rgba32f[p * 4 + 1]);
-                    baseLin[p * 4 + 2] = srgbToLin(t.rgba32f[p * 4 + 2]);
-                    baseLin[p * 4 + 3] = t.rgba32f[p * 4 + 3];
+                    baseLin[p * 4 + 0] = srgbToLin(sanitizeTexel(t.rgba32f[p * 4 + 0], 0.0f, 1.0f));
+                    baseLin[p * 4 + 1] = srgbToLin(sanitizeTexel(t.rgba32f[p * 4 + 1], 0.0f, 1.0f));
+                    baseLin[p * 4 + 2] = srgbToLin(sanitizeTexel(t.rgba32f[p * 4 + 2], 0.0f, 1.0f));
+                    baseLin[p * 4 + 3] = sanitizeTexel(t.rgba32f[p * 4 + 3], 0.0f, 1.0f);
                 }
             } else {
-                baseLin = t.rgba32f;
+                for (size_t i = 0; i < expected; ++i) {
+                    baseLin[i] = sanitizeTexel(t.rgba32f[i], -65504.0f, 65504.0f);
+                }
                 if (!needsFp16) {
                     for (size_t i = 0; i < expected; i += 4) {
                         if (baseLin[i] > 1.05f || baseLin[i + 1] > 1.05f || baseLin[i + 2] > 1.05f ||
@@ -3943,9 +4003,11 @@ private:
         }
 
         // Optional Intel OIDN 2.x AI Denoiser (dlopen -> native AMD HIP GPU or CPU)
-        if (const char* dm = std::getenv("ISAAC_RADEON_PT_DENOISER")) {
-            if (*dm) denoiserMode_ = dm;
-        }
+        denoiserMode_ = isaac_radeon::envChoice(
+            "ISAAC_RADEON_PT_DENOISER",
+            denoiserMode_.c_str(),
+            {"auto", "atrous", "oidn", "oidn-always", "off"},
+            "PT_VK");
         temporalEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_TEMPORAL", temporalEnabled_, "PT_VK");
         restirEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR", restirEnabled_, "PT_VK");
         restirGiEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR_GI", restirGiEnabled_, "PT_VK");

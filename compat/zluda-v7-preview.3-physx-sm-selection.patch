@@ -1,3 +1,35 @@
+diff --git a/llvm_zluda/build.rs b/llvm_zluda/build.rs
+index a7dddf9..f351161 100644
+--- a/llvm_zluda/build.rs
++++ b/llvm_zluda/build.rs
+@@ -120,14 +120,20 @@ fn try_use_ninja(cmake: &mut Config) {
+ // being useful, see here: https://github.com/rust-lang/cargo/issues/11054
+ fn try_get_build_profile_name() -> String {
+     let mut path = PathBuf::from(env::var("OUT_DIR").unwrap());
+-    path.pop();
+-    path.pop();
+-    path.pop();
+-    let name = path.file_name().unwrap().to_str().unwrap();
+-    if !["debug", "dev-llvm", "release", "release-lto"].contains(&name) {
+-        panic!("Unknown build profile: {}", name);
++    while path.pop() {
++        if path.file_name().and_then(|n| n.to_str()) == Some("build") {
++            path.pop();
++            let name = path.file_name().unwrap().to_str().unwrap();
++            if !["debug", "dev-llvm", "release", "release-lto"].contains(&name) {
++                panic!("Unknown build profile: {}", name);
++            }
++            return name.to_string();
++        }
+     }
+-    name.to_string()
++    panic!(
++        "Unknown build profile from OUT_DIR: {}",
++        env::var("OUT_DIR").unwrap_or_default()
++    );
+ }
+ 
+ fn get_llvm_build_path(llvm_build_dir: &PathBuf, cmake_profile: &str) -> PathBuf {
 diff --git a/ptx/src/pass/llvm/emit.rs b/ptx/src/pass/llvm/emit.rs
 index 68b82c3..ade4b5d 100644
 --- a/ptx/src/pass/llvm/emit.rs

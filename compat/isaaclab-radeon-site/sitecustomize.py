@@ -37,36 +37,49 @@ import sys
 from pathlib import Path
 
 
-def _load_pathtracer_env_overrides() -> dict[str, object]:
+def _import_radeon_config():
     repo_root = str(Path(__file__).resolve().parents[2])
     if repo_root not in sys.path:
         sys.path.append(repo_root)
     try:
-        from compat.python.radeon_config import load_pathtracer_env_overrides
+        from compat.python import radeon_config as mod
 
-        return load_pathtracer_env_overrides()
+        return mod
     except Exception:
-        kwargs: dict[str, object] = {}
-        if "ISAAC_RADEON_PT_SPP" in os.environ:
-            try:
-                kwargs["samples_per_frame"] = max(1, int(os.environ["ISAAC_RADEON_PT_SPP"]))
-            except ValueError:
-                pass
-        if "ISAAC_RADEON_PT_BOUNCES" in os.environ:
-            try:
-                kwargs["max_bounces"] = max(1, int(os.environ["ISAAC_RADEON_PT_BOUNCES"]))
-            except ValueError:
-                pass
-        if "ISAAC_RADEON_PT_DENOISE" in os.environ:
-            kwargs["enable_denoise"] = os.environ["ISAAC_RADEON_PT_DENOISE"] != "0"
-        if "ISAAC_RADEON_PT_RENDER_SCALE" in os.environ:
-            try:
-                sc = float(os.environ["ISAAC_RADEON_PT_RENDER_SCALE"])
-                if math.isfinite(sc):
-                    kwargs["render_scale"] = max(0.5, min(1.0, sc))
-            except ValueError:
-                pass
-        return kwargs
+        return None
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    mod = _import_radeon_config()
+    if mod is not None:
+        return bool(mod.parse_env_bool(name, default, trace_layer="ISAACLAB"))
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return bool(default)
+    norm = raw.strip().lower()
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
+
+
+def _env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
+    mod = _import_radeon_config()
+    if mod is not None:
+        return str(mod.parse_env_choice(name, default, choices, trace_layer="ISAACLAB"))
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    norm = raw.strip().lower()
+    return norm if norm in choices else default
+
+
+def _load_pathtracer_env_overrides() -> dict[str, object]:
+    mod = _import_radeon_config()
+    if mod is not None:
+        return mod.load_pathtracer_env_overrides()
+    return {}
 
 
 def _make_radeon_pathtracer_cfg():
@@ -81,11 +94,12 @@ def _make_radeon_pathtracer_cfg():
 
 
 def _want_radeon_pathtracer() -> bool:
-    return os.environ.get("ISAAC_RADEON_RENDERER", "newton").strip().lower() in (
-        "pathtracer",
-        "radeon_pathtracer",
-        "vk_pathtracer",
+    renderer = _env_choice(
+        "ISAAC_RADEON_RENDERER",
+        "newton",
+        ("newton", "pathtracer", "radeon_pathtracer", "vk_pathtracer"),
     )
+    return renderer in ("pathtracer", "radeon_pathtracer", "vk_pathtracer")
 
 
 def _patch_backend_utils(module: object) -> None:
@@ -96,7 +110,7 @@ def _patch_backend_utils(module: object) -> None:
         return
 
     def _radeon_get_default_renderer_cfg():
-        if os.environ.get("ISAAC_RADEON_CAMERA_FALLBACK", "1") != "0":
+        if _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True):
             if _want_radeon_pathtracer():
                 try:
                     cfg = _make_radeon_pathtracer_cfg()
@@ -127,7 +141,7 @@ def _patch_task_presets(module: object) -> None:
 
     def _radeon_preset_init(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
-        if os.environ.get("ISAAC_RADEON_CAMERA_FALLBACK", "1") != "0" and _want_radeon_pathtracer():
+        if _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True) and _want_radeon_pathtracer():
             try:
                 cfg = _make_radeon_pathtracer_cfg()
                 if cfg is not None:
@@ -201,16 +215,16 @@ class _RadeonMetaPathFinder(importlib.abc.MetaPathFinder):
                 spec = finder.find_spec(fullname, path, target)
                 if spec is not None and spec.loader is not None:
                     if fullname == "mujoco_warp._src.io":
-                        if os.environ.get("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", "0") == "0":
+                        if not _env_bool("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", False):
                             spec.loader = _RadeonPostImportLoader(spec.loader, _patch_mujoco_warp_io)
                     elif fullname == "isaaclab.utils.backend_utils":
-                        if os.environ.get("ISAAC_RADEON_CAMERA_FALLBACK", "1") != "0":
+                        if _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True):
                             spec.loader = _RadeonPostImportLoader(spec.loader, _patch_backend_utils)
                     elif fullname == "isaaclab_tasks.utils.presets":
-                        if os.environ.get("ISAAC_RADEON_CAMERA_FALLBACK", "1") != "0":
+                        if _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True):
                             spec.loader = _RadeonPostImportLoader(spec.loader, _patch_task_presets)
                     else:
-                        if os.environ.get("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", "0") == "0":
+                        if not _env_bool("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", False):
                             def _sync_top(mod):
                                 io_mod = sys.modules.get("mujoco_warp._src.io")
                                 if io_mod is not None:
@@ -226,8 +240,8 @@ class _RadeonMetaPathFinder(importlib.abc.MetaPathFinder):
 
 
 def _install_hooks() -> None:
-    need_mjw = os.environ.get("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", "0") == "0"
-    need_cam = os.environ.get("ISAAC_RADEON_CAMERA_FALLBACK", "1") != "0"
+    need_mjw = not _env_bool("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", False)
+    need_cam = _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True)
     if not (need_mjw or need_cam):
         return
     if need_mjw and "mujoco_warp._src.io" in sys.modules:

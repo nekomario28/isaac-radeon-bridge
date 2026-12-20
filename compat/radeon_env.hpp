@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <string>
 
 namespace isaac_radeon {
@@ -134,6 +135,34 @@ inline float envFloat(
         isaac_radeon_trace_event(traceLayer, "env_clamped_float", extra);
     }
     return clamped;
+}
+
+inline std::string envChoice(
+    const char* name,
+    const char* fallback,
+    std::initializer_list<const char*> allowed,
+    const char* traceLayer = "PT_ENV") {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) return fallback ? std::string(fallback) : std::string();
+    const std::string s = trimLower(raw);
+    for (const char* opt : allowed) {
+        if (opt && s == opt) {
+            return s;
+        }
+    }
+    char escName[96], escRaw[96], escFb[64], extra[384];
+    isaac_radeon_json_escape(name, escName, sizeof(escName));
+    isaac_radeon_json_escape(raw, escRaw, sizeof(escRaw));
+    isaac_radeon_json_escape(fallback ? fallback : "", escFb, sizeof(escFb));
+    std::snprintf(
+        extra,
+        sizeof(extra),
+        "\"var\":\"%s\",\"raw\":\"%s\",\"fallback\":\"%s\"",
+        escName,
+        escRaw,
+        escFb);
+    isaac_radeon_trace_event(traceLayer, "env_invalid_choice", extra);
+    return fallback ? std::string(fallback) : std::string();
 }
 
 }  // namespace isaac_radeon

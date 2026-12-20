@@ -17,6 +17,7 @@
       "pathtracer-v73-adversarial",
       "isaaclab-cuda-graph",
       "physx-mesh-collisions",
+      "physx-gpu-cpu-parity",
       "pathtracer-v72"
     ],
     "full": [
@@ -29,6 +30,7 @@
       "pathtracer-v73-adversarial",
       "isaaclab-cuda-graph",
       "physx-mesh-collisions",
+      "physx-gpu-cpu-parity",
       "pathtracer-v72",
       "official-compat",
       "storm-visual-fidelity",
@@ -48,6 +50,7 @@
     "pathtracer-v73-adversarial": 90,
     "isaaclab-cuda-graph": 60,
     "physx-mesh-collisions": 120,
+    "physx-gpu-cpu-parity": 90,
     "pathtracer-v72": 60,
     "official-compat": 300,
     "storm-visual-fidelity": 120,

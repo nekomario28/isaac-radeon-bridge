@@ -66,6 +66,7 @@ VULKAN_INC="$(readlink -f "$ROOT/_deps/Vulkan-Headers/include")"
 docker run --rm \
   -u "$(id -u):$(id -g)" \
   -v "$ROOT/plugins/hdRadeonPathTracer:/src/plugin:ro" \
+  -v "$ROOT/compat:/src/compat:ro" \
   -v "$ROOT/shaders:/src/shaders:ro" \
   -v "$USD_DEV_REAL/include:/deps/usd-include:ro" \
   -v "$USD_LIB_DIR:/deps/usd-lib:ro" \
@@ -85,6 +86,7 @@ docker run --rm \
       -DMFB_ALT_PACKAGE_NAME=hdRadeonPathTracer \
       -DMFB_PACKAGE_MODULE=HdRadeonPathTracer \
       -I/src/plugin \
+      -I/src/compat \
       -I/deps/vk-include \
       -I/deps/usd-include \
       -I/deps/py-include \
@@ -98,6 +100,7 @@ docker run --rm \
     g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared \
       -Wall -Wextra -Wno-missing-field-initializers \
       -I/src/plugin \
+      -I/src/compat \
       -I/deps/vk-include \
       /src/plugin/radeon_pathtracer_capi.cpp \
       -Wl,-l:libvulkan.so.1 -ldl -lpthread -Wl,-z,defs \

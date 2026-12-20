@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "radeon_env.hpp"
 #include "radeon_trace.h"
 
 #include <dlfcn.h>
@@ -209,17 +210,21 @@ public:
         // ck_conv_wmma non-deterministic corruption (maxDiff 0.45..3.98 on constant 0.5 grey).
         // Users on RDNA2 (ck_conv_dl) or fixed ROCm/OIDN builds can opt in with
         // ISAAC_RADEON_OIDN_BACKEND=auto|hip (guarded by the 2-run determinism self-test).
-        const char* envBackend = std::getenv("ISAAC_RADEON_OIDN_BACKEND");
-        const std::string backendPref = envBackend ? std::string(envBackend) : std::string("cpu");
-        const bool wantHip = (backendPref == "hip" || backendPref == "HIP" ||
-                              backendPref == "auto" || backendPref == "hip-unsafe");
+        const std::string backendPref = isaac_radeon::envChoice(
+            "ISAAC_RADEON_OIDN_BACKEND",
+            "cpu",
+            {"cpu", "auto", "hip", "hip-unsafe"},
+            "OIDN");
+        const bool wantHip = (backendPref == "hip" || backendPref == "auto" || backendPref == "hip-unsafe");
         const bool forceHipUnsafe = (backendPref == "hip-unsafe");
-        if (const char* envQual = std::getenv("ISAAC_RADEON_OIDN_QUALITY")) {
-            std::string q(envQual);
-            if (q == "fast" || q == "4") qualityOverride_ = 4;
-            else if (q == "balanced" || q == "5") qualityOverride_ = 5;
-            else if (q == "high" || q == "6") qualityOverride_ = 6;
-        }
+        const std::string q = isaac_radeon::envChoice(
+            "ISAAC_RADEON_OIDN_QUALITY",
+            "",
+            {"fast", "balanced", "high", "4", "5", "6"},
+            "OIDN");
+        if (q == "fast" || q == "4") qualityOverride_ = 4;
+        else if (q == "balanced" || q == "5") qualityOverride_ = 5;
+        else if (q == "high" || q == "6") qualityOverride_ = 6;
 
         bool ok = false;
         if (preferHip && wantHip) {

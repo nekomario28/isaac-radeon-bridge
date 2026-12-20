@@ -4394,10 +4394,13 @@ private:
     void _init() {
         _renderParam = std::make_unique<HdRadeonRenderParam>();
         _resourceRegistry = std::make_shared<HdResourceRegistry>();
-        if (const char* envPreset = std::getenv("ISAAC_RADEON_PT_QUALITY")) {
-            if (*envPreset) {
-                _renderParam->applyQualityPreset(envPreset);
-            }
+        const std::string envPreset = isaac_radeon::envChoice(
+            "ISAAC_RADEON_PT_QUALITY",
+            "",
+            {"interactive", "fast", "balanced", "default", "high", "production", "cinematic", "ultra"},
+            "PT_HYDRA");
+        if (!envPreset.empty()) {
+            _renderParam->applyQualityPreset(envPreset);
         }
         _renderParam->renderScale.store(
             isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE", _renderParam->renderScale.load(), 0.5f, 1.0f, "PT_HYDRA"));
@@ -4413,12 +4416,14 @@ private:
             isaac_radeon::envBool("ISAAC_RADEON_PT_LOG_STATS", _renderParam->logStats.load(), "PT_HYDRA"));
         _renderParam->zeroCopyEnabled.store(
             isaac_radeon::envBool("ISAAC_RADEON_PT_ZEROCOPY", _renderParam->zeroCopyEnabled.load(), "PT_HYDRA"));
-        if (const char* envUp = std::getenv("ISAAC_RADEON_PT_UP_AXIS")) {
-            const std::string s = toLowerCopy(envUp);
-            if (s == "y") _renderParam->stageUpAxis.store(0);
-            else if (s == "z") _renderParam->stageUpAxis.store(1);
-            else if (s == "auto") _renderParam->stageUpAxis.store(2);
-        }
+        const std::string envUp = isaac_radeon::envChoice(
+            "ISAAC_RADEON_PT_UP_AXIS",
+            "",
+            {"y", "z", "auto"},
+            "PT_HYDRA");
+        if (envUp == "y") _renderParam->stageUpAxis.store(0);
+        else if (envUp == "z") _renderParam->stageUpAxis.store(1);
+        else if (envUp == "auto") _renderParam->stageUpAxis.store(2);
     }
 
     std::unique_ptr<HdRadeonRenderParam> _renderParam;
