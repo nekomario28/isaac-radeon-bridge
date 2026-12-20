@@ -512,3 +512,42 @@ def test_docker_isaac_wrapper_dry_run(tmp_path: Path) -> None:
     assert "ghcr.io/nekomario28/isaac-radeon-bridge:latest isaac-sim.sh --headless" in out
 
 
+def test_compatibility_check_report_and_json_output() -> None:
+    import json
+
+    rep = subprocess.run(
+        ["bash", str(REPO / "isaac-sim.compatibility_check.sh"), "--report"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "### Hardware Compatibility Report" in rep.stdout
+    assert "#### Detected AMD GPUs" in rep.stdout
+    assert "#### Component Readiness" in rep.stdout
+    assert "Kitless `libradeon_pathtracer_engine.so`:" in rep.stdout
+    assert "#### Active Environment Overrides" in rep.stdout
+
+    js = subprocess.run(
+        ["bash", str(REPO / "isaac-sim.compatibility_check.sh"), "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(js.stdout)
+    for key in (
+        "bridge_version",
+        "bridge_sha",
+        "kernel",
+        "mesa_version",
+        "rocm_version",
+        "kitless_pathtracer_engine_built",
+        "hd_radeon_pathtracer_built",
+        "gpus",
+    ):
+        assert key in data, f"Missing key in --json doctor output: {key}"
+
+    tmpl = (REPO / ".github/ISSUE_TEMPLATE/hardware_report.yml").read_text(encoding="utf-8")
+    assert "./isaac-sim.compatibility_check.sh --report" in tmpl
+    assert "id: doctor_report" in tmpl
+
+

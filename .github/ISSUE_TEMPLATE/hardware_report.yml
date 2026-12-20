@@ -21,11 +21,20 @@ body:
     attributes:
       label: Which verification suites passed?
       options:
-        - label: "`./isaac-sim.compatibility_check.sh` (Doctor)"
+        - label: "`./isaac-sim.compatibility_check.sh --report` (Environment Doctor & Report)"
         - label: "`./scripts/probe-official-compat-suite.sh` (Official CLI & Standalone Scripts)"
         - label: "`./scripts/run-radeon-visual-fidelity.sh` (Hydra Storm Shadows & PBR)"
-        - label: "`./scripts/probe-zluda-cuda-graph-newton-rl.py` (Newton + CUDA Graph RL)"
+        - label: "`./scripts/run-isaaclab-radeon.sh --verify` (Isaac Lab v3.0.0 + CUDA Graph RL)"
+        - label: "`./scripts/run-isaaclab-radeon.sh --verify-pathtracer` (Kitless Vulkan Ray-Query Path Tracer)"
         - label: "`./scripts/run-p22-two-process-ipc.sh` (Two-Process Vulkan DMA-BUF IPC)"
+  - type: textarea
+    id: doctor_report
+    attributes:
+      label: Output of `./isaac-sim.compatibility_check.sh --report`
+      description: Run `./isaac-sim.compatibility_check.sh --report` and paste the Markdown output directly here.
+      placeholder: "Paste output of ./isaac-sim.compatibility_check.sh --report"
+    validations:
+      required: true
   - type: textarea
     id: notes
     attributes:

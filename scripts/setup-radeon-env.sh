@@ -5,12 +5,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="doctor"
 APPLY_INSTALL=0
 JSON_OUT=0
+REPORT_OUT=0
 WITH_PATHTRACER=0
 ISAAC_OVERRIDE="${ISAAC_ROOT:-}"
 
 usage() {
   cat <<'EOF'
-Usage: setup-radeon-env.sh [--doctor] [--install-deps [--yes]] [--bootstrap [--with-pathtracer]] [--install-rocm-torch] [--isaac-root PATH] [--json]
+Usage: setup-radeon-env.sh [--doctor] [--install-deps [--yes]] [--bootstrap [--with-pathtracer]] [--install-rocm-torch] [--isaac-root PATH] [--json | --report]
 
 Cross-distro environment doctor and one-command setup helper for isaac-radeon-bridge
 on AMD Radeon Linux (Ubuntu/Debian, Fedora, Arch/CachyOS; RDNA2 / RDNA3 / RDNA3.5 / RDNA4).
@@ -29,6 +30,8 @@ Modes:
                         ops natively on AMD Radeon (replacing Isaac Sim's SASS-only torch+cu128).
   --isaac-root P        Explicit Isaac Sim 6.0.1 root directory.
   --json                Emit structured JSON doctor summary (in --doctor mode).
+  --report              Emit a copy-pasteable Markdown Hardware Compatibility Report
+                        for GitHub Issues (.github/ISSUE_TEMPLATE/hardware_report.yml).
   -h, --help            Show this help.
 EOF
 }
@@ -66,6 +69,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --json)
       JSON_OUT=1
+      shift
+      ;;
+    --report)
+      REPORT_OUT=1
       shift
       ;;
     -h|--help)
@@ -394,8 +401,24 @@ has_pathtracer=0
    && -f "$ROOT/build/hd-radeon-pathtracer/plugin/plugInfo.json" \
    && -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer.comp.spv" \
    && -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-denoise.comp.spv" ]] && has_pathtracer=1
+has_kitless_pt=0
+[[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" ]] && has_kitless_pt=1
 has_cxx=0
 command -v g++ >/dev/null 2>&1 && has_cxx=1
+kernel_rel="$(uname -r 2>/dev/null || echo unknown)"
+mesa_ver=""
+if [[ -n "${vk_summary:-}" ]]; then
+  mesa_ver="$(grep -m 1 -oE 'Mesa [0-9]+\.[0-9]+\.[0-9]+[^[:space:])]*' <<<"$vk_summary" || true)"
+fi
+rocm_ver=""
+for _rv in /opt/rocm/.info/version /opt/rocm/.info/version-rocm; do
+  if [[ -r "$_rv" ]]; then
+    rocm_ver="$(head -n 1 "$_rv" | tr -d '\r\n')"
+    break
+  fi
+done
+bridge_ver="$(tr -d '\r\n' < "$ROOT/VERSION" 2>/dev/null || echo unknown)"
+bridge_sha="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 rocm_torch_dir=""
 for _rt in "${ISAAC_RADEON_ROCM_TORCH_DIR:-}" "$ROOT/_deps/rocm-torch" "$ROOT/_deps/isaaclab-venv/lib/python3.12/site-packages"; do
   if [[ -n "$_rt" && -f "$_rt/torch/lib/libtorch_hip.so" && -f "$_rt/torch/_C.cpython-312-x86_64-linux-gnu.so" ]]; then
@@ -405,10 +428,11 @@ for _rt in "${ISAAC_RADEON_ROCM_TORCH_DIR:-}" "$ROOT/_deps/rocm-torch" "$ROOT/_d
 done
 
 if (( JSON_OUT == 1 )); then
-  python3 - "$family" "$distro_id" "$pretty" "$isaac_root" "$has_kfd" "$kfd_rw" "$has_rocm" "$has_vulkaninfo" "$radv_detected" "$ray_query_detected" "$has_zluda" "$has_shadow_shim" "$has_p17_ray" "$has_pathtracer" "$has_cxx" "$rocm_torch_dir" "$gpu_lines" <<'PY'
+  python3 - "$family" "$distro_id" "$pretty" "$isaac_root" "$has_kfd" "$kfd_rw" "$has_rocm" "$has_vulkaninfo" "$radv_detected" "$ray_query_detected" "$has_zluda" "$has_shadow_shim" "$has_p17_ray" "$has_pathtracer" "$has_kitless_pt" "$has_cxx" "$rocm_torch_dir" "$kernel_rel" "$mesa_ver" "$rocm_ver" "$bridge_ver" "$bridge_sha" "$gpu_lines" <<'PY'
 import json, sys
 (family, distro_id, pretty, isaac_root, has_kfd, kfd_rw, has_rocm,
- has_vk, radv, ray_q, zluda, shadow, p17_ray, pathtracer, cxx, rocm_torch_dir, gpu_lines) = sys.argv[1:]
+ has_vk, radv, ray_q, zluda, shadow, p17_ray, pathtracer, kitless_pt, cxx,
+ rocm_torch_dir, kernel_rel, mesa_ver, rocm_ver, bridge_ver, bridge_sha, gpu_lines) = sys.argv[1:]
 gpus = []
 for line in gpu_lines.splitlines():
     parts = line.split("|")
@@ -422,7 +446,12 @@ for line in gpu_lines.splitlines():
             "note": parts[5],
         })
 print(json.dumps({
+    "bridge_version": bridge_ver,
+    "bridge_sha": bridge_sha,
     "distro": {"family": family, "id": distro_id, "pretty": pretty},
+    "kernel": kernel_rel,
+    "mesa_version": mesa_ver or None,
+    "rocm_version": rocm_ver or None,
     "gpus": gpus,
     "isaac_root": isaac_root or None,
     "kfd_present": has_kfd == "1",
@@ -436,9 +465,48 @@ print(json.dumps({
     "storm_shadow_shim_built": shadow == "1",
     "p17_ray_backend_built": p17_ray == "1",
     "hd_radeon_pathtracer_built": pathtracer == "1",
+    "kitless_pathtracer_engine_built": kitless_pt == "1",
     "cxx_compiler_found": cxx == "1",
 }, indent=2, sort_keys=True))
 PY
+  exit 0
+fi
+
+if (( REPORT_OUT == 1 )); then
+  cat <<EOF
+### Hardware Compatibility Report (\`isaac-radeon-bridge\` \`v${bridge_ver}\` @ \`${bridge_sha}\`)
+
+- **Distro**: ${pretty} (\`family=${family}\`, \`id=${distro_id}\`)
+- **Kernel**: \`${kernel_rel}\`
+- **Mesa RADV**: ${mesa_ver:-not detected} (\`VK_KHR_ray_query\`: $([[ $ray_query_detected -eq 1 ]] && echo PASS || echo MISSING))
+- **ROCm / HIP**: ${rocm_ver:-unknown} (\`libamdhip64\`: $([[ $has_rocm -eq 1 ]] && echo OK || echo MISSING), \`/dev/kfd rw\`: $([[ $kfd_rw -eq 1 ]] && echo OK || echo MISSING))
+- **Isaac Sim Root**: \`${isaac_root:-NOT FOUND}\`
+
+#### Detected AMD GPUs
+| Card | PCI ID | PCI Slot | Architecture | Target | Note |
+|---|---|---|---|---|---|
+EOF
+  while IFS='|' read -r card pci_id slot arch gfx note; do
+    echo "| \`${card}\` | \`${pci_id}\` | \`${slot}\` | ${arch} | \`${gfx}\` | ${note} |"
+  done <<<"$gpu_lines"
+  cat <<EOF
+
+#### Component Readiness
+- ZLUDA runtime (\`libcuda.so.1\`): $([[ $has_zluda -eq 1 ]] && echo OK || echo MISSING)
+- ROCm PyTorch overlay: $([[ -n "$rocm_torch_dir" ]] && echo "OK (\`${rocm_torch_dir}\`)" || echo "not installed")
+- Storm shadow shim: $([[ $has_shadow_shim -eq 1 ]] && echo OK || echo MISSING)
+- P17 Vulkan ray backend: $([[ $has_p17_ray -eq 1 ]] && echo OK || echo MISSING)
+- \`HdRadeonPathTracer\` Hydra plugin: $([[ $has_pathtracer -eq 1 ]] && echo OK || echo MISSING)
+- Kitless \`libradeon_pathtracer_engine.so\`: $([[ $has_kitless_pt -eq 1 ]] && echo OK || echo MISSING)
+
+#### Active Environment Overrides
+\`\`\`text
+HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-<auto>}
+MESA_VK_DEVICE_SELECT=${MESA_VK_DEVICE_SELECT:-<auto>}
+ISAAC_RADEON_VK_DEVICE=${ISAAC_RADEON_VK_DEVICE:-<auto>}
+HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-<unset>}
+\`\`\`
+EOF
   exit 0
 fi
 
