@@ -182,6 +182,25 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
     ]
     lib.rpt_render_frame.restype = ctypes.c_int
 
+    lib.rpt_render_batch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.rpt_render_batch.restype = ctypes.c_int
+
     lib.rpt_export_aov_fd.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -504,16 +523,70 @@ def build_camera_matrices_glsl(
     return inv_view16, inv_proj16, view_proj16
 
 
-def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, float, float]]:
-    """Extract UsdLux lights from a USD stage if present; otherwise return empty list."""
+def build_camera_matrices_glsl_batch(
+    positions_w: np.ndarray,
+    quats_world_xyzw: np.ndarray,
+    intrinsics_3x3: np.ndarray,
+    width: int,
+    height: int,
+    near: float = 0.05,
+    far: float = 1000.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized column-major GLSL `(N, 16)` `invViews`, `invProjs`, `viewProjs` for multi-view batching."""
+    pos = np.asarray(positions_w, dtype=np.float64)
+    quats = np.asarray(quats_world_xyzw, dtype=np.float32)
+    intr = np.asarray(intrinsics_3x3, dtype=np.float64)
+    n_views = int(pos.shape[0])
+
+    q_world_to_gl = np.broadcast_to(np.array([0.5, -0.5, -0.5, 0.5], dtype=np.float32), (n_views, 4))
+    q_gl = quat_mul_xyzw(quats, q_world_to_gl)
+    rot_c2w = quat_xyzw_to_rotmat(q_gl).astype(np.float64)  # (N, 3, 3)
+
+    inv_view = np.broadcast_to(np.eye(4, dtype=np.float64), (n_views, 4, 4)).copy()
+    inv_view[:, :3, :3] = rot_c2w
+    inv_view[:, :3, 3] = pos
+
+    rot_t = np.swapaxes(rot_c2w, 1, 2)
+    view = np.broadcast_to(np.eye(4, dtype=np.float64), (n_views, 4, 4)).copy()
+    view[:, :3, :3] = rot_t
+    view[:, :3, 3] = -np.einsum("nij,nj->ni", rot_t, pos)
+
+    fx = np.where(np.abs(intr[:, 0, 0]) > 1e-5, intr[:, 0, 0], float(width))
+    fy = np.where(np.abs(intr[:, 1, 1]) > 1e-5, intr[:, 1, 1], float(height))
+    cx = np.where(intr[:, 0, 2] > 0.0, intr[:, 0, 2], 0.5 * float(width))
+    cy = np.where(intr[:, 1, 2] > 0.0, intr[:, 1, 2], 0.5 * float(height))
+    n = max(float(near), 1e-4)
+    f = max(float(far), n + 1.0)
+
+    proj = np.zeros((n_views, 4, 4), dtype=np.float64)
+    proj[:, 0, 0] = 2.0 * fx / float(width)
+    proj[:, 0, 2] = 1.0 - 2.0 * cx / float(width)
+    proj[:, 1, 1] = 2.0 * fy / float(height)
+    proj[:, 1, 2] = 2.0 * cy / float(height) - 1.0
+    proj[:, 2, 2] = -(f + n) / (f - n)
+    proj[:, 2, 3] = -(2.0 * f * n) / (f - n)
+    proj[:, 3, 2] = -1.0
+
+    inv_proj = np.linalg.inv(proj)
+    view_proj = proj @ view
+
+    inv_views16 = np.ascontiguousarray(np.swapaxes(inv_view, 1, 2), dtype=np.float32).reshape(n_views, 16)
+    inv_projs16 = np.ascontiguousarray(np.swapaxes(inv_proj, 1, 2), dtype=np.float32).reshape(n_views, 16)
+    view_projs16 = np.ascontiguousarray(np.swapaxes(view_proj, 1, 2), dtype=np.float32).reshape(n_views, 16)
+    return inv_views16, inv_projs16, view_projs16
+
+
+def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, float, float], str | None]:
+    """Extract UsdLux lights (and optional DomeLight HDRI texture path) from a USD stage."""
     lights: list[RptLightDesc] = []
     dome_tint = (0.78, 0.86, 0.98)
+    dome_hdri_path: str | None = None
     if stage is None:
-        return lights, dome_tint
+        return lights, dome_tint, dome_hdri_path
     try:
         from pxr import Gf, UsdGeom, UsdLux  # type: ignore
     except Exception:
-        return lights, dome_tint
+        return lights, dome_tint, dome_hdri_path
 
     xform_cache = UsdGeom.XformCache()
     for prim in stage.Traverse():
@@ -548,6 +621,12 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
         if type_name == "DomeLight":
             dome_scale = max(0.25, min(eff_intensity * 0.0003 if eff_intensity > 20.0 else eff_intensity * 0.85, 1.15))
             dome_tint = (col[0] * dome_scale, col[1] * dome_scale, col[2] * dome_scale)
+            tex_attr = prim.GetAttribute("inputs:texture:file") or prim.GetAttribute("texture:file")
+            if tex_attr and tex_attr.IsValid():
+                asset = tex_attr.Get()
+                resolved = getattr(asset, "resolvedPath", "") or getattr(asset, "path", "")
+                if resolved and os.path.isfile(str(resolved)):
+                    dome_hdri_path = str(resolved)
             ld.type = 4.0
             ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = 0.0, 0.0, 1.0
             ld.intensity = dome_scale
@@ -588,7 +667,134 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
             ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
             ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, radius, 0.0, 1.0
             lights.append(ld)
-    return lights, dome_tint
+        elif type_name == "CylinderLight":
+            radius = float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.15)
+            length = float(prim.GetAttribute("inputs:length").Get() or prim.GetAttribute("length").Get() or 1.0)
+            ld.type = 5.0
+            ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = float(pos[0]), float(pos[1]), float(pos[2])
+            ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, length, 0.0, 1.0
+            lights.append(ld)
+    return lights, dome_tint, dome_hdri_path
+
+
+def _extract_usd_pbr_materials(stage: Any) -> dict[str, dict[str, Any]]:
+    """Extract PBR material properties (`UsdPreviewSurface` / MaterialX / OmniPBR) keyed by USD prim path."""
+    if stage is None:
+        return {}
+    try:
+        from pxr import UsdShade  # type: ignore
+    except Exception:
+        return {}
+
+    mat_props_cache: dict[str, dict[str, Any]] = {}
+
+    def _read_material(mat_prim: Any) -> dict[str, Any]:
+        mpath = str(mat_prim.GetPath())
+        if mpath in mat_props_cache:
+            return mat_props_cache[mpath]
+        props: dict[str, Any] = {}
+        try:
+            mat = UsdShade.Material(mat_prim)
+            surf = mat.ComputeSurfaceSource()[0]
+            shaders = [surf] if (surf and surf.GetPrim().IsValid()) else []
+            if not shaders:
+                for child in mat_prim.GetChildren():
+                    if child.GetTypeName() == "Shader":
+                        shaders.append(UsdShade.Shader(child))
+            for sh in shaders:
+                p = sh.GetPrim()
+                for name in ("inputs:diffuseColor", "inputs:base_color", "inputs:diffuse_color_constant"):
+                    a = p.GetAttribute(name)
+                    if a and a.IsValid() and a.Get() is not None:
+                        v = a.Get()
+                        if hasattr(v, "__len__") and len(v) >= 3:
+                            props["albedo"] = (float(v[0]), float(v[1]), float(v[2]))
+                            break
+                for name in ("inputs:roughness", "inputs:specular_roughness", "inputs:reflection_roughness_constant"):
+                    a = p.GetAttribute(name)
+                    if a and a.IsValid() and a.Get() is not None:
+                        props["roughness"] = max(0.02, min(float(a.Get()), 1.0))
+                        break
+                for name in ("inputs:metallic", "inputs:metalness", "inputs:metallic_constant"):
+                    a = p.GetAttribute(name)
+                    if a and a.IsValid() and a.Get() is not None:
+                        props["metallic"] = max(0.0, min(float(a.Get()), 1.0))
+                        break
+                for name in ("inputs:clearcoat", "inputs:coat", "inputs:coat_weight"):
+                    a = p.GetAttribute(name)
+                    if a and a.IsValid() and a.Get() is not None:
+                        props["clearcoat"] = max(0.0, min(float(a.Get()), 1.0))
+                        break
+                for name in ("inputs:emissiveColor", "inputs:emissive_color"):
+                    a = p.GetAttribute(name)
+                    if a and a.IsValid() and a.Get() is not None:
+                        v = a.Get()
+                        if hasattr(v, "__len__") and len(v) >= 3 and (v[0] > 0 or v[1] > 0 or v[2] > 0):
+                            props["emissive"] = (float(v[0]), float(v[1]), float(v[2]))
+                            props["emissive_strength"] = 1.0
+                            break
+                for name in ("inputs:ior", "inputs:specular_ior"):
+                    a = p.GetAttribute(name)
+                    if a and a.IsValid() and a.Get() is not None:
+                        props["ior"] = max(1.0, min(float(a.Get()), 3.0))
+                        break
+                for name in ("inputs:opacity", "inputs:opacity_constant"):
+                    a = p.GetAttribute(name)
+                    if a and a.IsValid() and a.Get() is not None:
+                        op = max(0.0, min(float(a.Get()), 1.0))
+                        if op < 0.99:
+                            props["transmission"] = 1.0 - op
+                        break
+        except Exception:
+            pass
+        mat_props_cache[mpath] = props
+        return props
+
+    prim_to_mat: dict[str, dict[str, Any]] = {}
+    for prim in stage.Traverse():
+        if not prim.IsActive():
+            continue
+        try:
+            binding = UsdShade.MaterialBindingAPI(prim)
+            mat, _ = binding.ComputeBoundMaterial()
+            if mat and mat.GetPrim().IsValid():
+                props = _read_material(mat.GetPrim())
+                if props:
+                    prim_to_mat[str(prim.GetPath())] = props
+        except Exception:
+            continue
+    return prim_to_mat
+
+
+def _load_image_rgba32f(path: str) -> np.ndarray | None:
+    """Load an RGB/RGBA image (PNG/JPG/HDR/EXR if supported) into contiguous float32 (H, W, 4)."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(path) as im:
+            rgba = im.convert("RGBA")
+            arr = np.asarray(rgba, dtype=np.float32) / 255.0
+            return np.ascontiguousarray(arr)
+    except Exception:
+        pass
+    try:
+        import imageio.v3 as iio  # type: ignore
+
+        arr = np.asarray(iio.imread(path), dtype=np.float32)
+        if arr.ndim == 2:
+            arr = np.stack([arr, arr, arr, np.ones_like(arr)], axis=-1)
+        elif arr.shape[-1] == 3:
+            arr = np.concatenate([arr, np.ones((*arr.shape[:2], 1), dtype=np.float32)], axis=-1)
+        elif arr.shape[-1] > 4:
+            arr = arr[..., :4]
+        if arr.max() > 1.5 and not path.lower().endswith((".hdr", ".exr")):
+            arr = arr / 255.0
+        return np.ascontiguousarray(arr)
+    except Exception:
+        return None
 
 
 def _default_studio_lights() -> tuple[list[RptLightDesc], tuple[float, float, float]]:
@@ -679,6 +885,9 @@ if _ISAACLAB_AVAILABLE:
 
         create_default_light: bool = True
         """Use a physically-based 2-light studio + sky dome when no UsdLux lights exist."""
+
+        batch_views: bool = True
+        """Batch multi-environment cameras into one atlas Vulkan dispatch via `rpt_render_batch`."""
 
         def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
             return {
@@ -866,6 +1075,20 @@ if _ISAACLAB_AVAILABLE:
                             except Exception:
                                 pass
 
+            lights, dome_tint, dome_hdri_path = _extract_usd_lights(self._stage)
+            if not lights and self.cfg.create_default_light:
+                lights, dome_tint = _default_studio_lights()
+
+            env_tex_id = -1
+            if self.cfg.enable_textures and dome_hdri_path is not None:
+                hdri_rgba = _load_image_rgba32f(dome_hdri_path)
+                if hdri_rgba is not None:
+                    env_tex_id = len(tex_rgba_arrays)
+                    tex_rgba_arrays.append(hdri_rgba)
+                    tex_heights.append(int(hdri_rgba.shape[0]))
+                    tex_widths.append(int(hdri_rgba.shape[1]))
+                    tex_is_srgb.append(0 if dome_hdri_path.lower().endswith((".hdr", ".exr")) else 1)
+
             if tex_rgba_arrays:
                 n_tex = len(tex_rgba_arrays)
                 w_arr = (ctypes.c_uint32 * n_tex)(*tex_widths)
@@ -874,7 +1097,10 @@ if _ISAACLAB_AVAILABLE:
                 p_arr = (ctypes.POINTER(ctypes.c_float) * n_tex)(
                     *[a.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) for a in tex_rgba_arrays]
                 )
-                self._lib.rpt_upload_textures(self._engine, n_tex, w_arr, h_arr, s_arr, p_arr, -1)
+                self._lib.rpt_upload_textures(self._engine, n_tex, w_arr, h_arr, s_arr, p_arr, env_tex_id)
+
+            usd_mat_map = _extract_usd_pbr_materials(self._stage)
+            shape_labels = list(getattr(model, "shape_label", []) or [])
 
             # Deduplicated geometry & material caches (keep numpy backing arrays alive until upload finishes).
             geom_cache: dict[tuple[Any, ...], tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -889,8 +1115,26 @@ if _ISAACLAB_AVAILABLE:
             unit_sphere = _build_unit_sphere()
             unit_plane = _build_unit_plane()
 
-            def _get_mat_id(rgb: tuple[float, float, float], roughness: float, metallic: float, tex_id: int) -> int:
-                mkey = (round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3), round(roughness, 3), round(metallic, 3), tex_id)
+            def _get_mat_id(
+                rgb: tuple[float, float, float],
+                roughness: float,
+                metallic: float,
+                tex_id: int,
+                *,
+                ior: float = 1.5,
+                transmission: float = 0.0,
+                clearcoat: float | None = None,
+                emissive: tuple[float, float, float] = (0.0, 0.0, 0.0),
+                emissive_strength: float = 0.0,
+            ) -> int:
+                cc = (0.08 if metallic < 0.5 else 0.0) if clearcoat is None else float(clearcoat)
+                mkey = (
+                    round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3),
+                    round(roughness, 3), round(metallic, 3), tex_id,
+                    round(ior, 3), round(transmission, 3), round(cc, 3),
+                    round(emissive[0], 3), round(emissive[1], 3), round(emissive[2], 3),
+                    round(emissive_strength, 3),
+                )
                 if mkey in mat_cache:
                     return mat_cache[mkey]
                 mid = len(mat_descs)
@@ -898,11 +1142,13 @@ if _ISAACLAB_AVAILABLE:
                 md.albedo[0], md.albedo[1], md.albedo[2] = float(rgb[0]), float(rgb[1]), float(rgb[2])
                 md.metallic = float(metallic)
                 md.roughness = float(roughness)
-                md.ior = 1.5
-                md.transmission = 0.0
-                md.clearcoat = 0.08 if metallic < 0.5 else 0.0
-                md.emissive[0] = md.emissive[1] = md.emissive[2] = 0.0
-                md.emissive_strength = 0.0
+                md.ior = float(ior)
+                md.transmission = float(transmission)
+                md.clearcoat = float(cc)
+                md.emissive[0], md.emissive[1], md.emissive[2] = (
+                    float(emissive[0]), float(emissive[1]), float(emissive[2])
+                )
+                md.emissive_strength = float(emissive_strength)
                 md.tex_ids[0] = int(tex_id)
                 md.tex_ids[1] = md.tex_ids[2] = md.tex_ids[3] = -1
                 md.opacity_tex_id = md.emissive_tex_id = md.ao_tex_id = -1
@@ -1011,7 +1257,31 @@ if _ISAACLAB_AVAILABLE:
                     roughness, metallic = 0.65, 0.0
                 else:
                     roughness, metallic = 0.36, 0.12
-                mat_id = _get_mat_id(rgb, roughness, metallic, tex_id)
+
+                usd_props: dict[str, Any] = {}
+                if usd_mat_map and si < len(shape_labels):
+                    lbl = str(shape_labels[si])
+                    usd_props = usd_mat_map.get(lbl, {})
+                    if not usd_props and "/" in lbl:
+                        # Check parent prim path for inherited material binding.
+                        parent = lbl.rsplit("/", 1)[0]
+                        usd_props = usd_mat_map.get(parent, {})
+                if usd_props:
+                    rgb = usd_props.get("albedo", rgb)
+                    roughness = float(usd_props.get("roughness", roughness))
+                    metallic = float(usd_props.get("metallic", metallic))
+
+                mat_id = _get_mat_id(
+                    rgb,
+                    roughness,
+                    metallic,
+                    tex_id,
+                    ior=float(usd_props.get("ior", 1.5)),
+                    transmission=float(usd_props.get("transmission", 0.0)),
+                    clearcoat=usd_props.get("clearcoat"),
+                    emissive=usd_props.get("emissive", (0.0, 0.0, 0.0)),
+                    emissive_strength=float(usd_props.get("emissive_strength", 0.0)),
+                )
 
                 body_idx = int(shape_bodies[si])
                 l_pos = shape_xforms[si, :3].astype(np.float32).copy()
@@ -1065,10 +1335,6 @@ if _ISAACLAB_AVAILABLE:
 
             if not mat_descs:
                 _get_mat_id((0.6, 0.6, 0.6), 0.5, 0.0, -1)
-
-            lights, dome_tint = _extract_usd_lights(self._stage)
-            if not lights and self.cfg.create_default_light:
-                lights, dome_tint = _default_studio_lights()
 
             mesh_arr = (RptMeshDesc * len(mesh_descs))(*mesh_descs)
             mat_arr = (RptMaterialDesc * len(mat_descs))(*mat_descs)
@@ -1290,78 +1556,179 @@ if _ISAACLAB_AVAILABLE:
             need_albedo = str(RenderBufferKind.ALBEDO) in outs
             need_ids = str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST) in outs
 
-            for vi in range(n_views):
-                if n_views > 1:
-                    self._lib.rpt_reset_accumulation(self._engine, 1)
+            use_batched = bool(self.cfg.batch_views and n_views > 1)
+            atlas_cols = 1
+            atlas_rows = 1
 
-                inv_v, inv_p, vp = build_camera_matrices_glsl(
-                    render_data.positions_np[vi],
-                    render_data.orientations_np[vi],
-                    render_data.intrinsics_np[vi],
+            if use_batched:
+                inv_vs, inv_ps, vps = build_camera_matrices_glsl_batch(
+                    render_data.positions_np,
+                    render_data.orientations_np,
+                    render_data.intrinsics_np,
                     w,
                     h,
                     near=render_data.near_clip,
                     far=far_clip,
                 )
-                ok = self._lib.rpt_render_frame(
+                c_cols = ctypes.c_uint32(1)
+                c_rows = ctypes.c_uint32(1)
+                ok = self._lib.rpt_render_batch(
                     self._engine,
                     w,
                     h,
-                    inv_v.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    inv_p.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    vp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    n_views,
+                    inv_vs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    inv_ps.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    vps.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                     max(int(self.cfg.samples_per_frame), 1),
                     max(int(self.cfg.max_bounces), 1),
                     float(self.cfg.exposure),
                     1 if self.cfg.enable_denoise else 0,
                     1,  # z_up
-                    0,  # flip_y=0 -> top-down directly matching PyTorch/Isaac Lab!
+                    0,  # flip_y=0 -> top-down directly matching PyTorch/Isaac Lab
+                    ctypes.byref(c_cols),
+                    ctypes.byref(c_rows),
                 )
                 if ok != 1:
-                    raise RuntimeError(f"rpt_render_frame() failed for view {vi}")
+                    raise RuntimeError(f"rpt_render_batch() failed for n_views={n_views}")
+                atlas_cols = int(c_cols.value)
+                atlas_rows = int(c_rows.value)
+                aw = atlas_cols * w
+                ah = atlas_rows * h
 
-                # Zero-copy GPU-to-GPU AOV copy directly into Isaac Lab's CameraData.output buffers.
+                def _unpack_tiles(atlas_t: Any) -> Any:
+                    c_dim = atlas_t.shape[-1]
+                    return (
+                        atlas_t.reshape(atlas_rows, h, atlas_cols, w, c_dim)
+                        .permute(0, 2, 1, 3, 4)
+                        .reshape(atlas_rows * atlas_cols, h, w, c_dim)[:n_views]
+                    )
+
                 if need_color:
-                    color_t = self._get_mapped_aov(w, h, "color").as_torch_tensor()  # (H, W, 4) fp16
+                    color_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "color").as_torch_tensor())
                     if str(RenderBufferKind.RGBA) in outs:
                         dst_rgba = outs[str(RenderBufferKind.RGBA)].torch
-                        dst_rgba[vi, :, :, :3].copy_(self._linear_to_srgb_u8(color_t[:, :, :3]))
-                        dst_rgba[vi, :, :, 3].fill_(255)
+                        dst_rgba[:, :, :, :3].copy_(self._linear_to_srgb_u8(color_tiles[:, :, :, :3]))
+                        dst_rgba[:, :, :, 3].fill_(255)
                     elif str(RenderBufferKind.RGB) in outs:
-                        outs[str(RenderBufferKind.RGB)].torch[vi].copy_(self._linear_to_srgb_u8(color_t[:, :, :3]))
+                        outs[str(RenderBufferKind.RGB)].torch.copy_(self._linear_to_srgb_u8(color_tiles[:, :, :, :3]))
                     if str(RenderBufferKind.RGB_HDR) in outs:
-                        outs[str(RenderBufferKind.RGB_HDR)].torch[vi].copy_(color_t[:, :, :3].float())
+                        outs[str(RenderBufferKind.RGB_HDR)].torch.copy_(color_tiles[:, :, :, :3].float())
 
                 if need_normal:
-                    nd_t = self._get_mapped_aov(w, h, "normal").as_torch_tensor()  # (H, W, 4) fp32 (nx,ny,nz,ray_dist)
+                    nd_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "normal").as_torch_tensor())
                     if str(RenderBufferKind.NORMALS) in outs:
-                        outs[str(RenderBufferKind.NORMALS)].torch[vi].copy_(nd_t[:, :, :3])
+                        outs[str(RenderBufferKind.NORMALS)].torch.copy_(nd_tiles[:, :, :, :3])
 
-                    ray_d = nd_t[:, :, 3:4]
+                    ray_d = nd_tiles[:, :, :, 3:4]
                     is_miss = (ray_d > 5.0e4) | (ray_d > far_clip) | (ray_d <= 0.0)
                     bg_val = far_clip if self.cfg.depth_clipping_behavior == "max" else 0.0
                     clean_ray_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d)
 
                     if str(RenderBufferKind.DISTANCE_TO_CAMERA) in outs:
-                        outs[str(RenderBufferKind.DISTANCE_TO_CAMERA)].torch[vi].copy_(clean_ray_d)
+                        outs[str(RenderBufferKind.DISTANCE_TO_CAMERA)].torch.copy_(clean_ray_d)
 
                     if str(RenderBufferKind.DEPTH) in outs or str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE) in outs:
-                        cos_grid = self._get_cos_theta_grid(render_data, render_data.intrinsics_np[vi], ray_d.device)
-                        plane_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d * cos_grid)
+                        # Fast path when all views share identical intrinsics (standard Isaac Lab camera).
+                        intr0 = render_data.intrinsics_np[0]
+                        if np.allclose(render_data.intrinsics_np, intr0, atol=1e-4):
+                            cos_batch = self._get_cos_theta_grid(render_data, intr0, ray_d.device).unsqueeze(0)
+                        else:
+                            cos_batch = torch.stack(
+                                [
+                                    self._get_cos_theta_grid(render_data, render_data.intrinsics_np[vi], ray_d.device)
+                                    for vi in range(n_views)
+                                ],
+                                dim=0,
+                            )
+                        plane_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d * cos_batch)
                         if str(RenderBufferKind.DEPTH) in outs:
-                            outs[str(RenderBufferKind.DEPTH)].torch[vi].copy_(plane_d)
+                            outs[str(RenderBufferKind.DEPTH)].torch.copy_(plane_d)
                         if str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE) in outs:
-                            outs[str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE)].torch[vi].copy_(plane_d)
+                            outs[str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE)].torch.copy_(plane_d)
 
                 if need_albedo:
-                    alb_t = self._get_mapped_aov(w, h, "albedo").as_torch_tensor()  # (H, W, 4) fp32
+                    alb_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "albedo").as_torch_tensor())
                     dst_alb = outs[str(RenderBufferKind.ALBEDO)].torch
-                    dst_alb[vi, :, :, :3].copy_(self._linear_to_srgb_u8(alb_t[:, :, :3]))
-                    dst_alb[vi, :, :, 3].fill_(255)
+                    dst_alb[:, :, :, :3].copy_(self._linear_to_srgb_u8(alb_tiles[:, :, :, :3]))
+                    dst_alb[:, :, :, 3].fill_(255)
 
                 if need_ids:
-                    ids_t = self._get_mapped_aov(w, h, "ids").as_torch_tensor()  # (H, W, 2) int32 (primId, instId)
-                    outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch[vi].copy_(ids_t[:, :, 0:1])
+                    ids_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "ids").as_torch_tensor())
+                    outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch.copy_(ids_tiles[:, :, :, 0:1])
+            else:
+                for vi in range(n_views):
+                    if n_views > 1:
+                        self._lib.rpt_reset_accumulation(self._engine, 1)
+
+                    inv_v, inv_p, vp = build_camera_matrices_glsl(
+                        render_data.positions_np[vi],
+                        render_data.orientations_np[vi],
+                        render_data.intrinsics_np[vi],
+                        w,
+                        h,
+                        near=render_data.near_clip,
+                        far=far_clip,
+                    )
+                    ok = self._lib.rpt_render_frame(
+                        self._engine,
+                        w,
+                        h,
+                        inv_v.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        inv_p.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        vp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        max(int(self.cfg.samples_per_frame), 1),
+                        max(int(self.cfg.max_bounces), 1),
+                        float(self.cfg.exposure),
+                        1 if self.cfg.enable_denoise else 0,
+                        1,  # z_up
+                        0,  # flip_y=0 -> top-down directly matching PyTorch/Isaac Lab!
+                    )
+                    if ok != 1:
+                        raise RuntimeError(f"rpt_render_frame() failed for view {vi}")
+
+                    # Zero-copy GPU-to-GPU AOV copy directly into Isaac Lab's CameraData.output buffers.
+                    if need_color:
+                        color_t = self._get_mapped_aov(w, h, "color").as_torch_tensor()  # (H, W, 4) fp16
+                        if str(RenderBufferKind.RGBA) in outs:
+                            dst_rgba = outs[str(RenderBufferKind.RGBA)].torch
+                            dst_rgba[vi, :, :, :3].copy_(self._linear_to_srgb_u8(color_t[:, :, :3]))
+                            dst_rgba[vi, :, :, 3].fill_(255)
+                        elif str(RenderBufferKind.RGB) in outs:
+                            outs[str(RenderBufferKind.RGB)].torch[vi].copy_(self._linear_to_srgb_u8(color_t[:, :, :3]))
+                        if str(RenderBufferKind.RGB_HDR) in outs:
+                            outs[str(RenderBufferKind.RGB_HDR)].torch[vi].copy_(color_t[:, :, :3].float())
+
+                    if need_normal:
+                        nd_t = self._get_mapped_aov(w, h, "normal").as_torch_tensor()  # (H, W, 4) fp32 (nx,ny,nz,ray_dist)
+                        if str(RenderBufferKind.NORMALS) in outs:
+                            outs[str(RenderBufferKind.NORMALS)].torch[vi].copy_(nd_t[:, :, :3])
+
+                        ray_d = nd_t[:, :, 3:4]
+                        is_miss = (ray_d > 5.0e4) | (ray_d > far_clip) | (ray_d <= 0.0)
+                        bg_val = far_clip if self.cfg.depth_clipping_behavior == "max" else 0.0
+                        clean_ray_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d)
+
+                        if str(RenderBufferKind.DISTANCE_TO_CAMERA) in outs:
+                            outs[str(RenderBufferKind.DISTANCE_TO_CAMERA)].torch[vi].copy_(clean_ray_d)
+
+                        if str(RenderBufferKind.DEPTH) in outs or str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE) in outs:
+                            cos_grid = self._get_cos_theta_grid(render_data, render_data.intrinsics_np[vi], ray_d.device)
+                            plane_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d * cos_grid)
+                            if str(RenderBufferKind.DEPTH) in outs:
+                                outs[str(RenderBufferKind.DEPTH)].torch[vi].copy_(plane_d)
+                            if str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE) in outs:
+                                outs[str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE)].torch[vi].copy_(plane_d)
+
+                    if need_albedo:
+                        alb_t = self._get_mapped_aov(w, h, "albedo").as_torch_tensor()  # (H, W, 4) fp32
+                        dst_alb = outs[str(RenderBufferKind.ALBEDO)].torch
+                        dst_alb[vi, :, :, :3].copy_(self._linear_to_srgb_u8(alb_t[:, :, :3]))
+                        dst_alb[vi, :, :, 3].fill_(255)
+
+                    if need_ids:
+                        ids_t = self._get_mapped_aov(w, h, "ids").as_torch_tensor()  # (H, W, 2) int32 (primId, instId)
+                        outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch[vi].copy_(ids_t[:, :, 0:1])
 
             torch.cuda.synchronize()
             last_ms = ctypes.c_double(0.0)
@@ -1377,6 +1744,9 @@ if _ISAACLAB_AVAILABLE:
                     "tlas_updates": int(tlas.value),
                     "triangle_count": int(tris.value),
                     "num_views": n_views,
+                    "batched": use_batched,
+                    "atlas_cols": atlas_cols,
+                    "atlas_rows": atlas_rows,
                 }
 
         def read_output(self, render_data: _RadeonRenderData, camera_data: Any) -> None:
@@ -1409,6 +1779,7 @@ __all__ = [
     "RptMaterialDesc",
     "RptMeshDesc",
     "build_camera_matrices_glsl",
+    "build_camera_matrices_glsl_batch",
     "quat_mul_xyzw",
     "quat_xyzw_to_rotmat",
     "resolve_engine_artifacts",

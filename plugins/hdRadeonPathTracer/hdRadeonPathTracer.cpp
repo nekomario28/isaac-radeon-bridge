@@ -19,6 +19,9 @@
 #include "pxr/base/gf/matrix4d.h"
 #include "pxr/base/gf/matrix4f.h"
 #include "pxr/base/gf/quaternion.h"
+#include "pxr/base/gf/quatd.h"
+#include "pxr/base/gf/quatf.h"
+#include "pxr/base/gf/quath.h"
 #include "pxr/base/gf/rotation.h"
 #include "pxr/base/gf/vec2d.h"
 #include "pxr/base/gf/vec2f.h"
@@ -883,6 +886,8 @@ public:
 
         std::vector<radeon_pt::MeshInput> gpuMeshes;
         gpuMeshes.reserve(geomKeys.size());
+        std::unordered_set<uint64_t> populatedGeomKeys;
+        populatedGeomKeys.reserve(meshes.size());
         for (const auto& [path, rec] : meshes) {
             if (!rec.visible || rec.positions.empty() || rec.indices.empty()) continue;
 
@@ -930,7 +935,9 @@ public:
             for (const GfMatrix4d& xf : xforms) {
                 radeon_pt::MeshInput mi;
                 mi.geometryKey = rec.geometryKey;
-                if (!skipGeomCopy) {
+                const bool needGeom = !skipGeomCopy &&
+                    (rec.geometryKey == 0u || populatedGeomKeys.insert(rec.geometryKey).second);
+                if (needGeom) {
                     mi.positions = rec.positions;
                     mi.normals = rec.normals;
                     mi.uvs = rec.uvs;
@@ -1104,7 +1111,7 @@ public:
     }
 };
 
-// ── HdRadeonInstancer (supports USD PointInstancers) ─────────────────────────
+// ── HdRadeonInstancer (supports USD PointInstancers, thread-safe under TBB) ──
 class HdRadeonInstancer final : public HdInstancer {
 public:
     HdRadeonInstancer(HdSceneDelegate* delegate, SdfPath const& id)
@@ -1122,37 +1129,89 @@ public:
         *dirtyBits = HdChangeTracker::Clean;
     }
 
-    VtMatrix4dArray ComputeInstanceTransforms(SdfPath const& prototypeId) {
+    VtMatrix4dArray ComputeInstanceTransforms(SdfPath const& prototypeId) const {
         HdSceneDelegate* delegate = GetDelegate();
         const SdfPath& id = GetId();
-        VtIntArray instanceIndices = delegate->GetInstanceIndices(id, prototypeId);
+        const VtIntArray instanceIndices = delegate->GetInstanceIndices(id, prototypeId);
+        const GfMatrix4d instancerXform = delegate->GetInstancerTransform(id);
 
-        GfMatrix4d instancerXform = delegate->GetInstancerTransform(id);
-        VtMatrix4dArray transforms(instanceIndices.size(), instancerXform);
+        // Snapshot CoW VtArrays under _mutex, then read strictly via cdata() so
+        // concurrent TBB prototype Sync() threads NEVER invoke _DetachIfNotUnique().
+        VtVec3fArray translations;
+        VtVec4fArray rotations;
+        VtVec3fArray scales;
+        VtMatrix4dArray instanceXforms;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            translations = _translations;
+            rotations = _rotations;
+            scales = _scales;
+            instanceXforms = _instanceXforms;
+        }
 
-        for (size_t i = 0; i < instanceIndices.size(); ++i) {
-            const int idx = instanceIndices[i];
+        const size_t count = instanceIndices.size();
+        const int* idxData = instanceIndices.cdata();
+        const GfVec3f* trData = translations.cdata();
+        const size_t trSize = translations.size();
+        const GfVec4f* rotData = rotations.cdata();
+        const size_t rotSize = rotations.size();
+        const GfVec3f* scData = scales.cdata();
+        const size_t scSize = scales.size();
+        const GfMatrix4d* xfData = instanceXforms.cdata();
+        const size_t xfSize = instanceXforms.size();
+
+        VtMatrix4dArray transforms(count);
+        GfMatrix4d* outData = transforms.data();
+        for (size_t i = 0; i < count; ++i) {
+            const int idx = idxData[i];
             GfMatrix4d m(1.0);
-            if (idx >= 0 && static_cast<size_t>(idx) < _instanceXforms.size()) {
-                m = _instanceXforms[idx] * m;
+            if (idx >= 0) {
+                const size_t uidx = static_cast<size_t>(idx);
+                if (uidx < scSize) {
+                    GfMatrix4d s(1.0);
+                    s.SetScale(GfVec3d(scData[uidx]));
+                    m = m * s;
+                }
+                if (uidx < rotSize) {
+                    const GfVec4f& q = rotData[uidx];
+                    GfMatrix4d r(1.0);
+                    r.SetRotate(GfRotation(GfQuaternion(q[0], GfVec3d(q[1], q[2], q[3]))));
+                    m = m * r;
+                }
+                if (uidx < trSize) {
+                    GfMatrix4d t(1.0);
+                    t.SetTranslate(GfVec3d(trData[uidx]));
+                    m = m * t;
+                }
+                if (uidx < xfSize) {
+                    m = m * xfData[uidx];
+                }
             }
-            if (idx >= 0 && static_cast<size_t>(idx) < _scales.size()) {
-                GfMatrix4d s(1.0);
-                s.SetScale(GfVec3d(_scales[idx]));
-                m = s * m;
+            outData[i] = m * instancerXform;
+        }
+
+        // Compose hierarchical/nested parent instancers if present.
+        const SdfPath& parentId = GetParentId();
+        if (!parentId.IsEmpty()) {
+            auto* parentInstancer = static_cast<const HdRadeonInstancer*>(
+                delegate->GetRenderIndex().GetInstancer(parentId));
+            if (parentInstancer) {
+                const VtMatrix4dArray parentXforms =
+                    parentInstancer->ComputeInstanceTransforms(id);
+                const size_t pCount = parentXforms.size();
+                if (pCount > 0) {
+                    VtMatrix4dArray combined(pCount * count);
+                    GfMatrix4d* dst = combined.data();
+                    const GfMatrix4d* pSrc = parentXforms.cdata();
+                    const GfMatrix4d* cSrc = transforms.cdata();
+                    for (size_t p = 0; p < pCount; ++p) {
+                        for (size_t c = 0; c < count; ++c) {
+                            dst[p * count + c] = cSrc[c] * pSrc[p];
+                        }
+                    }
+                    return combined;
+                }
             }
-            if (idx >= 0 && static_cast<size_t>(idx) < _rotations.size()) {
-                GfVec4f q = _rotations[idx];
-                GfMatrix4d r(1.0);
-                r.SetRotate(GfRotation(GfQuaternion(q[0], GfVec3d(q[1], q[2], q[3]))));
-                m = r * m;
-            }
-            if (idx >= 0 && static_cast<size_t>(idx) < _translations.size()) {
-                GfMatrix4d t(1.0);
-                t.SetTranslate(GfVec3d(_translations[idx]));
-                m = m * t;
-            }
-            transforms[i] = m * instancerXform;
         }
         return transforms;
     }
@@ -1161,13 +1220,52 @@ private:
     void _SyncPrimvars(HdSceneDelegate* delegate, HdDirtyBits* dirtyBits) {
         const SdfPath& id = GetId();
         HdPrimvarDescriptorVector primvars = delegate->GetPrimvarDescriptors(id, HdInterpolationInstance);
+        std::lock_guard<std::mutex> lock(_mutex);
         for (const auto& pv : primvars) {
             if (!HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, pv.name)) continue;
             VtValue val = delegate->Get(id, pv.name);
             if (pv.name == HdInstancerTokens->instanceTranslations && val.IsHolding<VtVec3fArray>()) {
                 _translations = val.UncheckedGet<VtVec3fArray>();
-            } else if (pv.name == HdInstancerTokens->instanceRotations && val.IsHolding<VtVec4fArray>()) {
-                _rotations = val.UncheckedGet<VtVec4fArray>();
+            } else if (pv.name == HdInstancerTokens->instanceRotations) {
+                if (val.IsHolding<VtQuathArray>()) {
+                    const VtQuathArray& qa = val.UncheckedGet<VtQuathArray>();
+                    const GfQuath* src = qa.cdata();
+                    VtVec4fArray out(qa.size());
+                    GfVec4f* dst = out.data();
+                    for (size_t i = 0; i < qa.size(); ++i) {
+                        const GfVec3h im = src[i].GetImaginary();
+                        dst[i] = GfVec4f(static_cast<float>(src[i].GetReal()),
+                                         static_cast<float>(im[0]),
+                                         static_cast<float>(im[1]),
+                                         static_cast<float>(im[2]));
+                    }
+                    _rotations = std::move(out);
+                } else if (val.IsHolding<VtQuatfArray>()) {
+                    const VtQuatfArray& qa = val.UncheckedGet<VtQuatfArray>();
+                    const GfQuatf* src = qa.cdata();
+                    VtVec4fArray out(qa.size());
+                    GfVec4f* dst = out.data();
+                    for (size_t i = 0; i < qa.size(); ++i) {
+                        const GfVec3f im = src[i].GetImaginary();
+                        dst[i] = GfVec4f(src[i].GetReal(), im[0], im[1], im[2]);
+                    }
+                    _rotations = std::move(out);
+                } else if (val.IsHolding<VtQuatdArray>()) {
+                    const VtQuatdArray& qa = val.UncheckedGet<VtQuatdArray>();
+                    const GfQuatd* src = qa.cdata();
+                    VtVec4fArray out(qa.size());
+                    GfVec4f* dst = out.data();
+                    for (size_t i = 0; i < qa.size(); ++i) {
+                        const GfVec3d im = src[i].GetImaginary();
+                        dst[i] = GfVec4f(static_cast<float>(src[i].GetReal()),
+                                         static_cast<float>(im[0]),
+                                         static_cast<float>(im[1]),
+                                         static_cast<float>(im[2]));
+                    }
+                    _rotations = std::move(out);
+                } else if (val.IsHolding<VtVec4fArray>()) {
+                    _rotations = val.UncheckedGet<VtVec4fArray>();
+                }
             } else if (pv.name == HdInstancerTokens->instanceScales && val.IsHolding<VtVec3fArray>()) {
                 _scales = val.UncheckedGet<VtVec3fArray>();
             } else if (pv.name == HdInstancerTokens->instanceTransforms && val.IsHolding<VtMatrix4dArray>()) {
@@ -1176,6 +1274,7 @@ private:
         }
     }
 
+    mutable std::mutex _mutex;
     VtVec3fArray _translations;
     VtVec4fArray _rotations;
     VtVec3fArray _scales;

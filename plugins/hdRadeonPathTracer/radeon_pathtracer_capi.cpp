@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -153,28 +154,33 @@ int rpt_upload_scene(
     try {
         std::vector<radeon_pt::MeshInput> meshes;
         meshes.reserve(mesh_count);
+        std::unordered_set<uint64_t> seenGeomKeys;
+        seenGeomKeys.reserve(mesh_count);
         for (uint32_t i = 0; i < mesh_count; ++i) {
             const RptMeshDesc& d = meshes_in[i];
             radeon_pt::MeshInput m{};
             m.geometryKey = d.geometry_key;
-            if (d.positions && d.num_verts > 0) {
-                m.positions.assign(d.positions, d.positions + size_t(d.num_verts) * 3u);
-            }
-            if (d.normals && d.num_verts > 0) {
-                m.normals.assign(d.normals, d.normals + size_t(d.num_verts) * 3u);
-            }
-            if (d.uvs && d.num_verts > 0) {
-                m.uvs.assign(d.uvs, d.uvs + size_t(d.num_verts) * 2u);
-            }
-            if (d.uvs1 && d.num_verts > 0) {
-                m.uvs1.assign(d.uvs1, d.uvs1 + size_t(d.num_verts) * 2u);
-            }
-            if (d.display_colors && d.num_verts > 0) {
-                m.displayColors = std::make_shared<std::vector<float>>(
-                    d.display_colors, d.display_colors + size_t(d.num_verts) * 3u);
-            }
-            if (d.indices && d.num_indices > 0) {
-                m.indices.assign(d.indices, d.indices + d.num_indices);
+            const bool needGeom = (d.geometry_key == 0u) || seenGeomKeys.insert(d.geometry_key).second;
+            if (needGeom) {
+                if (d.positions && d.num_verts > 0) {
+                    m.positions.assign(d.positions, d.positions + size_t(d.num_verts) * 3u);
+                }
+                if (d.normals && d.num_verts > 0) {
+                    m.normals.assign(d.normals, d.normals + size_t(d.num_verts) * 3u);
+                }
+                if (d.uvs && d.num_verts > 0) {
+                    m.uvs.assign(d.uvs, d.uvs + size_t(d.num_verts) * 2u);
+                }
+                if (d.uvs1 && d.num_verts > 0) {
+                    m.uvs1.assign(d.uvs1, d.uvs1 + size_t(d.num_verts) * 2u);
+                }
+                if (d.display_colors && d.num_verts > 0) {
+                    m.displayColors = std::make_shared<std::vector<float>>(
+                        d.display_colors, d.display_colors + size_t(d.num_verts) * 3u);
+                }
+                if (d.indices && d.num_indices > 0) {
+                    m.indices.assign(d.indices, d.indices + d.num_indices);
+                }
             }
             m.materialId = d.material_id;
             m.materialBound = (d.material_bound != 0);
@@ -308,6 +314,46 @@ int rpt_render_frame(
         return 1;
     } catch (const std::exception& e) {
         std::cerr << "[radeon_pathtracer_engine] rpt_render_frame failed: " << e.what() << "\n";
+        return 0;
+    }
+}
+
+int rpt_render_batch(
+    void* handle,
+    uint32_t tile_w,
+    uint32_t tile_h,
+    uint32_t num_views,
+    const float* inv_views16,
+    const float* inv_projs16,
+    const float* view_projs16,
+    uint32_t spp,
+    uint32_t max_bounces,
+    float exposure,
+    int enable_denoise,
+    int z_up,
+    int flip_y,
+    uint32_t* out_cols,
+    uint32_t* out_rows) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng || !inv_views16 || !inv_projs16 || !view_projs16 || num_views == 0u) return 0;
+    try {
+        return eng->renderMultiViewPass(
+            tile_w,
+            tile_h,
+            num_views,
+            inv_views16,
+            inv_projs16,
+            view_projs16,
+            spp,
+            max_bounces,
+            /*flipY=*/flip_y != 0,
+            /*zUp=*/z_up != 0,
+            exposure,
+            /*enableDenoise=*/enable_denoise != 0,
+            out_cols,
+            out_rows) ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[radeon_pathtracer_engine] rpt_render_batch failed: " << e.what() << "\n";
         return 0;
     }
 }

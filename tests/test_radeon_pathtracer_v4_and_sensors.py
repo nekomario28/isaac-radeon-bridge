@@ -44,7 +44,7 @@ class TestHdRadeonPathTracerV4Contracts(unittest.TestCase):
         hd = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
         cm = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "CMakeLists.txt").read_text(encoding="utf-8")
 
-        self.assertIn("static_assert(sizeof(GpuCameraParams) == 384);", vk)
+        self.assertIn("static_assert(sizeof(GpuCameraParams) == 400);", vk)
         self.assertIn("shaderSampledImageArrayNonUniformIndexing", vk)
         self.assertIn("VK_FORMAT_R8G8B8A8_SRGB", vk)
         self.assertIn("VK_FORMAT_R16G16B16A16_SFLOAT", vk)

@@ -116,6 +116,7 @@ layout(std140, binding = 10, set = 0) uniform CameraParams {
     vec4 domeEnvZ;       // env-local +Z axis in world space
     mat4 prevViewProj;   // previous frame viewProj for SVGF-lite temporal reprojection
     vec4 dofParams;      // x = apertureRadius (m), y = focusDistance (m), z = orthoPixelWidth (m), w = lightCdfSamples
+    uvec4 tileParams;    // x = tileW (0=>full), y = tileH (0=>full), z = tileCols, w = numViews (<=1=>single view)
 } uCam;
 
 // texMeta[id] = (flags/reserved, width, height, (mipCount << 8))
@@ -231,6 +232,18 @@ layout(std430, binding = 34, set = 0) readonly buffer Uv1Buf {
 // UDIM multi-tile lookup table: 100 entries per UDIM set (vTile * 10 + uTile -> bindless texId, -1 = missing)
 layout(std430, binding = 35, set = 0) readonly buffer UdimTableBuf {
     int udimTiles[];
+};
+
+// Multi-view atlas per-camera matrices (binding 36; active when uCam.tileParams.w > 1u)
+struct ViewCameraData {
+    mat4 invView;
+    mat4 invProj;
+    mat4 viewProj;
+    mat4 prevViewProj;
+    vec4 prevCamPos;
+};
+layout(std430, binding = 36, set = 0) readonly buffer ViewCamerasBuf {
+    ViewCameraData viewCameras[];
 };
 
 const float PI = 3.14159265359;
@@ -1071,13 +1084,17 @@ float evalLightSampleUnshadowed(
     return max(dot(contribNoVis, vec3(0.2126, 0.7152, 0.0722)), 0.0);
 }
 
-float computeExpectedPrevZ(vec3 prevWorldPos, vec4 prevClip, bool isOrtho) {
+float computeExpectedPrevZ(
+    vec3 prevWorldPos,
+    vec4 prevClip,
+    bool isOrtho,
+    mat4 vPrevViewProj,
+    vec3 vPrevCamPos) {
     if (isOrtho) {
-        vec3 row2 = vec3(uCam.prevViewProj[0][2], uCam.prevViewProj[1][2], uCam.prevViewProj[2][2]);
+        vec3 row2 = vec3(vPrevViewProj[0][2], vPrevViewProj[1][2], vPrevViewProj[2][2]);
         return (prevClip.z + 1.0) / max(length(row2), 1e-6);
     }
-    vec3 prevCamPos = vec3(uCam.domeEnvX.w, uCam.domeEnvY.w, uCam.domeEnvZ.w);
-    return length(prevWorldPos - prevCamPos);
+    return length(prevWorldPos - vPrevCamPos);
 }
 
 bool findPrevReprojectedPixel(
@@ -1085,13 +1102,18 @@ bool findPrevReprojectedPixel(
     vec3 curN,
     ivec2 curIds,
     bool isOrtho,
+    mat4 vPrevViewProj,
+    vec3 vPrevCamPos,
     uint width,
-    uint height,
+    uint tileX0,
+    uint tileY0,
+    uint tileW,
+    uint tileH,
     out uint outPrevIdx,
     out float outExpectedPrevZ) {
     outPrevIdx = 0u;
     outExpectedPrevZ = 0.0;
-    vec4 prevClip = uCam.prevViewProj * vec4(prevWorldPos, 1.0);
+    vec4 prevClip = vPrevViewProj * vec4(prevWorldPos, 1.0);
     if (isOrtho ? (abs(prevClip.w) <= 1e-6) : (prevClip.w <= 1e-6)) return false;
     vec2 prevNdc = prevClip.xy / prevClip.w;
     float pu = prevNdc.x * 0.5 + 0.5;
@@ -1099,15 +1121,17 @@ bool findPrevReprojectedPixel(
     if (uCam.counts.z != 0u) {
         pv = 1.0 - pv;
     }
-    int sx = int(floor(pu * float(width)));
-    int sy = int(floor(pv * float(height)));
-    if (sx < 0 || sy < 0 || sx >= int(width) || sy >= int(height)) return false;
+    int lx = int(floor(pu * float(tileW)));
+    int ly = int(floor(pv * float(tileH)));
+    if (lx < 0 || ly < 0 || lx >= int(tileW) || ly >= int(tileH)) return false;
+    int sx = int(tileX0) + lx;
+    int sy = int(tileY0) + ly;
 
     uint sIdx = uint(sy) * width + uint(sx);
     if (prevIds[sIdx] != curIds) return false;
     vec4 pND = prevGbufNormalDepth[sIdx];
     if (pND.w > 5e4) return false;
-    float expectedPrevZ = computeExpectedPrevZ(prevWorldPos, prevClip, isOrtho);
+    float expectedPrevZ = computeExpectedPrevZ(prevWorldPos, prevClip, isOrtho, vPrevViewProj, vPrevCamPos);
     if (abs(pND.w - expectedPrevZ) > max(0.035 * expectedPrevZ, 0.025)) return false;
     float pnLen = length(pND.xyz);
     vec3 prevN = (pnLen > 1e-4) ? (pND.xyz / pnLen) : curN;
@@ -1125,7 +1149,10 @@ void evalDirectLightingReSTIR(
     ivec2 curIds,
     float expectedPrevZ,
     uint width,
-    uint height,
+    int tileXMin,
+    int tileYMin,
+    int tileXMax,
+    int tileYMax,
     inout uint rng,
     out vec4 outReservoir,
     out vec3 outDiffIrrad,
@@ -1200,7 +1227,7 @@ void evalDirectLightingReSTIR(
                 float ang = 2.0 * PI * rand01(rng);
                 int nx = baseX + int(round(cos(ang) * rad));
                 int ny = baseY + int(round(sin(ang) * rad));
-                if (nx < 0 || ny < 0 || nx >= int(width) || ny >= int(height)) continue;
+                if (nx < tileXMin || ny < tileYMin || nx > tileXMax || ny > tileYMax) continue;
                 nIdx = uint(ny) * width + uint(nx);
                 if (prevIds[nIdx] != curIds) continue;
                 vec4 nND = prevGbufNormalDepth[nIdx];
@@ -1627,6 +1654,31 @@ void main() {
     uint height = uCam.dims.y;
     if (gid.x >= width || gid.y >= height) return;
 
+    uint numViews = uCam.tileParams.w;
+    uint tileW = (numViews > 1u && uCam.tileParams.x > 0u) ? uCam.tileParams.x : width;
+    uint tileH = (numViews > 1u && uCam.tileParams.y > 0u) ? uCam.tileParams.y : height;
+    uint tileCols = (numViews > 1u) ? max(uCam.tileParams.z, 1u) : 1u;
+    uint tx = (numViews > 1u) ? (gid.x / tileW) : 0u;
+    uint ty = (numViews > 1u) ? (gid.y / tileH) : 0u;
+    uint viewIdx = ty * tileCols + tx;
+    if (numViews > 1u && viewIdx >= numViews) return;
+    uint tileX0 = tx * tileW;
+    uint tileY0 = ty * tileH;
+    uint localX = gid.x - tileX0;
+    uint localY = gid.y - tileY0;
+    int tileXMin = int(tileX0);
+    int tileYMin = int(tileY0);
+    int tileXMax = min(tileXMin + int(tileW), int(width)) - 1;
+    int tileYMax = min(tileYMin + int(tileH), int(height)) - 1;
+
+    mat4 vInvView = (numViews > 1u) ? viewCameras[viewIdx].invView : uCam.invView;
+    mat4 vInvProj = (numViews > 1u) ? viewCameras[viewIdx].invProj : uCam.invProj;
+    mat4 vViewProj = (numViews > 1u) ? viewCameras[viewIdx].viewProj : uCam.viewProj;
+    mat4 vPrevViewProj = (numViews > 1u) ? viewCameras[viewIdx].prevViewProj : uCam.prevViewProj;
+    vec3 vPrevCamPos = (numViews > 1u)
+        ? viewCameras[viewIdx].prevCamPos.xyz
+        : vec3(uCam.domeEnvX.w, uCam.domeEnvY.w, uCam.domeEnvZ.w);
+
     uint pixelIdx = gid.y * width + gid.x;
     uint frameIdx = uCam.dims.z & 0xFFFFu;
     uint temporalSeq = uCam.dims.z >> 16u;
@@ -1684,8 +1736,8 @@ void main() {
     uint primarySkyCount = 0u;
 
     // Analytical vertical pixel spread angle for ray-cone texture mip LOD
-    float projScaleY = max(abs(uCam.invProj[1][1]), 0.1);
-    float pixelSpread = isOrtho ? 0.0 : ((2.0 * projScaleY) / max(float(uCam.dims.y), 1.0));
+    float projScaleY = max(abs(vInvProj[1][1]), 0.1);
+    float pixelSpread = isOrtho ? 0.0 : ((2.0 * projScaleY) / max(float(tileH), 1.0));
     float orthoFootprint = isOrtho ? max(uCam.dofParams.z, 1e-4) : 0.0;
 
     // Per-pixel Cranley-Patterson hash shift for Martin Roberts R2 QMC sequence
@@ -1700,15 +1752,15 @@ void main() {
         // 1.5px-wide Tent filter importance sampling eliminates stair-step jaggies while keeping fine CAD edges sharp
         float fx = 0.5 + tentFilter(jx) * 0.75;
         float fy = 0.5 + tentFilter(jy) * 0.75;
-        float u = (float(gid.x) + fx) / float(width);
-        float v = (float(gid.y) + fy) / float(height);
+        float u = (float(localX) + fx) / float(tileW);
+        float v = (float(localY) + fy) / float(tileH);
         if (uCam.counts.z != 0u) {
             v = 1.0 - v;
         }
         vec2 ndc = vec2(u * 2.0 - 1.0, 1.0 - v * 2.0);
 
-        vec4 pNear = uCam.invProj * vec4(ndc, -1.0, 1.0);
-        vec4 pMid  = uCam.invProj * vec4(ndc,  0.0, 1.0);
+        vec4 pNear = vInvProj * vec4(ndc, -1.0, 1.0);
+        vec4 pMid  = vInvProj * vec4(ndc,  0.0, 1.0);
         vec3 vNear = pNear.xyz / (abs(pNear.w) > 1e-7 ? pNear.w : 1.0);
         vec3 vMid  = pMid.xyz  / (abs(pMid.w)  > 1e-7 ? pMid.w  : 1.0);
         vec3 vDir  = normalize(vMid - vNear);
@@ -1722,11 +1774,11 @@ void main() {
             vec3 vFocus = vDir * tFocus;
             vec2 lens = sampleConcentricDisk(rand01(rng), rand01(rng)) * uCam.dofParams.x;
             vec3 vOrig = vec3(lens.x, lens.y, 0.0);
-            rayOrig = (uCam.invView * vec4(vOrig, 1.0)).xyz;
-            rayDir  = normalize((uCam.invView * vec4(vFocus - vOrig, 0.0)).xyz);
+            rayOrig = (vInvView * vec4(vOrig, 1.0)).xyz;
+            rayDir  = normalize((vInvView * vec4(vFocus - vOrig, 0.0)).xyz);
         } else {
-            rayOrig = (uCam.invView * vec4(vNear, 1.0)).xyz;
-            rayDir  = normalize((uCam.invView * vec4(vDir, 0.0)).xyz);
+            rayOrig = (vInvView * vec4(vNear, 1.0)).xyz;
+            rayDir  = normalize((vInvView * vec4(vDir, 0.0)).xyz);
         }
 
         vec3 throughput = vec3(1.0);
@@ -2054,7 +2106,7 @@ void main() {
                     dot(inst.prevModelRow1, vec4(localHitPos, 1.0)),
                     dot(inst.prevModelRow2, vec4(localHitPos, 1.0)));
                 if (!primaryHitValid) {
-                    vec4 clipP = uCam.viewProj * vec4(hitPos, 1.0);
+                    vec4 clipP = vViewProj * vec4(hitPos, 1.0);
                     primaryDepth = clamp((clipP.z / max(abs(clipP.w), 1e-6)) * 0.5 + 0.5, 0.0, 1.0);
                     primaryIds = ivec2(int(round(inst.normalRow0.w)), int(round(inst.normalRow1.w)));
                     primaryHitPos = hitPos;
@@ -2299,12 +2351,14 @@ void main() {
                     expectedPrevZ = tHit;
                 } else if (temporalActive && restirHasPrev) {
                     canReusePrev = findPrevReprojectedPixel(
-                        samplePrevWorldPos, Nface, curIds, isOrtho, width, height, prevResIdx, expectedPrevZ);
+                        samplePrevWorldPos, Nface, curIds, isOrtho, vPrevViewProj, vPrevCamPos,
+                        width, tileX0, tileY0, tileW, tileH, prevResIdx, expectedPrevZ);
                 }
                 vec4 resOut;
                 evalDirectLightingReSTIR(
                     hitPos, Nface, NgFace, V, bsdf, canReusePrev, prevResIdx,
-                    curIds, expectedPrevZ, width, height, rng, resOut, dirDiffIrrad, dirSpecRad);
+                    curIds, expectedPrevZ, width, tileXMin, tileYMin, tileXMax, tileYMax,
+                    rng, resOut, dirDiffIrrad, dirSpecRad);
                 if (!savedReservoirValid) {
                     savedReservoir = resOut;
                     savedReservoirValid = true;
@@ -2498,7 +2552,8 @@ void main() {
                     prevGiIdx = pixelIdx;
                 } else if (temporalActive) {
                     canGiPrev = findPrevReprojectedPixel(
-                        giPrevWorldPos, giOrigN, giOrigIds, isOrtho, width, height, prevGiIdx, expPrevZ);
+                        giPrevWorldPos, giOrigN, giOrigIds, isOrtho, vPrevViewProj, vPrevCamPos,
+                        width, tileX0, tileY0, tileW, tileH, prevGiIdx, expPrevZ);
                 }
                 if (canGiPrev) {
                     uint pBase = prevGiIdx * 4u;
@@ -2756,7 +2811,7 @@ void main() {
     } else if (temporalActive && primaryHitValid) {
         // Interactive camera / dynamic-object animation frame:
         // Split Surface Motion Vector (Diffuse + Specular fallback) + Virtual Motion Vector (Specular reflections)!
-        vec4 prevClip = uCam.prevViewProj * vec4(primaryPrevWorldPos, 1.0);
+        vec4 prevClip = vPrevViewProj * vec4(primaryPrevWorldPos, 1.0);
         bool validW = isOrtho ? (abs(prevClip.w) > 1e-6) : (prevClip.w > 1e-6);
         float cnLen = length(frameNormalDist.xyz);
         vec3 curN = (cnLen > 1e-4) ? (frameNormalDist.xyz / cnLen) : vec3(0.0, 0.0, 1.0);
@@ -2774,16 +2829,16 @@ void main() {
             if (uCam.counts.z != 0u) {
                 pv = 1.0 - pv;
             }
-            float px = pu * float(width) - 0.5;
-            float py = pv * float(height) - 0.5;
-            if (px >= -0.5 && py >= -0.5 && px <= float(width) - 0.5 && py <= float(height) - 0.5) {
-                int x0 = int(floor(px));
-                int y0 = int(floor(py));
-                float fx = clamp(px - float(x0), 0.0, 1.0);
-                float fy = clamp(py - float(y0), 0.0, 1.0);
+            float px = pu * float(tileW) - 0.5;
+            float py = pv * float(tileH) - 0.5;
+            if (px >= -0.5 && py >= -0.5 && px <= float(tileW) - 0.5 && py <= float(tileH) - 0.5) {
+                int x0 = int(tileX0) + int(floor(px));
+                int y0 = int(tileY0) + int(floor(py));
+                float fx = clamp(px - floor(px), 0.0, 1.0);
+                float fy = clamp(py - floor(py), 0.0, 1.0);
 
                 // Fixed camera-motion depth validation: ALWAYS measure against previous camera position/plane!
-                float expectedPrevZ = computeExpectedPrevZ(primaryPrevWorldPos, prevClip, isOrtho);
+                float expectedPrevZ = computeExpectedPrevZ(primaryPrevWorldPos, prevClip, isOrtho, vPrevViewProj, vPrevCamPos);
 
                 vec3 histDiff = vec3(0.0);
                 float histDiffLen = 0.0;
@@ -2795,11 +2850,11 @@ void main() {
 
                 for (int dy = 0; dy <= 1; ++dy) {
                     int sy = y0 + dy;
-                    if (sy < 0 || sy >= int(height)) continue;
+                    if (sy < tileYMin || sy > tileYMax) continue;
                     float wy = (dy == 0) ? (1.0 - fy) : fy;
                     for (int dx = 0; dx <= 1; ++dx) {
                         int sx = x0 + dx;
-                        if (sx < 0 || sx >= int(width)) continue;
+                        if (sx < tileXMin || sx > tileXMax) continue;
                         float wx = (dx == 0) ? (1.0 - fx) : fx;
                         uint sIdx = uint(sy) * width + uint(sx);
 
@@ -2862,27 +2917,27 @@ void main() {
         if (!primaryMoved && !pixelIsGlass && !isOrtho && rough0 < 0.35 && avgSpecHitDist > 0.02) {
             float virtDist = min(avgSpecHitDist, 1000.0);
             vec3 virtualPos = primaryHitPos + primaryRayDir * virtDist;
-            vec4 vClip = uCam.prevViewProj * vec4(virtualPos, 1.0);
+            vec4 vClip = vPrevViewProj * vec4(virtualPos, 1.0);
             if (vClip.w > 1e-6) {
                 vec2 vNdc = vClip.xy / vClip.w;
                 float vu = vNdc.x * 0.5 + 0.5;
                 float vv = 0.5 - vNdc.y * 0.5;
                 if (uCam.counts.z != 0u) vv = 1.0 - vv;
-                float vpx = vu * float(width) - 0.5;
-                float vpy = vv * float(height) - 0.5;
-                if (vpx >= -0.5 && vpy >= -0.5 && vpx <= float(width) - 0.5 && vpy <= float(height) - 0.5) {
-                    int vx0 = int(floor(vpx));
-                    int vy0 = int(floor(vpy));
-                    float vfx = clamp(vpx - float(vx0), 0.0, 1.0);
-                    float vfy = clamp(vpy - float(vy0), 0.0, 1.0);
+                float vpx = vu * float(tileW) - 0.5;
+                float vpy = vv * float(tileH) - 0.5;
+                if (vpx >= -0.5 && vpy >= -0.5 && vpx <= float(tileW) - 0.5 && vpy <= float(tileH) - 0.5) {
+                    int vx0 = int(tileX0) + int(floor(vpx));
+                    int vy0 = int(tileY0) + int(floor(vpy));
+                    float vfx = clamp(vpx - floor(vpx), 0.0, 1.0);
+                    float vfy = clamp(vpy - floor(vpy), 0.0, 1.0);
                     float vwTotal = 0.0;
                     for (int dy = 0; dy <= 1; ++dy) {
                         int sy = vy0 + dy;
-                        if (sy < 0 || sy >= int(height)) continue;
+                        if (sy < tileYMin || sy > tileYMax) continue;
                         float wy = (dy == 0) ? (1.0 - vfy) : vfy;
                         for (int dx = 0; dx <= 1; ++dx) {
                             int sx = vx0 + dx;
-                            if (sx < 0 || sx >= int(width)) continue;
+                            if (sx < tileXMin || sx > tileXMax) continue;
                             float wx = (dx == 0) ? (1.0 - vfx) : vfx;
                             uint sIdx = uint(sy) * width + uint(sx);
                             if (prevIds[sIdx] != primaryIds) continue;

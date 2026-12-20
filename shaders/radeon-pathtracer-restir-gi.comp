@@ -65,6 +65,8 @@ layout(push_constant) uniform RestirGiPushConstants {
     uint totalFrameCounter;
     float exposure;
     uint flags; // bit0 = writeOutHalf (raw mode), bit1 = enableSpatial, bit2 = isStaticAccum
+    uint tileW; // 0 => full width
+    uint tileH; // 0 => full height
 } pc;
 
 const float PI = 3.14159265359;
@@ -154,6 +156,13 @@ void main() {
     uint py = gl_GlobalInvocationID.y;
     if (px >= pc.width || py >= pc.height) return;
 
+    uint tw = (pc.tileW > 0u) ? pc.tileW : pc.width;
+    uint th = (pc.tileH > 0u) ? pc.tileH : pc.height;
+    int tileXMin = int((px / tw) * tw);
+    int tileYMin = int((py / th) * th);
+    int tileXMax = min(tileXMin + int(tw), int(pc.width)) - 1;
+    int tileYMax = min(tileYMin + int(th), int(pc.height)) - 1;
+
     uint idx = py * pc.width + px;
     uint base = idx * 4u;
 
@@ -237,7 +246,7 @@ void main() {
             int(px) + int(round(cos(ang) * r)),
             int(py) + int(round(sin(ang) * r))
         );
-        if (nc.x < 0 || nc.y < 0 || nc.x >= int(pc.width) || nc.y >= int(pc.height)) {
+        if (nc.x < tileXMin || nc.y < tileYMin || nc.x > tileXMax || nc.y > tileYMax) {
             mCanonical += 1.0;
             continue;
         }

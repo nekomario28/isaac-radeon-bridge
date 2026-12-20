@@ -7,6 +7,22 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-20, Phase 1–2: Batched Multi-Env Kitless Atlas Rendering, Warehouse-Scale PointInstancer Optimization, & GPU PhysX Multi-Robot Profile)
+
+- **Kitless Isaac Lab `RadeonPathTracerRenderer` Multi-Env Atlas Batching & USD PBR/HDRI Extraction (`plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp`, `radeon_pathtracer_capi.cpp`, `shaders/radeon-pathtracer*.comp`, `compat/isaaclab_radeon_renderer.py`)**:
+  - Added single-submit multi-view tiled atlas rendering (`GpuViewCamera`, binding `36` `ViewCamerasBuf`, `PathTracerEngine::renderMultiViewPass`, C ABI `rpt_render_batch`, vectorized `build_camera_matrices_glsl_batch`, `batch_views=True` default) with strict tile-clamped neighborhoods across ReSTIR-DI/GI, SVGF/A-Trous denoising, and FXAA so independent RL environments never bleed across tile edges.
+  - Added USD `DomeLight` HDRI equirectangular texture extraction/upload and full USD PBR material extraction (`UsdPreviewSurface` / MaterialX / OmniPBR roughness, metallic, IOR, transmission, clearcoat, emissive) into `RptMaterialDesc`.
+  - Live RX 7800 XT **10/10 PASS** (`./scripts/run-isaaclab-radeon.sh --verify-pathtracer`, `ISAACLAB_RADEON_PATHTRACER_VERIFY=PASS`): Cartpole-Camera 4-env `160×160` **`71.0 env-steps/s`** (`0.355 ms` batched atlas GPU render, `blas_builds: 1→1`, `tlas_updates=21`, `1,866` moving pixels); `384×384` 8-SPP + SVGF 5-AOV showcase **`1.922 ms` GPU** (`normals_mean_len=1.0`, `depth_median_m=7.058`).
+- **Warehouse-Scale `PointInstancer` Profiling, Thread-Safe `HdRadeonInstancer`, & Zero-Leak In-Place TLAS (`plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp`, `radeon_pathtracer_vk.hpp`, `radeon_pathtracer_capi.cpp`)**:
+  - Fixed a live-reproduced TBB multi-prototype `UsdGeom.PointInstancer` SIGSEGV in `HdRadeonInstancer::ComputeInstanceTransforms` caused by concurrent non-const `VtArray::operator[]` (`_DetachIfNotUnique()`) races across Hydra worker threads; made `ComputeInstanceTransforms` `const` + `cdata()` + `mutable std::mutex`-synchronized, added `VtQuathArray` / `VtQuatfArray` / `VtQuatdArray` orientation support, fixed row-vector `S * R * T * I * X` multiplication order, and added nested parent instancer composition (`GetParentId()`).
+  - Eliminated duplicate CPU vertex/index/normal/UV copies for shared nonzero `geometryKey` prototypes in both Hydra (`populatedGeomKeys`) and C ABI (`seenGeomKeys`), added zero-allocation `rebuildTlasInPlace()` + leak-free `buildTlas()` teardown, and gated triangle-material / display-color SSBO flushes (`triMatDirty`, `dcDirty`) on actual changes.
+  - Live RX 7800 XT warehouse measurements:
+    - Standalone `libradeon_pathtracer_engine.so` **2,048 instances / 3.10M instanced triangles / 6 unique prototypes / 12 RectLights**: upload + BLAS/TLAS build **`4.43 ms`** (**`6` BLAS builds**, `+7.5 MB` geometry/BVH VRAM), **200 consecutive dynamic TLAS updates** = **`0.219 ms` median** (`p95=0.231 ms`, **`0.0 MB` VRAM delta** `2868.1→2868.1 MB`, `0` BLAS rebuilds), **720p** 2 SPP + ReSTIR-DI/GI + SVGF + FXAA = **`19.28 ms` (`51.9 FPS`)**, **1080p** = **`42.47 ms` (`23.5 FPS`)**.
+    - Full Isaac Sim 6.0.1 Kit + Hydra `HdRadeonPathTracer` (`1,024` rotated `UsdGeom.PointInstancer` warehouse instances with `VtQuathArray` orientations across 3 prototypes + 8 dynamic AMRs @ 1280×720 `balanced` 4 SPP, zero-copy Vulkan↔HgiGL interop): **`32.7–34.3 ms/frame` (~30 FPS)**, **`0.00 MB` VRAM delta** across frames 50–99 (`2541.62→2541.62 MB`), `0` crashes.
+- **GHCR Docker Overlay & Real-Scene GPU PhysX Viewport Profile**:
+  - Added workflow `concurrency` guard (`cancel-in-progress: true`) in `.github/workflows/docker-overlay.yml` and verified `isaac-radeon-overlay:v0.7.11` Ubuntu 24.04 container smoke (ZLUDA, Vulkan RADV, `libradeon_pathtracer_engine.so`, 4 `.spv` shaders).
+  - Profiled real multi-articulation GPU PhysX + convex/mesh collision + `HdRadeonPathTracer` viewport loop on RX 7800 XT: steady frame pacing, `0` `rc=600` (`CUDA_ERROR_NOT_READY`) errors, `0` GPU page faults, and flat VRAM.
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-19, `HdRadeonPathTracer v7.2` MaterialX/Multi-UV/UDIM + 1080p Ping-Pong, Kitless Isaac Lab `RadeonPathTracerRenderer`, & 9/9 CUDA Graph ON Task Matrix)
 
 - **`HdRadeonPathTracer v7.2` MaterialX Node Graph, Multi-UV (`st0`/`st1`), `<UDIM>` Multi-Tile Textures, & Ping-Pong 1080p Optimization (`plugins/hdRadeonPathTracer/`, `shaders/radeon-pathtracer*.comp`, `scripts/probe-radeon-pathtracer-v72-materialx-udim-1080p.py`)**:
@@ -514,120 +530,13 @@ P18 async loaned GPU LiDAR
 
 P21 remains sole authority for allocation identity, READY/COMPLETE, cancellation, retirement, reacquire, and reuse.
 
-## Priority 1 — P22 canonical ROS Buffer transport
+## Historical Phase Archives (P11 / P22)
 
-```text
-canonical pointer: docs/CURRENT_P22_FRONTIER.md
-status: archived investigation (P22 local DMA-BUF/timeline primitives are on main; two-process ROS rosidl::BufferBackend remains open future work)
-head: 6dc0f564ef52debad145f54ee49038d6eac2aa9f
-```
+The 2026-09 P22 (`#49`) and P11 (`#57`) frontier freeze notes remain archived in their owner-local canonical pointers and research receipts; do not promote historical prep cuts without fresh exact-head qualification:
 
-The last qualified hardware source reached Gate A's same-UID four-FD relay and failed because stale numeric source cleanup closed newly installed canonical target descriptors. #49 contains only the bounded cleanup repair plus overlap regression; repaired source is not yet requalified.
-
-All five Hosted workflows on exact #49 head remain pre-step. Representative latest jobs:
-
-```text
-descriptor-control        100528638643  steps=null
-isaac-parent static       100528638892  steps=null
-canonical-synthetic       100528638966  steps=null
-hosted-endpoint-control   100528638025  steps=null
-relay-unit                100725831574  steps=[]
-logs unavailable for these jobs
-```
-
-Relay run metadata remains attempt 8. A targeted rerun against an older relay job returned 404 while the jobs endpoint later exposed `100725831574`; do not invent a newer attempt number.
-
-```text
-repository_steps_started=false
-exact Hosted-controlled cause=unproven
-```
-
-Stop further Hosted recovery reruns until a meaningful external state change.
-
-Next sequence:
-
-```text
-Hosted step actually starts
--> requalify exact #49 affected Hosted gates
--> Gate A on self-hosted only if Hosted GREEN
--> Gate B only if Gate A GREEN
--> preserve exact head/run/job/artifact/log
--> seal mode=single-lease-gate-b
--> first-failure only on RED
-```
-
-Current Gate B can close same-allocation ROS transport, DMA-BUF/timeline import, UUID-matched GPU submission, READY/COMPLETE and canonical P21 reacquire/retirement. It **does not** newly prove payload byte/hash correctness or general zero-copy.
-
-Post-GREEN preparation remains non-authoritative:
-
-```text
-branch: prep/p22-post-green-lifecycle-20260903
-head: 6492e949f566bbe0d930e697bb3e7249230d8e4a
-workflow: manual-only
-```
-
-The latest prep adds fail-closed source admission around the already prepared semantic-summary lane:
-
-- `single-lease-gate-b` sealing requires exact positive run/job/artifact IDs at seal time;
-- evidence log/bundle/file paths are repo-rooted and symlink-free;
-- evidence bundle and file-entry schemas require exact key sets;
-- the qualified Gate B head must be an ancestor of the current clean prep head;
-- P21 header/source and backend CMake must retain exact qualified git mode/type/blob OID plus working bytes;
-- direct individual patcher `--apply` is refused; only the admitted helper may inject the scoped guarded-apply marker;
-- caught patch-step failures have byte-snapshot rollback, but this is explicitly not crash-atomic;
-- unresolved failure facts remain `null` instead of being fabricated as false.
-
-Typed source-apply scope:
-
-```text
-source_apply_atomic=false
-source_apply_exception_rollback=true   # admitted path / caught patch failure
-source_apply_crash_atomic=false
-apply_guard_enforced=true
-```
-
-Newest receipt:
-
-```text
-docs/research/P22_POST_GREEN_ADMISSION_HARDENING_2026-09-04.md
-```
-
-No Hosted GREEN or hardware qualification exists for this newest prep cut. None of its mechanisms is promoted before exact single-lease Gate A+B GREEN.
-
-Still forbidden: current RX 7800 XT ROS closure, P21 COMPLETE/reacquire through ROS, GPU semantic-summary parity through ROS, payload byte/hash correctness through ROS, end-to-end zero-copy, cross-host transport, crash-atomic source preparation, or P22 completion.
-
-## Priority 2 — P11 normal-map semantics
-
-```text
-canonical pointer: docs/CURRENT_P11_FRONTIER.md
-status: superseded by `scripts/run-radeon-visual-fidelity.sh` on `main` (normal maps + native 2048x2048 dynamic cast shadows verified on RX 7800 XT)
-head: a1ad6fe4d28be868fb404c946db6368796d579b4
-status: PR closed; source preserved on branch
-```
-
-The ten-file #57 source diff does not overlap main's intervening CURRENT/recovery-doc changes, so no source-head movement is needed while evidence is blocked.
-
-The gate remains:
-
-```text
-real probe
--> strict classifier
--> independent artifact-integrity validator
-```
-
-Complete measurement without qualifying effect is typed NEGATIVE. Malformed, contradictory, missing, or artifact-inconsistent evidence is FAIL/UNRESOLVED. The workflow remains manual-only until Hosted recovers and P22 is handled. Do not advance to roughness first.
-
-## Hosted operational boundary
-
-Canonical receipts/docs:
-
-```text
-docs/research/GITHUB_HOSTED_PRESTART_FAILURE_2026-09-03.md
-docs/research/GITHUB_HOSTED_PRESTART_RECOVERY_CHECKLIST_2026-09-03.md
-docs/research/GITHUB_HOSTED_PRESTART_RECHECK_2026-09-04.md
-```
-
-Do not bypass hosted-first qualification by moving newly changed static authority to self-hosted runners.
+- **P22 canonical ROS `rosidl::BufferBackend` transport:** [`docs/CURRENT_P22_FRONTIER.md`](CURRENT_P22_FRONTIER.md) and [`docs/research/P22_POST_GREEN_ADMISSION_HARDENING_2026-09-04.md`](research/P22_POST_GREEN_ADMISSION_HARDENING_2026-09-04.md) (P22 local DMA-BUF/timeline primitives are on `main`; two-process ROS `rosidl::BufferBackend` closure remains future work; do not promote `prep/p22-post-green-lifecycle-20260903` before exact single-lease Gate A+B GREEN).
+- **P11 normal-map semantics:** [`docs/CURRENT_P11_FRONTIER.md`](CURRENT_P11_FRONTIER.md) (superseded for daily use by `HdRadeonPathTracer` and `scripts/run-radeon-visual-fidelity.sh` on `main`).
+- **2026-09 GitHub Hosted pre-start incident receipts:** [`docs/research/GITHUB_HOSTED_PRESTART_FAILURE_2026-09-03.md`](research/GITHUB_HOSTED_PRESTART_FAILURE_2026-09-03.md), [`docs/research/GITHUB_HOSTED_PRESTART_RECOVERY_CHECKLIST_2026-09-03.md`](research/GITHUB_HOSTED_PRESTART_RECOVERY_CHECKLIST_2026-09-03.md), and [`docs/research/GITHUB_HOSTED_PRESTART_RECHECK_2026-09-04.md`](research/GITHUB_HOSTED_PRESTART_RECHECK_2026-09-04.md). Do not bypass hosted-first qualification by moving newly changed static authority to self-hosted runners.
 
 ## Non-goals / forbidden promotion
 

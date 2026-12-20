@@ -28,6 +28,8 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -108,8 +110,18 @@ struct alignas(16) GpuCameraParams {
     float domeEnvZ[4] = {0.0f, 0.0f, 1.0f, 0.0f}; // env-local +Z axis in world space
     float prevViewProj[16]{};    // previous frame viewProj for SVGF-lite temporal reprojection
     float dofParams[4] = {0.0f, 1.0f, 0.0f, 4.0f}; // x=apertureRadius, y=focusDistance, z=orthoPixelWidth, w=lightCdfSamples
+    uint32_t tileParams[4]{};    // x=tileW, y=tileH, z=tileCols, w=numViews (<=1=>single view)
 };
-static_assert(sizeof(GpuCameraParams) == 384);
+static_assert(sizeof(GpuCameraParams) == 400);
+
+struct GpuViewCamera {
+    float invView[16]{};
+    float invProj[16]{};
+    float viewProj[16]{};
+    float prevViewProj[16]{};
+    float prevCamPos[4]{};
+};
+static_assert(sizeof(GpuViewCamera) == 272);
 
 struct DenoisePushConstants {
     uint32_t width = 0;
@@ -118,16 +130,20 @@ struct DenoisePushConstants {
     uint32_t writeRgba = 0;
     float exposure = 1.0f;
     float blendFactor = 1.0f;
+    uint32_t tileW = 0;
+    uint32_t tileH = 0;
 };
-static_assert(sizeof(DenoisePushConstants) == 24);
+static_assert(sizeof(DenoisePushConstants) == 32);
 
 struct FxaaPushConstants {
     uint32_t width = 0;
     uint32_t height = 0;
     float exposure = 1.0f;
     uint32_t enableAa = 1;
+    uint32_t tileW = 0;
+    uint32_t tileH = 0;
 };
-static_assert(sizeof(FxaaPushConstants) == 16);
+static_assert(sizeof(FxaaPushConstants) == 24);
 
 struct RestirGiPushConstants {
     uint32_t width = 0;
@@ -136,8 +152,10 @@ struct RestirGiPushConstants {
     uint32_t totalFrameCounter = 0;
     float exposure = 1.0f;
     uint32_t flags = 0;
+    uint32_t tileW = 0;
+    uint32_t tileH = 0;
 };
-static_assert(sizeof(RestirGiPushConstants) == 24);
+static_assert(sizeof(RestirGiPushConstants) == 32);
 
 struct TextureInput {
     uint32_t width = 1;
@@ -284,7 +302,6 @@ public:
         texMetaBuf_ = makeUploadSsbo(meta.data(), meta.size() * sizeof(uint32_t));
 
         // Build 2D sin(theta)-weighted luminance CDF for HDRI importance sampling (binding 15)
-        freeBuffer(udimTableBuf_);
         freeBuffer(envCdfBuf_);
         envHasCdf_ = false;
         std::vector<float> cdfData = {0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
@@ -412,7 +429,7 @@ public:
             std::memcpy(instancesBuf_.mapped, curInstInfos_.data(), instBytes);
             flush(instancesBuf_);
         }
-        buildTlas(vkInstances);
+        rebuildTlasInPlace(vkInstances);
         hasMotionPrevTransforms_ = true;
         stats_.tlasOnlyUpdates += 1;
         resetAccumulation(/*invalidateHistory=*/false);
@@ -508,19 +525,18 @@ public:
             VkDeviceAddress blasAddress = 0;
             std::shared_ptr<const std::vector<uint32_t>> displayColorSrc;
         };
-        std::map<uint64_t, BuiltGeom> dedupGeom;
+        std::unordered_map<uint64_t, BuiltGeom> dedupGeom;
 
         uint32_t totalTris = 0;
         for (const auto& m : meshes) {
-            const uint32_t origVCount = static_cast<uint32_t>(m.positions.size() / 3);
-            const uint32_t origICount = static_cast<uint32_t>(m.indices.size());
-            if (origVCount < 3 || origICount < 3 || (origICount % 3) != 0) continue;
-
             BuiltGeom bg{};
             auto dit = (m.geometryKey != 0) ? dedupGeom.find(m.geometryKey) : dedupGeom.end();
             if (dit != dedupGeom.end()) {
                 bg = dit->second;
             } else {
+                const uint32_t origVCount = static_cast<uint32_t>(m.positions.size() / 3);
+                const uint32_t origICount = static_cast<uint32_t>(m.indices.size());
+                if (origVCount < 3 || origICount < 3 || (origICount % 3) != 0) continue;
                 std::vector<float> finalPos;
                 std::vector<float> finalNorms;
                 std::vector<float> finalUvs;
@@ -758,6 +774,8 @@ public:
             layout.triCount = bg.triCount;
             layout.blasAddress = bg.blasAddress;
             layout.vkFlags = vkInst.flags;
+            layout.lastMaterialId = m.materialId;
+            layout.hasTriMaterials = (m.triMaterialIds && !m.triMaterialIds->empty());
             layout.displayColorSrc = bg.displayColorSrc;
             std::memcpy(layout.prevTransform.data(), m.transform, sizeof(float) * 12);
             cachedInstLayout_.push_back(std::move(layout));
@@ -843,7 +861,159 @@ public:
             hasPrevReservoirs_ = false;
             hasPrevGiReservoirs_ = false;
             prevFrameWasTemporal_ = false;
+            prevMultiViewProjs_.clear();
+            prevMultiCamPos_.clear();
         }
+    }
+
+    // Single-dispatch multi-view atlas render for parallel Isaac Lab RL environments:
+    // tiles `numViews` independent cameras of size `(tileW, tileH)` into a `(cols*tileW, rows*tileH)`
+    // render target so all environments trace, denoise, and export AOVs in ONE Vulkan submission
+    // with tile-clamped SVGF / ReSTIR / FXAA (zero cross-env bleeding).
+    bool renderMultiViewPass(
+        uint32_t tileW,
+        uint32_t tileH,
+        uint32_t numViews,
+        const float* invViews16,
+        const float* invProjs16,
+        const float* viewProjs16,
+        uint32_t sppPerFrame,
+        uint32_t maxBounces,
+        bool flipY,
+        bool zUp,
+        float exposure,
+        bool enableDenoise,
+        uint32_t* outCols = nullptr,
+        uint32_t* outRows = nullptr) {
+        if (!sceneReady_ || tileW == 0u || tileH == 0u || numViews == 0u ||
+            !invViews16 || !invProjs16 || !viewProjs16) {
+            return false;
+        }
+        if (numViews == 1u) {
+            if (outCols) *outCols = 1u;
+            if (outRows) *outRows = 1u;
+            if (lastMultiNumViews_ != 1u || lastMultiTileW_ != tileW || lastMultiTileH_ != tileH) {
+                resetAccumulation(/*invalidateHistory=*/true);
+                lastMultiNumViews_ = 1u;
+                lastMultiTileW_ = tileW;
+                lastMultiTileH_ = tileH;
+            } else if (hasPrevFrame_) {
+                float diff = 0.0f;
+                for (int i = 0; i < 16; ++i) diff = std::max(diff, std::abs(viewProjs16[i] - prevViewProj_[i]));
+                if (diff > 1e-5f) resetAccumulation(/*invalidateHistory=*/false);
+            }
+            activeTileW_ = 0u;
+            activeTileH_ = 0u;
+            activeTileCols_ = 1u;
+            activeNumViews_ = 1u;
+            renderPass(
+                tileW, tileH, invViews16, invProjs16, viewProjs16,
+                sppPerFrame, maxBounces, flipY, zUp, exposure,
+                nullptr, nullptr, enableDenoise, nullptr, 0u,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                false, 0.0f, 1.0f, 0.0f, true, true, nullptr);
+            return true;
+        }
+
+        const uint32_t cols = std::max<uint32_t>(
+            1u, static_cast<uint32_t>(std::ceil(std::sqrt(static_cast<double>(numViews)))));
+        const uint32_t rows = (numViews + cols - 1u) / cols;
+        const uint32_t atlasW = cols * tileW;
+        const uint32_t atlasH = rows * tileH;
+        if (outCols) *outCols = cols;
+        if (outRows) *outRows = rows;
+
+        const bool layoutChanged = (lastMultiNumViews_ != numViews) ||
+            (lastMultiTileW_ != tileW) || (lastMultiTileH_ != tileH);
+        if (layoutChanged) {
+            resetAccumulation(/*invalidateHistory=*/true);
+            lastMultiNumViews_ = numViews;
+            lastMultiTileW_ = tileW;
+            lastMultiTileH_ = tileH;
+        }
+
+        bool anyCamMoved = false;
+        const bool havePrevViews = hasPrevFrame_ && (prevMultiViewProjs_.size() == numViews) &&
+            (prevMultiCamPos_.size() == numViews);
+        std::vector<GpuViewCamera> cams(numViews);
+        for (uint32_t i = 0u; i < numViews; ++i) {
+            const float* iv = invViews16 + size_t(i) * 16u;
+            const float* ip = invProjs16 + size_t(i) * 16u;
+            const float* vp = viewProjs16 + size_t(i) * 16u;
+            std::memcpy(cams[i].invView, iv, sizeof(float) * 16u);
+            std::memcpy(cams[i].invProj, ip, sizeof(float) * 16u);
+            std::memcpy(cams[i].viewProj, vp, sizeof(float) * 16u);
+            if (havePrevViews) {
+                std::memcpy(cams[i].prevViewProj, prevMultiViewProjs_[i].data(), sizeof(float) * 16u);
+                cams[i].prevCamPos[0] = prevMultiCamPos_[i][0];
+                cams[i].prevCamPos[1] = prevMultiCamPos_[i][1];
+                cams[i].prevCamPos[2] = prevMultiCamPos_[i][2];
+                cams[i].prevCamPos[3] = 0.0f;
+                if (!anyCamMoved) {
+                    for (int k = 0; k < 16; ++k) {
+                        if (std::abs(vp[k] - prevMultiViewProjs_[i][k]) > 1e-5f) {
+                            anyCamMoved = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                std::memcpy(cams[i].prevViewProj, vp, sizeof(float) * 16u);
+                cams[i].prevCamPos[0] = iv[12];
+                cams[i].prevCamPos[1] = iv[13];
+                cams[i].prevCamPos[2] = iv[14];
+                cams[i].prevCamPos[3] = 0.0f;
+            }
+        }
+        if (anyCamMoved) {
+            resetAccumulation(/*invalidateHistory=*/false);
+        }
+
+        const VkDeviceSize neededBytes = VkDeviceSize(numViews) * sizeof(GpuViewCamera);
+        bool rebindViewBuf = false;
+        if (viewCamerasBuf_.buffer == VK_NULL_HANDLE || viewCamerasBuf_.size < neededBytes) {
+            vkDeviceWaitIdle(device_);
+            freeBuffer(viewCamerasBuf_);
+            viewCamerasBuf_ = makeBuffer(
+                neededBytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                true,
+                false);
+            rebindViewBuf = true;
+        }
+        std::memcpy(viewCamerasBuf_.mapped, cams.data(), static_cast<size_t>(neededBytes));
+        flush(viewCamerasBuf_);
+        ensureRenderTargets(atlasW, atlasH);
+        if (rebindViewBuf) {
+            updateDescriptors();
+        }
+
+        activeTileW_ = tileW;
+        activeTileH_ = tileH;
+        activeTileCols_ = cols;
+        activeNumViews_ = numViews;
+        renderPass(
+            atlasW, atlasH, invViews16, invProjs16, viewProjs16,
+            sppPerFrame, maxBounces, flipY, zUp, exposure,
+            nullptr, nullptr, enableDenoise, nullptr, 0u,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            false, 0.0f, 1.0f, 0.0f, true, true, nullptr);
+        activeTileW_ = 0u;
+        activeTileH_ = 0u;
+        activeTileCols_ = 1u;
+        activeNumViews_ = 1u;
+
+        prevMultiViewProjs_.resize(numViews);
+        prevMultiCamPos_.resize(numViews);
+        for (uint32_t i = 0u; i < numViews; ++i) {
+            const float* iv = invViews16 + size_t(i) * 16u;
+            const float* vp = viewProjs16 + size_t(i) * 16u;
+            std::memcpy(prevMultiViewProjs_[i].data(), vp, sizeof(float) * 16u);
+            prevMultiCamPos_[i] = {iv[12], iv[13], iv[14]};
+        }
+        return true;
     }
 
     void renderPass(
@@ -939,6 +1109,10 @@ public:
         cam.dofParams[1] = std::max(focusDistance, 1e-3f);
         cam.dofParams[2] = std::max(orthoPixelWidth, 0.0f);
         cam.dofParams[3] = 4.0f;
+        cam.tileParams[0] = activeTileW_;
+        cam.tileParams[1] = activeTileH_;
+        cam.tileParams[2] = activeTileCols_;
+        cam.tileParams[3] = activeNumViews_;
 
         std::memcpy(camUbo_.mapped, &cam, sizeof(cam));
         flush(camUbo_);
@@ -985,6 +1159,8 @@ public:
             gpc.flags = ((cam.hdriParams[2] == 0) ? 1u : 0u)
                 | 2u
                 | ((frameIndex_ > 0u) ? 4u : 0u);
+            gpc.tileW = activeTileW_;
+            gpc.tileH = activeTileH_;
 
             vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, giSpatialPipeline_);
             vkCmdBindDescriptorSets(
@@ -1023,6 +1199,8 @@ public:
                 pc.writeRgba = ((p == atrousPasses - 1) ? (1u | (useFxaa ? 4u : 0u)) : 0u) | ((p == 0) ? 2u : 0u);
                 pc.exposure = exposure;
                 pc.blendFactor = blend;
+                pc.tileW = activeTileW_;
+                pc.tileH = activeTileH_;
 
                 const int setIdx = (p == 0) ? (parity == 0u ? 0 : 3) : (((p & 1) == 1) ? 1 : 2);
                 vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, denoisePipeline_);
@@ -1051,6 +1229,8 @@ public:
             fpc.height = height;
             fpc.exposure = exposure;
             fpc.enableAa = 1u;
+            fpc.tileW = activeTileW_;
+            fpc.tileH = activeTileH_;
 
             vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipeline_);
             vkCmdBindDescriptorSets(
@@ -1361,6 +1541,8 @@ private:
         uint32_t triCount = 0;
         VkDeviceAddress blasAddress = 0;
         VkGeometryInstanceFlagsKHR vkFlags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        uint32_t lastMaterialId = 0;
+        bool hasTriMaterials = false;
         std::shared_ptr<const std::vector<uint32_t>> displayColorSrc;
         std::array<float, 12> prevTransform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     };
@@ -1436,6 +1618,16 @@ private:
     Buffer displayColorsBuf_;
     Buffer instancesBuf_;
     Buffer udimTableBuf_;
+    Buffer viewCamerasBuf_;
+    uint32_t activeTileW_ = 0u;
+    uint32_t activeTileH_ = 0u;
+    uint32_t activeTileCols_ = 1u;
+    uint32_t activeNumViews_ = 1u;
+    uint32_t lastMultiNumViews_ = 0u;
+    uint32_t lastMultiTileW_ = 0u;
+    uint32_t lastMultiTileH_ = 0u;
+    std::vector<std::array<float, 16>> prevMultiViewProjs_;
+    std::vector<std::array<float, 3>> prevMultiCamPos_;
     struct GpuTexture {
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -1829,6 +2021,8 @@ private:
 
         size_t lastWrittenTriBase = SIZE_MAX;
         uint32_t lastWrittenVertOffset = UINT32_MAX;
+        bool triMatDirty = false;
+        bool dcDirty = false;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& m = meshes[i];
             auto& lay = cachedInstLayout_[i];
@@ -1838,13 +2032,16 @@ private:
                 m.transform, lay.prevTransform.data(), m.primId, m.instanceId));
             std::memcpy(lay.prevTransform.data(), m.transform, sizeof(float) * 12);
 
-            // Keep per-triangle material SSBO synchronized on subset/material updates
-            // (skip duplicate writes when PointInstancer instances share indexOffset)
+            // Keep per-triangle material SSBO synchronized ONLY on subset/material updates
+            // (skip duplicate writes when PointInstancer instances share indexOffset or material unchanged)
+            const bool curHasTriMats = (m.triMaterialIds && m.triMaterialIds->size() == lay.triCount);
+            const bool matBindingChanged = (m.materialId != lay.lastMaterialId) || curHasTriMats || lay.hasTriMaterials;
             const size_t triBase = lay.indexOffset / 3u;
-            if (triMatDst && triBase != lastWrittenTriBase && triBase + lay.triCount <= totalTriSlots) {
+            if (matBindingChanged && triMatDst && triBase != lastWrittenTriBase && triBase + lay.triCount <= totalTriSlots) {
                 lastWrittenTriBase = triBase;
+                triMatDirty = true;
                 const uint32_t clampedMatId = std::min<uint32_t>(m.materialId, maxMid);
-                if (m.triMaterialIds && m.triMaterialIds->size() == lay.triCount) {
+                if (curHasTriMats) {
                     for (uint32_t t = 0; t < lay.triCount; ++t) {
                         triMatDst[triBase + t] = std::min<uint32_t>((*m.triMaterialIds)[t], maxMid);
                     }
@@ -1854,6 +2051,8 @@ private:
                     }
                 }
             }
+            lay.lastMaterialId = m.materialId;
+            lay.hasTriMaterials = curHasTriMats;
 
             // Keep per-vertex displayColor SSBO synchronized on color updates
             if (dcDst && lay.vertexOffset != lastWrittenVertOffset &&
@@ -1862,6 +2061,7 @@ private:
                 const bool hasDc = (m.displayColors && !m.displayColors->empty() &&
                                     lay.displayColorSrc && lay.displayColorSrc->size() == lay.vertCount);
                 if (hasDc) {
+                    dcDirty = true;
                     const auto& dcs = *m.displayColors;
                     const size_t inVerts = dcs.size() / 3u;
                     for (uint32_t v = 0; v < lay.vertCount; ++v) {
@@ -1892,15 +2092,13 @@ private:
             vkInstances.push_back(vkInst);
         }
 
-        // Update instance SSBO + triMat/displayColor SSBOs + TLAS instance buffer in place (no reallocation!)
-        flush(triMaterialsBuf_);
-        flush(displayColorsBuf_);
+        // Update instance SSBO + changed material/color SSBOs + TLAS in place (no reallocation!)
+        if (triMatDirty) flush(triMaterialsBuf_);
+        if (dcDirty) flush(displayColorsBuf_);
         std::memcpy(instancesBuf_.mapped, instInfos.data(), size_t(count) * sizeof(GpuInstanceData));
         flush(instancesBuf_);
         curInstInfos_ = std::move(instInfos);
         hasMotionPrevTransforms_ = true;
-        std::memcpy(tlasInstancesBuf_.mapped, vkInstances.data(), size_t(count) * sizeof(VkAccelerationStructureInstanceKHR));
-        flush(tlasInstancesBuf_);
 
         bool descriptorsNeedUpdate = false;
         const VkDeviceSize matBytes = mats.size() * sizeof(GpuMaterialData);
@@ -1956,6 +2154,31 @@ private:
         }
 
         // Rebuild TLAS in-place into existing storage (no BLAS rebuild, zero allocations!)
+        rebuildTlasInPlace(vkInstances);
+
+        if (descriptorsNeedUpdate && width_ > 0 && height_ > 0) {
+            updateDescriptors();
+        }
+        frameIndex_ = 0;
+        stats_.accumulatedSamples = 0;
+        stats_.tlasOnlyUpdates += 1;
+    }
+
+    // Zero-allocation in-place TLAS rebuild reusing preallocated tlasInstancesBuf_, tlas_.handle, and tlasScratchBuf_.
+    void rebuildTlasInPlace(const std::vector<VkAccelerationStructureInstanceKHR>& vkInstances) {
+        const uint32_t count = static_cast<uint32_t>(vkInstances.size());
+        const VkDeviceSize neededBytes = VkDeviceSize(count) * sizeof(VkAccelerationStructureInstanceKHR);
+        if (tlas_.handle == VK_NULL_HANDLE || !tlasInstancesBuf_.mapped || neededBytes > tlasInstancesBuf_.size ||
+            tlasScratchBuf_.buffer == VK_NULL_HANDLE) {
+            buildTlas(vkInstances);
+            if (width_ > 0 && height_ > 0) {
+                updateDescriptors();
+            }
+            return;
+        }
+        std::memcpy(tlasInstancesBuf_.mapped, vkInstances.data(), static_cast<size_t>(neededBytes));
+        flush(tlasInstancesBuf_);
+
         VkAccelerationStructureGeometryInstancesDataKHR id{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
         id.data.deviceAddress = addressOf(tlasInstancesBuf_.buffer);
@@ -1981,13 +2204,6 @@ private:
         beginCmd();
         cmdBuildAS_(cmd_, 1, &tb, trs);
         submitCmd();
-
-        if (descriptorsNeedUpdate && width_ > 0 && height_ > 0) {
-            updateDescriptors();
-        }
-        frameIndex_ = 0;
-        stats_.accumulatedSamples = 0;
-        stats_.tlasOnlyUpdates += 1;
     }
 
     uint32_t memoryType(
@@ -2220,6 +2436,14 @@ private:
     }
 
     void buildTlas(const std::vector<VkAccelerationStructureInstanceKHR>& vkInstances) {
+        if (tlas_.handle != VK_NULL_HANDLE) {
+            vkDeviceWaitIdle(device_);
+            destroyAS_(device_, tlas_.handle, nullptr);
+            tlas_.handle = VK_NULL_HANDLE;
+            freeBuffer(tlas_.storage);
+            freeBuffer(tlasInstancesBuf_);
+            freeBuffer(tlasScratchBuf_);
+        }
         const uint32_t count = static_cast<uint32_t>(vkInstances.size());
         tlasInstancesBuf_ = makeBuffer(
             VkDeviceSize(count) * sizeof(VkAccelerationStructureInstanceKHR),
@@ -2719,7 +2943,7 @@ private:
             const Buffer& prevRes = (parity == 0u) ? prevReservoirsBuf_ : curReservoirsBuf_;
             const Buffer& prevGi = (parity == 0u) ? prevGiReservoirsBuf_ : spatialGiReservoirsBuf_;
 
-            std::array<VkDescriptorBufferInfo, 35> bis{{
+            std::array<VkDescriptorBufferInfo, 36> bis{{
                 {verticesBuf_.buffer, 0, verticesBuf_.size},                      // 1
                 {normalsBuf_.buffer, 0, normalsBuf_.size},                        // 2
                 {indicesBuf_.buffer, 0, indicesBuf_.size},                        // 3
@@ -2755,9 +2979,10 @@ private:
                 {curGiReservoirsBuf_.buffer, 0, curGiReservoirsBuf_.size},        // 33 (ReSTIR-GI cur)
                 {uv1Buf_.buffer, 0, uv1Buf_.size},                                // 34 (secondary UV set)
                 {udimTableBuf_.buffer, 0, udimTableBuf_.size},                    // 35 (UDIM tile LUT)
+                {viewCamerasBuf_.buffer, 0, viewCamerasBuf_.size},                // 36 (multi-view cameras)
             }};
 
-            std::array<VkWriteDescriptorSet, 36> w{};
+            std::array<VkWriteDescriptorSet, 37> w{};
             w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[0].pNext = &aw;
             w[0].dstSet = descriptorSets_[parity];
@@ -2765,7 +2990,7 @@ private:
             w[0].descriptorCount = 1;
             w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 
-            for (uint32_t i = 0; i < 35; ++i) {
+            for (uint32_t i = 0; i < 36; ++i) {
                 w[i + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 w[i + 1].dstSet = descriptorSets_[parity];
                 w[i + 1].dstBinding = i + 1;
@@ -3054,10 +3279,10 @@ private:
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         check(vkCreateFence(device_, &fi, nullptr, &fence_), "vkCreateFence");
 
-        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[512], 13..35=SSBO
-        std::array<VkDescriptorSetLayoutBinding, 36> bindings{};
+        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[512], 13..36=SSBO
+        std::array<VkDescriptorSetLayoutBinding, 37> bindings{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 1; i <= 35; ++i) {
+        for (uint32_t i = 1; i <= 36; ++i) {
             if (i == 12) {
                 bindings[i] = {
                     i,
@@ -3077,7 +3302,7 @@ private:
             }
         }
 
-        std::array<VkDescriptorBindingFlags, 36> bindingFlags{};
+        std::array<VkDescriptorBindingFlags, 37> bindingFlags{};
         bindingFlags[12] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
         VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
@@ -3092,7 +3317,7 @@ private:
 
         std::array<VkDescriptorPoolSize, 4> psizes{{
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 66},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 68},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures * 2},
         }};
@@ -3165,6 +3390,16 @@ private:
         envCdfBuf_ = makeUploadSsbo(defCdf, sizeof(defCdf));
         const int32_t dummyUdim = -1;
         udimTableBuf_ = makeUploadSsbo(&dummyUdim, sizeof(dummyUdim));
+        GpuViewCamera dummyViewCam{};
+        viewCamerasBuf_ = makeBuffer(
+            sizeof(GpuViewCamera),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            true,
+            false);
+        std::memcpy(viewCamerasBuf_.mapped, &dummyViewCam, sizeof(dummyViewCam));
+        flush(viewCamerasBuf_);
 
         // Optional A-Trous Vulkan GPU denoiser pipeline
         if (!denoiseSpvPath.empty()) {
@@ -3394,6 +3629,7 @@ private:
         destroyGpuTexture(defaultTexture_);
         if (texSamplerHdri_) { vkDestroySampler(device_, texSamplerHdri_, nullptr); texSamplerHdri_ = VK_NULL_HANDLE; }
         if (texSamplerRepeat_) { vkDestroySampler(device_, texSamplerRepeat_, nullptr); texSamplerRepeat_ = VK_NULL_HANDLE; }
+        freeBuffer(viewCamerasBuf_);
         freeBuffer(udimTableBuf_);
         freeBuffer(envCdfBuf_);
         freeBuffer(texMetaBuf_);

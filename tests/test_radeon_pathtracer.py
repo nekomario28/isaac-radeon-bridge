@@ -153,7 +153,8 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "anisoParams[4]" in hdr
     assert "sssColorWeight[4]" in hdr
     assert "sheenColorRough[4]" in hdr
-    assert "static_assert(sizeof(GpuCameraParams) == 384)" in hdr
+    assert "static_assert(sizeof(GpuCameraParams) == 400)" in hdr
+    assert "static_assert(sizeof(GpuViewCamera) == 272)" in hdr
     assert "VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR" in hdr
     assert "triMaterialsBuf_" in hdr
     assert "displayColorsBuf_" in hdr
@@ -561,7 +562,78 @@ def test_isaaclab_radeon_renderer_math_and_primitives() -> None:
     assert abs(ndc[0]) < 1e-4 and abs(ndc[1]) < 1e-4 and -1.0 < ndc[2] < 1.0
 
 
+def test_pathtracer_multiview_atlas_batching_and_tile_isolation() -> None:
+    import numpy as np
+
+    from compat.isaaclab_radeon_renderer import (
+        build_camera_matrices_glsl,
+        build_camera_matrices_glsl_batch,
+    )
+
+    hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+    assert "struct GpuViewCamera" in hdr
+    assert "renderMultiViewPass(" in hdr
+    assert "viewCamerasBuf_" in hdr
+    assert "tileParams[4]" in hdr
+
+    capi = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
+    assert "rpt_render_batch(" in capi
+
+    pt_glsl = (ROOT / "shaders" / "radeon-pathtracer.comp").read_text(encoding="utf-8")
+    assert "ViewCamerasBuf" in pt_glsl
+    assert "uCam.tileParams" in pt_glsl
+
+    for shader_name in (
+        "radeon-pathtracer-denoise.comp",
+        "radeon-pathtracer-restir-gi.comp",
+        "radeon-pathtracer-aa.comp",
+    ):
+        src = (ROOT / "shaders" / shader_name).read_text(encoding="utf-8")
+        assert "uint tileW;" in src, shader_name
+        assert "uint tileH;" in src, shader_name
+
+    # Vectorized multi-view camera math matches scalar builder bit-closely across heterogeneous views.
+    n = 7
+    rng = np.random.default_rng(42)
+    positions = rng.uniform(-10.0, 10.0, size=(n, 3)).astype(np.float32)
+    quats = rng.normal(size=(n, 4)).astype(np.float32)
+    quats /= np.linalg.norm(quats, axis=-1, keepdims=True)
+    intrinsics = np.stack(
+        [
+            np.array([[90.0 + i * 5.0, 0.0, 64.0], [0.0, 95.0 + i * 3.0, 64.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+            for i in range(n)
+        ],
+        axis=0,
+    )
+    iv_b, ip_b, vp_b = build_camera_matrices_glsl_batch(positions, quats, intrinsics, 128, 128, near=0.05, far=200.0)
+    assert iv_b.shape == (n, 16) and ip_b.shape == (n, 16) and vp_b.shape == (n, 16)
+    for i in range(n):
+        iv_s, ip_s, vp_s = build_camera_matrices_glsl(positions[i], quats[i], intrinsics[i], 128, 128, near=0.05, far=200.0)
+        assert np.allclose(iv_b[i], iv_s, atol=1e-5)
+        assert np.allclose(ip_b[i], ip_s, atol=1e-5)
+        assert np.allclose(vp_b[i], vp_s, atol=1e-5)
+
+
 def test_docker_overlay_workflow_has_concurrency_guard() -> None:
     wf = (ROOT / ".github" / "workflows" / "docker-overlay.yml").read_text(encoding="utf-8")
     assert "concurrency:" in wf
     assert "cancel-in-progress: true" in wf
+
+
+def test_pathtracer_pointinstancer_thread_safety_and_inplace_tlas() -> None:
+    hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+    assert "rebuildTlasInPlace(" in hdr
+    assert "triMatDirty" in hdr
+    assert "dcDirty" in hdr
+    assert "lastMaterialId" in hdr
+
+    capi = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
+    assert "seenGeomKeys" in capi
+
+    cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    assert "populatedGeomKeys" in cpp
+    assert "ComputeInstanceTransforms(SdfPath const& prototypeId) const" in cpp
+    assert "translations.cdata()" in cpp
+    assert "VtQuathArray" in cpp
+    assert "GetParentId()" in cpp
+
