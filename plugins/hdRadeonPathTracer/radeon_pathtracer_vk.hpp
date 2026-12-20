@@ -142,8 +142,10 @@ struct FxaaPushConstants {
     uint32_t enableAa = 1;
     uint32_t tileW = 0;
     uint32_t tileH = 0;
+    uint32_t dstWidth = 0;
+    uint32_t dstHeight = 0;
 };
-static_assert(sizeof(FxaaPushConstants) == 24);
+static_assert(sizeof(FxaaPushConstants) == 32);
 
 struct RestirGiPushConstants {
     uint32_t width = 0;
@@ -175,6 +177,7 @@ struct MeshInput {
     std::shared_ptr<const std::vector<uint32_t>> triMaterialIds; // optional per-triangle GPU material indices
     std::shared_ptr<const std::vector<float>> displayColors;     // optional rgb per input vertex (3 * numVerts)
     bool materialBound = true;
+    bool deformable = false;
     int32_t primId = 0;
     int32_t instanceId = 0;
     float transform[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // row-major 3x4
@@ -188,6 +191,11 @@ struct RenderStats {
     uint32_t triangleCount = 0;
     uint64_t blasBuilds = 0;
     uint64_t tlasOnlyUpdates = 0;
+    uint64_t blasRefits = 0;
+    uint64_t blasUncompactedBytes = 0;
+    uint64_t blasCompactedBytes = 0;
+    float renderScale = 1.0f;
+    bool isIntegratedGpu = false;
     uint32_t textureCount = 0;
     bool hasHdriEnv = false;
     std::string denoiserBackend = "None";
@@ -263,8 +271,202 @@ public:
         return false;
     }
 
-    uint32_t currentWidth() const { return width_; }
-    uint32_t currentHeight() const { return height_; }
+    uint32_t currentWidth() const { return outWidth_ ? outWidth_ : width_; }
+    uint32_t currentHeight() const { return outHeight_ ? outHeight_ : height_; }
+    uint32_t traceWidth() const { return width_; }
+    uint32_t traceHeight() const { return height_; }
+    uint32_t aovWidth(const std::string& aovName) const {
+        return (aovName == "color" || aovName == "rgba") ? currentWidth() : traceWidth();
+    }
+    uint32_t aovHeight(const std::string& aovName) const {
+        return (aovName == "color" || aovName == "rgba") ? currentHeight() : traceHeight();
+    }
+
+    void setRenderScale(float scale) {
+        renderScale_ = std::clamp(scale, 0.5f, 1.0f);
+        stats_.renderScale = renderScale_;
+    }
+
+    float renderScale() const { return renderScale_; }
+
+    // Fast Domain Randomization: update GPU materials SSBO in-place without touching geometry/BLAS/TLAS.
+    bool updateMaterials(const std::vector<GpuMaterialData>& materials) {
+        if (!sceneReady_ || materials.empty()) return false;
+        const VkDeviceSize matBytes = materials.size() * sizeof(GpuMaterialData);
+        if (matBytes <= materialsBuf_.size && materialsBuf_.mapped) {
+            std::memcpy(materialsBuf_.mapped, materials.data(), matBytes);
+            flush(materialsBuf_);
+        } else {
+            vkDeviceWaitIdle(device_);
+            freeBuffer(materialsBuf_);
+            materialsBuf_ = makeUploadSsbo(materials.data(), matBytes);
+            updateDescriptors();
+        }
+        lastMaterials_ = materials;
+        resetAccumulation(/*invalidateHistory=*/true);
+        return true;
+    }
+
+    // Fast Domain Randomization: update lights, dome tint, and HDRI yaw rotation in-place.
+    bool updateLights(
+        const std::vector<GpuLightData>& lights,
+        const std::array<float, 3>& domeTint,
+        float hdriYawRad = 0.0f) {
+        if (!sceneReady_) return false;
+        std::vector<GpuLightData> lts = lights;
+        if (lts.empty()) {
+            GpuLightData defLight{};
+            defLight.posDirType[0] = 0.45f;
+            defLight.posDirType[1] = 0.78f;
+            defLight.posDirType[2] = 0.43f;
+            defLight.posDirType[3] = 0.0f;
+            defLight.colorIntensity[0] = 1.0f;
+            defLight.colorIntensity[1] = 0.96f;
+            defLight.colorIntensity[2] = 0.88f;
+            defLight.colorIntensity[3] = 3.2f;
+            defLight.sizeParams[0] = 0.025f;
+            defLight.sizeParams[3] = 1.0f;
+            lts.push_back(defLight);
+        }
+        lightCount_ = static_cast<uint32_t>(lts.size());
+        const VkDeviceSize lightBytes = lts.size() * sizeof(GpuLightData);
+        bool needDesc = false;
+        if (lightBytes <= lightsBuf_.size && lightsBuf_.mapped) {
+            std::memcpy(lightsBuf_.mapped, lts.data(), lightBytes);
+            flush(lightsBuf_);
+        } else {
+            vkDeviceWaitIdle(device_);
+            freeBuffer(lightsBuf_);
+            lightsBuf_ = makeUploadSsbo(lts.data(), lightBytes);
+            needDesc = true;
+        }
+        domeTint_ = domeTint;
+        const float c = std::cos(hdriYawRad);
+        const float s = std::sin(hdriYawRad);
+        domeEnvToWorld_ = {
+             c, -s, 0.0f, 0.0f,
+             s,  c, 0.0f, 0.0f,
+             0.0f, 0.0f, 1.0f, 0.0f,
+        };
+        std::vector<float> lightCdf = buildLightCdfTable(lts, lightCdfReady_);
+        const VkDeviceSize cdfBytes = lightCdf.size() * sizeof(float);
+        if (cdfBytes <= lightCdfBuf_.size && lightCdfBuf_.mapped) {
+            std::memcpy(lightCdfBuf_.mapped, lightCdf.data(), cdfBytes);
+            flush(lightCdfBuf_);
+        } else {
+            vkDeviceWaitIdle(device_);
+            freeBuffer(lightCdfBuf_);
+            lightCdfBuf_ = makeUploadSsbo(lightCdf.data(), cdfBytes);
+            needDesc = true;
+        }
+        if (needDesc) updateDescriptors();
+        lastLights_ = lts;
+        lastDomeTint_ = domeTint_;
+        lastDomeEnvToWorld_ = domeEnvToWorld_;
+        resetAccumulation(/*invalidateHistory=*/true);
+        return true;
+    }
+
+    // In-place deformable mesh vertex + normal update with hardware BLAS refit
+    // (VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR when allowUpdate=true).
+    bool updateMeshVertices(
+        uint32_t instanceIdx,
+        const float* positions3,
+        const float* normals3,
+        uint32_t vertCount) {
+        if (!sceneReady_ || !positions3 || instanceIdx >= cachedInstLayout_.size()) return false;
+        const auto& lay = cachedInstLayout_[instanceIdx];
+        if (vertCount != lay.vertCount || lay.blasIndex >= blases_.size()) return false;
+        auto& entry = blases_[lay.blasIndex];
+        if (!entry.verts.mapped || entry.vertCount != vertCount) return false;
+
+        // 1. Update BLAS vertex input buffer in-place
+        std::memcpy(entry.verts.mapped, positions3, VkDeviceSize(vertCount) * 3u * sizeof(float));
+        flush(entry.verts);
+
+        // 2. Update shading verticesBuf_ (xyz + preserved u) & normalsBuf_ (nxnynz + preserved v) in-place
+        if (verticesBuf_.mapped && normalsBuf_.mapped) {
+            auto* vDst = static_cast<float*>(verticesBuf_.mapped) + size_t(lay.vertexOffset) * 4u;
+            auto* nDst = static_cast<float*>(normalsBuf_.mapped) + size_t(lay.vertexOffset) * 4u;
+            if (normals3) {
+                for (uint32_t v = 0; v < vertCount; ++v) {
+                    vDst[v * 4 + 0] = positions3[v * 3 + 0];
+                    vDst[v * 4 + 1] = positions3[v * 3 + 1];
+                    vDst[v * 4 + 2] = positions3[v * 3 + 2];
+                    nDst[v * 4 + 0] = normals3[v * 3 + 0];
+                    nDst[v * 4 + 1] = normals3[v * 3 + 1];
+                    nDst[v * 4 + 2] = normals3[v * 3 + 2];
+                }
+            } else {
+                // Recompute smooth vertex normals from updated positions + BLAS index buffer
+                std::vector<float> accumN(size_t(vertCount) * 3u, 0.0f);
+                const auto* idxPtr = static_cast<const uint32_t*>(entry.inds.mapped);
+                const uint32_t triCount = entry.indexCount / 3u;
+                for (uint32_t t = 0; t < triCount; ++t) {
+                    const uint32_t i0 = idxPtr[t * 3 + 0];
+                    const uint32_t i1 = idxPtr[t * 3 + 1];
+                    const uint32_t i2 = idxPtr[t * 3 + 2];
+                    if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) continue;
+                    const float ax = positions3[i1 * 3 + 0] - positions3[i0 * 3 + 0];
+                    const float ay = positions3[i1 * 3 + 1] - positions3[i0 * 3 + 1];
+                    const float az = positions3[i1 * 3 + 2] - positions3[i0 * 3 + 2];
+                    const float bx = positions3[i2 * 3 + 0] - positions3[i0 * 3 + 0];
+                    const float by = positions3[i2 * 3 + 1] - positions3[i0 * 3 + 1];
+                    const float bz = positions3[i2 * 3 + 2] - positions3[i0 * 3 + 2];
+                    const float nx = ay * bz - az * by;
+                    const float ny = az * bx - ax * bz;
+                    const float nz = ax * by - ay * bx;
+                    for (uint32_t vi : {i0, i1, i2}) {
+                        accumN[vi * 3 + 0] += nx;
+                        accumN[vi * 3 + 1] += ny;
+                        accumN[vi * 3 + 2] += nz;
+                    }
+                }
+                for (uint32_t v = 0; v < vertCount; ++v) {
+                    vDst[v * 4 + 0] = positions3[v * 3 + 0];
+                    vDst[v * 4 + 1] = positions3[v * 3 + 1];
+                    vDst[v * 4 + 2] = positions3[v * 3 + 2];
+                    float nx = accumN[v * 3 + 0], ny = accumN[v * 3 + 1], nz = accumN[v * 3 + 2];
+                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (len > 1e-8f) {
+                        nx /= len; ny /= len; nz /= len;
+                    } else {
+                        nx = 0.0f; ny = 0.0f; nz = 1.0f;
+                    }
+                    nDst[v * 4 + 0] = nx;
+                    nDst[v * 4 + 1] = ny;
+                    nDst[v * 4 + 2] = nz;
+                }
+            }
+            flush(verticesBuf_);
+            flush(normalsBuf_);
+        }
+
+        // 3. Hardware BLAS refit (MODE_UPDATE_KHR when allowUpdate, else fast in-place rebuild)
+        refitOrRebuildBlas(entry);
+
+        // 4. Refresh TLAS in-place so bounding boxes reflect deformed geometry
+        std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
+        vkInstances.reserve(cachedInstLayout_.size());
+        for (uint32_t i = 0; i < cachedInstLayout_.size(); ++i) {
+            auto& li = cachedInstLayout_[i];
+            if (li.blasIndex == lay.blasIndex) {
+                li.blasAddress = entry.as.address;
+            }
+            VkAccelerationStructureInstanceKHR vkInst{};
+            std::memcpy(vkInst.transform.matrix, li.prevTransform.data(), sizeof(float) * 12);
+            vkInst.instanceCustomIndex = i & 0x00FFFFFFu;
+            vkInst.mask = 0xFF;
+            vkInst.instanceShaderBindingTableRecordOffset = 0;
+            vkInst.flags = li.vkFlags;
+            vkInst.accelerationStructureReference = li.blasAddress;
+            vkInstances.push_back(vkInst);
+        }
+        rebuildTlasInPlace(vkInstances);
+        stats_.blasRefits += 1;
+        resetAccumulation(/*invalidateHistory=*/false);
+        return true;
+    }
 
     static constexpr uint32_t kMaxTextures = 512u;
 
@@ -505,6 +707,8 @@ public:
         // Full geometry + BLAS build path
         vkDeviceWaitIdle(device_);
         clearScene();
+        stats_.blasUncompactedBytes = 0;
+        stats_.blasCompactedBytes = 0;
 
         std::vector<float> allVerts4;
         std::vector<float> allNorms4;
@@ -522,6 +726,7 @@ public:
             uint32_t indexOffset = 0;
             uint32_t vertCount = 0;
             uint32_t triCount = 0;
+            uint32_t blasIndex = 0;
             VkDeviceAddress blasAddress = 0;
             std::shared_ptr<const std::vector<uint32_t>> displayColorSrc;
         };
@@ -741,7 +946,8 @@ public:
                     allTriMats.insert(allTriMats.end(), bg.triCount, clampedMatId);
                 }
 
-                BlasEntry blasEntry = buildBlas(finalPos.data(), vCount, finalIdx.data(), iCount);
+                BlasEntry blasEntry = buildBlas(finalPos.data(), vCount, finalIdx.data(), iCount, m.deformable);
+                bg.blasIndex = static_cast<uint32_t>(blases_.size());
                 bg.blasAddress = blasEntry.as.address;
                 blases_.push_back(std::move(blasEntry));
                 stats_.blasBuilds += 1;
@@ -772,10 +978,13 @@ public:
             layout.indexOffset = bg.indexOffset;
             layout.vertCount = bg.vertCount;
             layout.triCount = bg.triCount;
+            layout.blasIndex = bg.blasIndex;
             layout.blasAddress = bg.blasAddress;
             layout.vkFlags = vkInst.flags;
             layout.lastMaterialId = m.materialId;
             layout.hasTriMaterials = (m.triMaterialIds && !m.triMaterialIds->empty());
+            layout.lastTriMatPtr = m.triMaterialIds;
+            layout.lastDisplayColorsPtr = m.displayColors;
             layout.displayColorSrc = bg.displayColorSrc;
             std::memcpy(layout.prevTransform.data(), m.transform, sizeof(float) * 12);
             cachedInstLayout_.push_back(std::move(layout));
@@ -1047,8 +1256,6 @@ public:
         bool* outOidnRan = nullptr) {
         if (!sceneReady_ || width == 0 || height == 0) return;
 
-        ensureRenderTargets(width, height);
-
         const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
         const bool allowOidn = enableDenoise && oidn_.available() && denoiserMode_ != "atrous" && denoiserMode_ != "off";
         // Run Intel OIDN AI Denoiser on converged final frames (and every 64 SPP checkpoint),
@@ -1057,7 +1264,24 @@ public:
         const bool isOidnCheckpoint = isConvergedFrame || (nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
         const bool useOidn = allowOidn && (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
         const bool useAtrous = enableDenoise && !useOidn && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
-        const bool useFxaa = fxaaEnabled_ && !useOidn && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u);
+
+        const bool noFullResAovReadback =
+            (outLinearRgba4 == nullptr) && (outNormal4 == nullptr) && (outAlbedo4 == nullptr) &&
+            (outPrimId == nullptr) && (outInstanceId == nullptr) && (outLinearDepth == nullptr) &&
+            (outDepth == nullptr);
+        const bool scalingActive = (renderScale_ < 0.999f) && (activeNumViews_ <= 1u) &&
+            !useOidn && (aaPipeline_ != VK_NULL_HANDLE) && noFullResAovReadback;
+        const uint32_t traceW = scalingActive
+            ? std::max<uint32_t>(16u, static_cast<uint32_t>(std::lround(float(width) * renderScale_)) & ~1u)
+            : width;
+        const uint32_t traceH = scalingActive
+            ? std::max<uint32_t>(16u, static_cast<uint32_t>(std::lround(float(height) * renderScale_)) & ~1u)
+            : height;
+
+        ensureRenderTargets(traceW, traceH, width, height);
+
+        const bool useFxaa = scalingActive ||
+            (fxaaEnabled_ && !useOidn && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u));
         const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ && (apertureRadius <= 1e-6f);
         const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
         const bool restirActive = restirEnabled_ && (lightCount_ > 1u) && lightCdfReady_;
@@ -1070,8 +1294,8 @@ public:
         std::memcpy(cam.invProj, invProj16, sizeof(cam.invProj));
         std::memcpy(cam.viewProj, viewProj16, sizeof(cam.viewProj));
         std::memcpy(cam.prevViewProj, hasPrevFrame_ ? prevViewProj_ : viewProj16, sizeof(cam.prevViewProj));
-        cam.dims[0] = width;
-        cam.dims[1] = height;
+        cam.dims[0] = traceW;
+        cam.dims[1] = traceH;
         cam.dims[2] = (frameIndex_ & 0xFFFFu) | ((totalFrameCounter_ & 0xFFFFu) << 16u);
         cam.dims[3] = std::max<uint32_t>(sppPerFrame, 1u);
         const bool domeLocalZUp = domeHasExplicitOffset_ ? false : zUp;
@@ -1129,8 +1353,10 @@ public:
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 1, &mb, 0, nullptr, 0, nullptr);
 
-        const uint32_t gx = (width + 7u) / 8u;
-        const uint32_t gy = (height + 7u) / 8u;
+        const uint32_t gx = (traceW + 7u) / 8u;
+        const uint32_t gy = (traceH + 7u) / 8u;
+        const uint32_t outGx = (width + 7u) / 8u;
+        const uint32_t outGy = (height + 7u) / 8u;
 
         // Pass 1: Hardware Vulkan VK_KHR_ray_query Monte Carlo Path Tracing
         const uint32_t parity = temporalParity_ & 1u;
@@ -1151,8 +1377,8 @@ public:
                 0, 1, &gmb, 0, nullptr, 0, nullptr);
 
             RestirGiPushConstants gpc{};
-            gpc.width = width;
-            gpc.height = height;
+            gpc.width = traceW;
+            gpc.height = traceH;
             gpc.frameIdx = frameIndex_;
             gpc.totalFrameCounter = totalFrameCounter_;
             gpc.exposure = exposure;
@@ -1190,8 +1416,8 @@ public:
                     0, 1, &dmb, 0, nullptr, 0, nullptr);
 
                 DenoisePushConstants pc{};
-                pc.width = width;
-                pc.height = height;
+                pc.width = traceW;
+                pc.height = traceH;
                 pc.stepSize = steps[p];
                 // bit0 = last pass (remodulate albedo + ACES tonemap + write outHalfRgba4)
                 // bit1 = first pass (demodulate albedo + 3x3 firefly suppression)
@@ -1212,7 +1438,7 @@ public:
             }
         }
 
-        // Optional Post-Tonemap FXAA 3.11 Quality Edge Anti-Aliasing (~0.15 ms @ 720p)
+        // Post-Tonemap FXAA 3.11 Edge AA OR Catmull-Rom + RCAS Bicubic Upscale
         if (useFxaa) {
             VkMemoryBarrier amb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             amb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1225,19 +1451,21 @@ public:
 
             const int aaSetIdx = !useAtrous ? 0 : (((atrousPasses & 1) == 0) ? 2 : 1);
             FxaaPushConstants fpc{};
-            fpc.width = width;
-            fpc.height = height;
+            fpc.width = traceW;
+            fpc.height = traceH;
             fpc.exposure = exposure;
             fpc.enableAa = 1u;
             fpc.tileW = activeTileW_;
             fpc.tileH = activeTileH_;
+            fpc.dstWidth = width;
+            fpc.dstHeight = height;
 
             vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipeline_);
             vkCmdBindDescriptorSets(
                 cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipelineLayout_, 0, 1, &aaSets_[aaSetIdx], 0, nullptr);
             vkCmdPushConstants(
                 cmd_, aaPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
-            vkCmdDispatch(cmd_, gx, gy, 1u);
+            vkCmdDispatch(cmd_, outGx, outGy, 1u);
         }
 
         // Fast GPU-packed Float16Vec4 readback ONLY when CPU readback is requested
@@ -1249,9 +1477,10 @@ public:
         const bool needNormalCopy = useOidn || (outNormal4 != nullptr) || (outLinearDepth != nullptr);
         const bool needAlbedoCopy = useOidn || (outAlbedo4 != nullptr);
         const bool needIdsCopy = (outPrimId != nullptr) || (outInstanceId != nullptr);
-        const VkDeviceSize nPixDev = VkDeviceSize(width) * VkDeviceSize(height);
+        const VkDeviceSize nPixDev = VkDeviceSize(traceW) * VkDeviceSize(traceH);
+        const VkDeviceSize nOutPixDev = VkDeviceSize(width) * VkDeviceSize(height);
         const VkDeviceSize vec4Bytes = nPixDev * 4u * sizeof(float);
-        const VkDeviceSize halfBytes = nPixDev * 4u * sizeof(uint16_t);
+        const VkDeviceSize halfBytes = nOutPixDev * 4u * sizeof(uint16_t);
         const VkDeviceSize depthBytes = nPixDev * sizeof(float);
         const VkDeviceSize idsBytes = nPixDev * 2u * sizeof(int32_t);
 
@@ -1531,6 +1760,10 @@ private:
         Buffer verts;
         Buffer inds;
         AS as;
+        uint32_t vertCount = 0;
+        uint32_t indexCount = 0;
+        bool allowUpdate = false;
+        VkDeviceSize updateScratchSize = 0;
     };
 
     struct CachedInstLayout {
@@ -1539,10 +1772,13 @@ private:
         uint32_t indexOffset = 0;
         uint32_t vertCount = 0;
         uint32_t triCount = 0;
+        uint32_t blasIndex = 0;
         VkDeviceAddress blasAddress = 0;
         VkGeometryInstanceFlagsKHR vkFlags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         uint32_t lastMaterialId = 0;
         bool hasTriMaterials = false;
+        std::shared_ptr<const std::vector<uint32_t>> lastTriMatPtr;
+        std::shared_ptr<const std::vector<float>> lastDisplayColorsPtr;
         std::shared_ptr<const std::vector<uint32_t>> displayColorSrc;
         std::array<float, 12> prevTransform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     };
@@ -1560,6 +1796,8 @@ private:
     PFN_vkGetAccelerationStructureBuildSizesKHR getASSizes_ = nullptr;
     PFN_vkCmdBuildAccelerationStructuresKHR cmdBuildAS_ = nullptr;
     PFN_vkGetAccelerationStructureDeviceAddressKHR getASAddress_ = nullptr;
+    PFN_vkCmdWriteAccelerationStructuresPropertiesKHR cmdWriteASProps_ = nullptr;
+    PFN_vkCmdCopyAccelerationStructureKHR cmdCopyAS_ = nullptr;
     PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;
     bool extMemFdSupported_ = false;
     uint64_t renderTargetGen_ = 0;
@@ -1696,6 +1934,11 @@ private:
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    uint32_t outWidth_ = 0;
+    uint32_t outHeight_ = 0;
+    float renderScale_ = 1.0f;
+    bool blasCompactionEnabled_ = true;
+    bool isIntegratedApu_ = false;
     uint32_t frameIndex_ = 0;
     uint32_t totalFrameCounter_ = 0;
     uint32_t temporalParity_ = 0;
@@ -2035,7 +2278,8 @@ private:
             // Keep per-triangle material SSBO synchronized ONLY on subset/material updates
             // (skip duplicate writes when PointInstancer instances share indexOffset or material unchanged)
             const bool curHasTriMats = (m.triMaterialIds && m.triMaterialIds->size() == lay.triCount);
-            const bool matBindingChanged = (m.materialId != lay.lastMaterialId) || curHasTriMats || lay.hasTriMaterials;
+            const bool triMatPtrChanged = (m.triMaterialIds != lay.lastTriMatPtr);
+            const bool matBindingChanged = (m.materialId != lay.lastMaterialId) || triMatPtrChanged || (curHasTriMats != lay.hasTriMaterials);
             const size_t triBase = lay.indexOffset / 3u;
             if (matBindingChanged && triMatDst && triBase != lastWrittenTriBase && triBase + lay.triCount <= totalTriSlots) {
                 lastWrittenTriBase = triBase;
@@ -2053,9 +2297,11 @@ private:
             }
             lay.lastMaterialId = m.materialId;
             lay.hasTriMaterials = curHasTriMats;
+            lay.lastTriMatPtr = m.triMaterialIds;
 
-            // Keep per-vertex displayColor SSBO synchronized on color updates
-            if (dcDst && lay.vertexOffset != lastWrittenVertOffset &&
+            // Keep per-vertex displayColor SSBO synchronized ONLY when displayColors actually changes
+            const bool dcPtrChanged = (m.displayColors != lay.lastDisplayColorsPtr);
+            if (dcPtrChanged && dcDst && lay.vertexOffset != lastWrittenVertOffset &&
                 size_t(lay.vertexOffset) + lay.vertCount <= totalVertSlots) {
                 lastWrittenVertOffset = lay.vertexOffset;
                 const bool hasDc = (m.displayColors && !m.displayColors->empty() &&
@@ -2081,6 +2327,7 @@ private:
                     }
                 }
             }
+            lay.lastDisplayColorsPtr = m.displayColors;
 
             VkAccelerationStructureInstanceKHR vkInst{};
             std::memcpy(vkInst.transform.matrix, m.transform, sizeof(float) * 12);
@@ -2348,8 +2595,16 @@ private:
         return words;
     }
 
-    BlasEntry buildBlas(const float* verts3, uint32_t vCount, const uint32_t* inds, uint32_t iCount) {
+    BlasEntry buildBlas(
+        const float* verts3,
+        uint32_t vCount,
+        const uint32_t* inds,
+        uint32_t iCount,
+        bool allowUpdate = false) {
         BlasEntry entry{};
+        entry.vertCount = vCount;
+        entry.indexCount = iCount;
+        entry.allowUpdate = allowUpdate;
         const auto usage =
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
             VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -2383,10 +2638,18 @@ private:
         geom.geometry.triangles = tri;
 
         uint32_t primCount = iCount / 3;
+        const bool tryCompact = !allowUpdate && blasCompactionEnabled_ &&
+            cmdWriteASProps_ != nullptr && cmdCopyAS_ != nullptr && primCount >= 64u;
         VkAccelerationStructureBuildGeometryInfoKHR build{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
         build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-        build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        build.flags = allowUpdate
+            ? (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+               VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+            : (VkBuildAccelerationStructureFlagsKHR(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) |
+               (tryCompact
+                    ? VkBuildAccelerationStructureFlagsKHR(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR)
+                    : VkBuildAccelerationStructureFlagsKHR(0)));
         build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         build.geometryCount = 1;
         build.pGeometries = &geom;
@@ -2394,6 +2657,8 @@ private:
         VkAccelerationStructureBuildSizesInfoKHR sz{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         getASSizes_(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build, &primCount, &sz);
+        entry.updateScratchSize = sz.updateScratchSize;
+        stats_.blasUncompactedBytes += sz.accelerationStructureSize;
 
         entry.as.storage = makeBuffer(
             sz.accelerationStructureSize,
@@ -2422,10 +2687,74 @@ private:
         range.primitiveCount = primCount;
         const VkAccelerationStructureBuildRangeInfoKHR* ranges[] = {&range};
 
+        VkQueryPool qpool = VK_NULL_HANDLE;
+        if (tryCompact) {
+            VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qp.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+            qp.queryCount = 1;
+            if (vkCreateQueryPool(device_, &qp, nullptr, &qpool) != VK_SUCCESS) {
+                qpool = VK_NULL_HANDLE;
+            }
+        }
+
         beginCmd();
+        if (qpool != VK_NULL_HANDLE) {
+            vkCmdResetQueryPool(cmd_, qpool, 0, 1);
+        }
         cmdBuildAS_(cmd_, 1, &build, ranges);
+        if (qpool != VK_NULL_HANDLE) {
+            VkMemoryBarrier qmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            qmb.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            qmb.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                0, 1, &qmb, 0, nullptr, 0, nullptr);
+            cmdWriteASProps_(
+                cmd_, 1, &entry.as.handle,
+                VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qpool, 0);
+        }
         submitCmd();
         freeBuffer(scratch);
+
+        VkDeviceSize finalBytes = sz.accelerationStructureSize;
+        if (qpool != VK_NULL_HANDLE) {
+            VkDeviceSize compactedSize = 0;
+            if (vkGetQueryPoolResults(
+                    device_, qpool, 0, 1, sizeof(compactedSize), &compactedSize,
+                    sizeof(compactedSize), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
+                compactedSize > 0 && compactedSize < sz.accelerationStructureSize) {
+                AS compacted{};
+                compacted.storage = makeBuffer(
+                    compactedSize,
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    false, true);
+                VkAccelerationStructureCreateInfoKHR cac{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+                cac.buffer = compacted.storage.buffer;
+                cac.size = compactedSize;
+                cac.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+                if (createAS_(device_, &cac, nullptr, &compacted.handle) == VK_SUCCESS) {
+                    VkCopyAccelerationStructureInfoKHR cp{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+                    cp.src = entry.as.handle;
+                    cp.dst = compacted.handle;
+                    cp.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+                    beginCmd();
+                    cmdCopyAS_(cmd_, &cp);
+                    submitCmd();
+                    destroyAS(entry.as);
+                    entry.as = std::move(compacted);
+                    finalBytes = compactedSize;
+                } else {
+                    destroyAS(compacted);
+                }
+            }
+            vkDestroyQueryPool(device_, qpool, nullptr);
+        }
+        stats_.blasCompactedBytes += finalBytes;
 
         VkAccelerationStructureDeviceAddressInfoKHR bai{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
@@ -2433,6 +2762,93 @@ private:
         entry.as.address = getASAddress_(device_, &bai);
         if (!entry.as.address) throw std::runtime_error("zero BLAS device address");
         return entry;
+    }
+
+    void refitOrRebuildBlas(BlasEntry& entry) {
+        VkAccelerationStructureGeometryTrianglesDataKHR tri{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
+        tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+        tri.vertexData.deviceAddress = addressOf(entry.verts.buffer);
+        tri.vertexStride = 12;
+        tri.maxVertex = entry.vertCount - 1;
+        tri.indexType = VK_INDEX_TYPE_UINT32;
+        tri.indexData.deviceAddress = addressOf(entry.inds.buffer);
+
+        VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        geom.geometry.triangles = tri;
+
+        uint32_t primCount = entry.indexCount / 3u;
+        VkAccelerationStructureBuildGeometryInfoKHR build{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+            VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+        build.geometryCount = 1;
+        build.pGeometries = &geom;
+
+        VkAccelerationStructureBuildSizesInfoKHR sz{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        getASSizes_(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build, &primCount, &sz);
+
+        if (entry.allowUpdate && entry.as.handle != VK_NULL_HANDLE) {
+            build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+            build.srcAccelerationStructure = entry.as.handle;
+            build.dstAccelerationStructure = entry.as.handle;
+            const VkDeviceSize scratchBytes = std::max<VkDeviceSize>(sz.updateScratchSize, 256u);
+            Buffer scratch = makeBuffer(
+                scratchBytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false, true);
+            build.scratchData.deviceAddress = addressOf(scratch.buffer);
+            VkAccelerationStructureBuildRangeInfoKHR range{};
+            range.primitiveCount = primCount;
+            const VkAccelerationStructureBuildRangeInfoKHR* ranges[] = {&range};
+            beginCmd();
+            cmdBuildAS_(cmd_, 1, &build, ranges);
+            submitCmd();
+            freeBuffer(scratch);
+        } else {
+            // Promote static BLAS to updatable BLAS on first deformation, then future calls take MODE_UPDATE_KHR!
+            vkDeviceWaitIdle(device_);
+            destroyAS(entry.as);
+            entry.allowUpdate = true;
+            entry.as.storage = makeBuffer(
+                sz.accelerationStructureSize,
+                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false, true);
+            VkAccelerationStructureCreateInfoKHR ac{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+            ac.buffer = entry.as.storage.buffer;
+            ac.size = sz.accelerationStructureSize;
+            ac.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+            check(createAS_(device_, &ac, nullptr, &entry.as.handle), "create updatable BLAS");
+            Buffer scratch = makeBuffer(
+                std::max<VkDeviceSize>(sz.buildScratchSize, 256u),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false, true);
+            build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            build.dstAccelerationStructure = entry.as.handle;
+            build.scratchData.deviceAddress = addressOf(scratch.buffer);
+            VkAccelerationStructureBuildRangeInfoKHR range{};
+            range.primitiveCount = primCount;
+            const VkAccelerationStructureBuildRangeInfoKHR* ranges[] = {&range};
+            beginCmd();
+            cmdBuildAS_(cmd_, 1, &build, ranges);
+            submitCmd();
+            freeBuffer(scratch);
+            VkAccelerationStructureDeviceAddressInfoKHR bai{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+            bai.accelerationStructure = entry.as.handle;
+            entry.as.address = getASAddress_(device_, &bai);
+        }
     }
 
     void buildTlas(const std::vector<VkAccelerationStructureInstanceKHR>& vkInstances) {
@@ -2582,8 +2998,10 @@ private:
         return true;
     }
 
-    void ensureRenderTargets(uint32_t w, uint32_t h) {
-        if (w == width_ && h == height_ && accumBuf_.buffer) return;
+    void ensureRenderTargets(uint32_t w, uint32_t h, uint32_t outW = 0, uint32_t outH = 0) {
+        if (outW == 0) outW = w;
+        if (outH == 0) outH = h;
+        if (w == width_ && h == height_ && outW == outWidth_ && outH == outHeight_ && accumBuf_.buffer) return;
         vkDeviceWaitIdle(device_);
         freeBuffer(accumBuf_);
         freeBuffer(diffAccumBuf_);
@@ -2623,8 +3041,9 @@ private:
         outIdsAllocSize_ = 0;
 
         const VkDeviceSize pixels = VkDeviceSize(w) * VkDeviceSize(h);
+        const VkDeviceSize outPixels = VkDeviceSize(outW) * VkDeviceSize(outH);
         const VkDeviceSize vec4Bytes = pixels * 4u * sizeof(float);
-        const VkDeviceSize halfBytes = pixels * 4u * sizeof(uint16_t);
+        const VkDeviceSize halfBytes = outPixels * 4u * sizeof(uint16_t);
         const VkDeviceSize idsBytes = pixels * 2u * sizeof(int32_t);
         auto makeDevSsbo = [&](VkDeviceSize bytes) {
             return makeBuffer(
@@ -2662,6 +3081,8 @@ private:
 
         width_ = w;
         height_ = h;
+        outWidth_ = outW;
+        outHeight_ = outH;
         frameIndex_ = 0;
         temporalParity_ = 0;
         hasPrevFrame_ = false;
@@ -3197,6 +3618,7 @@ private:
                 bestScore = score;
                 physical_ = p;
                 deviceName_ = pr.deviceName;
+                isIntegratedApu_ = (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
                 bestHasExtMemFd = hasExtMemFd;
             }
         }
@@ -3204,6 +3626,7 @@ private:
             throw std::runtime_error("no Vulkan physical device with VK_KHR_ray_query found");
         }
         stats_.deviceName = deviceName_;
+        stats_.isIntegratedGpu = isIntegratedApu_;
         vkGetPhysicalDeviceMemoryProperties(physical_, &memProps_);
 
         uint32_t qc = 0;
@@ -3259,6 +3682,10 @@ private:
         getASSizes_ = loadProc<PFN_vkGetAccelerationStructureBuildSizesKHR>("vkGetAccelerationStructureBuildSizesKHR");
         cmdBuildAS_ = loadProc<PFN_vkCmdBuildAccelerationStructuresKHR>("vkCmdBuildAccelerationStructuresKHR");
         getASAddress_ = loadProc<PFN_vkGetAccelerationStructureDeviceAddressKHR>("vkGetAccelerationStructureDeviceAddressKHR");
+        cmdWriteASProps_ = reinterpret_cast<PFN_vkCmdWriteAccelerationStructuresPropertiesKHR>(
+            vkGetDeviceProcAddr(device_, "vkCmdWriteAccelerationStructuresPropertiesKHR"));
+        cmdCopyAS_ = reinterpret_cast<PFN_vkCmdCopyAccelerationStructureKHR>(
+            vkGetDeviceProcAddr(device_, "vkCmdCopyAccelerationStructureKHR"));
         if (bestHasExtMemFd) {
             getMemoryFd_ = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
                 vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
@@ -3443,6 +3870,15 @@ private:
         }
         if (const char* fx = std::getenv("ISAAC_RADEON_PT_FXAA")) {
             fxaaEnabled_ = (std::atoi(fx) != 0);
+        }
+        if (const char* sc = std::getenv("ISAAC_RADEON_PT_RENDER_SCALE")) {
+            if (*sc) {
+                renderScale_ = std::clamp(std::strtof(sc, nullptr), 0.5f, 1.0f);
+            }
+        }
+        stats_.renderScale = renderScale_;
+        if (const char* bc = std::getenv("ISAAC_RADEON_PT_BLAS_COMPACTION")) {
+            blasCompactionEnabled_ = (std::atoi(bc) != 0);
         }
         if (denoiserMode_ != "atrous" && denoiserMode_ != "off") {
             const bool preferHip = (denoiserMode_ != "oidn-cpu");

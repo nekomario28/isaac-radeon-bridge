@@ -98,6 +98,7 @@ TF_DEFINE_PRIVATE_TOKENS(
     (exposure)
     (denoise)
     (stageUpAxis)
+    (renderScale)
 );
 
 std::string resolveSpirvFile(const char* envVar, const char* filename) {
@@ -441,18 +442,25 @@ bool loadTextureHio(
 
 struct MeshRecord {
     uint64_t geometryKey = 0;
+    uint64_t deformVersion = 0;
+    uint64_t uploadedDeformVersion = 0;
     std::vector<float> positions;
     std::vector<float> normals;
     std::vector<float> uvs;
     std::vector<float> uvs1;
     std::vector<float> displayColors; // 3 floats per resolved vertex (optional)
+    std::shared_ptr<const std::vector<float>> cachedDisplayColors;
     std::vector<uint32_t> indices;
     std::vector<uint32_t> triMaterialSlots; // per-tri index into subsetMaterialIds, or UINT32_MAX
     std::vector<SdfPath> subsetMaterialIds;
+    std::shared_ptr<const std::vector<uint32_t>> cachedTriMats;
+    uint32_t cachedTriMatsBaseId = UINT32_MAX;
+    size_t cachedTriMatsMatCount = 0;
     std::vector<GfMatrix4d> transforms;
     SdfPath materialId;
     GfVec3f displayColor{0.72f, 0.72f, 0.72f};
     bool hasDisplayColor = false;
+    bool deformable = false;
     bool visible = true;
     int32_t primId = 0;
 };
@@ -685,6 +693,7 @@ public:
     std::atomic<int> maxSamples{128};
     std::atomic<int> maxBounces{6};
     std::atomic<float> exposure{1.0f};
+    std::atomic<float> renderScale{1.0f};
     std::atomic<bool> denoiseEnabled{true};
     std::atomic<bool> logStats{false};
     std::atomic<int> stageUpAxis{2}; // 0=Y-up, 1=Z-up, 2=auto
@@ -693,10 +702,21 @@ public:
 
     bool applyQualityPreset(const std::string& rawPreset) {
         const std::string p = toLowerCopy(rawPreset);
+        if (p == "realtime" || p == "60fps" || p == "upscale") {
+            samplesPerFrame.store(2);
+            maxSamples.store(32);
+            maxBounces.store(4);
+            renderScale.store(0.67f);
+            if (engine) engine->setRenderScale(0.67f);
+            qualityPreset = "realtime";
+            return true;
+        }
         if (p == "fast" || p == "interactive" || p == "low") {
             samplesPerFrame.store(2);
             maxSamples.store(64);
             maxBounces.store(6);
+            renderScale.store(1.0f);
+            if (engine) engine->setRenderScale(1.0f);
             qualityPreset = "fast";
             return true;
         }
@@ -704,6 +724,8 @@ public:
             samplesPerFrame.store(4);
             maxSamples.store(128);
             maxBounces.store(6);
+            renderScale.store(1.0f);
+            if (engine) engine->setRenderScale(1.0f);
             qualityPreset = "balanced";
             return true;
         }
@@ -795,10 +817,11 @@ public:
                 const std::string aaSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_AA_SPV", "radeon-pathtracer-aa.comp.spv");
                 const std::string restirGiSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_RESTIR_GI_SPV", "radeon-pathtracer-restir-gi.comp.spv");
                 engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv, restirGiSpv);
-                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v7.2 initialized on: "
+                std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v7.3 initialized on: "
                           << engine->deviceName()
                           << " (Preset: " << qualityPreset
                           << ", SPP: " << samplesPerFrame.load()
+                          << ", RenderScale: " << renderScale.load()
                           << ", SPV: " << spv
                           << ", Denoise: " << (denoiseSpv.empty() ? "off" : denoiseSpv)
                           << ", FXAA: " << (aaSpv.empty() ? "off" : aaSpv)
@@ -888,7 +911,15 @@ public:
         gpuMeshes.reserve(geomKeys.size());
         std::unordered_set<uint64_t> populatedGeomKeys;
         populatedGeomKeys.reserve(meshes.size());
-        for (const auto& [path, rec] : meshes) {
+        struct PendingRefit {
+            uint32_t instIdx;
+            const std::vector<float>* positions;
+            const std::vector<float>* normals;
+            uint32_t vertCount;
+        };
+        std::vector<PendingRefit> pendingRefits;
+        const size_t totalMatCount = gpuMats.size();
+        for (auto& [path, rec] : meshes) {
             if (!rec.visible || rec.positions.empty() || rec.indices.empty()) continue;
 
             uint32_t mId = 0;
@@ -910,29 +941,53 @@ public:
 
             std::shared_ptr<const std::vector<uint32_t>> triMats;
             if (!rec.triMaterialSlots.empty()) {
-                auto tm = std::make_shared<std::vector<uint32_t>>(rec.triMaterialSlots.size(), mId);
-                for (size_t t = 0; t < tm->size(); ++t) {
-                    const uint32_t sl = rec.triMaterialSlots[t];
-                    if (sl != std::numeric_limits<uint32_t>::max() && sl < rec.subsetMaterialIds.size()) {
-                        auto sit = matIndex.find(rec.subsetMaterialIds[sl]);
-                        if (sit != matIndex.end()) {
-                            (*tm)[t] = sit->second;
+                if (rec.cachedTriMats &&
+                    rec.cachedTriMats->size() == rec.triMaterialSlots.size() &&
+                    rec.cachedTriMatsBaseId == mId &&
+                    rec.cachedTriMatsMatCount == totalMatCount) {
+                    triMats = rec.cachedTriMats;
+                } else {
+                    auto tm = std::make_shared<std::vector<uint32_t>>(rec.triMaterialSlots.size(), mId);
+                    for (size_t t = 0; t < tm->size(); ++t) {
+                        const uint32_t sl = rec.triMaterialSlots[t];
+                        if (sl != std::numeric_limits<uint32_t>::max() && sl < rec.subsetMaterialIds.size()) {
+                            auto sit = matIndex.find(rec.subsetMaterialIds[sl]);
+                            if (sit != matIndex.end()) {
+                                (*tm)[t] = sit->second;
+                            }
                         }
                     }
+                    rec.cachedTriMats = tm;
+                    rec.cachedTriMatsBaseId = mId;
+                    rec.cachedTriMatsMatCount = totalMatCount;
+                    triMats = std::move(tm);
                 }
-                triMats = std::move(tm);
             }
 
             std::shared_ptr<const std::vector<float>> dispCols;
             if (!rec.displayColors.empty() && rec.displayColors.size() == rec.positions.size()) {
-                dispCols = std::make_shared<std::vector<float>>(rec.displayColors);
+                if (!rec.cachedDisplayColors || rec.cachedDisplayColors->size() != rec.displayColors.size()) {
+                    rec.cachedDisplayColors = std::make_shared<std::vector<float>>(rec.displayColors);
+                }
+                dispCols = rec.cachedDisplayColors;
             }
 
             const auto& xforms = rec.transforms.empty()
                 ? std::vector<GfMatrix4d>{GfMatrix4d(1.0)}
                 : rec.transforms;
+            const bool needsRefit = skipGeomCopy && rec.deformable &&
+                (rec.deformVersion != rec.uploadedDeformVersion);
             int32_t instIdx = 0;
             for (const GfMatrix4d& xf : xforms) {
+                const uint32_t globalInstIdx = static_cast<uint32_t>(gpuMeshes.size());
+                if (needsRefit && instIdx == 0) {
+                    pendingRefits.push_back(PendingRefit{
+                        globalInstIdx,
+                        &rec.positions,
+                        rec.normals.size() == rec.positions.size() ? &rec.normals : nullptr,
+                        static_cast<uint32_t>(rec.positions.size() / 3u),
+                    });
+                }
                 radeon_pt::MeshInput mi;
                 mi.geometryKey = rec.geometryKey;
                 const bool needGeom = !skipGeomCopy &&
@@ -948,10 +1003,14 @@ public:
                 mi.triMaterialIds = triMats;
                 mi.displayColors = dispCols;
                 mi.materialBound = materialBound;
+                mi.deformable = rec.deformable;
                 mi.primId = rec.primId;
                 mi.instanceId = instIdx++;
                 gfMatrix4dToRowMajor3x4(xf, mi.transform);
                 gpuMeshes.push_back(std::move(mi));
+            }
+            if (needsRefit || !skipGeomCopy) {
+                rec.uploadedDeformVersion = rec.deformVersion;
             }
         }
 
@@ -1107,6 +1166,13 @@ public:
         }
 
         engine->uploadScene(gpuMeshes, gpuMats, gpuLights, domeTint, domeEnvToWorld, domeHasExplicitOffset);
+        for (const auto& rf : pendingRefits) {
+            engine->updateMeshVertices(
+                rf.instIdx,
+                rf.positions->data(),
+                rf.normals ? rf.normals->data() : nullptr,
+                rf.vertCount);
+        }
         uploadedVersion = curVer;
     }
 };
@@ -1486,12 +1552,34 @@ public:
 
         // Rebuild resolved mesh buffers & geometryKey ONLY when geometry actually changed!
         // Transform-only / animation frames leave geometryKey untouched -> zero BLAS rebuild!
+        // Deformable / UsdSkel point-only updates keep geometryKey stable and bump deformVersion -> BLAS refit!
+        const bool topologyUnchanged =
+            !(*dirtyBits & HdChangeTracker::DirtyTopology) &&
+            _record.geometryKey != 0 &&
+            !_record.positions.empty() &&
+            !_record.indices.empty();
         if (geomDirty || _record.geometryKey == 0) {
+            const uint64_t prevGeomKey = _record.geometryKey;
+            const size_t prevVertCount = _record.positions.size();
+            const size_t prevIdxCount = _record.indices.size();
             _rebuildResolvedGeometry(id);
+            if (pointsFromExtComp) {
+                _record.deformable = true;
+            }
+            if (topologyUnchanged &&
+                _record.positions.size() == prevVertCount &&
+                _record.indices.size() == prevIdxCount) {
+                // Stable topology + point deformation (e.g. UsdSkel skinning or soft body) -> refit BLAS in-place!
+                _record.deformable = true;
+                _record.geometryKey = prevGeomKey;
+                _record.deformVersion += 1;
+            }
+            _record.cachedDisplayColors.reset();
             subsetsDirty = true;
         }
         if (subsetsDirty) {
             _rebuildSubsets();
+            _record.cachedTriMats.reset();
         }
 
         // Compute world transforms (handles single mesh OR PointInstancer!)
@@ -4142,6 +4230,7 @@ public:
             {"Exposure", _settingTokens->exposure, VtValue(1.0f)},
             {"A-Trous Denoiser", _settingTokens->denoise, VtValue(true)},
             {"Stage Up Axis", _settingTokens->stageUpAxis, VtValue(std::string("auto"))},
+            {"Render Scale", _settingTokens->renderScale, VtValue(1.0f)},
         };
     }
 
@@ -4174,6 +4263,14 @@ public:
             if (s == "y") _renderParam->stageUpAxis.store(0);
             else if (s == "z") _renderParam->stageUpAxis.store(1);
             else if (s == "auto") _renderParam->stageUpAxis.store(2);
+        } else if (key == _settingTokens->renderScale) {
+            float sc = 1.0f;
+            if (value.IsHolding<float>()) sc = value.UncheckedGet<float>();
+            else if (value.IsHolding<double>()) sc = float(value.UncheckedGet<double>());
+            sc = std::clamp(sc, 0.5f, 1.0f);
+            _renderParam->renderScale.store(sc);
+            std::lock_guard<std::mutex> lock(_renderParam->mutex);
+            if (_renderParam->engine) _renderParam->engine->setRenderScale(sc);
         }
     }
 
@@ -4182,7 +4279,7 @@ public:
         std::lock_guard<std::mutex> lock(_renderParam->mutex);
         if (_renderParam->engine) {
             const auto& st = _renderParam->engine->stats();
-            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v6 (Vulkan VK_KHR_ray_query)"));
+            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v7.3 (Vulkan VK_KHR_ray_query)"));
             stats["qualityPreset"] = VtValue(_renderParam->qualityPreset);
             stats["device"] = VtValue(st.deviceName);
             stats["accumulatedSamples"] = VtValue(static_cast<int>(st.accumulatedSamples));
@@ -4191,6 +4288,11 @@ public:
             stats["triangleCount"] = VtValue(static_cast<int>(st.triangleCount));
             stats["blasBuilds"] = VtValue(static_cast<int>(st.blasBuilds));
             stats["tlasOnlyUpdates"] = VtValue(static_cast<int>(st.tlasOnlyUpdates));
+            stats["blasRefits"] = VtValue(static_cast<int>(st.blasRefits));
+            stats["blasUncompactedBytes"] = VtValue(static_cast<int64_t>(st.blasUncompactedBytes));
+            stats["blasCompactedBytes"] = VtValue(static_cast<int64_t>(st.blasCompactedBytes));
+            stats["renderScale"] = VtValue(st.renderScale);
+            stats["isIntegratedGpu"] = VtValue(st.isIntegratedGpu);
             stats["textureCount"] = VtValue(static_cast<int>(st.textureCount));
             stats["hasHdriEnv"] = VtValue(st.hasHdriEnv);
             stats["denoiser"] = VtValue(st.denoiserBackend);
@@ -4342,14 +4444,15 @@ extern "C" __attribute__((visibility("default"))) int hdRadeonPathTracerExportAo
     int fd = -1;
     uint64_t allocSize = 0;
     uint64_t dataSize = 0;
-    if (!param->engine->exportAovBufferFd(aovName, fd, allocSize, dataSize)) {
+    const std::string aovStr(aovName);
+    if (!param->engine->exportAovBufferFd(aovStr, fd, allocSize, dataSize)) {
         return 0;
     }
     *outFd = fd;
     *outAllocSize = allocSize;
     *outDataSize = dataSize;
-    if (outWidth) *outWidth = param->engine->currentWidth();
-    if (outHeight) *outHeight = param->engine->currentHeight();
+    if (outWidth) *outWidth = param->engine->aovWidth(aovStr);
+    if (outHeight) *outHeight = param->engine->aovHeight(aovStr);
     return 1;
 }
 

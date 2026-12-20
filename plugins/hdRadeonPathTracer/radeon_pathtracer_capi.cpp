@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Zero-USD / Zero-Kit standalone C ABI for AMD Radeon Vulkan Ray-Query
-// Hardware Path Tracer (`PathTracerEngine` v7.2), enabling direct kitless
+// Hardware Path Tracer (`PathTracerEngine` v7.3), enabling direct kitless
 // integration with NVIDIA Isaac Lab v3.0.0 (`RadeonPathTracerRenderer`) and
 // zero-copy Vulkan -> ROCm HIP -> PyTorch/Warp GPU tensor export.
 
@@ -183,7 +183,8 @@ int rpt_upload_scene(
                 }
             }
             m.materialId = d.material_id;
-            m.materialBound = (d.material_bound != 0);
+            m.materialBound = ((d.material_bound & 1) != 0);
+            m.deformable = ((d.material_bound & 2) != 0);
             m.primId = d.prim_id;
             m.instanceId = d.instance_id;
             std::memcpy(m.transform, d.transform, sizeof(m.transform));
@@ -259,6 +260,109 @@ int rpt_update_transforms(void* handle, const float* transforms12, uint32_t coun
         std::cerr << "[radeon_pathtracer_engine] rpt_update_transforms failed: " << e.what() << "\n";
         return 0;
     }
+}
+
+int rpt_update_materials(
+    void* handle,
+    uint32_t mat_count,
+    const RptMaterialDesc* mats_in) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng || !mats_in || mat_count == 0u) return 0;
+    try {
+        std::vector<radeon_pt::GpuMaterialData> mats;
+        mats.reserve(mat_count);
+        for (uint32_t i = 0; i < mat_count; ++i) {
+            const RptMaterialDesc& md = mats_in[i];
+            radeon_pt::GpuMaterialData gm{};
+            gm.albedoMetallic[0] = md.albedo[0];
+            gm.albedoMetallic[1] = md.albedo[1];
+            gm.albedoMetallic[2] = md.albedo[2];
+            gm.albedoMetallic[3] = md.metallic;
+            gm.roughnessIorTrans[0] = md.roughness;
+            gm.roughnessIorTrans[1] = md.ior > 0.5f ? md.ior : 1.5f;
+            gm.roughnessIorTrans[2] = md.transmission;
+            gm.roughnessIorTrans[3] = md.clearcoat;
+            gm.emissiveStrength[0] = md.emissive[0];
+            gm.emissiveStrength[1] = md.emissive[1];
+            gm.emissiveStrength[2] = md.emissive[2];
+            gm.emissiveStrength[3] = md.emissive_strength;
+            gm.glassTintPad[3] = md.bump_factor > 0.0f ? md.bump_factor : 1.0f;
+            for (int t = 0; t < 4; ++t) gm.texIds[t] = md.tex_ids[t];
+            gm.opacityTexId = md.opacity_tex_id;
+            gm.opacityConst = md.opacity_const > 0.0f ? md.opacity_const : 1.0f;
+            gm.opacityThreshold = md.opacity_threshold > 0.0f ? md.opacity_threshold : 0.5f;
+            gm.opacityFlags = md.opacity_flags;
+            gm.extraTexIds[0] = md.emissive_tex_id;
+            gm.extraTexIds[1] = md.ao_tex_id;
+            gm.extraParams[0] = md.ao_strength;
+            mats.push_back(gm);
+        }
+        return eng->updateMaterials(mats) ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[radeon_pathtracer_engine] rpt_update_materials failed: " << e.what() << "\n";
+        return 0;
+    }
+}
+
+int rpt_update_lights(
+    void* handle,
+    uint32_t light_count,
+    const RptLightDesc* lights_in,
+    const float* dome_tint3,
+    float hdri_yaw_rad) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng) return 0;
+    try {
+        std::vector<radeon_pt::GpuLightData> lights;
+        lights.reserve(light_count);
+        for (uint32_t i = 0; i < light_count; ++i) {
+            const RptLightDesc& ld = lights_in[i];
+            radeon_pt::GpuLightData gl{};
+            gl.posDirType[0] = ld.pos_dir[0];
+            gl.posDirType[1] = ld.pos_dir[1];
+            gl.posDirType[2] = ld.pos_dir[2];
+            gl.posDirType[3] = ld.type;
+            gl.colorIntensity[0] = ld.color[0];
+            gl.colorIntensity[1] = ld.color[1];
+            gl.colorIntensity[2] = ld.color[2];
+            gl.colorIntensity[3] = ld.intensity;
+            std::memcpy(gl.sizeParams, ld.size_params, sizeof(gl.sizeParams));
+            std::memcpy(gl.rightVec, ld.right_vec, sizeof(gl.rightVec));
+            std::memcpy(gl.upVec, ld.up_vec, sizeof(gl.upVec));
+            lights.push_back(gl);
+        }
+        std::array<float, 3> dome = {0.85f, 0.90f, 1.0f};
+        if (dome_tint3) {
+            dome = {dome_tint3[0], dome_tint3[1], dome_tint3[2]};
+        }
+        return eng->updateLights(lights, dome, hdri_yaw_rad) ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[radeon_pathtracer_engine] rpt_update_lights failed: " << e.what() << "\n";
+        return 0;
+    }
+}
+
+int rpt_update_mesh_vertices(
+    void* handle,
+    uint32_t instance_idx,
+    const float* positions3,
+    const float* normals3,
+    uint32_t vert_count) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng || !positions3 || vert_count == 0u) return 0;
+    try {
+        return eng->updateMeshVertices(instance_idx, positions3, normals3, vert_count) ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[radeon_pathtracer_engine] rpt_update_mesh_vertices failed: " << e.what() << "\n";
+        return 0;
+    }
+}
+
+int rpt_set_render_scale(void* handle, float scale) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng) return 0;
+    eng->setRenderScale(scale);
+    return 1;
 }
 
 void rpt_reset_accumulation(void* handle, int invalidate_history) {
@@ -370,14 +474,15 @@ int rpt_export_aov_fd(
     if (!eng || !aov_name || !out_fd || !out_alloc_size || !out_data_size) return 0;
     int fd = -1;
     uint64_t allocSz = 0, dataSz = 0;
-    if (!eng->exportAovBufferFd(std::string(aov_name), fd, allocSz, dataSz)) {
+    const std::string name(aov_name);
+    if (!eng->exportAovBufferFd(name, fd, allocSz, dataSz)) {
         return 0;
     }
     *out_fd = fd;
     *out_alloc_size = allocSz;
     *out_data_size = dataSz;
-    if (out_width) *out_width = eng->currentWidth();
-    if (out_height) *out_height = eng->currentHeight();
+    if (out_width) *out_width = eng->aovWidth(name);
+    if (out_height) *out_height = eng->aovHeight(name);
     return 1;
 }
 
@@ -394,6 +499,32 @@ int rpt_get_stats(
     if (out_blas_builds) *out_blas_builds = s.blasBuilds;
     if (out_tlas_updates) *out_tlas_updates = s.tlasOnlyUpdates;
     if (out_tri_count) *out_tri_count = s.triangleCount;
+    return 1;
+}
+
+int rpt_get_stats_v2(
+    void* handle,
+    double* out_last_ms,
+    uint64_t* out_blas_builds,
+    uint64_t* out_tlas_updates,
+    uint64_t* out_blas_refits,
+    uint64_t* out_blas_uncompacted_bytes,
+    uint64_t* out_blas_compacted_bytes,
+    uint32_t* out_tri_count,
+    float* out_render_scale,
+    int32_t* out_is_integrated_gpu) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng) return 0;
+    const auto& s = eng->stats();
+    if (out_last_ms) *out_last_ms = s.lastRenderMs;
+    if (out_blas_builds) *out_blas_builds = s.blasBuilds;
+    if (out_tlas_updates) *out_tlas_updates = s.tlasOnlyUpdates;
+    if (out_blas_refits) *out_blas_refits = s.blasRefits;
+    if (out_blas_uncompacted_bytes) *out_blas_uncompacted_bytes = s.blasUncompactedBytes;
+    if (out_blas_compacted_bytes) *out_blas_compacted_bytes = s.blasCompactedBytes;
+    if (out_tri_count) *out_tri_count = s.triangleCount;
+    if (out_render_scale) *out_render_scale = s.renderScale;
+    if (out_is_integrated_gpu) *out_is_integrated_gpu = s.isIntegratedGpu ? 1 : 0;
     return 1;
 }
 

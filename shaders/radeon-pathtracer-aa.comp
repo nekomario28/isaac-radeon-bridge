@@ -26,8 +26,10 @@ layout(push_constant) uniform FxaaPush {
     uint height;
     float exposure;
     uint enableAa;
-    uint tileW; // 0 => full width
-    uint tileH; // 0 => full height
+    uint tileW;    // 0 => full width
+    uint tileH;    // 0 => full height
+    uint dstWidth; // 0 or ==width => 1:1 FXAA; >width => bicubic + RCAS upscale
+    uint dstHeight;
 } uPush;
 
 vec3 acesToneMap(vec3 x) {
@@ -85,9 +87,69 @@ vec3 sampleSrgbBilinear(vec2 p) {
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
+vec3 sampleLinearCatmullRom(vec2 srcCoord) {
+    vec2 p = srcCoord - 0.5;
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec4 wx = vec4(
+        -0.5 * f3.x + f2.x - 0.5 * f.x,
+         1.5 * f3.x - 2.5 * f2.x + 1.0,
+        -1.5 * f3.x + 2.0 * f2.x + 0.5 * f.x,
+         0.5 * f3.x - 0.5 * f2.x);
+    vec4 wy = vec4(
+        -0.5 * f3.y + f2.y - 0.5 * f.y,
+         1.5 * f3.y - 2.5 * f2.y + 1.0,
+        -1.5 * f3.y + 2.0 * f2.y + 0.5 * f.y,
+         0.5 * f3.y - 0.5 * f2.y);
+
+    vec3 sum = vec3(0.0);
+    vec3 mn = vec3(1e9);
+    vec3 mx = vec3(-1e9);
+    for (int dy = -1; dy <= 2; ++dy) {
+        vec3 row = vec3(0.0);
+        for (int dx = -1; dx <= 2; ++dx) {
+            vec3 c = fetchLinearTm(i0.x + dx, i0.y + dy);
+            if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) {
+                mn = min(mn, c);
+                mx = max(mx, c);
+            }
+            row += c * wx[dx + 1];
+        }
+        sum += row * wy[dy + 1];
+    }
+    // Clamp ringing strictly to local 2x2 neighborhood + mild RCAS contrast-adaptive sharpening
+    vec3 bicubic = clamp(sum, mn, mx);
+    vec3 n = fetchLinearTm(i0.x, i0.y - 1);
+    vec3 s = fetchLinearTm(i0.x, i0.y + 1);
+    vec3 w = fetchLinearTm(i0.x - 1, i0.y);
+    vec3 e = fetchLinearTm(i0.x + 1, i0.y);
+    vec3 mn5 = min(bicubic, min(min(n, s), min(w, e)));
+    vec3 mx5 = max(bicubic, max(max(n, s), max(w, e)));
+    vec3 amp = sqrt(clamp(min(mn5, 1.0 - mx5) / max(mx5, vec3(1e-4)), 0.0, 1.0));
+    vec3 sharpW = -0.18 * amp;
+    vec3 rcas = (bicubic + sharpW * (n + s + w + e)) / max(vec3(1.0) + 4.0 * sharpW, vec3(0.25));
+    return clamp(rcas, vec3(0.0), vec3(1.0));
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
-    if (gid.x >= uPush.width || gid.y >= uPush.height) return;
+    uint outW = (uPush.dstWidth > 0u) ? uPush.dstWidth : uPush.width;
+    uint outH = (uPush.dstHeight > 0u) ? uPush.dstHeight : uPush.height;
+    if (gid.x >= outW || gid.y >= outH) return;
+
+    if (outW != uPush.width || outH != uPush.height) {
+        gTileMinX = 0;
+        gTileMinY = 0;
+        gTileMaxX = int(uPush.width) - 1;
+        gTileMaxY = int(uPush.height) - 1;
+        vec2 uv = (vec2(gid) + 0.5) / vec2(float(outW), float(outH));
+        vec3 up = sampleLinearCatmullRom(uv * vec2(float(uPush.width), float(uPush.height)));
+        outHalfRgba4[gid.y * outW + gid.x] = uvec2(packHalf2x16(up.rg), packHalf2x16(vec2(up.b, 1.0)));
+        return;
+    }
 
     uint tw = (uPush.tileW > 0u) ? uPush.tileW : uPush.width;
     uint th = (uPush.tileH > 0u) ? uPush.tileH : uPush.height;

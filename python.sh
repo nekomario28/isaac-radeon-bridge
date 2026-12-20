@@ -55,14 +55,17 @@ fi
 
 if [[ "$use_newton" == true ]]; then
   export ISAAC_RADEON_NEWTON_EXPERIENCE="$ROOT/compat/apps/isaacsim.exp.base.newton.python.kit"
-  # Create a tiny per-PID experience overlay directory so SimulationApp() picks Newton by default.
+  # Create a tiny per-PID experience overlay preserving the relative ${app}/../../extensions layout
+  # so SimulationApp() picks Newton by default and still resolves local Radeon bridge extensions.
   _newton_exp_dir="$(mktemp -d "${TMPDIR:-/tmp}/isaac-radeon-newton-exp.XXXXXX")"
   trap 'rm -rf "$_newton_exp_dir"' EXIT
-  ln -s "$ROOT/compat/apps/isaac.radeon.compat.base.kit" "$_newton_exp_dir/isaac.radeon.compat.base.kit"
-  ln -s "$ROOT/compat/apps/isaacsim.exp.base.kit" "$_newton_exp_dir/isaacsim.exp.base.kit"
-  ln -s "$ROOT/compat/apps/isaacsim.exp.base.newton.python.kit" "$_newton_exp_dir/isaacsim.exp.base.python.kit"
-  ln -s "$ROOT/compat/apps/isaacsim.exp.base.newton.python.kit" "$_newton_exp_dir/omni.isaac.sim.python.kit"
-  export EXP_PATH="$_newton_exp_dir"
+  mkdir -p "$_newton_exp_dir/compat/apps"
+  ln -s "$ROOT/extensions" "$_newton_exp_dir/extensions"
+  ln -s "$ROOT/compat/apps/isaac.radeon.compat.base.kit" "$_newton_exp_dir/compat/apps/isaac.radeon.compat.base.kit"
+  ln -s "$ROOT/compat/apps/isaacsim.exp.base.kit" "$_newton_exp_dir/compat/apps/isaacsim.exp.base.kit"
+  ln -s "$ROOT/compat/apps/isaacsim.exp.base.newton.python.kit" "$_newton_exp_dir/compat/apps/isaacsim.exp.base.python.kit"
+  ln -s "$ROOT/compat/apps/isaacsim.exp.base.newton.python.kit" "$_newton_exp_dir/compat/apps/omni.isaac.sim.python.kit"
+  export EXP_PATH="$_newton_exp_dir/compat/apps"
 fi
 
 python_exe="${PYTHONEXE:-}"

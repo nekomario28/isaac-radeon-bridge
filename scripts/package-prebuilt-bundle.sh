@@ -134,11 +134,24 @@ else
   fi
 fi
 
+GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+KITLESS_ENGINE="absent"
+if [[ -f "$STAGE/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" ]]; then
+  KITLESS_ENGINE="present"
+fi
+SPV_COUNT=0
+if [[ -d "$STAGE/build/hd-radeon-pathtracer/plugin" ]]; then
+  SPV_COUNT="$(find "$STAGE/build/hd-radeon-pathtracer/plugin" -maxdepth 1 -name '*.spv' | wc -l | tr -d '[:space:]')"
+fi
+
 cat > "$STAGE/PREBUILT_MANIFEST.txt" <<EOF
 version=${VER}
+git_sha=${GIT_SHA}
 profile=${PROFILE}
 arch=x86_64
 hd_radeon_pathtracer=${PT_STATUS}
+kitless_pathtracer_engine=${KITLESS_ENGINE}
+pathtracer_spirv_count=${SPV_COUNT}
 zluda_patch_sha256=$(sha256sum "$ROOT/compat/zluda-v7-preview.3-physx-sm-selection.patch" | awk '{print $1}')
 EOF
 

@@ -13,11 +13,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PATCH_DIR="$ROOT/compat/zluda-upstream-patches"
+MASTER_PATCH_DIR="$ROOT/compat/zluda-upstream-master-prs"
 MONO_PATCH="$ROOT/compat/zluda-v7-preview.3-physx-sm-selection.patch"
 ZLUDA_SRC="${ZLUDA_SRC_DIR:-$ROOT/_deps/zluda-src-af8a3b185660460a6ea1f4c7925bdafd30dcefcd}"
 
 shopt -s nullglob
 PATCHES=("$PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
+MASTER_PATCHES=("$MASTER_PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
 shopt -u nullglob
 
 if [[ "${#PATCHES[@]}" -ne 12 ]]; then
@@ -30,8 +32,18 @@ for p in "${PATCHES[@]}"; do
   grep -q "^diff --git " "$p" || { echo "Missing diff body: $p" >&2; exit 1; }
 done
 
+if [[ "${#MASTER_PATCHES[@]}" -ne 10 ]]; then
+  echo "Expected 10 staged master PR patches in $MASTER_PATCH_DIR, found ${#MASTER_PATCHES[@]}" >&2
+  exit 1
+fi
+
+for p in "${MASTER_PATCHES[@]}"; do
+  grep -q "^Subject: \[PATCH" "$p" || { echo "Missing Subject header in master patch: $p" >&2; exit 1; }
+  grep -q "^diff --git " "$p" || { echo "Missing diff body in master patch: $p" >&2; exit 1; }
+done
+
 if [[ ! -d "$ZLUDA_SRC/.git" ]]; then
-  echo "ZLUDA_PATCH_SERIES_STRUCTURAL=PASS count=${#PATCHES[@]} (full git apply check skipped: upstream checkout absent)"
+  echo "ZLUDA_PATCH_SERIES_STRUCTURAL=PASS count=${#PATCHES[@]} master_staged=${#MASTER_PATCHES[@]} (full git apply check skipped: upstream checkout absent)"
   exit 0
 fi
 
@@ -74,4 +86,4 @@ do
   }
 done
 
-echo "ZLUDA_PATCH_SERIES_VERIFY=PASS count=${#PATCHES[@]} standalone_checked=4 whitespace_clean=true byte_exact_with_monolith=true"
+echo "ZLUDA_PATCH_SERIES_VERIFY=PASS count=${#PATCHES[@]} master_staged=${#MASTER_PATCHES[@]} standalone_checked=4 whitespace_clean=true byte_exact_with_monolith=true"

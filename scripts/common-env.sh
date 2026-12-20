@@ -228,12 +228,22 @@ isaac_radeon_apply_rocm_arch_overrides() {
     pci_id="${detected%%|*}"
   fi
   [[ "$pci_id" =~ ^1002:([0-9a-fA-F]{4})$ ]] || return 0
-  local info override
+  local info tier arch gfx override
   info="$(isaac_radeon_classify_pci_device "${BASH_REMATCH[1]}")"
-  IFS='|' read -r _ _ _ override _ <<< "$info"
+  IFS='|' read -r tier arch gfx override _ <<< "$info"
+  export ISAAC_RADEON_GPU_TIER="$tier"
+  export ISAAC_RADEON_GPU_ARCH="$arch"
+  export ISAAC_RADEON_GPU_GFX="$gfx"
   if [[ -n "$override" ]]; then
     export HSA_OVERRIDE_GFX_VERSION="$override"
     echo "HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION} (auto-configured for ${pci_id})"
+  fi
+  if [[ -z "${ISAAC_RADEON_PT_RENDER_SCALE:-}" ]]; then
+    case "$tier" in
+      2) export ISAAC_RADEON_PT_RENDER_SCALE="0.75" ;;
+      3) export ISAAC_RADEON_PT_RENDER_SCALE="0.50" ;;
+      *) ;;
+    esac
   fi
 }
 

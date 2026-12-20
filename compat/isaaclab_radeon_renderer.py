@@ -163,6 +163,34 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
     lib.rpt_update_transforms.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
     lib.rpt_update_transforms.restype = ctypes.c_int
 
+    if hasattr(lib, "rpt_update_materials"):
+        lib.rpt_update_materials.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(RptMaterialDesc)]
+        lib.rpt_update_materials.restype = ctypes.c_int
+
+    if hasattr(lib, "rpt_update_lights"):
+        lib.rpt_update_lights.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(RptLightDesc),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_float,
+        ]
+        lib.rpt_update_lights.restype = ctypes.c_int
+
+    if hasattr(lib, "rpt_update_mesh_vertices"):
+        lib.rpt_update_mesh_vertices.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        ]
+        lib.rpt_update_mesh_vertices.restype = ctypes.c_int
+
+    if hasattr(lib, "rpt_set_render_scale"):
+        lib.rpt_set_render_scale.argtypes = [ctypes.c_void_p, ctypes.c_float]
+        lib.rpt_set_render_scale.restype = ctypes.c_int
+
     lib.rpt_reset_accumulation.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.rpt_reset_accumulation.restype = None
 
@@ -220,6 +248,21 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     lib.rpt_get_stats.restype = ctypes.c_int
+
+    if hasattr(lib, "rpt_get_stats_v2"):
+        lib.rpt_get_stats_v2.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.rpt_get_stats_v2.restype = ctypes.c_int
     return lib
 
 
@@ -689,6 +732,34 @@ def _extract_usd_pbr_materials(stage: Any) -> dict[str, dict[str, Any]]:
 
     mat_props_cache: dict[str, dict[str, Any]] = {}
 
+    def _resolve_connected_texture(shader: Any, attr_names: tuple[str, ...]) -> str | None:
+        for name in attr_names:
+            inp_name = name.split(":", 1)[1] if name.startswith("inputs:") else name
+            inp = shader.GetInput(inp_name)
+            if not inp or not inp.IsValid():
+                continue
+            # Direct asset attribute (e.g. OmniPBR diffuse_texture).
+            val = inp.Get()
+            resolved = getattr(val, "resolvedPath", "") or getattr(val, "path", "")
+            if resolved and os.path.isfile(str(resolved)):
+                return str(resolved)
+            # Follow connected UsdUVTexture / MaterialX ND_image shader node.
+            try:
+                if inp.HasConnectedSource():
+                    src_api, _, _ = inp.GetConnectedSource()
+                    if src_api and src_api.GetPrim().IsValid():
+                        sp = src_api.GetPrim()
+                        for fname in ("inputs:file", "file", "inputs:filename"):
+                            fa = sp.GetAttribute(fname)
+                            if fa and fa.IsValid() and fa.Get() is not None:
+                                fval = fa.Get()
+                                fres = getattr(fval, "resolvedPath", "") or getattr(fval, "path", "")
+                                if fres and os.path.isfile(str(fres)):
+                                    return str(fres)
+            except Exception:
+                pass
+        return None
+
     def _read_material(mat_prim: Any) -> dict[str, Any]:
         mpath = str(mat_prim.GetPath())
         if mpath in mat_props_cache:
@@ -746,6 +817,20 @@ def _extract_usd_pbr_materials(stage: Any) -> dict[str, dict[str, Any]]:
                         if op < 0.99:
                             props["transmission"] = 1.0 - op
                         break
+                tex_slots = (
+                    ("albedo_tex", ("inputs:diffuseColor", "inputs:base_color", "inputs:diffuse_texture")),
+                    ("normal_tex", ("inputs:normal", "inputs:normalmap_texture")),
+                    ("roughness_tex", ("inputs:roughness", "inputs:specular_roughness", "inputs:reflectionroughness_texture")),
+                    ("metallic_tex", ("inputs:metallic", "inputs:metalness", "inputs:metallic_texture")),
+                    ("opacity_tex", ("inputs:opacity", "inputs:opacity_texture")),
+                    ("emissive_tex", ("inputs:emissiveColor", "inputs:emissive_mask_texture")),
+                    ("ao_tex", ("inputs:occlusion", "inputs:ao_texture")),
+                )
+                for key, cand_names in tex_slots:
+                    if key not in props:
+                        tpath = _resolve_connected_texture(sh, cand_names)
+                        if tpath is not None:
+                            props[key] = tpath
         except Exception:
             pass
         mat_props_cache[mpath] = props
@@ -889,8 +974,11 @@ if _ISAACLAB_AVAILABLE:
         batch_views: bool = True
         """Batch multi-environment cameras into one atlas Vulkan dispatch via `rpt_render_batch`."""
 
+        render_scale: float = 1.0
+        """Internal path-tracing render scale in [0.5, 1.0] (1.0 = native, 0.67 = 1080p 60 FPS upscaled)."""
+
         def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
-            return {
+            out = {
                 RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
                 RenderBufferKind.RGB: RenderBufferSpec(3, wp.uint8),
                 RenderBufferKind.RGB_HDR: RenderBufferSpec(3, wp.float32),
@@ -901,6 +989,10 @@ if _ISAACLAB_AVAILABLE:
                 RenderBufferKind.NORMALS: RenderBufferSpec(3, wp.float32),
                 RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST: RenderBufferSpec(1, wp.int32),
             }
+            sem_kind = getattr(RenderBufferKind, "SEMANTIC_SEGMENTATION", None)
+            if sem_kind is not None:
+                out[sem_kind] = RenderBufferSpec(1, wp.int32)
+            return out
 
 
     @dataclass
@@ -950,6 +1042,13 @@ if _ISAACLAB_AVAILABLE:
             self._shape_scale_mat: np.ndarray | None = None
             self._last_transforms_ts: int = -1
             self._last_render_stats: dict[str, float | int] = {}
+            self._materials_cpu: list[RptMaterialDesc] = []
+            self._lights_cpu: list[RptLightDesc] = []
+            self._dome_tint_cpu: tuple[float, float, float] = (0.72, 0.82, 0.96)
+            self._hdri_yaw_rad: float = 0.0
+            self._deformable_mesh_refs: list[tuple[int, Any, int]] = []
+            self._semantic_class_lut_gpu: Any = None
+            self._gpu_xform_cache: dict[str, Any] = {}
 
             from isaaclab_newton.physics import NewtonBackendCfg
 
@@ -983,6 +1082,133 @@ if _ISAACLAB_AVAILABLE:
 
             self._hip.hipInit(0)
             self._hip.hipSetDevice(int(torch.cuda.current_device()))
+            if hasattr(self._lib, "rpt_set_render_scale"):
+                self._lib.rpt_set_render_scale(self._engine, ctypes.c_float(float(self.cfg.render_scale)))
+
+        def set_render_scale(self, scale: float) -> None:
+            """Update internal path-tracing render scale in [0.5, 1.0] without rebuilding the scene."""
+            s = max(0.5, min(float(scale), 1.0))
+            self.cfg.render_scale = s
+            if self._lib is not None and self._engine and hasattr(self._lib, "rpt_set_render_scale"):
+                self._lib.rpt_set_render_scale(self._engine, ctypes.c_float(s))
+
+        def set_semantic_class_map(self, prim_to_class_id: dict[int, int]) -> None:
+            """Register a prim_id -> semantic class_id LUT evaluated directly on GPU."""
+            import torch
+
+            if not prim_to_class_id:
+                self._semantic_class_lut_gpu = None
+                return
+            max_pid = max(int(k) for k in prim_to_class_id)
+            lut = torch.zeros(max_pid + 1, dtype=torch.int32, device="cuda")
+            for pid, cid in prim_to_class_id.items():
+                if int(pid) >= 0:
+                    lut[int(pid)] = int(cid)
+            self._semantic_class_lut_gpu = lut
+
+        def randomize_materials(
+            self,
+            *,
+            material_overrides: dict[int, dict[str, Any]] | None = None,
+            albedo_scale: tuple[float, float] | None = None,
+            roughness_range: tuple[float, float] | None = None,
+            seed: int | None = None,
+        ) -> bool:
+            """In-place GPU material Domain Randomization (zero BLAS/TLAS rebuild)."""
+            self._ensure_scene_uploaded()
+            if not self._materials_cpu or not hasattr(self._lib, "rpt_update_materials"):
+                return False
+            rng = np.random.default_rng(seed)
+            updated: list[RptMaterialDesc] = []
+            for idx, base in enumerate(self._materials_cpu):
+                md = RptMaterialDesc()
+                ctypes.memmove(ctypes.byref(md), ctypes.byref(base), ctypes.sizeof(RptMaterialDesc))
+                if albedo_scale is not None:
+                    s = rng.uniform(float(albedo_scale[0]), float(albedo_scale[1]), size=3)
+                    for c in range(3):
+                        md.albedo[c] = float(np.clip(md.albedo[c] * s[c], 0.01, 1.0))
+                if roughness_range is not None:
+                    md.roughness = float(rng.uniform(float(roughness_range[0]), float(roughness_range[1])))
+                if material_overrides and idx in material_overrides:
+                    ov = material_overrides[idx]
+                    if "albedo" in ov:
+                        md.albedo[0], md.albedo[1], md.albedo[2] = [float(x) for x in ov["albedo"][:3]]
+                    if "roughness" in ov:
+                        md.roughness = float(ov["roughness"])
+                    if "metallic" in ov:
+                        md.metallic = float(ov["metallic"])
+                    if "emissive" in ov:
+                        md.emissive[0], md.emissive[1], md.emissive[2] = [float(x) for x in ov["emissive"][:3]]
+                    if "emissive_strength" in ov:
+                        md.emissive_strength = float(ov["emissive_strength"])
+                updated.append(md)
+            arr = (RptMaterialDesc * len(updated))(*updated)
+            ok = self._lib.rpt_update_materials(self._engine, len(updated), arr) == 1
+            if ok:
+                self._materials_cpu = updated
+            return ok
+
+        def randomize_lighting(
+            self,
+            *,
+            dome_tint: tuple[float, float, float] | None = None,
+            hdri_yaw_rad: float | None = None,
+            lights: list[RptLightDesc] | None = None,
+            key_intensity_scale: float | None = None,
+            key_color: tuple[float, float, float] | None = None,
+        ) -> bool:
+            """In-place GPU lighting & HDRI yaw Domain Randomization (zero scene re-upload)."""
+            self._ensure_scene_uploaded()
+            if not hasattr(self._lib, "rpt_update_lights"):
+                return False
+            use_lights = list(lights) if lights is not None else list(self._lights_cpu)
+            if use_lights and (key_intensity_scale is not None or key_color is not None):
+                ld0 = RptLightDesc()
+                ctypes.memmove(ctypes.byref(ld0), ctypes.byref(use_lights[0]), ctypes.sizeof(RptLightDesc))
+                if key_intensity_scale is not None:
+                    ld0.intensity = float(max(0.05, ld0.intensity * float(key_intensity_scale)))
+                if key_color is not None:
+                    ld0.color[0], ld0.color[1], ld0.color[2] = [float(x) for x in key_color[:3]]
+                use_lights[0] = ld0
+            use_dome = dome_tint if dome_tint is not None else self._dome_tint_cpu
+            use_yaw = float(hdri_yaw_rad) if hdri_yaw_rad is not None else self._hdri_yaw_rad
+            l_arr = (RptLightDesc * len(use_lights))(*use_lights) if use_lights else None
+            d_arr = (ctypes.c_float * 3)(float(use_dome[0]), float(use_dome[1]), float(use_dome[2]))
+            ok = self._lib.rpt_update_lights(self._engine, len(use_lights), l_arr, d_arr, ctypes.c_float(use_yaw)) == 1
+            if ok:
+                self._lights_cpu = use_lights
+                self._dome_tint_cpu = (float(use_dome[0]), float(use_dome[1]), float(use_dome[2]))
+                self._hdri_yaw_rad = use_yaw
+            return ok
+
+        def update_mesh_vertices(
+            self,
+            instance_idx: int,
+            positions: np.ndarray,
+            normals: np.ndarray | None = None,
+        ) -> bool:
+            """Update deformable mesh vertices in-place and trigger Vulkan BLAS refit."""
+            self._ensure_scene_uploaded()
+            if not hasattr(self._lib, "rpt_update_mesh_vertices"):
+                return False
+            pos = np.ascontiguousarray(positions, dtype=np.float32).reshape(-1, 3)
+            nrm_ptr = None
+            nrm_arr = None
+            if normals is not None:
+                nrm_arr = np.ascontiguousarray(normals, dtype=np.float32).reshape(-1, 3)
+                if nrm_arr.shape[0] == pos.shape[0]:
+                    nrm_ptr = nrm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            ok = (
+                self._lib.rpt_update_mesh_vertices(
+                    self._engine,
+                    ctypes.c_uint32(int(instance_idx)),
+                    pos.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    nrm_ptr,
+                    ctypes.c_uint32(int(pos.shape[0])),
+                )
+                == 1
+            )
+            return ok
 
         @property
         def visual_material_writer(self):
@@ -1011,7 +1237,22 @@ if _ISAACLAB_AVAILABLE:
             pass
 
         def update_geometries(self) -> None:
-            pass
+            if not self._scene_uploaded or not self._deformable_mesh_refs:
+                return
+            for inst_idx, mesh_src, expected_verts in self._deformable_mesh_refs:
+                verts = getattr(mesh_src, "vertices", None)
+                if verts is None:
+                    continue
+                v_arr = np.asarray(verts, dtype=np.float32).reshape(-1, 3)
+                if v_arr.shape[0] != expected_verts:
+                    continue
+                n_src = getattr(mesh_src, "normals", None)
+                n_arr = (
+                    np.asarray(n_src, dtype=np.float32).reshape(-1, 3)
+                    if (n_src is not None and len(n_src) == expected_verts)
+                    else None
+                )
+                self.update_mesh_vertices(inst_idx, v_arr, n_arr)
 
         def update_camera(
             self,
@@ -1089,6 +1330,30 @@ if _ISAACLAB_AVAILABLE:
                     tex_widths.append(int(hdri_rgba.shape[1]))
                     tex_is_srgb.append(0 if dome_hdri_path.lower().endswith((".hdr", ".exr")) else 1)
 
+            usd_mat_map = _extract_usd_pbr_materials(self._stage)
+            usd_tex_path_to_id: dict[str, int] = {}
+            if self.cfg.enable_textures and usd_mat_map:
+                for props in usd_mat_map.values():
+                    for tkey, is_srgb_slot in (
+                        ("albedo_tex", 1),
+                        ("normal_tex", 0),
+                        ("roughness_tex", 0),
+                        ("metallic_tex", 0),
+                        ("opacity_tex", 0),
+                        ("emissive_tex", 1),
+                        ("ao_tex", 0),
+                    ):
+                        tpath = props.get(tkey)
+                        if not tpath or tpath in usd_tex_path_to_id:
+                            continue
+                        img_rgba = _load_image_rgba32f(tpath)
+                        if img_rgba is not None:
+                            usd_tex_path_to_id[tpath] = len(tex_rgba_arrays)
+                            tex_rgba_arrays.append(img_rgba)
+                            tex_heights.append(int(img_rgba.shape[0]))
+                            tex_widths.append(int(img_rgba.shape[1]))
+                            tex_is_srgb.append(is_srgb_slot)
+
             if tex_rgba_arrays:
                 n_tex = len(tex_rgba_arrays)
                 w_arr = (ctypes.c_uint32 * n_tex)(*tex_widths)
@@ -1099,7 +1364,6 @@ if _ISAACLAB_AVAILABLE:
                 )
                 self._lib.rpt_upload_textures(self._engine, n_tex, w_arr, h_arr, s_arr, p_arr, env_tex_id)
 
-            usd_mat_map = _extract_usd_pbr_materials(self._stage)
             shape_labels = list(getattr(model, "shape_label", []) or [])
 
             # Deduplicated geometry & material caches (keep numpy backing arrays alive until upload finishes).
@@ -1121,6 +1385,12 @@ if _ISAACLAB_AVAILABLE:
                 metallic: float,
                 tex_id: int,
                 *,
+                normal_tex_id: int = -1,
+                roughness_tex_id: int = -1,
+                metallic_tex_id: int = -1,
+                opacity_tex_id: int = -1,
+                emissive_tex_id: int = -1,
+                ao_tex_id: int = -1,
                 ior: float = 1.5,
                 transmission: float = 0.0,
                 clearcoat: float | None = None,
@@ -1131,6 +1401,8 @@ if _ISAACLAB_AVAILABLE:
                 mkey = (
                     round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3),
                     round(roughness, 3), round(metallic, 3), tex_id,
+                    normal_tex_id, roughness_tex_id, metallic_tex_id,
+                    opacity_tex_id, emissive_tex_id, ao_tex_id,
                     round(ior, 3), round(transmission, 3), round(cc, 3),
                     round(emissive[0], 3), round(emissive[1], 3), round(emissive[2], 3),
                     round(emissive_strength, 3),
@@ -1150,8 +1422,12 @@ if _ISAACLAB_AVAILABLE:
                 )
                 md.emissive_strength = float(emissive_strength)
                 md.tex_ids[0] = int(tex_id)
-                md.tex_ids[1] = md.tex_ids[2] = md.tex_ids[3] = -1
-                md.opacity_tex_id = md.emissive_tex_id = md.ao_tex_id = -1
+                md.tex_ids[1] = int(normal_tex_id)
+                md.tex_ids[2] = int(roughness_tex_id)
+                md.tex_ids[3] = int(metallic_tex_id)
+                md.opacity_tex_id = int(opacity_tex_id)
+                md.emissive_tex_id = int(emissive_tex_id)
+                md.ao_tex_id = int(ao_tex_id)
                 md.opacity_flags = 0
                 md.opacity_const = 1.0
                 md.opacity_threshold = 0.5
@@ -1270,12 +1546,20 @@ if _ISAACLAB_AVAILABLE:
                     rgb = usd_props.get("albedo", rgb)
                     roughness = float(usd_props.get("roughness", roughness))
                     metallic = float(usd_props.get("metallic", metallic))
+                    if tex_id < 0 and "albedo_tex" in usd_props:
+                        tex_id = usd_tex_path_to_id.get(usd_props["albedo_tex"], -1)
 
                 mat_id = _get_mat_id(
                     rgb,
                     roughness,
                     metallic,
                     tex_id,
+                    normal_tex_id=usd_tex_path_to_id.get(usd_props.get("normal_tex", ""), -1),
+                    roughness_tex_id=usd_tex_path_to_id.get(usd_props.get("roughness_tex", ""), -1),
+                    metallic_tex_id=usd_tex_path_to_id.get(usd_props.get("metallic_tex", ""), -1),
+                    opacity_tex_id=usd_tex_path_to_id.get(usd_props.get("opacity_tex", ""), -1),
+                    emissive_tex_id=usd_tex_path_to_id.get(usd_props.get("emissive_tex", ""), -1),
+                    ao_tex_id=usd_tex_path_to_id.get(usd_props.get("ao_tex", ""), -1),
                     ior=float(usd_props.get("ior", 1.5)),
                     transmission=float(usd_props.get("transmission", 0.0)),
                     clearcoat=usd_props.get("clearcoat"),
@@ -1286,6 +1570,9 @@ if _ISAACLAB_AVAILABLE:
                 body_idx = int(shape_bodies[si])
                 l_pos = shape_xforms[si, :3].astype(np.float32).copy()
                 l_quat = shape_xforms[si, 3:7].astype(np.float32).copy()
+                inst_idx = len(instances)
+                if isinstance(src, newton.Mesh) and src.vertices is not None:
+                    self._deformable_mesh_refs.append((inst_idx, src, int(pos_arr.shape[0])))
 
                 instances.append(
                     _ShapeInstanceRecord(
@@ -1354,7 +1641,11 @@ if _ISAACLAB_AVAILABLE:
             if ok != 1:
                 raise RuntimeError("rpt_upload_scene() failed")
 
+            self._materials_cpu = list(mat_descs)
+            self._lights_cpu = list(lights)
+            self._dome_tint_cpu = (float(dome_tint[0]), float(dome_tint[1]), float(dome_tint[2]))
             self._instances = instances
+            self._gpu_xform_cache.clear()
             if instances:
                 self._shape_body_idx = np.array([r.body_index for r in instances], dtype=np.int32)
                 self._shape_local_pos = np.stack([r.local_pos for r in instances], axis=0)
@@ -1395,8 +1686,86 @@ if _ISAACLAB_AVAILABLE:
                 return
             self._last_transforms_ts = ts
 
-            body_q = backend.state_0.body_q.numpy() if (backend.state_0 is not None and backend.model.body_count > 0) else None
             n = len(self._instances)
+            # GPU-accelerated transform composition for large multi-env scenes (avoids CPU NumPy einsum/quat work).
+            if n >= 32 and backend.state_0 is not None and backend.model.body_count > 0:
+                try:
+                    import torch
+
+                    bq_wp = backend.state_0.body_q
+                    bq_t = wp.to_torch(bq_wp) if not isinstance(bq_wp, torch.Tensor) else bq_wp
+                    if bq_t.is_cuda:
+                        dev = bq_t.device
+                        if self._gpu_xform_cache.get("device") != dev:
+                            bidx_t = torch.from_numpy(self._shape_body_idx).to(dev, dtype=torch.long)
+                            valid_t = (bidx_t >= 0) & (bidx_t < int(bq_t.shape[0]))
+                            safe_idx_t = torch.where(valid_t, bidx_t, torch.zeros_like(bidx_t))
+                            lp_t = torch.from_numpy(self._shape_local_pos).to(dev, dtype=torch.float32)
+                            lq_t = torch.from_numpy(self._shape_local_quat).to(dev, dtype=torch.float32)
+                            sc_t = torch.from_numpy(self._shape_scale_mat).to(dev, dtype=torch.float32)
+                            self._gpu_xform_cache = {
+                                "device": dev,
+                                "valid": valid_t,
+                                "safe_idx": safe_idx_t,
+                                "lp": lp_t,
+                                "lq": lq_t,
+                                "sc": sc_t,
+                            }
+                        c = self._gpu_xform_cache
+                        valid_t = c["valid"]
+                        b_sel = bq_t[c["safe_idx"]].float()
+                        bp = b_sel[:, :3]
+                        bq = b_sel[:, 3:7]
+                        # Normalize body quaternion
+                        bn = torch.linalg.norm(bq, dim=-1, keepdim=True).clamp(min=1e-8)
+                        bq = bq / bn
+                        bx, by, bz, bw = bq[:, 0], bq[:, 1], bq[:, 2], bq[:, 3]
+                        # Body rotation applied to local_pos: v + 2*cross(q.xyz, cross(q.xyz, v) + q.w*v)
+                        lp = c["lp"]
+                        qv = bq[:, :3]
+                        t_vec = 2.0 * torch.cross(qv, lp, dim=-1)
+                        w_pos_dyn = bp + lp + bw.unsqueeze(-1) * t_vec + torch.cross(qv, t_vec, dim=-1)
+                        w_pos = torch.where(valid_t.unsqueeze(-1), w_pos_dyn, lp)
+                        # Hamilton product bq * lq
+                        lq = c["lq"]
+                        lx, ly, lz, lw = lq[:, 0], lq[:, 1], lq[:, 2], lq[:, 3]
+                        wq_dyn = torch.stack(
+                            [
+                                bw * lx + bx * lw + by * lz - bz * ly,
+                                bw * ly - bx * lz + by * lw + bz * lx,
+                                bw * lz + bx * ly - by * lx + bz * lw,
+                                bw * lw - bx * lx - by * ly - bz * lz,
+                            ],
+                            dim=-1,
+                        )
+                        wq = torch.where(valid_t.unsqueeze(-1), wq_dyn, lq)
+                        wn = torch.linalg.norm(wq, dim=-1, keepdim=True).clamp(min=1e-8)
+                        wq = wq / wn
+                        x, y, z, w = wq[:, 0], wq[:, 1], wq[:, 2], wq[:, 3]
+                        xx, yy, zz = x * x, y * y, z * z
+                        xy, xz, yz = x * y, x * z, y * z
+                        wx, wy, wz = w * x, w * y, w * z
+                        rot = torch.stack(
+                            [
+                                torch.stack([1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)], dim=-1),
+                                torch.stack([2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)], dim=-1),
+                                torch.stack([2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)], dim=-1),
+                            ],
+                            dim=-2,
+                        )
+                        rot = rot * c["sc"].unsqueeze(1)
+                        mats_t = torch.cat([rot, w_pos.unsqueeze(-1)], dim=-1)  # (N, 3, 4)
+                        flat = np.ascontiguousarray(mats_t.reshape(-1).detach().cpu().numpy(), dtype=np.float32)
+                        ok = self._lib.rpt_update_transforms(
+                            self._engine, flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n
+                        )
+                        if ok != 1:
+                            raise RuntimeError("rpt_update_transforms() failed")
+                        return
+                except Exception:
+                    pass
+
+            body_q = backend.state_0.body_q.numpy() if (backend.state_0 is not None and backend.model.body_count > 0) else None
             mats = np.empty((n, 3, 4), dtype=np.float32)
 
             if body_q is not None and len(body_q) > 0:
@@ -1554,7 +1923,11 @@ if _ISAACLAB_AVAILABLE:
                 )
             )
             need_albedo = str(RenderBufferKind.ALBEDO) in outs
-            need_ids = str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST) in outs
+            sem_kind = getattr(RenderBufferKind, "SEMANTIC_SEGMENTATION", None)
+            sem_key = str(sem_kind) if sem_kind is not None else None
+            need_ids = (str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST) in outs) or (
+                sem_key is not None and sem_key in outs
+            )
 
             use_batched = bool(self.cfg.batch_views and n_views > 1)
             atlas_cols = 1
@@ -1655,7 +2028,17 @@ if _ISAACLAB_AVAILABLE:
 
                 if need_ids:
                     ids_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "ids").as_torch_tensor())
-                    outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch.copy_(ids_tiles[:, :, :, 0:1])
+                    prim_ids = ids_tiles[:, :, :, 0:1]
+                    if str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST) in outs:
+                        outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch.copy_(prim_ids)
+                    if sem_key is not None and sem_key in outs:
+                        if self._semantic_class_lut_gpu is not None:
+                            lut = self._semantic_class_lut_gpu
+                            clamped = prim_ids.long().clamp(0, int(lut.shape[0]) - 1)
+                            sem_t = torch.where(prim_ids >= 0, lut[clamped], torch.zeros_like(prim_ids))
+                        else:
+                            sem_t = torch.where(prim_ids >= 0, prim_ids + 1, torch.zeros_like(prim_ids))
+                        outs[sem_key].torch.copy_(sem_t)
             else:
                 for vi in range(n_views):
                     if n_views > 1:
@@ -1728,14 +2111,56 @@ if _ISAACLAB_AVAILABLE:
 
                     if need_ids:
                         ids_t = self._get_mapped_aov(w, h, "ids").as_torch_tensor()  # (H, W, 2) int32 (primId, instId)
-                        outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch[vi].copy_(ids_t[:, :, 0:1])
+                        prim_ids = ids_t[:, :, 0:1]
+                        if str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST) in outs:
+                            outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch[vi].copy_(prim_ids)
+                        if sem_key is not None and sem_key in outs:
+                            if self._semantic_class_lut_gpu is not None:
+                                lut = self._semantic_class_lut_gpu
+                                clamped = prim_ids.long().clamp(0, int(lut.shape[0]) - 1)
+                                sem_t = torch.where(prim_ids >= 0, lut[clamped], torch.zeros_like(prim_ids))
+                            else:
+                                sem_t = torch.where(prim_ids >= 0, prim_ids + 1, torch.zeros_like(prim_ids))
+                            outs[sem_key].torch[vi].copy_(sem_t)
 
             torch.cuda.synchronize()
             last_ms = ctypes.c_double(0.0)
             blas = ctypes.c_uint64(0)
             tlas = ctypes.c_uint64(0)
+            refits = ctypes.c_uint64(0)
             tris = ctypes.c_uint32(0)
-            if self._lib.rpt_get_stats(
+            uncomp_b = ctypes.c_uint64(0)
+            comp_b = ctypes.c_uint64(0)
+            rscale = ctypes.c_float(1.0)
+            is_igpu = ctypes.c_int(0)
+            if hasattr(self._lib, "rpt_get_stats_v2") and self._lib.rpt_get_stats_v2(
+                self._engine,
+                ctypes.byref(last_ms),
+                ctypes.byref(blas),
+                ctypes.byref(tlas),
+                ctypes.byref(refits),
+                ctypes.byref(uncomp_b),
+                ctypes.byref(comp_b),
+                ctypes.byref(tris),
+                ctypes.byref(rscale),
+                ctypes.byref(is_igpu),
+            ):
+                self._last_render_stats = {
+                    "last_render_ms": float(last_ms.value),
+                    "blas_builds": int(blas.value),
+                    "tlas_updates": int(tlas.value),
+                    "blas_refits": int(refits.value),
+                    "triangle_count": int(tris.value),
+                    "blas_uncompacted_bytes": int(uncomp_b.value),
+                    "blas_compacted_bytes": int(comp_b.value),
+                    "render_scale": float(rscale.value),
+                    "is_integrated_gpu": bool(is_igpu.value),
+                    "num_views": n_views,
+                    "batched": use_batched,
+                    "atlas_cols": atlas_cols,
+                    "atlas_rows": atlas_rows,
+                }
+            elif self._lib.rpt_get_stats(
                 self._engine, ctypes.byref(last_ms), ctypes.byref(blas), ctypes.byref(tlas), ctypes.byref(tris)
             ):
                 self._last_render_stats = {

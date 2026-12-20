@@ -15,6 +15,8 @@ CONTINUE_ON_ERROR=0
 JSON_SUMMARY=""
 LOG_DIR=""
 LIST_ONLY=0
+CHECK_BASELINE=0
+BASELINE_PATH=""
 
 usage() {
   cat <<'EOF'
@@ -26,11 +28,11 @@ Enforces BOTH exit code == 0 and structured PASS markers for every gate (fail-fa
 Profiles:
   --offline             Run zero-GPU offline/static/unit/patch/doctor gates (~8s).
   --quick               Run --offline + core real-Radeon hardware gates (default):
-                        kitless-pathtracer, isaaclab-cuda-graph, physx-mesh-collisions,
-                        pathtracer-v72.
+                        kitless-pathtracer, pathtracer-v73-kitless-v2, isaaclab-cuda-graph,
+                        physx-mesh-collisions, pathtracer-v72.
   --full                Run --quick + extended hardware gates:
                         official-compat, storm-visual-fidelity, pathtracer-restir-gi,
-                        pathtracer-multicam-rl.
+                        pathtracer-multicam-rl, p22-two-process-ipc, nav2-closed-loop.
 
 Options:
   --only G1,G2,...      Run only the specified comma-separated gate names.
@@ -39,6 +41,8 @@ Options:
   --continue-on-error   Continue running remaining gates after a failure.
   --log-dir DIR         Directory for per-gate logs and receipt JSON (default: temp dir).
   --json-summary PATH   Also write the structured JSON summary receipt to PATH.
+  --check-baseline      Validate the generated receipt against ci/rx7800xt-regression-baseline.json.
+  --baseline PATH       Custom baseline JSON path (implies --check-baseline).
   -h, --help            Show this help.
 EOF
 }
@@ -84,6 +88,16 @@ while [[ $# -gt 0 ]]; do
       JSON_SUMMARY="$2"
       shift 2
       ;;
+    --check-baseline)
+      CHECK_BASELINE=1
+      shift
+      ;;
+    --baseline)
+      [[ $# -ge 2 ]] || { echo "--baseline requires a file path" >&2; exit 2; }
+      CHECK_BASELINE=1
+      BASELINE_PATH="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -105,6 +119,7 @@ GATES=(
   "zluda-patches${TAB}offline${TAB}ZLUDA_PATCH_SERIES_(VERIFY|STRUCTURAL)=PASS${TAB}bash \"$ROOT/scripts/verify-zluda-upstream-patch-series.sh\""
   "doctor-json${TAB}offline${TAB}\"bridge_version\"${TAB}bash \"$ROOT/isaac-sim.compatibility_check.sh\" --json"
   "kitless-pathtracer${TAB}quick${TAB}ISAACLAB_RADEON_PATHTRACER_VERIFY=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" --verify-pathtracer"
+  "pathtracer-v73-kitless-v2${TAB}quick${TAB}PATHTRACER_V73_KITLESS_V2=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" python \"$ROOT/scripts/probe-pathtracer-v73-and-kitless-v2.py\""
   "isaaclab-cuda-graph${TAB}quick${TAB}ISAACLAB_RADEON_VERIFY=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" --verify"
   "physx-mesh-collisions${TAB}quick${TAB}PHYSX_MESH_SUITE=.*\"all_pass\": true${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-zluda-physx-mesh-collisions.py\""
   "pathtracer-v72${TAB}quick${TAB}\"status\": \"PASS\"${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-radeon-pathtracer-v72-materialx-udim-1080p.py\""
@@ -112,6 +127,8 @@ GATES=(
   "storm-visual-fidelity${TAB}full${TAB}RADEON_VISUAL_FIDELITY=.*\"all_pass\": true${TAB}bash \"$ROOT/scripts/run-radeon-visual-fidelity.sh\""
   "pathtracer-restir-gi${TAB}full${TAB}RESTIR_GI_SPATIAL_BENCH=.*\"all_pass\": true${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-radeon-pathtracer-restir-gi-spatial.py\""
   "pathtracer-multicam-rl${TAB}full${TAB}RADEON_MULTICAM_ZEROCOPY_RL=.*\"all_pass\": true${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-radeon-pathtracer-multicam-zerocopy-rl.py\""
+  "p22-two-process-ipc${TAB}full${TAB}P22_TWO_PROCESS_VULKAN_ROS_IPC=.*\"all_pass\":true${TAB}bash \"$ROOT/scripts/run-p22-two-process-ipc.sh\" \"\$LOG_DIR/p22-two-process-ipc-inner.log\""
+  "nav2-closed-loop${TAB}full${TAB}NAV2_CLOSED_LOOP_PROBE=.*\"nav2_closed_loop_pass\": true${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-nav2-closed-loop-radeon.py\""
 )
 
 if (( LIST_ONLY == 1 )); then
@@ -303,6 +320,21 @@ PY
 if [[ -n "$JSON_SUMMARY" ]]; then
   mkdir -p "$(dirname "$JSON_SUMMARY")"
   cp "$RECEIPT_JSON" "$JSON_SUMMARY"
+fi
+
+if (( CHECK_BASELINE == 1 )); then
+  guard_args=(python3 "$ROOT/scripts/check-regression-receipt.py" "$RECEIPT_JSON" --expected-sha "$GIT_SHA")
+  if [[ -z "$ONLY_GATES" ]]; then
+    guard_args+=(--expected-profile "$PROFILE")
+  else
+    guard_args+=(--no-baseline)
+  fi
+  if [[ -n "$BASELINE_PATH" && -z "$ONLY_GATES" ]]; then
+    guard_args+=(--baseline "$BASELINE_PATH")
+  fi
+  if ! "${guard_args[@]}"; then
+    OVERALL_STATUS="FAIL"
+  fi
 fi
 
 echo ""
