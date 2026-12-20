@@ -156,13 +156,26 @@ def test_isaac_sim_sh_forwards_flags_and_headless(tmp_path: Path) -> None:
     assert "--/app/quitAfter=3" in lines
 
     res_newton = subprocess.run(
-        [str(REPO / "isaac-sim.newton.sh"), "--no-ros-env", "--headless"],
+        [str(REPO / "isaac-sim.newton.sh"), "--no-ros-env", "--headless", "--storm"],
         env=env,
         capture_output=True,
         text=True,
         check=True,
     )
-    assert str(REPO / "compat/apps/isaacsim.exp.full.newton.kit") in res_newton.stdout.splitlines()
+    newton_lines = res_newton.stdout.splitlines()
+    assert str(REPO / "compat/apps/isaacsim.exp.full.newton.kit") in newton_lines
+    assert "--/pxr/rendermode=HdStormRendererPlugin" in newton_lines
+
+    env_pt = env.copy()
+    env_pt["ISAAC_RADEON_PATHTRACER_PLUGIN_DIR"] = str(tmp_path)
+    res_newton_pt = subprocess.run(
+        [str(REPO / "isaac-sim.newton.sh"), "--no-ros-env", "--headless", "--radeon-pathtracer"],
+        env=env_pt,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--/pxr/rendermode=HdRadeonRendererPlugin" in res_newton_pt.stdout.splitlines()
 
 
 def test_version_semver_changelog_and_zluda_v060_patch() -> None:

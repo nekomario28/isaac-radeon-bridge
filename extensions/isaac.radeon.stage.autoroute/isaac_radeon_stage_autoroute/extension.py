@@ -206,6 +206,41 @@ def _normalize_storm_photometric_lights(stage) -> int:
     return adjusted
 
 
+def _apply_newton_radeon_compat() -> bool:
+    """Disable unsupported CUDA 12.4+ conditional graph capture in isaacsim.physics.newton on ZLUDA.
+
+    Upstream `isaacsim.physics.newton/impl/extension.py` constructs `NewtonConfig()` with
+    hardcoded `use_cuda_graph=True` and overwrites the `.kit` setting
+    `/exts/isaacsim.physics.newton/capture_graph_physics_step`. On ROCm/HIP/ZLUDA, Warp's
+    `wp_cuda_graph_insert_while` returns CUDA error 801 (`CUDA_ERROR_NOT_SUPPORTED`).
+    Disabling graph capture lets Newton MuJoCo-Warp / XPBD step directly on `cuda:0`.
+    """
+    if os.environ.get("ISAAC_RADEON_NEWTON_CUDA_GRAPH", "0") == "1":
+        return False
+    try:
+        import isaacsim.physics.newton.impl.extension as newton_ext
+    except Exception:
+        return False
+    ns = getattr(newton_ext, "_newton_stage", None)
+    cfg = getattr(ns, "cfg", None)
+    if cfg is None:
+        return False
+    if getattr(cfg, "use_cuda_graph", False):
+        cfg.use_cuda_graph = False
+        try:
+            import carb.settings
+
+            carb.settings.get_settings().set("/exts/isaacsim.physics.newton/capture_graph_physics_step", False)
+        except Exception:
+            pass
+        carb.log_info(
+            "[isaac.radeon.stage.autoroute] Disabled Newton CUDA conditional graph capture "
+            "(use_cuda_graph=False) for ZLUDA/Radeon compatibility"
+        )
+        return True
+    return False
+
+
 class RadeonStageAutoRouteExtension(omni.ext.IExt):
     def on_startup(self, _ext_id: str) -> None:
         self._stage_sub = None
@@ -213,6 +248,8 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         self._update_sub = None
         self._last_key: tuple[str, int] | None = None
         self._last_storm_light_key: tuple[int, int] | None = None
+        self._storm_light_dirty = True
+        self._storm_light_tick = 0
         self._router = RadeonOgSensorRouter()
         self._skel_bridge = _FsdUsdSkelBridge()
         self._playing = False
@@ -220,6 +257,7 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         if os.environ.get("ISAAC_RADEON_DISABLE_AUTOROUTE", "0") == "1":
             return
         _ensure_compat_python_path()
+        asyncio.ensure_future(self._apply_newton_compat_async())
 
         # Schedule native HdRadeonPathTracer activation after viewport init (unless caller forced Storm).
         self._want_pathtracer = False
@@ -279,6 +317,7 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
             return
         if event.type in (opened, loaded):
             self._skel_bridge.reset()
+            self._storm_light_dirty = True
             asyncio.ensure_future(self._route_current_stage_async())
 
     def _on_timeline_event(self, event) -> None:
@@ -288,6 +327,7 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         time_ev = int(omni.timeline.TimelineEventType.CURRENT_TIME_CHANGED)
         if event.type == play_ev:
             self._playing = True
+            _apply_newton_radeon_compat()
             if os.environ.get("ISAAC_RADEON_AUTOROUTE_ROS2", "1") != "0":
                 ctx = omni.usd.get_context()
                 stage = ctx.get_stage() if ctx is not None else None
@@ -313,10 +353,16 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
             stage = ctx.get_stage() if ctx is not None else None
             tl = omni.timeline.get_timeline_interface()
             if stage is not None:
-                lkey = (id(stage), sum(1 for _ in stage.Traverse()))
-                if lkey != self._last_storm_light_key:
-                    self._last_storm_light_key = lkey
-                    _normalize_storm_photometric_lights(stage)
+                import carb.settings
+
+                if str(carb.settings.get_settings().get("/pxr/rendermode") or "") == "HdStormRendererPlugin":
+                    self._storm_light_tick += 1
+                    if self._storm_light_dirty or (self._storm_light_tick % 30 == 0):
+                        lkey = (id(stage), sum(1 for _ in stage.Traverse()))
+                        if lkey != self._last_storm_light_key:
+                            self._last_storm_light_key = lkey
+                            _normalize_storm_photometric_lights(stage)
+                        self._storm_light_dirty = False
             if stage is not None and tl is not None:
                 if self._skel_bridge._has_skel or self._skel_bridge._stage_id != id(stage):
                     self._skel_bridge.sync(stage, float(tl.get_current_time()))
@@ -324,6 +370,15 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
                     self._router.step(stage, float(tl.get_current_time()))
         except Exception as exc:
             carb.log_warn(f"[isaac.radeon.stage.autoroute] sensor publish tick warning: {exc}")
+
+    async def _apply_newton_compat_async(self) -> None:
+        try:
+            app = omni.kit.app.get_app()
+            if app is not None:
+                await app.next_update_async()
+            _apply_newton_radeon_compat()
+        except Exception:
+            pass
 
     async def _activate_pathtracer_async(self) -> None:
         try:

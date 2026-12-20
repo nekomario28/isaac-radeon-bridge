@@ -24,7 +24,7 @@ class TestHdRadeonPathTracerV4Contracts(unittest.TestCase):
         den = (REPO_ROOT / "shaders" / "radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
 
         self.assertIn("GL_EXT_nonuniform_qualifier", pt)
-        self.assertIn("uniform sampler2D uTextures[512]", pt)
+        self.assertIn("uniform sampler2D uTextures[1024]", pt)
         self.assertIn("textureLod(uTextures[nonuniformEXT(tid)]", pt)
         self.assertIn("mat4 prevViewProj;", pt)
         self.assertIn("vec4 dofParams;", pt)

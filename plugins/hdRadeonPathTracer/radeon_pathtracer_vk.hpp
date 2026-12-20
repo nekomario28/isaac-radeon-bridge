@@ -472,7 +472,7 @@ public:
         return true;
     }
 
-    static constexpr uint32_t kMaxTextures = 512u;
+    static constexpr uint32_t kMaxTextures = 1024u;
 
     void uploadTextures(const std::vector<TextureInput>& textures, int32_t hdriEnvTexId = -1) {
         vkDeviceWaitIdle(device_);
@@ -2112,6 +2112,9 @@ private:
         if (nVerts > 0 && m.uvs1.size() == nVerts * 2u) {
             flags |= 4u;
         }
+        if (m.triMaterialIds && !m.triMaterialIds->empty()) {
+            flags |= 8u;
+        }
         return flags;
     }
 
@@ -2385,24 +2388,17 @@ private:
                 m.transform, lay.prevTransform.data(), m.primId, m.instanceId));
             std::memcpy(lay.prevTransform.data(), m.transform, sizeof(float) * 12);
 
-            // Keep per-triangle material SSBO synchronized ONLY on subset/material updates
-            // (skip duplicate writes when PointInstancer instances share indexOffset or material unchanged)
+            // Keep per-triangle material SSBO synchronized ONLY for instances with per-triangle GeomSubsets
+            // (instances without GeomSubsets read inst.materialId directly, allowing shared BLASes with distinct materials)
             const bool curHasTriMats = (m.triMaterialIds && m.triMaterialIds->size() == lay.triCount);
             const bool triMatPtrChanged = (m.triMaterialIds != lay.lastTriMatPtr);
-            const bool matBindingChanged = (m.materialId != lay.lastMaterialId) || triMatPtrChanged || (curHasTriMats != lay.hasTriMaterials);
+            const bool subsetChanged = curHasTriMats && (triMatPtrChanged || !lay.hasTriMaterials);
             const size_t triBase = lay.indexOffset / 3u;
-            if (matBindingChanged && triMatDst && triBase != lastWrittenTriBase && triBase + lay.triCount <= totalTriSlots) {
+            if (subsetChanged && triMatDst && triBase != lastWrittenTriBase && triBase + lay.triCount <= totalTriSlots) {
                 lastWrittenTriBase = triBase;
                 triMatDirty = true;
-                const uint32_t clampedMatId = std::min<uint32_t>(m.materialId, maxMid);
-                if (curHasTriMats) {
-                    for (uint32_t t = 0; t < lay.triCount; ++t) {
-                        triMatDst[triBase + t] = std::min<uint32_t>((*m.triMaterialIds)[t], maxMid);
-                    }
-                } else {
-                    for (uint32_t t = 0; t < lay.triCount; ++t) {
-                        triMatDst[triBase + t] = clampedMatId;
-                    }
+                for (uint32_t t = 0; t < lay.triCount; ++t) {
+                    triMatDst[triBase + t] = std::min<uint32_t>((*m.triMaterialIds)[t], maxMid);
                 }
             }
             lay.lastMaterialId = m.materialId;

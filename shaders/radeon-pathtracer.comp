@@ -125,7 +125,7 @@ layout(std430, binding = 11, set = 0) readonly buffer TexMetaBuf {
 };
 
 // Hardware-filtered bindless VkImage 2D textures (RGBA8_SRGB / RGBA8_UNORM / RGBA16_SFLOAT)
-layout(binding = 12, set = 0) uniform sampler2D uTextures[512];
+layout(binding = 12, set = 0) uniform sampler2D uTextures[1024];
 
 // G-Buffer for edge-preserving A-Trous spatial denoiser & Intel OIDN AI denoiser
 // Temporally accumulated across all SPP/frames for clean subpixel-antialiased edges!
@@ -314,7 +314,7 @@ int resolveTexId(int texId, inout vec2 uv) {
 vec4 sampleTex2DMip(int texId, vec2 uv, bool clampV, float lod) {
     vec2 sUv = uv;
     int tid = resolveTexId(texId, sUv);
-    if (tid < 0 || tid >= uCam.hdriParams.y || tid >= 512) return vec4(1.0);
+    if (tid < 0 || tid >= uCam.hdriParams.y || tid >= 1024) return vec4(1.0);
     if (clampV) sUv.y = clamp(sUv.y, 0.0, 1.0);
     return textureLod(uTextures[nonuniformEXT(tid)], sUv, max(lod, 0.0));
 }
@@ -349,7 +349,7 @@ vec4 sampleSlotTexMip(
     vec2 baseUv = ((materials[matId].opacityFlags & uvSetMaskBit) != 0u) ? uvSecondary : uvPrimary;
     vec2 sUv = applyUvXform(matId, xformSlot, baseUv);
     int tid = resolveTexId(rawTexId, sUv);
-    if (tid < 0 || tid >= uCam.hdriParams.y || tid >= 512) {
+    if (tid < 0 || tid >= uCam.hdriParams.y || tid >= 1024) {
         outLod = 0.0;
         return vec4(1.0);
     }
@@ -359,6 +359,17 @@ vec4 sampleSlotTexMip(
     return textureLod(uTextures[nonuniformEXT(tid)], sUv, max(outLod, 0.0));
 }
 
+vec2 boxProjectUv(vec3 pos, vec3 n) {
+    vec3 an = abs(n);
+    if (an.z >= an.x && an.z >= an.y) {
+        return vec2(pos.x, pos.y);
+    } else if (an.x >= an.y) {
+        return vec2(pos.y, pos.z);
+    } else {
+        return vec2(pos.x, pos.z);
+    }
+}
+
 float opacityMono(vec4 t, uint mode) {
     if (mode == 0u) return t.a;
     if (mode == 1u) return (t.r + t.g + t.b) * (1.0 / 3.0);
@@ -366,13 +377,16 @@ float opacityMono(vec4 t, uint mode) {
     return max(t.r, max(t.g, t.b));
 }
 
-uint resolveTriMaterialId(uint indexOffset, uint primIdx) {
+uint resolveTriMaterialId(uint instIdx, uint indexOffset, uint primIdx) {
+    if ((instances[instIdx].flags & 8u) == 0u) {
+        return instances[instIdx].materialId;
+    }
     return triMaterialIds[(indexOffset / 3u) + primIdx];
 }
 
 bool checkCandidateAlpha(uint instIdx, uint primIdx, vec2 bary) {
     uint idxOff = instances[instIdx].indexOffset;
-    uint matId = resolveTriMaterialId(idxOff, primIdx);
+    uint matId = resolveTriMaterialId(instIdx, idxOff, primIdx);
     uint opFlags = materials[matId].opacityFlags;
     if ((opFlags & 1u) == 0u) return true;
 
@@ -390,7 +404,24 @@ bool checkCandidateAlpha(uint instIdx, uint primIdx, vec2 bary) {
     int opTexId = materials[matId].opacityTexId;
     if (opTexId != -1) {
         vec2 opBaseUv = uv;
-        if ((opFlags & 2048u) != 0u && (instances[instIdx].flags & 4u) != 0u) {
+        if ((opFlags & 16384u) != 0u) {
+            vec3 p0 = vertices[i0].xyz;
+            vec3 p1 = vertices[i1].xyz;
+            vec3 p2 = vertices[i2].xyz;
+            vec3 pLoc = p0 * w0 + p1 * bary.x + p2 * bary.y;
+            vec3 ngL = cross(p1 - p0, p2 - p0);
+            if ((opFlags & 32768u) != 0u) {
+                InstanceData ci = instances[instIdx];
+                vec3 pW = vec3(
+                    dot(ci.modelRow0.xyz, pLoc) + ci.modelRow0.w,
+                    dot(ci.modelRow1.xyz, pLoc) + ci.modelRow1.w,
+                    dot(ci.modelRow2.xyz, pLoc) + ci.modelRow2.w);
+                mat3 nMat = transpose(mat3(ci.normalRow0.xyz, ci.normalRow1.xyz, ci.normalRow2.xyz));
+                opBaseUv = boxProjectUv(pW, nMat * ngL);
+            } else {
+                opBaseUv = boxProjectUv(pLoc, ngL);
+            }
+        } else if ((opFlags & 2048u) != 0u && (instances[instIdx].flags & 4u) != 0u) {
             opBaseUv = uvs1[i0] * w0 + uvs1[i1] * bary.x + uvs1[i2] * bary.y;
         }
         vec2 opUv = applyUvXform(matId, 4, opBaseUv);
@@ -791,7 +822,7 @@ vec3 traceShadowTransmittance(vec3 origin, vec3 dir, float maxDist) {
 
         uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
         uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
-        uint matId = resolveTriMaterialId(instances[instIdx].indexOffset, primIdx);
+        uint matId = resolveTriMaterialId(instIdx, instances[instIdx].indexOffset, primIdx);
         float trans = materials[matId].roughnessIorTrans.z;
         if (trans <= 0.05) {
             return vec3(0.0);
@@ -1979,7 +2010,7 @@ void main() {
                 giSampleNormal = Nface;
             }
 
-            uint matId = resolveTriMaterialId(inst.indexOffset, primIdx);
+            uint matId = resolveTriMaterialId(instIdx, inst.indexOffset, primIdx);
             vec4 mAlbMet = materials[matId].albedoMetallic;
             vec4 mRghIor = materials[matId].roughnessIorTrans;
             ivec4 mTexIds = materials[matId].texIds;
@@ -2004,6 +2035,23 @@ void main() {
                 inst.modelRow1.xyz,
                 inst.modelRow2.xyz
             ));
+            if ((mOpFlags & 16384u) != 0u) {
+                if ((mOpFlags & 32768u) != 0u) {
+                    vec3 mTrans = vec3(inst.modelRow0.w, inst.modelRow1.w, inst.modelRow2.w);
+                    vec3 wp0 = modelMat * v0.xyz + mTrans;
+                    vec3 wp1 = modelMat * v1.xyz + mTrans;
+                    vec3 wp2 = modelMat * v2.xyz + mTrans;
+                    uv0 = boxProjectUv(wp0, Ng);
+                    uv1 = boxProjectUv(wp1, Ng);
+                    uv2 = boxProjectUv(wp2, Ng);
+                } else {
+                    uv0 = boxProjectUv(v0.xyz, ngLocal);
+                    uv1 = boxProjectUv(v1.xyz, ngLocal);
+                    uv2 = boxProjectUv(v2.xyz, ngLocal);
+                }
+                uv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
+                uvSec0 = uv0; uvSec1 = uv1; uvSec2 = uv2; uvSec = uv;
+            }
             float triWorldArea = max(length(cross(modelMat * e1, modelMat * e2)), 1e-8);
             vec2 duv1Base = uv1 - uv0;
             vec2 duv2Base = uv2 - uv0;

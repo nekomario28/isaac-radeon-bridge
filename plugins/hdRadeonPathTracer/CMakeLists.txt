@@ -9,7 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(ISAAC_RADEON_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 include("${ISAAC_RADEON_REPO_ROOT}/cmake/IsaacUsdRuntime.cmake")
-isaac_require_usd_libs(usd_hd usd_hf usd_hgi usd_hio usd_plug usd_sdf usd_tf usd_vt usd_gf usd_python usd_boost)
+isaac_require_usd_libs(usd_ar usd_hd usd_hf usd_hgi usd_hio usd_plug usd_sdf usd_sdr usd_tf usd_usd usd_usdShade usd_usdUtils usd_vt usd_gf usd_python usd_boost)
 
 if(NOT DEFINED RADEON_PT_SPV_PATH)
     set(RADEON_PT_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer.comp.spv")
@@ -67,12 +67,17 @@ target_link_libraries(
     hdRadeonPathTracer
     PRIVATE
         "-Wl,--no-as-needed"
+        usd_ar
         usd_hd
         usd_hf
         usd_hgi
         usd_hio
         usd_tf
         usd_sdf
+        usd_sdr
+        usd_usd
+        usd_usdShade
+        usd_usdUtils
         usd_plug
         usd_vt
         usd_gf

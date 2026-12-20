@@ -1000,6 +1000,57 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         art_nondet = dict(art_ok, dof_positions=[[0.75 * (i / 119.0) + 0.01, 0.0] for i in range(120)])
         self.assertFalse(mod.evaluate_gpu_determinism(art_ok, art_nondet)["passed"])
 
+    def test_warehouse_mdl_bindless_blas_and_newton_compat_invariants(self) -> None:
+        hydra_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        shader_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
+        cmake_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/CMakeLists.txt").read_text(encoding="utf-8")
+        ubuntu_sh = (REPO_ROOT / "scripts/build-ubuntu-pathtracer-docker.sh").read_text(encoding="utf-8")
+        newton_kit = (REPO_ROOT / "compat/apps/isaacsim.exp.full.newton.kit").read_text(encoding="utf-8")
+        autoroute_py = (
+            REPO_ROOT / "extensions/isaac.radeon.stage.autoroute/isaac_radeon_stage_autoroute/extension.py"
+        ).read_text(encoding="utf-8")
+
+        # 1) Bindless texture capacity must stay synchronized across Vulkan engine and ray-query shader (1024)
+        self.assertIn("static constexpr uint32_t kMaxTextures = 1024u;", vk_hpp)
+        self.assertIn("uniform sampler2D uTextures[1024];", shader_src)
+
+        # 2) Per-triangle material ID resolution must honor instance bit 8 (never alias global triMatIds across BLASes)
+        self.assertIn("uint resolveTriMaterialId(uint instIdx, uint indexOffset, uint primIdx)", shader_src)
+        self.assertIn("(instances[instIdx].flags & 8u) == 0u", shader_src)
+
+        # 3) Direct UsdUtilsStageCache MDL extraction + .mdl preset / UE4 / inline let{texture_2d} parsing
+        self.assertIn("UsdUtilsStageCache::Get().GetAllStages()", hydra_cpp)
+        self.assertIn("ComputeSurfaceSource(kMdlRenderContext)", hydra_cpp)
+        self.assertIn("parseMdlDefaultsFromText(", hydra_cpp)
+        self.assertIn('src.find("texture_2d(", pos)', hydra_cpp)
+        self.assertIn('"Text" || k == "TextureSelection"', hydra_cpp)
+
+        # 4) GetMaterialRenderContexts must NOT advertise "mdl" (which makes UsdImaging drop outputs:surface to void)
+        rc_idx = hydra_cpp.index("GetMaterialRenderContexts() const override")
+        rc_body = hydra_cpp[rc_idx : rc_idx + 260]
+        self.assertIn("mtlx", rc_body)
+        self.assertNotIn('TfToken("mdl")', rc_body)
+
+        # 5) Content-hash BLAS deduplication & Omniverse photometric UsdLux normalization
+        self.assertIn("computeGeometryHash(", hydra_cpp)
+        self.assertIn("p > 200.0f", hydra_cpp)
+        self.assertIn("p / 1000.0f", hydra_cpp)
+
+        # 6) USD link libraries must stay aligned between CMakeLists.txt and Ubuntu Docker build script
+        for lib in ("usd_ar", "usd_sdr", "usd_usd", "usd_usdShade", "usd_usdUtils"):
+            self.assertIn(lib, cmake_src)
+            self.assertIn(f"-l{lib}", ubuntu_sh)
+
+        # 7) Newton kit + autoroute compat: disable CUDA 12.4+ conditional graph capture & avoid per-frame stage.Traverse()
+        self.assertIn('exts."isaacsim.physics.newton".capture_graph_physics_step = false', newton_kit)
+        self.assertIn("def _apply_newton_radeon_compat()", autoroute_py)
+        self.assertIn("cfg.use_cuda_graph = False", autoroute_py)
+        # _on_update must check HdStormRendererPlugin before calling stage.Traverse()
+        upd_idx = autoroute_py.index("def _on_update(")
+        upd_body = autoroute_py[upd_idx : upd_idx + 900]
+        self.assertLess(upd_body.index("HdStormRendererPlugin"), upd_body.index("stage.Traverse()"))
+
 
 if __name__ == "__main__":
     unittest.main()
