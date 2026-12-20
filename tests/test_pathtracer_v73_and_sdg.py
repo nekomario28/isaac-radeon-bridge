@@ -221,12 +221,143 @@ class TestKitlessV2AndV73Contracts(unittest.TestCase):
             "def update_mesh_vertices(",
             "def set_render_scale(",
             "def set_semantic_class_map(",
+            "def _invalidate_mapped_aovs(",
+            "def _resize_aov_hwc(",
             "albedo_tex",
             "normal_tex",
             "roughness_tex",
             "rpt_get_stats_v2",
         ):
             self.assertIn(sym, py_src)
+
+        # Bug #4 guard: RGBA and RGB must both be populated when requested together (never elif).
+        self.assertNotIn("elif str(RenderBufferKind.RGB) in outs:", py_src)
+
+        # Bug #1 & #7 guards: Kit Hydra renderScale env/preset sync + scalingActive + depth zero-copy safety.
+        hydra_cpp = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        self.assertIn('std::getenv("ISAAC_RADEON_PT_RENDER_SCALE")', hydra_cpp)
+        self.assertIn("engine->setRenderScale(renderScale.load());", hydra_cpp)
+        self.assertIn("(engine->renderScale() >= 0.999f)", hydra_cpp)
+
+        vk_hpp = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        self.assertIn("if (!std::isfinite(scale)) return;", vk_hpp)
+        self.assertNotIn("(outDepth == nullptr)", vk_hpp)
+        self.assertIn("traceMatchesOut", vk_hpp)
+
+        # Bug #6 guard: CI workflow enforces ZLUDA dual-series verification + offline regression receipt guard.
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("verify-zluda-upstream-patch-series.sh", ci_yml)
+        self.assertIn("run-radeon-regression-suite.sh --offline", ci_yml)
+        self.assertIn("check-regression-receipt.py", ci_yml)
+
+
+class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
+    def test_map_aov_closes_exported_fd_on_success_and_failure(self) -> None:
+        import ctypes
+        import fcntl
+        import os
+        from unittest import mock
+
+        from compat.radeon_pathtracer_tensor_bridge import RadeonPathTracerTensorBridge
+
+        for import_rc in (0, 1):
+            r_fd, w_fd = os.pipe()
+            os.close(w_fd)
+            try:
+                fake_pt = mock.MagicMock()
+
+                def _export_fn(_name, p_fd, p_alloc, p_data, p_w, p_h):
+                    p_fd._obj.value = r_fd
+                    p_alloc._obj.value = 4096
+                    p_data._obj.value = 1024
+                    p_w._obj.value = 16
+                    p_h._obj.value = 8
+                    return 1
+
+                fake_pt.hdRadeonPathTracerExportAovFd.side_effect = _export_fn
+
+                fake_hip = mock.MagicMock()
+
+                def _import_fn(p_ext, _p_desc):
+                    p_ext._obj.value = 0x1234 if import_rc == 0 else 0
+                    return import_rc
+
+                def _map_fn(p_dev, _ext, _p_desc):
+                    p_dev._obj.value = 0x5678
+                    return 0
+
+                fake_hip.hipImportExternalMemory.side_effect = _import_fn
+                fake_hip.hipExternalMemoryGetMappedBuffer.side_effect = _map_fn
+
+                with (
+                    mock.patch("compat.radeon_pathtracer_tensor_bridge._resolve_pathtracer_library", return_value=fake_pt),
+                    mock.patch("compat.radeon_pathtracer_tensor_bridge._resolve_hip_library", return_value=fake_hip),
+                ):
+                    bridge = RadeonPathTracerTensorBridge()
+                    if import_rc == 0:
+                        handle = bridge.map_aov("color")
+                        handle.close()
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            bridge.map_aov("color")
+
+                # Exported POSIX FD must be closed immediately after hipImportExternalMemory (no EMFILE leak).
+                with self.assertRaises(OSError):
+                    fcntl.fcntl(r_fd, fcntl.F_GETFD)
+            finally:
+                try:
+                    os.close(r_fd)
+                except OSError:
+                    pass
+
+    def test_capture_multicam_batch_synchronizes_before_closing_handle(self) -> None:
+        from unittest import mock
+
+        from compat.radeon_pathtracer_tensor_bridge import RadeonPathTracerTensorBridge
+
+        events: list[str] = []
+
+        class _FakeTensor:
+            def data_ptr(self) -> int:
+                return 0xBEEF
+
+            def flip(self, _dim: int):
+                return self
+
+            def clone(self):
+                events.append("clone")
+                return self
+
+            shape = (8, 16, 4)
+            dtype = "float16"
+            device = "cuda:0"
+
+        class _FakeHandle:
+            dev_ptr = 0xBEEF
+
+            def as_torch_tensor(self):
+                return _FakeTensor()
+
+            def close(self) -> None:
+                events.append("close")
+
+        fake_torch = mock.MagicMock()
+        fake_torch.cuda.synchronize.side_effect = lambda: events.append("sync")
+        fake_torch.stack.side_effect = lambda xs, dim=0: xs[0]
+
+        bridge = object.__new__(RadeonPathTracerTensorBridge)
+        bridge._handles = []
+        bridge.map_aov = mock.MagicMock(side_effect=lambda _name: _FakeHandle())
+
+        app = mock.MagicMock()
+        vp = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            bridge.capture_multicam_batch(app, vp, ["/World/Cam0"], aovs=("color",), settle_frames=1)
+
+        self.assertIn("sync", events)
+        self.assertIn("close", events)
+        self.assertLess(events.index("clone"), events.index("sync"))
+        self.assertLess(events.index("sync"), events.index("close"))
 
 
 if __name__ == "__main__":

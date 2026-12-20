@@ -283,6 +283,7 @@ public:
     }
 
     void setRenderScale(float scale) {
+        if (!std::isfinite(scale)) return;
         renderScale_ = std::clamp(scale, 0.5f, 1.0f);
         stats_.renderScale = renderScale_;
     }
@@ -1265,12 +1266,11 @@ public:
         const bool useOidn = allowOidn && (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
         const bool useAtrous = enableDenoise && !useOidn && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
 
-        const bool noFullResAovReadback =
-            (outLinearRgba4 == nullptr) && (outNormal4 == nullptr) && (outAlbedo4 == nullptr) &&
-            (outPrimId == nullptr) && (outInstanceId == nullptr) && (outLinearDepth == nullptr) &&
-            (outDepth == nullptr);
+        // Catmull-Rom + RCAS upscaler outputs full-res FP16 color into halfOutBuf_.
+        // Only raw FP32 linear color readback (outLinearRgba4) or OIDN requires native trace resolution;
+        // auxiliary CPU AOVs (depth, normal, albedo, primId, instanceId) nearest-upsample cleanly below.
         const bool scalingActive = (renderScale_ < 0.999f) && (activeNumViews_ <= 1u) &&
-            !useOidn && (aaPipeline_ != VK_NULL_HANDLE) && noFullResAovReadback;
+            !useOidn && (aaPipeline_ != VK_NULL_HANDLE) && (outLinearRgba4 == nullptr);
         const uint32_t traceW = scalingActive
             ? std::max<uint32_t>(16u, static_cast<uint32_t>(std::lround(float(width) * renderScale_)) & ~1u)
             : width;
@@ -1657,45 +1657,92 @@ public:
                 }
             }
         }
+        const bool traceMatchesOut = (traceW == width) && (traceH == height);
+        auto srcIdxForOut = [&](uint32_t x, uint32_t y) -> size_t {
+            const uint32_t sx = (x * traceW) / width;
+            const uint32_t sy = (y * traceH) / height;
+            return size_t(sy) * size_t(traceW) + size_t(sx);
+        };
         if (outDepth && !skipCpuDepthReadback) {
             invalidate(stageDepthBuf_);
-            std::memcpy(outDepth, stageDepthBuf_.mapped, nPix * sizeof(float));
+            const auto* srcDepth = static_cast<const float*>(stageDepthBuf_.mapped);
+            if (traceMatchesOut) {
+                std::memcpy(outDepth, srcDepth, nPix * sizeof(float));
+            } else {
+                for (uint32_t y = 0; y < height; ++y) {
+                    const size_t syOff = size_t((y * traceH) / height) * size_t(traceW);
+                    for (uint32_t x = 0; x < width; ++x) {
+                        outDepth[size_t(y) * size_t(width) + size_t(x)] = srcDepth[syOff + size_t((x * traceW) / width)];
+                    }
+                }
+            }
         }
         if (needNormalCopy) {
             if (!useOidn) invalidate(stageNormalBuf_);
             const auto* nd = static_cast<const float*>(stageNormalBuf_.mapped);
             if (outNormal4) {
-                for (size_t i = 0; i < nPix; ++i) {
-                    const float nx = nd[i * 4 + 0];
-                    const float ny = nd[i * 4 + 1];
-                    const float nz = nd[i * 4 + 2];
-                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-                    const float inv = (len > 1e-5f) ? (1.0f / len) : 0.0f;
-                    outNormal4[i * 4 + 0] = nx * inv;
-                    outNormal4[i * 4 + 1] = ny * inv;
-                    outNormal4[i * 4 + 2] = nz * inv;
-                    outNormal4[i * 4 + 3] = (nd[i * 4 + 3] > 5e4f) ? 0.0f : 1.0f;
+                for (uint32_t y = 0; y < height; ++y) {
+                    for (uint32_t x = 0; x < width; ++x) {
+                        const size_t dst = size_t(y) * size_t(width) + size_t(x);
+                        const size_t src = traceMatchesOut ? dst : srcIdxForOut(x, y);
+                        const float nx = nd[src * 4 + 0];
+                        const float ny = nd[src * 4 + 1];
+                        const float nz = nd[src * 4 + 2];
+                        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                        const float inv = (len > 1e-5f) ? (1.0f / len) : 0.0f;
+                        outNormal4[dst * 4 + 0] = nx * inv;
+                        outNormal4[dst * 4 + 1] = ny * inv;
+                        outNormal4[dst * 4 + 2] = nz * inv;
+                        outNormal4[dst * 4 + 3] = (nd[src * 4 + 3] > 5e4f) ? 0.0f : 1.0f;
+                    }
                 }
             }
             if (outLinearDepth) {
-                for (size_t i = 0; i < nPix; ++i) {
-                    const float d = nd[i * 4 + 3];
-                    outLinearDepth[i] = (d > 5e4f) ? 0.0f : d;
+                for (uint32_t y = 0; y < height; ++y) {
+                    for (uint32_t x = 0; x < width; ++x) {
+                        const size_t dst = size_t(y) * size_t(width) + size_t(x);
+                        const size_t src = traceMatchesOut ? dst : srcIdxForOut(x, y);
+                        const float d = nd[src * 4 + 3];
+                        outLinearDepth[dst] = (d > 5e4f) ? 0.0f : d;
+                    }
                 }
             }
         }
         if (outAlbedo4 && needAlbedoCopy) {
             if (!useOidn) invalidate(stageAlbedoBuf_);
-            std::memcpy(outAlbedo4, stageAlbedoBuf_.mapped, nPix * 4u * sizeof(float));
+            const auto* alb = static_cast<const float*>(stageAlbedoBuf_.mapped);
+            if (traceMatchesOut) {
+                std::memcpy(outAlbedo4, alb, nPix * 4u * sizeof(float));
+            } else {
+                for (uint32_t y = 0; y < height; ++y) {
+                    for (uint32_t x = 0; x < width; ++x) {
+                        const size_t dst = size_t(y) * size_t(width) + size_t(x);
+                        const size_t src = srcIdxForOut(x, y);
+                        std::memcpy(&outAlbedo4[dst * 4], &alb[src * 4], 4u * sizeof(float));
+                    }
+                }
+            }
         }
         if (needIdsCopy) {
             invalidate(stageIdsBuf_);
             const auto* ids = static_cast<const int32_t*>(stageIdsBuf_.mapped);
             if (outPrimId) {
-                for (size_t i = 0; i < nPix; ++i) outPrimId[i] = ids[i * 2 + 0];
+                for (uint32_t y = 0; y < height; ++y) {
+                    for (uint32_t x = 0; x < width; ++x) {
+                        const size_t dst = size_t(y) * size_t(width) + size_t(x);
+                        const size_t src = traceMatchesOut ? dst : srcIdxForOut(x, y);
+                        outPrimId[dst] = ids[src * 2 + 0];
+                    }
+                }
             }
             if (outInstanceId) {
-                for (size_t i = 0; i < nPix; ++i) outInstanceId[i] = ids[i * 2 + 1];
+                for (uint32_t y = 0; y < height; ++y) {
+                    for (uint32_t x = 0; x < width; ++x) {
+                        const size_t dst = size_t(y) * size_t(width) + size_t(x);
+                        const size_t src = traceMatchesOut ? dst : srcIdxForOut(x, y);
+                        outInstanceId[dst] = ids[src * 2 + 1];
+                    }
+                }
             }
         }
 
@@ -3873,7 +3920,11 @@ private:
         }
         if (const char* sc = std::getenv("ISAAC_RADEON_PT_RENDER_SCALE")) {
             if (*sc) {
-                renderScale_ = std::clamp(std::strtof(sc, nullptr), 0.5f, 1.0f);
+                char* end = nullptr;
+                const float parsed = std::strtof(sc, &end);
+                if (end != sc && std::isfinite(parsed)) {
+                    renderScale_ = std::clamp(parsed, 0.5f, 1.0f);
+                }
             }
         }
         stats_.renderScale = renderScale_;

@@ -238,12 +238,14 @@ class RadeonPathTracerTensorBridge:
         hdesc.handle.fd = fd.value
         hdesc.size = alloc_sz.value
         hdesc.flags = 0
-        rc_imp = self._hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
-        if rc_imp != 0 or not ext_mem.value:
+        try:
+            rc_imp = self._hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
+        finally:
             try:
                 os.close(fd.value)
             except OSError:
                 pass
+        if rc_imp != 0 or not ext_mem.value:
             raise RuntimeError(f"hipImportExternalMemory({aov_name!r}) failed with rc={rc_imp}")
 
         dev_ptr = ctypes.c_void_p(0)
@@ -306,6 +308,9 @@ class RadeonPathTracerTensorBridge:
                         zero_copy_verified[aov_name] = False
                     # Flip vertically (Vulkan/Hydra bottom-up -> image top-down) on GPU.
                     per_aov[aov_name].append(live_view.flip(0).clone())
+                    # Synchronize before destroying the imported external memory handle so
+                    # the GPU copy kernel never races with hipFree / hipDestroyExternalMemory.
+                    torch.cuda.synchronize()
                 finally:
                     handle.close()
                     if handle in self._handles:

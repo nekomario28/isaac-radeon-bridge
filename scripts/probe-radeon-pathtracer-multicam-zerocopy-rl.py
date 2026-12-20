@@ -151,6 +151,7 @@ def main() -> int:
 
     plugin_so = REPO / "build" / "hd-radeon-pathtracer" / "plugin" / "libhdRadeonPathTracer.so"
     aovs = ("color", "depth", "normal", "albedo", "ids")
+    fd_before = len(os.listdir("/proc/self/fd"))
     t0 = time.perf_counter()
     with RadeonPathTracerTensorBridge(plugin_path=plugin_so) as bridge:
         batched, meta = bridge.capture_multicam_batch(
@@ -161,6 +162,8 @@ def main() -> int:
             settle_frames=8,
         )
     capture_s = time.perf_counter() - t0
+    fd_after = len(os.listdir("/proc/self/fd"))
+    fd_delta = fd_after - fd_before
 
     # Verify all 4 views are distinct & finite on GPU (zero-copy ptr match across all 5 AOVs)
     color = batched["color"]  # (4, H, W, 4) float16 on cuda:0
@@ -230,9 +233,11 @@ def main() -> int:
         and nonzero_ids > 10000
         and all(np.isfinite(losses))
         and losses[-1] < losses[0]
+        and fd_delta <= 2
     )
     report = {
         "capture_elapsed_s": round(capture_s, 3),
+        "fd_delta": fd_delta,
         "meta": meta,
         "view_diffs_vs_cam0": [round(d, 4) for d in view_diffs],
         "distinct_views": distinct_views,

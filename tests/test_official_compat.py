@@ -569,6 +569,7 @@ def test_integrated_regression_suite_cli_and_receipt(tmp_path: Path) -> None:
         "pathtracer-v72",
         "official-compat",
         "storm-visual-fidelity",
+        "pathtracer-v73-adversarial",
     ):
         assert gate in listed.stdout
 
@@ -580,12 +581,12 @@ def test_integrated_regression_suite_cli_and_receipt(tmp_path: Path) -> None:
     plan_quick = subprocess.run(
         ["bash", runner, "--quick", "--dry-run"], capture_output=True, text=True, check=True
     )
-    assert "RADEON_REGRESSION_SUITE_PLAN=OK count=9" in plan_quick.stdout
+    assert "RADEON_REGRESSION_SUITE_PLAN=OK count=10" in plan_quick.stdout
 
     plan_full = subprocess.run(
         ["bash", runner, "--full", "--dry-run"], capture_output=True, text=True, check=True
     )
-    assert "RADEON_REGRESSION_SUITE_PLAN=OK count=15" in plan_full.stdout
+    assert "RADEON_REGRESSION_SUITE_PLAN=OK count=16" in plan_full.stdout
 
     bad = subprocess.run(["bash", runner, "--only", "nonexistent-gate"], capture_output=True, text=True)
     assert bad.returncode == 2

@@ -733,6 +733,8 @@ public:
             samplesPerFrame.store(8);
             maxSamples.store(256);
             maxBounces.store(8);
+            renderScale.store(1.0f);
+            if (engine) engine->setRenderScale(1.0f);
             qualityPreset = "high";
             return true;
         }
@@ -740,6 +742,8 @@ public:
             samplesPerFrame.store(16);
             maxSamples.store(512);
             maxBounces.store(8);
+            renderScale.store(1.0f);
+            if (engine) engine->setRenderScale(1.0f);
             qualityPreset = "ultra";
             return true;
         }
@@ -817,6 +821,7 @@ public:
                 const std::string aaSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_AA_SPV", "radeon-pathtracer-aa.comp.spv");
                 const std::string restirGiSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_RESTIR_GI_SPV", "radeon-pathtracer-restir-gi.comp.spv");
                 engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv, restirGiSpv);
+                engine->setRenderScale(renderScale.load());
                 std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v7.3 initialized on: "
                           << engine->deviceName()
                           << " (Preset: " << qualityPreset
@@ -3977,7 +3982,8 @@ protected:
         const bool glCtx = glLoaded && glInterop.hasCurrentContext();
         const bool glContextReady = engine->extMemFdSupported() && glCtx;
         const bool tryZeroCopyColor = glContextReady && colorBuf && directHalf && colorBuf->CanUseZeroCopy();
-        const bool tryZeroCopyDepth = glContextReady && depthBuf && depthBuf->CanUseZeroCopy();
+        // Depth zero-copy copies directly from trace-resolution depthBuf_; require native scale to avoid dimension mismatch.
+        const bool tryZeroCopyDepth = glContextReady && depthBuf && depthBuf->CanUseZeroCopy() && (engine->renderScale() >= 0.999f);
         if (_param->logStats.load() && !_param->zeroCopyLogged.load() && !tryZeroCopyColor) {
             static std::atomic<bool> diagLogged{false};
             if (!diagLogged.exchange(true)) {
@@ -4267,10 +4273,12 @@ public:
             float sc = 1.0f;
             if (value.IsHolding<float>()) sc = value.UncheckedGet<float>();
             else if (value.IsHolding<double>()) sc = float(value.UncheckedGet<double>());
-            sc = std::clamp(sc, 0.5f, 1.0f);
-            _renderParam->renderScale.store(sc);
-            std::lock_guard<std::mutex> lock(_renderParam->mutex);
-            if (_renderParam->engine) _renderParam->engine->setRenderScale(sc);
+            if (std::isfinite(sc)) {
+                sc = std::clamp(sc, 0.5f, 1.0f);
+                _renderParam->renderScale.store(sc);
+                std::lock_guard<std::mutex> lock(_renderParam->mutex);
+                if (_renderParam->engine) _renderParam->engine->setRenderScale(sc);
+            }
         }
     }
 
@@ -4389,6 +4397,15 @@ private:
         if (const char* envPreset = std::getenv("ISAAC_RADEON_PT_QUALITY")) {
             if (*envPreset) {
                 _renderParam->applyQualityPreset(envPreset);
+            }
+        }
+        if (const char* envScale = std::getenv("ISAAC_RADEON_PT_RENDER_SCALE")) {
+            if (*envScale) {
+                char* end = nullptr;
+                const float parsed = std::strtof(envScale, &end);
+                if (end != envScale && std::isfinite(parsed)) {
+                    _renderParam->renderScale.store(std::clamp(parsed, 0.5f, 1.0f));
+                }
             }
         }
         if (const char* envSpp = std::getenv("ISAAC_RADEON_PT_SPP_PER_FRAME")) {

@@ -28,8 +28,8 @@ Enforces BOTH exit code == 0 and structured PASS markers for every gate (fail-fa
 Profiles:
   --offline             Run zero-GPU offline/static/unit/patch/doctor gates (~8s).
   --quick               Run --offline + core real-Radeon hardware gates (default):
-                        kitless-pathtracer, pathtracer-v73-kitless-v2, isaaclab-cuda-graph,
-                        physx-mesh-collisions, pathtracer-v72.
+                        kitless-pathtracer, pathtracer-v73-kitless-v2, pathtracer-v73-adversarial,
+                        isaaclab-cuda-graph, physx-mesh-collisions, pathtracer-v72.
   --full                Run --quick + extended hardware gates:
                         official-compat, storm-visual-fidelity, pathtracer-restir-gi,
                         pathtracer-multicam-rl, p22-two-process-ipc, nav2-closed-loop.
@@ -120,6 +120,7 @@ GATES=(
   "doctor-json${TAB}offline${TAB}\"bridge_version\"${TAB}bash \"$ROOT/isaac-sim.compatibility_check.sh\" --json"
   "kitless-pathtracer${TAB}quick${TAB}ISAACLAB_RADEON_PATHTRACER_VERIFY=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" --verify-pathtracer"
   "pathtracer-v73-kitless-v2${TAB}quick${TAB}PATHTRACER_V73_KITLESS_V2=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" python \"$ROOT/scripts/probe-pathtracer-v73-and-kitless-v2.py\""
+  "pathtracer-v73-adversarial${TAB}quick${TAB}PATHTRACER_V73_ADVERSARIAL=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" python \"$ROOT/scripts/probe-pathtracer-v73-adversarial.py\""
   "isaaclab-cuda-graph${TAB}quick${TAB}ISAACLAB_RADEON_VERIFY=PASS${TAB}bash \"$ROOT/scripts/run-isaaclab-radeon.sh\" --verify"
   "physx-mesh-collisions${TAB}quick${TAB}PHYSX_MESH_SUITE=.*\"all_pass\": true${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-zluda-physx-mesh-collisions.py\""
   "pathtracer-v72${TAB}quick${TAB}\"status\": \"PASS\"${TAB}bash \"$ROOT/python.sh\" -B \"$ROOT/scripts/probe-radeon-pathtracer-v72-materialx-udim-1080p.py\""

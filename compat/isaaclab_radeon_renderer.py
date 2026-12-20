@@ -1033,7 +1033,7 @@ if _ISAACLAB_AVAILABLE:
             self._lib: ctypes.CDLL | None = None
             self._engine: int = 0
             self._hip: ctypes.CDLL | None = None
-            self._mapped_aovs: dict[tuple[int, int, str], MappedAovHandle] = {}
+            self._mapped_aovs: dict[tuple[int, int, str, int], MappedAovHandle] = {}
             self._scene_uploaded: bool = False
             self._instances: list[_ShapeInstanceRecord] = []
             self._shape_local_pos: np.ndarray | None = None
@@ -1085,9 +1085,28 @@ if _ISAACLAB_AVAILABLE:
             if hasattr(self._lib, "rpt_set_render_scale"):
                 self._lib.rpt_set_render_scale(self._engine, ctypes.c_float(float(self.cfg.render_scale)))
 
+        def _invalidate_mapped_aovs(self) -> None:
+            if not self._mapped_aovs:
+                return
+            try:
+                import torch
+
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+            while self._mapped_aovs:
+                _, h = self._mapped_aovs.popitem()
+                h.close()
+
         def set_render_scale(self, scale: float) -> None:
             """Update internal path-tracing render scale in [0.5, 1.0] without rebuilding the scene."""
-            s = max(0.5, min(float(scale), 1.0))
+            f_scale = float(scale)
+            if not math.isfinite(f_scale):
+                return
+            s = max(0.5, min(f_scale, 1.0))
+            if abs(s - float(self.cfg.render_scale)) > 1e-6:
+                self._invalidate_mapped_aovs()
             self.cfg.render_scale = s
             if self._lib is not None and self._engine and hasattr(self._lib, "rpt_set_render_scale"):
                 self._lib.rpt_set_render_scale(self._engine, ctypes.c_float(s))
@@ -1801,14 +1820,24 @@ if _ISAACLAB_AVAILABLE:
                 raise RuntimeError("rpt_update_transforms() failed")
 
         def _get_mapped_aov(self, width: int, height: int, aov_name: str) -> MappedAovHandle:
-            key = (width, height, aov_name)
+            scale_key = int(round(float(self.cfg.render_scale) * 10000.0))
+            key = (width, height, aov_name, scale_key)
             existing = self._mapped_aovs.get(key)
             if existing is not None and not existing._closed:
                 return existing
 
-            # Close stale resolution handles for the same AOV name.
-            for old_key in [k for k in self._mapped_aovs if k[2] == aov_name and k != key]:
-                self._mapped_aovs.pop(old_key).close()
+            # Close stale resolution/scale handles for the same AOV name after GPU sync.
+            stale_keys = [k for k in self._mapped_aovs if k[2] == aov_name and k != key]
+            if stale_keys:
+                try:
+                    import torch
+
+                    if torch.cuda.is_available() and torch.cuda.is_initialized():
+                        torch.cuda.synchronize()
+                except Exception:
+                    pass
+                for old_key in stale_keys:
+                    self._mapped_aovs.pop(old_key).close()
 
             fd = ctypes.c_int(-1)
             alloc_sz = ctypes.c_uint64(0)
@@ -1833,12 +1862,14 @@ if _ISAACLAB_AVAILABLE:
             hdesc.handle.fd = fd.value
             hdesc.size = alloc_sz.value
             hdesc.flags = 0
-            rc_imp = self._hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
-            if rc_imp != 0 or not ext_mem.value:
+            try:
+                rc_imp = self._hip.hipImportExternalMemory(ctypes.byref(ext_mem), ctypes.byref(hdesc))
+            finally:
                 try:
                     os.close(fd.value)
                 except OSError:
                     pass
+            if rc_imp != 0 or not ext_mem.value:
                 raise RuntimeError(f"hipImportExternalMemory({aov_name!r}) failed (rc={rc_imp})")
 
             dev_ptr = ctypes.c_void_p(0)
@@ -1865,6 +1896,25 @@ if _ISAACLAB_AVAILABLE:
             )
             self._mapped_aovs[key] = handle
             return handle
+
+        @staticmethod
+        def _resize_aov_hwc(tensor: Any, target_h: int, target_w: int, mode: str = "nearest") -> Any:
+            """Upsample a single-view `(H, W, C)` trace-resolution AOV on GPU to `(target_h, target_w, C)`."""
+            if int(tensor.shape[0]) == int(target_h) and int(tensor.shape[1]) == int(target_w):
+                return tensor
+            import torch
+            import torch.nn.functional as F
+
+            orig_dtype = tensor.dtype
+            # F.interpolate operates on (N, C, H, W) floating tensors.
+            nchw = tensor.permute(2, 0, 1).unsqueeze(0)
+            if not nchw.is_floating_point():
+                nchw = nchw.float()
+            kwargs: dict[str, Any] = {"size": (int(target_h), int(target_w)), "mode": mode}
+            if mode == "bilinear":
+                kwargs["align_corners"] = False
+            up = F.interpolate(nchw, **kwargs).squeeze(0).permute(1, 2, 0)
+            return up.to(orig_dtype) if up.dtype != orig_dtype else up
 
         @staticmethod
         def _linear_to_srgb_u8(lin_rgb: Any) -> Any:
@@ -1979,12 +2029,14 @@ if _ISAACLAB_AVAILABLE:
 
                 if need_color:
                     color_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "color").as_torch_tensor())
+                    need_srgb = str(RenderBufferKind.RGBA) in outs or str(RenderBufferKind.RGB) in outs
+                    srgb_u8 = self._linear_to_srgb_u8(color_tiles[:, :, :, :3]) if need_srgb else None
                     if str(RenderBufferKind.RGBA) in outs:
                         dst_rgba = outs[str(RenderBufferKind.RGBA)].torch
-                        dst_rgba[:, :, :, :3].copy_(self._linear_to_srgb_u8(color_tiles[:, :, :, :3]))
+                        dst_rgba[:, :, :, :3].copy_(srgb_u8)
                         dst_rgba[:, :, :, 3].fill_(255)
-                    elif str(RenderBufferKind.RGB) in outs:
-                        outs[str(RenderBufferKind.RGB)].torch.copy_(self._linear_to_srgb_u8(color_tiles[:, :, :, :3]))
+                    if str(RenderBufferKind.RGB) in outs:
+                        outs[str(RenderBufferKind.RGB)].torch.copy_(srgb_u8)
                     if str(RenderBufferKind.RGB_HDR) in outs:
                         outs[str(RenderBufferKind.RGB_HDR)].torch.copy_(color_tiles[:, :, :, :3].float())
 
@@ -2072,18 +2124,24 @@ if _ISAACLAB_AVAILABLE:
 
                     # Zero-copy GPU-to-GPU AOV copy directly into Isaac Lab's CameraData.output buffers.
                     if need_color:
-                        color_t = self._get_mapped_aov(w, h, "color").as_torch_tensor()  # (H, W, 4) fp16
+                        color_t = self._resize_aov_hwc(
+                            self._get_mapped_aov(w, h, "color").as_torch_tensor(), h, w, mode="bilinear"
+                        )  # (H, W, 4) fp16
+                        need_srgb = str(RenderBufferKind.RGBA) in outs or str(RenderBufferKind.RGB) in outs
+                        srgb_u8 = self._linear_to_srgb_u8(color_t[:, :, :3]) if need_srgb else None
                         if str(RenderBufferKind.RGBA) in outs:
                             dst_rgba = outs[str(RenderBufferKind.RGBA)].torch
-                            dst_rgba[vi, :, :, :3].copy_(self._linear_to_srgb_u8(color_t[:, :, :3]))
+                            dst_rgba[vi, :, :, :3].copy_(srgb_u8)
                             dst_rgba[vi, :, :, 3].fill_(255)
-                        elif str(RenderBufferKind.RGB) in outs:
-                            outs[str(RenderBufferKind.RGB)].torch[vi].copy_(self._linear_to_srgb_u8(color_t[:, :, :3]))
+                        if str(RenderBufferKind.RGB) in outs:
+                            outs[str(RenderBufferKind.RGB)].torch[vi].copy_(srgb_u8)
                         if str(RenderBufferKind.RGB_HDR) in outs:
                             outs[str(RenderBufferKind.RGB_HDR)].torch[vi].copy_(color_t[:, :, :3].float())
 
                     if need_normal:
-                        nd_t = self._get_mapped_aov(w, h, "normal").as_torch_tensor()  # (H, W, 4) fp32 (nx,ny,nz,ray_dist)
+                        nd_t = self._resize_aov_hwc(
+                            self._get_mapped_aov(w, h, "normal").as_torch_tensor(), h, w, mode="nearest"
+                        )  # (H, W, 4) fp32 (nx,ny,nz,ray_dist)
                         if str(RenderBufferKind.NORMALS) in outs:
                             outs[str(RenderBufferKind.NORMALS)].torch[vi].copy_(nd_t[:, :, :3])
 
@@ -2104,13 +2162,17 @@ if _ISAACLAB_AVAILABLE:
                                 outs[str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE)].torch[vi].copy_(plane_d)
 
                     if need_albedo:
-                        alb_t = self._get_mapped_aov(w, h, "albedo").as_torch_tensor()  # (H, W, 4) fp32
+                        alb_t = self._resize_aov_hwc(
+                            self._get_mapped_aov(w, h, "albedo").as_torch_tensor(), h, w, mode="bilinear"
+                        )  # (H, W, 4) fp32
                         dst_alb = outs[str(RenderBufferKind.ALBEDO)].torch
                         dst_alb[vi, :, :, :3].copy_(self._linear_to_srgb_u8(alb_t[:, :, :3]))
                         dst_alb[vi, :, :, 3].fill_(255)
 
                     if need_ids:
-                        ids_t = self._get_mapped_aov(w, h, "ids").as_torch_tensor()  # (H, W, 2) int32 (primId, instId)
+                        ids_t = self._resize_aov_hwc(
+                            self._get_mapped_aov(w, h, "ids").as_torch_tensor(), h, w, mode="nearest"
+                        )  # (H, W, 2) int32 (primId, instId)
                         prim_ids = ids_t[:, :, 0:1]
                         if str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST) in outs:
                             outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch[vi].copy_(prim_ids)

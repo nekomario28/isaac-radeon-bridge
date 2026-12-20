@@ -25,11 +25,21 @@ jobs:
       - name: Run full pytest suite
         env:
           PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: "."
         run: python3 -m pytest -p no:cacheprovider tests/
       - name: Run static audit
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: bash scripts/static-audit.sh
+      - name: Verify ZLUDA dual-series upstream patches
+        run: bash scripts/verify-zluda-upstream-patch-series.sh
+      - name: Run offline regression suite and verify receipt guard
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: "."
+        run: |
+          bash scripts/run-radeon-regression-suite.sh --offline --json-summary /tmp/ci-offline-receipt.json
+          python3 scripts/check-regression-receipt.py /tmp/ci-offline-receipt.json --expected-profile offline --expected-sha "${GITHUB_SHA}"
 
   ros2-rolling-colcon:
     name: ROS 2 Rolling Colcon & Pluginlib
