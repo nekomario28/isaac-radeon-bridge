@@ -359,6 +359,80 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertLess(events.index("clone"), events.index("sync"))
         self.assertLess(events.index("sync"), events.index("close"))
 
+    def test_replicator_mixed_resolution_and_nonfinite_aovs(self) -> None:
+        # Simulate render_scale=0.67: color is full-res (120x160), depth/ids are trace-res (80x107).
+        color = np.full((120, 160, 4), 0.25, dtype=np.float32)
+        color[0, 0, 0] = np.nan
+        color[0, 1, 1] = np.inf
+        color[0, 2, 2] = -np.inf
+
+        nd = np.zeros((80, 107, 4), dtype=np.float32)
+        nd[:, :, 2] = 1.0
+        nd[:, :, 3] = 4.0
+        nd[5, 5, 3] = np.nan
+        nd[5, 6, 3] = np.inf
+        nd[5, 7, 0] = np.nan
+
+        ids = np.full((80, 107, 2), -1, dtype=np.int32)
+        # Object in bottom-right quadrant of trace-res image
+        ids[40:60, 53:80, 0] = 0
+
+        adapter = RadeonReplicatorAnnotatorAdapter(
+            [RadeonPrimAnnotation(0, "/World/Box", "box", 1, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))],
+            far_clip=100.0,
+        )
+        out = adapter.get_annotators(
+            color_aov=color,
+            normal_depth_aov=nd,
+            ids_aov=ids,
+            annotators=(
+                "rgb",
+                "distance_to_camera",
+                "distance_to_image_plane",
+                "normals",
+                "instance_id_segmentation",
+                "semantic_segmentation",
+                "bounding_box_2d_tight",
+            ),
+        )
+        self.assertEqual(out["rgb"]["data"].shape, (120, 160, 4))
+        self.assertEqual(out["distance_to_camera"]["data"].shape, (120, 160))
+        self.assertEqual(out["distance_to_image_plane"]["data"].shape, (120, 160))
+        self.assertEqual(out["normals"]["data"].shape, (120, 160, 4))
+        self.assertEqual(out["instance_id_segmentation"]["data"].shape, (120, 160))
+        self.assertEqual(out["semantic_segmentation"]["data"].shape, (120, 160))
+        self.assertTrue(np.isfinite(out["distance_to_camera"]["data"]).all())
+        self.assertTrue(np.isfinite(out["distance_to_image_plane"]["data"]).all())
+        self.assertTrue(np.isfinite(out["normals"]["data"]).all())
+
+        # 2D bbox must be aligned to full-res (160x120), NOT trace-res (107x80)
+        b2d = out["bounding_box_2d_tight"]["data"]
+        self.assertEqual(len(b2d), 1)
+        self.assertGreaterEqual(int(b2d[0]["x_min"]), 75)
+        self.assertGreaterEqual(int(b2d[0]["x_max"]), 115)
+        self.assertGreaterEqual(int(b2d[0]["y_min"]), 58)
+        self.assertGreaterEqual(int(b2d[0]["y_max"]), 88)
+
+    def test_wave2_semantic_lut_batch_unpack_and_capi_bounds_guards(self) -> None:
+        renderer_py = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
+        capi_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
+        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+
+        # Bug #8: semantic LUT filters negative keys and checks upper bound instead of clamping OOB prim_ids to lut[-1]
+        self.assertIn("valid = {int(k): int(v) for k, v in (prim_to_class_id or {}).items() if int(k) >= 0}", renderer_py)
+        self.assertIn("in_range = (prim_ids >= 0) & (prim_ids < int(lut.shape[0]))", renderer_py)
+        self.assertNotIn("prim_ids.long().clamp(0, int(lut.shape[0]) - 1)", renderer_py)
+
+        # Bug #10: batched _unpack_tiles resizes trace-res AOVs and masks non-finite ray_d
+        self.assertIn("if int(atlas_t.shape[0]) != ah or int(atlas_t.shape[1]) != aw:", renderer_py)
+        self.assertIn("(~torch.isfinite(ray_d))", renderer_py)
+
+        # Bug #11: C ABI fails closed on unready/zero/oversized render and null-index refit
+        self.assertIn("!eng->sceneReady() || width == 0u || height == 0u || width > 16384u || height > 16384u", capi_cpp)
+        self.assertIn("atlasW64 > 16384u || atlasH64 > 16384u", vk_hpp)
+        self.assertIn("entry.indexCount < 3u", vk_hpp)
+        self.assertIn("idxPtr ? (entry.indexCount / 3u) : 0u", vk_hpp)
+
 
 if __name__ == "__main__":
     unittest.main()

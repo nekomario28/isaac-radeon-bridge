@@ -152,8 +152,22 @@ def run_capi_adversarial() -> dict:
 
     try:
         # 1. Degenerate/invalid inputs must fail closed cleanly (no crash)
+        ok_unready = lib.rpt_render_frame(eng, 64, 64, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)
+        assert ok_unready == 0, f"unready render should fail closed: {ok_unready}"
         ok_empty = lib.rpt_upload_scene(eng, 0, None, 0, None, 0, None, (ctypes.c_float * 3)(0.2, 0.2, 0.2))
         assert ok_empty == 1, f"empty scene upload failed: {ok_empty}"
+        ok_zero_w = lib.rpt_render_frame(eng, 0, 64, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)
+        ok_zero_h = lib.rpt_render_frame(eng, 64, 0, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)
+        ok_huge = lib.rpt_render_frame(eng, 32768, 64, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)
+        assert ok_zero_w == 0 and ok_zero_h == 0 and ok_huge == 0, (
+            f"zero/huge render dims should fail closed: {(ok_zero_w, ok_zero_h, ok_huge)}"
+        )
+        c_cols, c_rows = ctypes.c_uint32(0), ctypes.c_uint32(0)
+        ok_huge_batch = lib.rpt_render_batch(
+            eng, 10000, 10000, 4, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0,
+            ctypes.byref(c_cols), ctypes.byref(c_rows),
+        )
+        assert ok_huge_batch == 0, f"oversized batch atlas should fail closed: {ok_huge_batch}"
         ok_r_empty = lib.rpt_render_frame(eng, 64, 64, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)
         assert ok_r_empty == 1, f"empty scene render failed: {ok_r_empty}"
         fd_u, al_u, da_u, w_u, h_u = (
@@ -173,6 +187,12 @@ def run_capi_adversarial() -> dict:
             eng, 1, ctypes.byref(md), 1, ctypes.byref(mat), 1, ctypes.byref(light), (ctypes.c_float * 3)(0.3, 0.3, 0.3)
         )
         assert ok_up == 1
+
+        # Invalid BLAS refit arguments must fail closed
+        assert lib.rpt_update_mesh_vertices(eng, 0, None, None, 3) == 0
+        assert lib.rpt_update_mesh_vertices(eng, 99, eye_p, None, 3) == 0
+        assert lib.rpt_update_mesh_vertices(eng, 0, eye_p, None, 0) == 0
+        assert lib.rpt_update_mesh_vertices(eng, 0, eye_p, None, 999) == 0
 
         # 2. Odd resolutions + scale thrash (including NaN and out-of-range clamping)
         fd0 = _open_fd_count()
@@ -233,17 +253,18 @@ def run_kitless_renderer_adversarial() -> dict:
         "normals",
         "albedo",
         "instance_id_segmentation_fast",
+        "semantic_segmentation",
     ]
     sc.tiled_camera.renderer_cfg = RadeonPathTracerRendererCfg(
         samples_per_frame=2,
         max_bounces=2,
         render_scale=0.67,
-        batch_views=False,
+        batch_views=True,
     )
     scene = InteractiveScene(sc)
     sim.reset()
 
-    def _step_and_assert():
+    def _step_and_assert(expect_unmapped_zero: bool = False):
         for _ in range(2):
             scene.write_data_to_sim()
             sim.step()
@@ -255,30 +276,44 @@ def run_kitless_renderer_adversarial() -> dict:
         normals = out["normals"].torch
         albedo = out["albedo"].torch
         ids = out["instance_id_segmentation_fast"].torch
+        sem = out["semantic_segmentation"].torch
         assert tuple(rgba.shape) == (1, 384, 384, 4)
         assert tuple(rgb.shape) == (1, 384, 384, 3)
         assert tuple(depth.shape) == (1, 384, 384, 1)
         assert tuple(normals.shape) == (1, 384, 384, 3)
         assert tuple(albedo.shape) == (1, 384, 384, 4)
         assert tuple(ids.shape) == (1, 384, 384, 1)
+        assert tuple(sem.shape) == (1, 384, 384, 1)
         assert torch.equal(rgb, rgba[:, :, :, :3]), "RGB != RGBA[..., :3] (elif bug)"
         assert float(rgb.float().mean().item()) > 1.0, "RGB output is blank"
         assert torch.isfinite(depth).all() and torch.isfinite(normals).all()
+        if expect_unmapped_zero:
+            # With LUT {0: 77}, any prim_id > 0 must map to 0 (not clamped to 77)
+            oob_mask = ids > 0
+            if bool(oob_mask.any().item()):
+                assert bool((sem[oob_mask] == 0).all().item()), "OOB prim_id leaked LUT class instead of 0"
 
     fd_start = _open_fd_count()
     _step_and_assert()
     renderer = scene["tiled_camera"]._renderer
+    # Exercise semantic LUT edge cases: all-negative keys (must not crash), then sparse LUT {0: 77}
+    renderer.set_semantic_class_map({-5: 1, -1: 2})
+    _step_and_assert()
+    renderer.set_semantic_class_map({0: 77})
+    _step_and_assert(expect_unmapped_zero=True)
+    # Exercise both batch_views=True (default) and batch_views=False across scale transitions
     scales = [1.0, 0.5, float("nan"), 0.85, 0.67, 1.0, 0.5, 0.67]
-    for s in scales:
+    for i, s in enumerate(scales):
+        renderer.cfg.batch_views = (i % 2 == 0)
         renderer.set_render_scale(s)
-        _step_and_assert()
+        _step_and_assert(expect_unmapped_zero=True)
     fd_end = _open_fd_count()
     SimulationContext.clear_instance()
 
     assert fd_end - fd_start <= 2, f"FD leak in Kitless renderer scale thrash: {fd_start} -> {fd_end}"
     return {
-        "scale_transitions": len(scales) + 1,
-        "aovs_verified": 6,
+        "scale_transitions": len(scales) + 3,
+        "aovs_verified": 7,
         "kitless_fd_delta": fd_end - fd_start,
     }
 

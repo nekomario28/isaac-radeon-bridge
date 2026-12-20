@@ -80,10 +80,20 @@ def _to_numpy(arr: Any) -> np.ndarray:
     return np.asarray(arr)
 
 
+def _resize_hw_nearest(arr: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
+    """Nearest-neighbor resize for `(H, W)` or `(H, W, C)` arrays without extra dependencies."""
+    src_h, src_w = int(arr.shape[0]), int(arr.shape[1])
+    if src_h == target_h and src_w == target_w:
+        return arr
+    ys = (np.arange(target_h, dtype=np.int64) * src_h) // target_h
+    xs = (np.arange(target_w, dtype=np.int64) * src_w) // target_w
+    return arr[np.ix_(ys, xs)]
+
+
 def linear_rgb_to_srgb_rgba_u8(color_hdr: Any) -> np.ndarray:
     """Convert linear HDR `(H, W, 3|4)` array/tensor into Replicator `uint8 (H, W, 4)` RGBA."""
     c = _to_numpy(color_hdr).astype(np.float32, copy=False)
-    rgb = np.clip(c[..., :3], 0.0, 1.0)
+    rgb = np.clip(np.nan_to_num(c[..., :3], nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
     srgb = np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * np.power(np.maximum(rgb, 1e-7), 1.0 / 2.4) - 0.055)
     rgba = np.empty((*rgb.shape[:2], 4), dtype=np.uint8)
     rgba[..., :3] = np.clip(srgb * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
@@ -100,7 +110,7 @@ def ray_distance_to_image_plane(
     """Convert Euclidean ray distance `(H, W)` into planar camera-Z depth `(H, W)`."""
     h, w = ray_dist.shape[:2]
     d = ray_dist.astype(np.float32, copy=False)
-    miss = (d <= 0.0) | (d > 5.0e4) | (d > float(far_clip))
+    miss = (~np.isfinite(d)) | (d <= 0.0) | (d > 5.0e4) | (d > float(far_clip))
     if intrinsic_3x3 is None:
         fx = float(w)
         fy = float(h)
@@ -176,20 +186,26 @@ class RadeonReplicatorAnnotatorAdapter:
             raise ValueError(f"Unsupported Radeon Replicator annotator(s): {unknown}")
 
         out: dict[str, Any] = {}
+        target_hw: tuple[int, int] | None = None
 
-        if "rgb" in requested and color_aov is not None:
-            out["rgb"] = {
-                "data": linear_rgb_to_srgb_rgba_u8(color_aov),
-                "info": {"backend": BACKEND_ID},
-            }
+        if color_aov is not None:
+            rgb_u8 = linear_rgb_to_srgb_rgba_u8(color_aov)
+            target_hw = (int(rgb_u8.shape[0]), int(rgb_u8.shape[1]))
+            if "rgb" in requested:
+                out["rgb"] = {
+                    "data": rgb_u8,
+                    "info": {"backend": BACKEND_ID},
+                }
 
         nd_np: np.ndarray | None = None
         if normal_depth_aov is not None and any(
             k in requested for k in ("normals", "distance_to_camera", "distance_to_image_plane")
         ):
             nd_np = _to_numpy(normal_depth_aov).astype(np.float32, copy=False)
+            if target_hw is not None and nd_np.shape[:2] != target_hw:
+                nd_np = _resize_hw_nearest(nd_np, target_hw[0], target_hw[1])
             ray_d = nd_np[..., 3]
-            miss = (ray_d <= 0.0) | (ray_d > 5.0e4) | (ray_d > self.far_clip)
+            miss = (~np.isfinite(ray_d)) | (ray_d <= 0.0) | (ray_d > 5.0e4) | (ray_d > self.far_clip)
             clean_ray_d = np.where(miss, np.float32(0.0), ray_d).astype(np.float32)
 
             if "distance_to_camera" in requested:
@@ -204,7 +220,8 @@ class RadeonReplicatorAnnotatorAdapter:
                 }
             if "normals" in requested:
                 n4 = np.zeros((*nd_np.shape[:2], 4), dtype=np.float32)
-                n4[..., :3] = np.where(miss[..., None], 0.0, nd_np[..., :3])
+                n_xyz = np.nan_to_num(nd_np[..., :3], nan=0.0, posinf=0.0, neginf=0.0)
+                n4[..., :3] = np.where(miss[..., None], 0.0, n_xyz)
                 n4[..., 3] = np.where(miss, 0.0, 1.0)
                 out["normals"] = {
                     "data": n4,
@@ -219,6 +236,8 @@ class RadeonReplicatorAnnotatorAdapter:
             ids_np = _to_numpy(ids_aov)
             prim_ids_2d = ids_np[..., 0] if ids_np.ndim == 3 else ids_np
             prim_ids_2d = prim_ids_2d.astype(np.int32, copy=False)
+            if target_hw is not None and prim_ids_2d.shape[:2] != target_hw:
+                prim_ids_2d = _resize_hw_nearest(prim_ids_2d, target_hw[0], target_hw[1])
 
         if "instance_id_segmentation" in requested and prim_ids_2d is not None:
             # Replicator convention: 0 = background, prim_id + 1 = foreground instance ID.

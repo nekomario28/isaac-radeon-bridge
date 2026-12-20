@@ -289,6 +289,7 @@ public:
     }
 
     float renderScale() const { return renderScale_; }
+    bool sceneReady() const { return sceneReady_; }
 
     // Fast Domain Randomization: update GPU materials SSBO in-place without touching geometry/BLAS/TLAS.
     bool updateMaterials(const std::vector<GpuMaterialData>& materials) {
@@ -375,11 +376,11 @@ public:
         const float* positions3,
         const float* normals3,
         uint32_t vertCount) {
-        if (!sceneReady_ || !positions3 || instanceIdx >= cachedInstLayout_.size()) return false;
+        if (!sceneReady_ || !positions3 || vertCount == 0u || instanceIdx >= cachedInstLayout_.size()) return false;
         const auto& lay = cachedInstLayout_[instanceIdx];
         if (vertCount != lay.vertCount || lay.blasIndex >= blases_.size()) return false;
         auto& entry = blases_[lay.blasIndex];
-        if (!entry.verts.mapped || entry.vertCount != vertCount) return false;
+        if (!entry.verts.mapped || entry.vertCount != vertCount || entry.indexCount < 3u) return false;
 
         // 1. Update BLAS vertex input buffer in-place
         std::memcpy(entry.verts.mapped, positions3, VkDeviceSize(vertCount) * 3u * sizeof(float));
@@ -402,7 +403,7 @@ public:
                 // Recompute smooth vertex normals from updated positions + BLAS index buffer
                 std::vector<float> accumN(size_t(vertCount) * 3u, 0.0f);
                 const auto* idxPtr = static_cast<const uint32_t*>(entry.inds.mapped);
-                const uint32_t triCount = entry.indexCount / 3u;
+                const uint32_t triCount = idxPtr ? (entry.indexCount / 3u) : 0u;
                 for (uint32_t t = 0; t < triCount; ++t) {
                     const uint32_t i0 = idxPtr[t * 3 + 0];
                     const uint32_t i1 = idxPtr[t * 3 + 1];
@@ -1128,8 +1129,13 @@ public:
         const uint32_t cols = std::max<uint32_t>(
             1u, static_cast<uint32_t>(std::ceil(std::sqrt(static_cast<double>(numViews)))));
         const uint32_t rows = (numViews + cols - 1u) / cols;
-        const uint32_t atlasW = cols * tileW;
-        const uint32_t atlasH = rows * tileH;
+        const uint64_t atlasW64 = uint64_t(cols) * uint64_t(tileW);
+        const uint64_t atlasH64 = uint64_t(rows) * uint64_t(tileH);
+        if (atlasW64 == 0u || atlasH64 == 0u || atlasW64 > 16384u || atlasH64 > 16384u) {
+            return false;
+        }
+        const uint32_t atlasW = static_cast<uint32_t>(atlasW64);
+        const uint32_t atlasH = static_cast<uint32_t>(atlasH64);
         if (outCols) *outCols = cols;
         if (outRows) *outRows = rows;
 

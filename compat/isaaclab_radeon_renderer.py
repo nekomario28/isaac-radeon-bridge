@@ -1115,14 +1115,14 @@ if _ISAACLAB_AVAILABLE:
             """Register a prim_id -> semantic class_id LUT evaluated directly on GPU."""
             import torch
 
-            if not prim_to_class_id:
+            valid = {int(k): int(v) for k, v in (prim_to_class_id or {}).items() if int(k) >= 0}
+            if not valid:
                 self._semantic_class_lut_gpu = None
                 return
-            max_pid = max(int(k) for k in prim_to_class_id)
+            max_pid = max(valid)
             lut = torch.zeros(max_pid + 1, dtype=torch.int32, device="cuda")
-            for pid, cid in prim_to_class_id.items():
-                if int(pid) >= 0:
-                    lut[int(pid)] = int(cid)
+            for pid, cid in valid.items():
+                lut[pid] = cid
             self._semantic_class_lut_gpu = lut
 
         def randomize_materials(
@@ -2019,7 +2019,9 @@ if _ISAACLAB_AVAILABLE:
                 aw = atlas_cols * w
                 ah = atlas_rows * h
 
-                def _unpack_tiles(atlas_t: Any) -> Any:
+                def _unpack_tiles(atlas_t: Any, mode: str = "nearest") -> Any:
+                    if int(atlas_t.shape[0]) != ah or int(atlas_t.shape[1]) != aw:
+                        atlas_t = self._resize_aov_hwc(atlas_t, ah, aw, mode=mode)
                     c_dim = atlas_t.shape[-1]
                     return (
                         atlas_t.reshape(atlas_rows, h, atlas_cols, w, c_dim)
@@ -2028,7 +2030,7 @@ if _ISAACLAB_AVAILABLE:
                     )
 
                 if need_color:
-                    color_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "color").as_torch_tensor())
+                    color_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "color").as_torch_tensor(), mode="bilinear")
                     need_srgb = str(RenderBufferKind.RGBA) in outs or str(RenderBufferKind.RGB) in outs
                     srgb_u8 = self._linear_to_srgb_u8(color_tiles[:, :, :, :3]) if need_srgb else None
                     if str(RenderBufferKind.RGBA) in outs:
@@ -2041,12 +2043,12 @@ if _ISAACLAB_AVAILABLE:
                         outs[str(RenderBufferKind.RGB_HDR)].torch.copy_(color_tiles[:, :, :, :3].float())
 
                 if need_normal:
-                    nd_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "normal").as_torch_tensor())
+                    nd_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "normal").as_torch_tensor(), mode="nearest")
                     if str(RenderBufferKind.NORMALS) in outs:
                         outs[str(RenderBufferKind.NORMALS)].torch.copy_(nd_tiles[:, :, :, :3])
 
                     ray_d = nd_tiles[:, :, :, 3:4]
-                    is_miss = (ray_d > 5.0e4) | (ray_d > far_clip) | (ray_d <= 0.0)
+                    is_miss = (~torch.isfinite(ray_d)) | (ray_d > 5.0e4) | (ray_d > far_clip) | (ray_d <= 0.0)
                     bg_val = far_clip if self.cfg.depth_clipping_behavior == "max" else 0.0
                     clean_ray_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d)
 
@@ -2073,21 +2075,22 @@ if _ISAACLAB_AVAILABLE:
                             outs[str(RenderBufferKind.DISTANCE_TO_IMAGE_PLANE)].torch.copy_(plane_d)
 
                 if need_albedo:
-                    alb_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "albedo").as_torch_tensor())
+                    alb_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "albedo").as_torch_tensor(), mode="bilinear")
                     dst_alb = outs[str(RenderBufferKind.ALBEDO)].torch
                     dst_alb[:, :, :, :3].copy_(self._linear_to_srgb_u8(alb_tiles[:, :, :, :3]))
                     dst_alb[:, :, :, 3].fill_(255)
 
                 if need_ids:
-                    ids_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "ids").as_torch_tensor())
+                    ids_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "ids").as_torch_tensor(), mode="nearest")
                     prim_ids = ids_tiles[:, :, :, 0:1]
                     if str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST) in outs:
                         outs[str(RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST)].torch.copy_(prim_ids)
                     if sem_key is not None and sem_key in outs:
                         if self._semantic_class_lut_gpu is not None:
                             lut = self._semantic_class_lut_gpu
-                            clamped = prim_ids.long().clamp(0, int(lut.shape[0]) - 1)
-                            sem_t = torch.where(prim_ids >= 0, lut[clamped], torch.zeros_like(prim_ids))
+                            in_range = (prim_ids >= 0) & (prim_ids < int(lut.shape[0]))
+                            safe_idx = torch.where(in_range, prim_ids.long(), torch.zeros_like(prim_ids, dtype=torch.long))
+                            sem_t = torch.where(in_range, lut[safe_idx], torch.zeros_like(prim_ids))
                         else:
                             sem_t = torch.where(prim_ids >= 0, prim_ids + 1, torch.zeros_like(prim_ids))
                         outs[sem_key].torch.copy_(sem_t)
@@ -2146,7 +2149,7 @@ if _ISAACLAB_AVAILABLE:
                             outs[str(RenderBufferKind.NORMALS)].torch[vi].copy_(nd_t[:, :, :3])
 
                         ray_d = nd_t[:, :, 3:4]
-                        is_miss = (ray_d > 5.0e4) | (ray_d > far_clip) | (ray_d <= 0.0)
+                        is_miss = (~torch.isfinite(ray_d)) | (ray_d > 5.0e4) | (ray_d > far_clip) | (ray_d <= 0.0)
                         bg_val = far_clip if self.cfg.depth_clipping_behavior == "max" else 0.0
                         clean_ray_d = torch.where(is_miss, torch.full_like(ray_d, bg_val), ray_d)
 
@@ -2179,8 +2182,9 @@ if _ISAACLAB_AVAILABLE:
                         if sem_key is not None and sem_key in outs:
                             if self._semantic_class_lut_gpu is not None:
                                 lut = self._semantic_class_lut_gpu
-                                clamped = prim_ids.long().clamp(0, int(lut.shape[0]) - 1)
-                                sem_t = torch.where(prim_ids >= 0, lut[clamped], torch.zeros_like(prim_ids))
+                                in_range = (prim_ids >= 0) & (prim_ids < int(lut.shape[0]))
+                                safe_idx = torch.where(in_range, prim_ids.long(), torch.zeros_like(prim_ids, dtype=torch.long))
+                                sem_t = torch.where(in_range, lut[safe_idx], torch.zeros_like(prim_ids))
                             else:
                                 sem_t = torch.where(prim_ids >= 0, prim_ids + 1, torch.zeros_like(prim_ids))
                             outs[sem_key].torch[vi].copy_(sem_t)

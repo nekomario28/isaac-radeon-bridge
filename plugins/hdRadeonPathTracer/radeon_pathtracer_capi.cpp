@@ -384,7 +384,10 @@ int rpt_render_frame(
     int z_up,
     int flip_y) {
     auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
-    if (!eng || !inv_view16 || !inv_proj16 || !view_proj16) return 0;
+    if (!eng || !eng->sceneReady() || width == 0u || height == 0u || width > 16384u || height > 16384u ||
+        !inv_view16 || !inv_proj16 || !view_proj16) {
+        return 0;
+    }
     try {
         eng->renderPass(
             width,
