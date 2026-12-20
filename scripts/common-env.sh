@@ -218,8 +218,6 @@ isaac_radeon_detect_hip_dgpu_index() {
 }
 
 isaac_radeon_apply_rocm_arch_overrides() {
-  [[ "${ISAAC_RADEON_NO_AUTO_HSA_OVERRIDE:-0}" == "1" ]] && return 0
-  [[ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]] && return 0
   local pci_id="${ISAAC_RADEON_VK_DEVICE:-${MESA_VK_DEVICE_SELECT:-}}"
   pci_id="${pci_id%!}"
   if [[ -z "$pci_id" ]]; then
@@ -234,7 +232,7 @@ isaac_radeon_apply_rocm_arch_overrides() {
   export ISAAC_RADEON_GPU_TIER="$tier"
   export ISAAC_RADEON_GPU_ARCH="$arch"
   export ISAAC_RADEON_GPU_GFX="$gfx"
-  if [[ -n "$override" ]]; then
+  if [[ "${ISAAC_RADEON_NO_AUTO_HSA_OVERRIDE:-0}" != "1" && -z "${HSA_OVERRIDE_GFX_VERSION:-}" && -n "$override" ]]; then
     export HSA_OVERRIDE_GFX_VERSION="$override"
     echo "HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION} (auto-configured for ${pci_id})"
   fi

@@ -1322,11 +1322,11 @@ static void maybe_patch_glew_semaphore_param_slot() {
             return;
         }
     }
-    void *cur = *slot;
+    void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     void *wrapper = reinterpret_cast<void *>(&radeon_glSemaphoreParameterui64vEXT);
     if (cur && cur != wrapper) {
         g_real_gl_sem_param.store(reinterpret_cast<pfn_gl_sem_param_ui64v_t>(cur), std::memory_order_release);
-        *slot = wrapper;
+        __atomic_compare_exchange_n(slot, &cur, wrapper, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     }
 }
 

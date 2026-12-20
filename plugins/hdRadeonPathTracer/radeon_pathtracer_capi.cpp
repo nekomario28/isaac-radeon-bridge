@@ -104,10 +104,15 @@ int rpt_upload_textures(
     int32_t env_tex_id) {
     auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
     if (!eng) return 0;
+    if (count > 0u && (!widths || !heights || !is_srgb || !rgba_ptrs)) return 0;
     try {
         std::vector<radeon_pt::TextureInput> texs;
         texs.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
+            if (!rgba_ptrs[i] || widths[i] == 0u || heights[i] == 0u ||
+                widths[i] > 16384u || heights[i] > 16384u) {
+                return 0;
+            }
             radeon_pt::TextureInput t{};
             t.width = widths[i];
             t.height = heights[i];
@@ -126,7 +131,7 @@ int rpt_upload_textures(
 
 int rpt_upload_udim_table(void* handle, const int32_t* entries, uint32_t count) {
     auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
-    if (!eng) return 0;
+    if (!eng || (count > 0u && !entries)) return 0;
     try {
         std::vector<int32_t> tbl;
         if (entries && count > 0) {
@@ -150,7 +155,10 @@ int rpt_upload_scene(
     const RptLightDesc* lights_in,
     const float* dome_tint3) {
     auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
-    if (!eng) return 0;
+    if (!eng || (mesh_count > 0u && !meshes_in) || (mat_count > 0u && !mats_in) ||
+        (light_count > 0u && !lights_in)) {
+        return 0;
+    }
     try {
         std::vector<radeon_pt::MeshInput> meshes;
         meshes.reserve(mesh_count);
@@ -253,7 +261,7 @@ int rpt_upload_scene(
 
 int rpt_update_transforms(void* handle, const float* transforms12, uint32_t count) {
     auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
-    if (!eng) return 0;
+    if (!eng || (count > 0u && !transforms12)) return 0;
     try {
         return eng->updateInstanceTransforms(transforms12, count) ? 1 : 0;
     } catch (const std::exception& e) {
@@ -311,7 +319,7 @@ int rpt_update_lights(
     const float* dome_tint3,
     float hdri_yaw_rad) {
     auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
-    if (!eng) return 0;
+    if (!eng || (light_count > 0u && !lights_in)) return 0;
     try {
         std::vector<radeon_pt::GpuLightData> lights;
         lights.reserve(light_count);
@@ -442,7 +450,7 @@ int rpt_render_batch(
     uint32_t* out_cols,
     uint32_t* out_rows) {
     auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
-    if (!eng || !inv_views16 || !inv_projs16 || !view_projs16 || num_views == 0u) return 0;
+    if (!eng || !eng->sceneReady() || !inv_views16 || !inv_projs16 || !view_projs16 || num_views == 0u) return 0;
     try {
         return eng->renderMultiViewPass(
             tile_w,

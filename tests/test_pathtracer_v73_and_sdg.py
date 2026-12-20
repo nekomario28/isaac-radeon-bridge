@@ -433,6 +433,122 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("entry.indexCount < 3u", vk_hpp)
         self.assertIn("idxPtr ? (entry.indexCount / 3u) : 0u", vk_hpp)
 
+    def test_wave3_common_env_render_scale_not_shadowed_by_hsa_override(self) -> None:
+        # Bug #12a: pre-existing HSA_OVERRIDE_GFX_VERSION or ISAAC_RADEON_NO_AUTO_HSA_OVERRIDE=1
+        # must NOT skip GPU tier classification or ISAAC_RADEON_PT_RENDER_SCALE auto-tuning.
+        cmd = (
+            "source scripts/common-env.sh && "
+            "export ISAAC_RADEON_VK_DEVICE=1002:1586! && "
+            "export HSA_OVERRIDE_GFX_VERSION=11.5.1 && "
+            "unset ISAAC_RADEON_PT_RENDER_SCALE && "
+            "isaac_radeon_apply_rocm_arch_overrides && "
+            "printf '%s|%s|%s|%s' \"$ISAAC_RADEON_GPU_TIER\" \"$ISAAC_RADEON_GPU_ARCH\" "
+            "\"$ISAAC_RADEON_PT_RENDER_SCALE\" \"$HSA_OVERRIDE_GFX_VERSION\""
+        )
+        res = subprocess.run(["bash", "-c", cmd], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
+        self.assertEqual(res.stdout.strip(), "2|RDNA3.5|0.75|11.5.1")
+
+        cmd_no_auto = (
+            "source scripts/common-env.sh && "
+            "export ISAAC_RADEON_VK_DEVICE=1002:13c0! && "
+            "export ISAAC_RADEON_NO_AUTO_HSA_OVERRIDE=1 && "
+            "unset HSA_OVERRIDE_GFX_VERSION ISAAC_RADEON_PT_RENDER_SCALE && "
+            "isaac_radeon_apply_rocm_arch_overrides && "
+            "printf '%s|%s|%s|%s' \"$ISAAC_RADEON_GPU_TIER\" \"$ISAAC_RADEON_GPU_ARCH\" "
+            "\"$ISAAC_RADEON_PT_RENDER_SCALE\" \"${HSA_OVERRIDE_GFX_VERSION:-unset}\""
+        )
+        res2 = subprocess.run(["bash", "-c", cmd_no_auto], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
+        self.assertEqual(res2.stdout.strip(), "3|RDNA2_IGPU|0.50|unset")
+
+    def test_wave3_sitecustomize_parses_render_scale_and_survives_bad_env(self) -> None:
+        # Bug #12b: _make_radeon_pathtracer_cfg must forward ISAAC_RADEON_PT_RENDER_SCALE and ignore malformed env vars.
+        import os
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location(
+            "isaaclab_radeon_sitecustomize",
+            REPO_ROOT / "compat" / "isaaclab-radeon-site" / "sitecustomize.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        captured: dict[str, object] = {}
+
+        def _fake_cfg(**kwargs: object) -> dict[str, object]:
+            captured.clear()
+            captured.update(kwargs)
+            return dict(kwargs)
+
+        fake_pt = type("FakePT", (), {"RadeonPathTracerRendererCfg": staticmethod(_fake_cfg)})()
+        with mock.patch.object(mod.importlib, "import_module", return_value=fake_pt):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ISAAC_RADEON_PT_SPP": "not_an_int",
+                    "ISAAC_RADEON_PT_BOUNCES": "3",
+                    "ISAAC_RADEON_PT_RENDER_SCALE": "0.67",
+                },
+                clear=False,
+            ):
+                out = mod._make_radeon_pathtracer_cfg()
+                self.assertEqual(out["max_bounces"], 3)
+                self.assertAlmostEqual(float(out["render_scale"]), 0.67)
+                self.assertNotIn("samples_per_frame", out)
+
+            with mock.patch.dict(
+                os.environ,
+                {"ISAAC_RADEON_PT_RENDER_SCALE": "nan"},
+                clear=False,
+            ):
+                out_nan = mod._make_radeon_pathtracer_cfg()
+                self.assertNotIn("render_scale", out_nan)
+
+    def test_wave3_sensors_ownership_bounds_and_native_guards(self) -> None:
+        from unittest import mock
+
+        sys.path.insert(0, str(REPO_ROOT / "compat" / "python"))
+        from isaac_radeon_sensors import RadeonCamera, RadeonLidar, RadeonReplicatorAnnotator
+
+        # Bug #16: annotator closes owned camera on detach(), does not close caller-owned camera
+        ann = RadeonReplicatorAnnotator("rgb")
+        ann.attach("/World/AutoCam")
+        owned_cam = ann._camera
+        self.assertIsNotNone(owned_cam)
+        with mock.patch.object(owned_cam, "close") as m_close:
+            ann.detach()
+            m_close.assert_called_once()
+
+        external_cam = RadeonCamera(prim_path="/World/ExtCam", resolution=(8, 8))
+        ann.attach(external_cam)
+        with mock.patch.object(external_cam, "close") as m_ext_close:
+            ann.detach()
+            m_ext_close.assert_not_called()
+
+        # Bug #17: RadeonLidar sanitizes degenerate/NaN range & elevation parameters
+        lidar = RadeonLidar(
+            prim_path="/World/Lidar",
+            min_range=-5.0,
+            max_range=-1.0,
+            min_elevation_deg=float("nan"),
+            max_elevation_deg=float("inf"),
+        )
+        self.assertGreaterEqual(lidar.min_range, 0.0)
+        self.assertGreater(lidar.max_range, lidar.min_range)
+        self.assertTrue(np.isfinite(lidar.min_elevation_deg) and np.isfinite(lidar.max_elevation_deg))
+        frame = lidar.get_current_frame()
+        self.assertEqual(frame["num_points"], 0)
+
+        # Bug #13 & #15: C ABI null/OOB guards and atomic GLEW slot patch
+        capi_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
+        shim_cpp = (REPO_ROOT / "compat/pxr-storm-shadow-shim.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (count > 0u && (!widths || !heights || !is_srgb || !rgba_ptrs)) return 0;", capi_cpp)
+        self.assertIn("if (!eng || (count > 0u && !entries)) return 0;", capi_cpp)
+        self.assertIn("(mesh_count > 0u && !meshes_in) || (mat_count > 0u && !mats_in)", capi_cpp)
+        self.assertIn("if (!eng || (count > 0u && !transforms12)) return 0;", capi_cpp)
+        self.assertIn("if (!eng || (light_count > 0u && !lights_in)) return 0;", capi_cpp)
+        self.assertIn("__atomic_compare_exchange_n(slot", shim_cpp)
+
 
 if __name__ == "__main__":
     unittest.main()

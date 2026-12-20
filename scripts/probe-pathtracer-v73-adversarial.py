@@ -154,6 +154,19 @@ def run_capi_adversarial() -> dict:
         # 1. Degenerate/invalid inputs must fail closed cleanly (no crash)
         ok_unready = lib.rpt_render_frame(eng, 64, 64, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)
         assert ok_unready == 0, f"unready render should fail closed: {ok_unready}"
+        c_cols, c_rows = ctypes.c_uint32(0), ctypes.c_uint32(0)
+        ok_unready_batch = lib.rpt_render_batch(
+            eng, 64, 64, 1, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0,
+            ctypes.byref(c_cols), ctypes.byref(c_rows),
+        )
+        assert ok_unready_batch == 0, f"unready batch render should fail closed: {ok_unready_batch}"
+        assert lib.rpt_upload_textures(eng, 1, None, None, None, None, -1) == 0
+        assert lib.rpt_upload_udim_table(eng, None, 4) == 0
+        assert lib.rpt_upload_scene(eng, 1, None, 0, None, 0, None, None) == 0
+        assert lib.rpt_upload_scene(eng, 0, None, 1, None, 0, None, None) == 0
+        assert lib.rpt_upload_scene(eng, 0, None, 0, None, 1, None, None) == 0
+        assert lib.rpt_update_transforms(eng, None, 1) == 0
+        assert lib.rpt_update_lights(eng, 1, None, None, ctypes.c_float(0.0)) == 0
         ok_empty = lib.rpt_upload_scene(eng, 0, None, 0, None, 0, None, (ctypes.c_float * 3)(0.2, 0.2, 0.2))
         assert ok_empty == 1, f"empty scene upload failed: {ok_empty}"
         ok_zero_w = lib.rpt_render_frame(eng, 0, 64, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0)
@@ -162,7 +175,6 @@ def run_capi_adversarial() -> dict:
         assert ok_zero_w == 0 and ok_zero_h == 0 and ok_huge == 0, (
             f"zero/huge render dims should fail closed: {(ok_zero_w, ok_zero_h, ok_huge)}"
         )
-        c_cols, c_rows = ctypes.c_uint32(0), ctypes.c_uint32(0)
         ok_huge_batch = lib.rpt_render_batch(
             eng, 10000, 10000, 4, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 0, 1, 0,
             ctypes.byref(c_cols), ctypes.byref(c_rows),
@@ -216,15 +228,45 @@ def run_capi_adversarial() -> dict:
                 else:
                     assert ew <= w and eh <= h and ew >= 16 and eh >= 16
 
-        # 3. 100x FD + VRAM churn
+        # 3. 100x FD + 120-frame multi-res / DR VRAM soak
         lib.rpt_set_render_scale(eng, ctypes.c_float(0.67))
         lib.rpt_render_frame(eng, 320, 240, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 1, 1, 0)
+
+        def _vram_used_bytes() -> int:
+            total = 0
+            for p in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_used")):
+                try:
+                    total += int(p.read_text(encoding="utf-8").strip())
+                except OSError:
+                    pass
+            return total
+
         fd_churn_0 = _open_fd_count()
         for _ in range(100):
             _export_import_read_close(lib, eng, hip, "color")
         fd_churn_1 = _open_fd_count()
+
+        # Warm steady-state targets, then soak 120 frames alternating scales + DR updates
+        for w, h, sc in ((640, 360, 0.67), (320, 240, 0.5), (640, 360, 1.0)):
+            lib.rpt_set_render_scale(eng, ctypes.c_float(sc))
+            lib.rpt_render_frame(eng, w, h, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 1, 1, 0)
+        vram_soak_0 = _vram_used_bytes()
+        fd_soak_0 = _open_fd_count()
+        for step in range(120):
+            w, h, sc = ((640, 360, 0.67), (320, 240, 0.5), (640, 360, 1.0))[step % 3]
+            lib.rpt_set_render_scale(eng, ctypes.c_float(sc))
+            dome_arr = (ctypes.c_float * 3)(0.2 + 0.002 * step, 0.3, 0.4)
+            assert lib.rpt_update_lights(eng, 1, ctypes.byref(light), dome_arr, ctypes.c_float(0.05 * step)) == 1
+            assert lib.rpt_render_frame(eng, w, h, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 1, 1, 0) == 1
+            if step % 15 == 0:
+                _export_import_read_close(lib, eng, hip, "color")
+        vram_soak_1 = _vram_used_bytes()
+        fd_soak_1 = _open_fd_count()
+        vram_delta_mb = round((vram_soak_1 - vram_soak_0) / (1024.0 * 1024.0), 2)
         fd1 = _open_fd_count()
         assert fd_churn_1 - fd_churn_0 == 0, f"FD leak in 100x churn: {fd_churn_0} -> {fd_churn_1}"
+        assert fd_soak_1 - fd_soak_0 == 0, f"FD leak in 120-frame soak: {fd_soak_0} -> {fd_soak_1}"
+        assert vram_delta_mb < 64.0, f"VRAM leak in 120-frame soak: +{vram_delta_mb} MiB"
         assert fd1 - fd0 <= 2, f"FD leak in odd-res thrash: {fd0} -> {fd1}"
     finally:
         lib.rpt_destroy(eng)
@@ -232,6 +274,8 @@ def run_capi_adversarial() -> dict:
     return {
         "odd_res_scale_cases": len(test_matrix),
         "churn_100x_fd_delta": fd_churn_1 - fd_churn_0,
+        "soak_120_fd_delta": fd_soak_1 - fd_soak_0,
+        "soak_120_vram_delta_mb": vram_delta_mb,
         "total_capi_fd_delta": fd1 - fd0,
     }
 

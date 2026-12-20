@@ -31,6 +31,7 @@ from __future__ import annotations
 import importlib
 import importlib.abc
 import importlib.machinery
+import math
 import os
 import sys
 from pathlib import Path
@@ -46,11 +47,24 @@ def _make_radeon_pathtracer_cfg():
         return None
     kwargs: dict[str, object] = {}
     if "ISAAC_RADEON_PT_SPP" in os.environ:
-        kwargs["samples_per_frame"] = max(1, int(os.environ["ISAAC_RADEON_PT_SPP"]))
+        try:
+            kwargs["samples_per_frame"] = max(1, int(os.environ["ISAAC_RADEON_PT_SPP"]))
+        except ValueError:
+            pass
     if "ISAAC_RADEON_PT_BOUNCES" in os.environ:
-        kwargs["max_bounces"] = max(1, int(os.environ["ISAAC_RADEON_PT_BOUNCES"]))
+        try:
+            kwargs["max_bounces"] = max(1, int(os.environ["ISAAC_RADEON_PT_BOUNCES"]))
+        except ValueError:
+            pass
     if "ISAAC_RADEON_PT_DENOISE" in os.environ:
         kwargs["enable_denoise"] = os.environ["ISAAC_RADEON_PT_DENOISE"] != "0"
+    if "ISAAC_RADEON_PT_RENDER_SCALE" in os.environ:
+        try:
+            sc = float(os.environ["ISAAC_RADEON_PT_RENDER_SCALE"])
+            if math.isfinite(sc):
+                kwargs["render_scale"] = max(0.5, min(1.0, sc))
+        except ValueError:
+            pass
     return cfg_cls(**kwargs)
 
 

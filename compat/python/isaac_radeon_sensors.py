@@ -148,16 +148,23 @@ def _extract_stage_triangles_usd(
                 [[xform.Transform(Gf.Vec3d(p[0], p[1], p[2]))[k] for k in range(3)] for p in pts],
                 dtype=np.float32,
             )
+            n_pts = int(wpts.shape[0])
+            n_idx = len(indices)
             cursor = 0
             for c in counts:
-                if c >= 3:
-                    i0 = indices[cursor]
-                    for k in range(1, c - 1):
-                        v0_list.append(wpts[i0])
-                        v1_list.append(wpts[indices[cursor + k]])
-                        v2_list.append(wpts[indices[cursor + k + 1]])
-                        tri_pid_list.append(pid)
-                cursor += c
+                c_int = int(c)
+                if c_int >= 3 and cursor + c_int <= n_idx:
+                    i0 = int(indices[cursor])
+                    if 0 <= i0 < n_pts:
+                        for k in range(1, c_int - 1):
+                            i1 = int(indices[cursor + k])
+                            i2 = int(indices[cursor + k + 1])
+                            if 0 <= i1 < n_pts and 0 <= i2 < n_pts:
+                                v0_list.append(wpts[i0])
+                                v1_list.append(wpts[i1])
+                                v2_list.append(wpts[i2])
+                                tri_pid_list.append(pid)
+                cursor += max(0, c_int)
         elif prim.IsA(UsdGeom.Cube):
             cube = UsdGeom.Cube(prim)
             half = float(cube.GetSizeAttr().Get() or 2.0) * 0.5
@@ -641,7 +648,9 @@ class RadeonCamera:
     def _render_aovs(self) -> dict[str, Any]:
         w, h = self.resolution
         K = self.get_intrinsics_matrix()
-        fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+        fx = max(abs(float(K[0, 0])), 1e-6)
+        fy = max(abs(float(K[1, 1])), 1e-6)
+        cx, cy = float(K[0, 2]), float(K[1, 2])
 
         xs = (np.arange(w, dtype=np.float32) + 0.5 - cx) / fx
         ys = -(np.arange(h, dtype=np.float32) + 0.5 - cy) / fy
@@ -974,24 +983,41 @@ class RadeonReplicatorAnnotator:
             )
         self.name = str(annotator_name)
         self._camera: RadeonCamera | None = camera
+        self._owns_camera = False
 
     def attach(self, render_products: Any) -> None:
+        self.detach()
         target = render_products[0] if isinstance(render_products, (list, tuple)) and render_products else render_products
         if isinstance(target, RadeonRenderProduct):
             self._camera = target.camera
+            self._owns_camera = False
         elif isinstance(target, RadeonCamera):
             self._camera = target
+            self._owns_camera = False
         elif isinstance(target, str):
             cam = RadeonCamera(prim_path=target)
             cam.initialize()
             self._camera = cam
+            self._owns_camera = True
         else:
             raise TypeError(
                 f"Expected RadeonRenderProduct, RadeonCamera, or USD camera prim path, got {type(target).__name__}"
             )
 
     def detach(self) -> None:
+        if self._owns_camera and self._camera is not None:
+            try:
+                self._camera.close()
+            except Exception:
+                pass
         self._camera = None
+        self._owns_camera = False
+
+    def __del__(self) -> None:
+        try:
+            self.detach()
+        except Exception:
+            pass
 
     def get_data(self, device: str = "cpu") -> Any:
         del device
@@ -1046,10 +1072,12 @@ class RadeonLidar:
         )
         self.horizontal_samples = max(4, int(horizontal_samples))
         self.vertical_channels = max(1, int(vertical_channels))
-        self.min_elevation_deg = float(min_elevation_deg)
-        self.max_elevation_deg = float(max_elevation_deg)
-        self.min_range = float(min_range)
-        self.max_range = float(max_range)
+        self.min_elevation_deg = float(min_elevation_deg) if math.isfinite(float(min_elevation_deg)) else -15.0
+        self.max_elevation_deg = float(max_elevation_deg) if math.isfinite(float(max_elevation_deg)) else 15.0
+        raw_min_r = float(min_range)
+        raw_max_r = float(max_range)
+        self.min_range = max(0.0, raw_min_r) if math.isfinite(raw_min_r) else 0.2
+        self.max_range = max(self.min_range + 1e-3, raw_max_r) if math.isfinite(raw_max_r) else max(self.min_range + 1.0, 30.0)
         self._stage: Any = None
         self._override_triangles: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         self._p17_backend: Any | None = None
@@ -1210,6 +1238,7 @@ class RadeonExperimentalLidar:
             if stage is not None:
                 for idx, p in enumerate(path_list):
                     xf = UsdGeom.Xform.Define(stage, p)
+                    xf.ClearXformOpOrder()
                     prim = xf.GetPrim()
                     if translations is not None and idx < len(translations):
                         t = translations[idx]
