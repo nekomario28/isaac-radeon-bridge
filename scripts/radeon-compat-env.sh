@@ -86,15 +86,24 @@ isaac_radeon_configure_runtime_env() {
   local root="${1:-$(isaac_radeon_resolve_repo_root)}"
   local isaac="${2:-}"
   if [[ -z "$isaac" ]]; then
-    isaac="$(isaac_radeon_detect_isaac_root)" || {
+    isaac="$(isaac_radeon_detect_isaac_root 2>/dev/null || true)"
+    if [[ -z "$isaac" && "${ISAAC_RADEON_ALLOW_NO_ISAAC:-0}" != "1" ]]; then
       echo "isaac-radeon-bridge: Isaac Sim installation not found." >&2
       echo "Set ISAAC_ROOT to your Isaac Sim directory (containing kit/kit)." >&2
       return 2
-    }
+    fi
   fi
 
-  # Preserve caller's PYTHONNOUSERSITE / ISAAC_RADEON_WARP_VERSION while reusing
-  # common-env.sh's Vulkan discrete Radeon GPU auto-selector.
+  # Preserve caller's shell options (so `source setup_python_env.sh` in an
+  # interactive bash shell never leaks `set -euo pipefail` from common-env.sh),
+  # plus caller's PYTHONNOUSERSITE / ISAAC_RADEON_WARP_VERSION.
+  local _irb_had_e=0 _irb_had_u=0 _irb_had_pipefail=0
+  [[ $- == *e* ]] && _irb_had_e=1
+  [[ $- == *u* ]] && _irb_had_u=1
+  if [[ -n "${BASH_VERSION:-}" ]]; then
+    shopt -qo pipefail && _irb_had_pipefail=1
+  fi
+
   local py_no_user_was_set=0 saved_py_no_user=""
   local warp_ver_was_set=0 saved_warp_ver=""
   if [[ -v PYTHONNOUSERSITE ]]; then
@@ -108,6 +117,12 @@ isaac_radeon_configure_runtime_env() {
 
   # shellcheck source=scripts/common-env.sh
   source "$root/scripts/common-env.sh"
+  (( _irb_had_e == 0 )) && set +e
+  (( _irb_had_u == 0 )) && set +u
+  if [[ -n "${BASH_VERSION:-}" ]] && (( _irb_had_pipefail == 0 )); then
+    set +o pipefail
+  fi
+
   isaac_radeon_select_vulkan_device
   isaac_radeon_apply_rocm_arch_overrides
 
@@ -123,18 +138,20 @@ isaac_radeon_configure_runtime_env() {
   fi
 
   export ISAAC_RADEON_BRIDGE_ROOT="$root"
-  export ISAAC_ROOT="$isaac"
-  export ISAAC_PATH="$isaac"
-  if [[ ! -x "$isaac/kit/python/bin/python3" && -z "${ISAAC_RADEON_PIP_PYTHON:-}" ]]; then
-    local _py_cand=""
-    for _py_cand in "${PYTHONEXE:-}" "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" "$PWD/.venv/bin/python" "$(command -v python3 2>/dev/null || true)"; do
-      if [[ -n "$_py_cand" && -x "$_py_cand" ]] && "$_py_cand" -c "import isaacsim" >/dev/null 2>&1; then
-        export ISAAC_RADEON_PIP_PYTHON="$_py_cand"
-        break
-      fi
-    done
+  if [[ -n "$isaac" ]]; then
+    export ISAAC_ROOT="$isaac"
+    export ISAAC_PATH="$isaac"
+    if [[ ! -x "$isaac/kit/python/bin/python3" && -z "${ISAAC_RADEON_PIP_PYTHON:-}" ]]; then
+      local _py_cand=""
+      for _py_cand in "${PYTHONEXE:-}" "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" "$PWD/.venv/bin/python" "$(command -v python3 2>/dev/null || true)"; do
+        if [[ -n "$_py_cand" && -x "$_py_cand" ]] && "$_py_cand" -c "import isaacsim" >/dev/null 2>&1; then
+          export ISAAC_RADEON_PIP_PYTHON="$_py_cand"
+          break
+        fi
+      done
+    fi
+    export CARB_APP_PATH="$isaac/kit"
   fi
-  export CARB_APP_PATH="$isaac/kit"
   export EXP_PATH="$root/compat/apps"
   export RESOURCE_NAME="${RESOURCE_NAME:-IsaacSim}"
   # Enable transparent Vulkan Ray-Query Camera/LidarRtx and Replicator SDG compatibility hooks by default

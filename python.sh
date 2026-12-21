@@ -88,7 +88,15 @@ if [[ -n "${CONDA_PREFIX:-}" ]]; then
 fi
 
 if [[ "$use_lldb" == true ]]; then
+  if [[ "$use_newton" == true ]]; then
+    lldb -o run "$python_exe" -- "${filtered_args[@]}"
+    exit $?
+  fi
   exec lldb -o run "$python_exe" -- "${filtered_args[@]}"
 else
+  if [[ "$use_newton" == true ]]; then
+    "$python_exe" "${filtered_args[@]}"
+    exit $?
+  fi
   exec "$python_exe" "${filtered_args[@]}"
 fi

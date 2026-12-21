@@ -114,7 +114,7 @@ classify_amd_pci_id() {
     7551)
       echo "RDNA4|gfx1201|Radeon AI PRO R9700 32 GB (Navi 48, ROCm 6.4+ / 7.x native)"
       ;;
-    7550)
+    7550|7552)
       echo "RDNA4|gfx1201|RX 9070 / 9070 XT / 9070 GRE (Navi 48, ROCm 6.4+ / 7.x native)"
       ;;
     7590)
@@ -137,6 +137,9 @@ classify_amd_pci_id() {
     150e)
       echo "RDNA3.5|gfx1150|Radeon 890M / Strix Point APU (unified memory, ROCm 6.4+ / 7.x)"
       ;;
+    1114)
+      echo "RDNA3.5|gfx1152|Radeon 860M/840M / Krackan Point APU (unified memory, ROCm 6.4+ / 7.x)"
+      ;;
     15bf|15c8)
       echo "RDNA3|gfx1103|Radeon 780M/760M APU (auto HSA_OVERRIDE_GFX_VERSION=11.0.0)"
       ;;
@@ -153,7 +156,7 @@ classify_amd_pci_id() {
     743f|7422)
       echo "RDNA2|gfx1034|RX 6400/6500 XT (Navi 24, Vulkan OK; ROCm limited)"
       ;;
-    13c0|164e)
+    13c0|164e|1681|1638)
       echo "RDNA2_IGPU|gfx1036|Ryzen 7000/9000 iGPU (select discrete Radeon dGPU via MESA_VK_DEVICE_SELECT)"
       ;;
     *)
@@ -279,7 +282,9 @@ fi
 
 if [[ "$MODE" == "bootstrap" ]]; then
   if [[ "${ISAAC_RADEON_NO_PREBUILT:-0}" != "1" && -x "$ROOT/scripts/install-prebuilt-bundle.sh" ]]; then
-    if [[ ! -f "$ROOT/_deps/zluda-v7-preview.3/zluda/libcuda.so.1" || ! -f "$ROOT/build/p17/libisaac_radeon_vulkan_ray.so" ]]; then
+    if [[ ! -f "$ROOT/_deps/zluda-v7-preview.3/zluda/libcuda.so.1" \
+       || ! -f "$ROOT/build/p17/libisaac_radeon_vulkan_ray.so" \
+       || ( "$WITH_PATHTRACER" -eq 1 && ! -f "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" ) ]]; then
       echo "=== Checking prebuilt release bundle (fast-path) ==="
       "$ROOT/scripts/install-prebuilt-bundle.sh" || echo "No matching prebuilt bundle available; building locally."
     fi
@@ -319,9 +324,16 @@ if [[ "$MODE" == "bootstrap" ]]; then
 
   if (( WITH_PATHTRACER == 1 )) || [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" ]]; then
     boot_isaac_root="$(find_isaac_root || true)"
-    if [[ -n "$boot_isaac_root" && -x "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" ]]; then
-      echo "=== Building HdRadeonPathTracer Hydra Render Delegate ==="
-      if pt_dir="$("$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" "$boot_isaac_root")"; then
+    has_prebuilt_pt=0
+    if [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" \
+       && -f "$ROOT/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" \
+       && -f "$ROOT/build/hd-radeon-pathtracer/plugin/plugInfo.json" \
+       && -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer.comp.spv" ]]; then
+      has_prebuilt_pt=1
+    fi
+    if [[ ( -n "$boot_isaac_root" || "$has_prebuilt_pt" -eq 1 ) && -x "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" ]]; then
+      echo "=== Preparing HdRadeonPathTracer Hydra Render Delegate ==="
+      if pt_dir="$("$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" "${boot_isaac_root:-}")"; then
         echo "HD_RADEON_PATHTRACER=$pt_dir"
       else
         echo "HD_RADEON_PATHTRACER=failed" >&2
@@ -345,7 +357,7 @@ if [[ "$MODE" == "install-rocm-torch" ]]; then
       rocm_spec="${rocm_spec:-torch==2.11.0+rocm7.1}"
     else
       rocm_idx="https://download.pytorch.org/whl/rocm6.4"
-      rocm_spec="${rocm_spec:-torch==2.11.0+rocm6.4}"
+      rocm_spec="${rocm_spec:-torch==2.9.1+rocm6.4}"
     fi
   else
     rocm_spec="${rocm_spec:-torch}"

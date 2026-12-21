@@ -130,7 +130,7 @@ do_install_desktop() {
 [Desktop Entry]
 Type=Application
 Name=NVIDIA Isaac Sim (AMD Radeon)
-Comment=Run Isaac Sim 6.0.1 on AMD Radeon Linux (Hydra Storm + ZLUDA)
+Comment=Run Isaac Sim 6.0.1 on AMD Radeon Linux (Vulkan Path Tracer + Hydra Storm + ZLUDA)
 Exec=$ROOT/isaac-sim.sh
 Terminal=false
 Categories=Development;Science;Robotics;

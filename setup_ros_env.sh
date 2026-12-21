@@ -4,7 +4,11 @@
 # Official-parity ROS 2 environment setup for isaac-radeon-bridge.
 # Usage: source ./setup_ros_env.sh
 
-_irb_ros_self="${BASH_SOURCE[0]}"
+if [[ -n "${ZSH_VERSION:-}" ]]; then
+  eval '_irb_ros_self="${(%):-%x}"'
+else
+  _irb_ros_self="${BASH_SOURCE[0]}"
+fi
 _irb_ros_root="$(cd "$(dirname "$(readlink -f "$_irb_ros_self" 2>/dev/null || printf '%s' "$_irb_ros_self")")" && pwd)"
 # shellcheck source=scripts/radeon-compat-env.sh
 source "$_irb_ros_root/scripts/radeon-compat-env.sh"

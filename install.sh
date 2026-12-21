@@ -86,13 +86,29 @@ echo "Bridge root : $ROOT"
 echo "Isaac root  : ${DETECTED_ISAAC:-<not detected yet>}"
 echo ""
 
-# 1. Check required host build/Vulkan tools; only invoke distro installer if missing.
+# 1. Check required host tools; when a verified prebuilt bundle matches this host,
+#    only lightweight runtime tools (curl, tar, vulkaninfo) are required upfront.
+prebuilt_match=0
+if [[ "${ISAAC_RADEON_NO_PREBUILT:-0}" != "1" && -x "$ROOT/scripts/install-prebuilt-bundle.sh" ]]; then
+  if "$ROOT/scripts/install-prebuilt-bundle.sh" --dry-run >/dev/null 2>&1; then
+    prebuilt_match=1
+  fi
+fi
+
+if (( prebuilt_match == 1 )); then
+  required_tools=(curl tar vulkaninfo)
+else
+  required_tools=(g++ cmake ninja glslangValidator vulkaninfo)
+fi
+
 missing_tools=()
-for tool in g++ cmake ninja glslangValidator vulkaninfo; do
+for tool in "${required_tools[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
 done
 
-if (( SKIP_DEPS == 0 && ${#missing_tools[@]} > 0 )); then
+if (( SKIP_DEPS == 1 )); then
+  echo "[1/4] Skipping host package check (--skip-deps)."
+elif (( ${#missing_tools[@]} > 0 )); then
   echo "[1/4] Missing host tools: ${missing_tools[*]}"
   if (( DRY_RUN == 1 )); then
     echo "[dry-run] $ROOT/scripts/setup-radeon-env.sh --install-deps --yes"
@@ -109,6 +125,8 @@ if (( SKIP_DEPS == 0 && ${#missing_tools[@]} > 0 )); then
       echo "Non-interactive shell: re-run with --yes to auto-install packages."
     fi
   fi
+elif (( prebuilt_match == 1 )); then
+  echo "[1/4] Host runtime tools present (prebuilt release bundle matches this host)."
 else
   echo "[1/4] Host build & Vulkan tools already present."
 fi

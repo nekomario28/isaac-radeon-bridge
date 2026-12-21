@@ -73,7 +73,9 @@ else
   HOST_ISAAC="$(isaac_radeon_detect_isaac_root 2>/dev/null || printf '%s' "$HOME/isaacsim")"
 fi
 
-if (( DRY_RUN == 0 )) && [[ ! -d "$HOST_ISAAC" ]]; then
+if [[ -d "$HOST_ISAAC" ]]; then
+  HOST_ISAAC="$(cd "$HOST_ISAAC" && pwd)"
+elif (( DRY_RUN == 0 )); then
   echo "docker-isaac.sh: Isaac Sim directory not found: $HOST_ISAAC" >&2
   echo "Set ISAAC_ROOT or pass --isaac-root /path/to/isaacsim" >&2
   exit 2

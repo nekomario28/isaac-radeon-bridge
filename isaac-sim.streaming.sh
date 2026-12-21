@@ -64,5 +64,10 @@ if [[ "$with_ros2" == true ]]; then
   extra_args+=("--enable" "isaac.radeon.ros2.cpu")
 fi
 
+if [[ ! -x "$ISAAC_ROOT/kit/kit" ]]; then
+  echo "isaac-radeon-bridge: Kit executable not found: $ISAAC_ROOT/kit/kit" >&2
+  exit 2
+fi
+
 exec "$ISAAC_ROOT/kit/kit" "$ROOT/compat/apps/isaacsim.exp.full.streaming.kit" \
   --no-window "${extra_args[@]}" "${kit_args[@]}"

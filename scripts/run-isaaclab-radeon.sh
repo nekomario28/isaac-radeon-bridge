@@ -22,7 +22,7 @@ if [[ -z "${PYTORCH_ROCM_INDEX:-}" ]]; then
     PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch==2.11.0+rocm7.1}"
   else
     PYTORCH_ROCM_INDEX="https://download.pytorch.org/whl/rocm6.4"
-    PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch==2.11.0+rocm6.4}"
+    PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch==2.9.1+rocm6.4}"
   fi
 else
   PYTORCH_ROCM_SPEC="${PYTORCH_ROCM_SPEC:-torch}"
@@ -45,51 +45,92 @@ EOF
 bootstrap_isaaclab() {
   # shellcheck source=radeon-compat-env.sh
   source "$ROOT/scripts/radeon-compat-env.sh"
-  isaac_radeon_configure_runtime_env "$ROOT"
+  # Newton-based Isaac Lab v3.0.0 runs kitlessly and does not require Isaac Sim.
+  ISAAC_RADEON_ALLOW_NO_ISAAC=1 isaac_radeon_configure_runtime_env "$ROOT"
 
-  command -v uv >/dev/null 2>&1 || {
-    echo "uv is required for --bootstrap (https://docs.astral.sh/uv/)" >&2
+  local py312="${ISAACLAB_BASE_PYTHON:-}"
+  if [[ -z "$py312" && -n "${ISAAC_ROOT:-}" && -x "$ISAAC_ROOT/kit/python/bin/python3" ]]; then
+    py312="$ISAAC_ROOT/kit/python/bin/python3"
+  fi
+  if [[ -z "$py312" || ! -x "$py312" ]]; then
+    py312="$(command -v python3.12 || command -v python3 || true)"
+  fi
+  [[ -n "$py312" && -x "$py312" ]] || {
+    echo "Python 3.12 is required for --bootstrap (set ISAACLAB_BASE_PYTHON or install python3.12)" >&2
     exit 2
   }
-  local py312="${ISAACLAB_BASE_PYTHON:-$ISAAC_ROOT/kit/python/bin/python3}"
-  [[ -x "$py312" ]] || py312="$(command -v python3.12 || command -v python3)"
 
   mkdir -p "$ROOT/_deps"
   if [[ ! -d "$ISAACLAB_DIR/.git" ]]; then
     git clone --depth 1 --branch "$ISAACLAB_TAG" https://github.com/isaac-sim/IsaacLab.git "$ISAACLAB_DIR"
   fi
 
+  local use_uv=0
+  command -v uv >/dev/null 2>&1 && use_uv=1
+
   if [[ ! -x "$ISAACLAB_VENV/bin/python" ]]; then
-    uv venv --python "$py312" "$ISAACLAB_VENV"
+    if (( use_uv == 1 )); then
+      uv venv --python "$py312" "$ISAACLAB_VENV"
+    else
+      "$py312" -m venv "$ISAACLAB_VENV"
+    fi
   fi
 
-  uv pip install --python "$ISAACLAB_VENV/bin/python" --index-url "$PYTORCH_ROCM_INDEX" "$PYTORCH_ROCM_SPEC"
-  uv pip install --python "$ISAACLAB_VENV/bin/python" --extra-index-url https://pypi.nvidia.com \
-    "numpy>=2" "warp-lang==1.17.0" "newton[sim]==1.6.1" "usd-exchange==3.0.1" \
-    "newton-usd-schemas>=0.5.0" "gymnasium>=1.2.0" "rsl-rl-lib==5.5.1" \
-    "omniverseclient==2.74.0" "hydra-core" "omegaconf" "prettytable" "einops" \
-    "trimesh>=4.6.8" "scipy>=1.11.0" "psutil" "tqdm>=4.67.1" "rich" \
-    "tensorboard" "h5py>=3.15.0" "tensordict" "filelock" "lazy_loader>=0.4" \
-    "packaging" "gitpython" "requests" "pyyaml" "toml" "pillow>=12.3.0" \
-    "pytetwild[all]>=0.3.0,<0.4" \
+  # Pin the ROCm PyTorch wheel via a constraint file so downstream packages
+  # (e.g. tensordict) never silently overwrite ROCm torch with PyPI CUDA torch.
+  local torch_constraints
+  torch_constraints="$(mktemp "${TMPDIR:-/tmp}/isaaclab-torch-constraints.XXXXXX.txt")"
+  trap 'rm -f "$torch_constraints"' RETURN
+  printf '%s\n' "$PYTORCH_ROCM_SPEC" > "$torch_constraints"
+
+  local -a isaaclab_deps=(
+    "numpy>=2" "warp-lang==1.17.0" "newton[sim]==1.6.1" "usd-exchange==3.0.1"
+    "newton-usd-schemas>=0.5.0" "gymnasium>=1.2.0" "rsl-rl-lib==5.5.1"
+    "omniverseclient==2.74.0" "hydra-core" "omegaconf" "prettytable" "einops"
+    "trimesh>=4.6.8" "scipy>=1.11.0" "psutil" "tqdm>=4.67.1" "rich"
+    "tensorboard" "h5py>=3.15.0" "tensordict" "filelock" "lazy_loader>=0.4"
+    "packaging" "gitpython" "requests" "pyyaml" "toml" "pillow>=12.3.0"
+    "pytetwild[all]>=0.3.0,<0.4"
     "pyglet>=2.1.6,<3" "onnx>=1.18.0" "numba>=0.63.1"
-
-  uv pip install --python "$ISAACLAB_VENV/bin/python" --no-deps \
-    -e "$ISAACLAB_DIR/source/isaaclab" \
-    -e "$ISAACLAB_DIR/source/isaaclab_assets" \
-    -e "$ISAACLAB_DIR/source/isaaclab_contrib" \
-    -e "$ISAACLAB_DIR/source/isaaclab_experimental" \
-    -e "$ISAACLAB_DIR/source/isaaclab_mimic" \
-    -e "$ISAACLAB_DIR/source/isaaclab_newton" \
-    -e "$ISAACLAB_DIR/source/isaaclab_ov" \
-    -e "$ISAACLAB_DIR/source/isaaclab_physx" \
-    -e "$ISAACLAB_DIR/source/isaaclab_ppisp" \
-    -e "$ISAACLAB_DIR/source/isaaclab_rl" \
-    -e "$ISAACLAB_DIR/source/isaaclab_tasks" \
-    -e "$ISAACLAB_DIR/source/isaaclab_tasks_experimental" \
-    -e "$ISAACLAB_DIR/source/isaaclab_teleop" \
+  )
+  local -a editable_pkgs=(
+    -e "$ISAACLAB_DIR/source/isaaclab"
+    -e "$ISAACLAB_DIR/source/isaaclab_assets"
+    -e "$ISAACLAB_DIR/source/isaaclab_contrib"
+    -e "$ISAACLAB_DIR/source/isaaclab_experimental"
+    -e "$ISAACLAB_DIR/source/isaaclab_mimic"
+    -e "$ISAACLAB_DIR/source/isaaclab_newton"
+    -e "$ISAACLAB_DIR/source/isaaclab_ov"
+    -e "$ISAACLAB_DIR/source/isaaclab_physx"
+    -e "$ISAACLAB_DIR/source/isaaclab_ppisp"
+    -e "$ISAACLAB_DIR/source/isaaclab_rl"
+    -e "$ISAACLAB_DIR/source/isaaclab_tasks"
+    -e "$ISAACLAB_DIR/source/isaaclab_tasks_experimental"
+    -e "$ISAACLAB_DIR/source/isaaclab_teleop"
     -e "$ISAACLAB_DIR/source/isaaclab_visualizers"
+  )
 
+  if (( use_uv == 1 )); then
+    uv pip install --python "$ISAACLAB_VENV/bin/python" --index-url "$PYTORCH_ROCM_INDEX" "$PYTORCH_ROCM_SPEC"
+    uv pip install --python "$ISAACLAB_VENV/bin/python" \
+      --index-url https://pypi.org/simple \
+      --extra-index-url "$PYTORCH_ROCM_INDEX" \
+      --extra-index-url https://pypi.nvidia.com \
+      --index-strategy unsafe-best-match \
+      --constraint "$torch_constraints" \
+      "${isaaclab_deps[@]}"
+    uv pip install --python "$ISAACLAB_VENV/bin/python" --no-deps "${editable_pkgs[@]}"
+  else
+    "$ISAACLAB_VENV/bin/python" -m pip install --index-url "$PYTORCH_ROCM_INDEX" "$PYTORCH_ROCM_SPEC"
+    "$ISAACLAB_VENV/bin/python" -m pip install \
+      --extra-index-url "$PYTORCH_ROCM_INDEX" \
+      --extra-index-url https://pypi.nvidia.com \
+      --constraint "$torch_constraints" \
+      "${isaaclab_deps[@]}"
+    "$ISAACLAB_VENV/bin/python" -m pip install --no-deps "${editable_pkgs[@]}"
+  fi
+
+  "$ISAACLAB_VENV/bin/python" -c 'import torch; assert torch.version.hip, f"Expected ROCm PyTorch, got {torch.__version__} (hip={torch.version.hip})"'
   echo "ISAACLAB_BOOTSTRAP=PASS dir=$ISAACLAB_DIR venv=$ISAACLAB_VENV"
 }
 
@@ -100,7 +141,7 @@ ensure_ready() {
   fi
   # shellcheck source=radeon-compat-env.sh
   source "$ROOT/scripts/radeon-compat-env.sh"
-  isaac_radeon_configure_runtime_env "$ROOT"
+  ISAAC_RADEON_ALLOW_NO_ISAAC=1 isaac_radeon_configure_runtime_env "$ROOT"
   # Isolate the discrete AMD Radeon GPU so PyTorch ROCm and Warp ZLUDA agree on cuda:0.
   if [[ -z "${HIP_VISIBLE_DEVICES:-}" ]]; then
     export HIP_VISIBLE_DEVICES="$(isaac_radeon_detect_hip_dgpu_index)"
@@ -108,11 +149,17 @@ ensure_ready() {
   export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-$HIP_VISIBLE_DEVICES}"
   # Prefer host ROCm 7.x libamdhip64.so over PyTorch's bundled ROCm 7.1 copy when available
   # (ROCm 7.2 fixes hipGraphAddMemFreeNode returning hipErrorInvalidValue during Warp graph capture).
-  if [[ "${ISAAC_RADEON_PRELOAD_SYSTEM_HIP:-1}" != "0" && -f /opt/rocm/lib/libamdhip64.so.7 ]]; then
-    case ":${LD_PRELOAD:-}:" in
-      *":/opt/rocm/lib/libamdhip64.so:"*|*":/opt/rocm/lib/libamdhip64.so.7:"*) ;;
-      *) export LD_PRELOAD="/opt/rocm/lib/libamdhip64.so${LD_PRELOAD:+:$LD_PRELOAD}" ;;
-    esac
+  if [[ "${ISAAC_RADEON_PRELOAD_SYSTEM_HIP:-1}" != "0" ]]; then
+    local _sys_hip=""
+    for _sys_hip in /opt/rocm/lib/libamdhip64.so.7 /usr/lib/libamdhip64.so.7 /usr/lib64/libamdhip64.so.7; do
+      if [[ -f "$_sys_hip" ]]; then
+        case ":${LD_PRELOAD:-}:" in
+          *":$_sys_hip:"*|*":${_sys_hip%.7}:"*) ;;
+          *) export LD_PRELOAD="$_sys_hip${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+        esac
+        break
+      fi
+    done
   fi
   export PYTHONDONTWRITEBYTECODE=1
   # Transparently force MuJoCo-Warp non-conditional CUDA Graph lowering on ROCm HIP

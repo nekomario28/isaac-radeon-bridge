@@ -15,6 +15,11 @@ isaac_radeon_configure_runtime_env "$ROOT"
 TASKING_THREAD_CNT="$(nproc --all 2>/dev/null || echo 4)"
 TASKING_THREAD_CNT=$(( TASKING_THREAD_CNT > 1 ? TASKING_THREAD_CNT / 2 : 1 ))
 
+if [[ ! -x "$ISAAC_ROOT/kit/kit" ]]; then
+  echo "isaac-radeon-bridge: Kit executable not found: $ISAAC_ROOT/kit/kit" >&2
+  exit 2
+fi
+
 exec "$ISAAC_ROOT/kit/kit" "$ROOT/compat/apps/isaacsim.exp.base.kit" \
   --no-window \
   --ext-folder "$ROOT/extensions" \

@@ -135,6 +135,28 @@ else
 fi
 
 GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# Strip any host-specific RPATH/RUNPATH from staged libhdRadeonPathTracer.so so
+# prebuilt tarballs remain portable across arbitrary ISAAC_ROOT paths.
+if [[ -f "$STAGE/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" ]] && command -v patchelf >/dev/null 2>&1; then
+  patchelf --remove-rpath "$STAGE/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" 2>/dev/null || true
+fi
+MIN_GLIBC="unknown"
+if command -v readelf >/dev/null 2>&1; then
+  MIN_GLIBC="$(
+    {
+      for _so in \
+        "$STAGE/_deps/zluda-v7-preview.3/zluda/libnvcuda.so" \
+        "$STAGE/build/pxr-storm-shadow-shim/libisaac-pxr-storm-shadow-shim.so" \
+        "$STAGE/build/zluda-radv-uuid-shim/libisaac-radv-uuid-shim.so" \
+        "$STAGE/build/p17/libisaac_radeon_vulkan_ray.so" \
+        "$STAGE/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" \
+        "$STAGE/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so"; do
+        [[ -f "$_so" ]] && readelf -sW "$_so" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true
+      done
+    } | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true
+  )"
+  [[ -n "$MIN_GLIBC" ]] || MIN_GLIBC="unknown"
+fi
 KITLESS_ENGINE="absent"
 if [[ -f "$STAGE/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" ]]; then
   KITLESS_ENGINE="present"
@@ -149,6 +171,7 @@ version=${VER}
 git_sha=${GIT_SHA}
 profile=${PROFILE}
 arch=x86_64
+min_glibc=${MIN_GLIBC}
 hd_radeon_pathtracer=${PT_STATUS}
 kitless_pathtracer_engine=${KITLESS_ENGINE}
 pathtracer_spirv_count=${SPV_COUNT}

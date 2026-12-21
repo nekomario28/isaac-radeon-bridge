@@ -37,37 +37,41 @@ if [[ -z "$ISAAC_ROOT" ]]; then
   done
 fi
 
-if [[ -z "$ISAAC_ROOT" || ! -d "$ISAAC_ROOT" ]]; then
-  echo "usage: $0 /path/to/isaac-sim" >&2
-  exit 2
-fi
+mkdir -p "$BUILD_DIR" "$PLUGIN_DIR"
 
-GLSLANG="${GLSLANG_VALIDATOR:-}"
-if [[ -z "$GLSLANG" ]]; then
-  if command -v glslangValidator >/dev/null 2>&1; then
-    GLSLANG="$(command -v glslangValidator)"
-  elif [[ -x "$ROOT/build/glslang/StandAlone/glslangValidator" ]]; then
-    GLSLANG="$ROOT/build/glslang/StandAlone/glslangValidator"
-  else
-    echo "glslangValidator is required to compile shaders/radeon-pathtracer.comp" >&2
-    exit 3
+ensure_shader_spv() {
+  local src="$1"
+  local spv_out="$2"
+  local plugin_spv="$PLUGIN_DIR/$(basename "$spv_out")"
+
+  # Fast-path: reuse up-to-date prebuilt SPIR-V already staged under plugin/
+  # without requiring glslangValidator on the host.
+  if [[ ( ! -f "$spv_out" || "$src" -nt "$spv_out" ) && -f "$plugin_spv" && ! "$src" -nt "$plugin_spv" ]]; then
+    cp -p "$plugin_spv" "$spv_out"
+    return 0
   fi
-fi
+  if [[ -f "$spv_out" && ! "$src" -nt "$spv_out" ]]; then
+    return 0
+  fi
 
-mkdir -p "$BUILD_DIR"
+  local glslang="${GLSLANG_VALIDATOR:-}"
+  if [[ -z "$glslang" ]]; then
+    if command -v glslangValidator >/dev/null 2>&1; then
+      glslang="$(command -v glslangValidator)"
+    elif [[ -x "$ROOT/build/glslang/StandAlone/glslangValidator" ]]; then
+      glslang="$ROOT/build/glslang/StandAlone/glslangValidator"
+    else
+      echo "glslangValidator is required to compile $src" >&2
+      exit 3
+    fi
+  fi
+  "$glslang" -V --target-env vulkan1.2 "$src" -o "$spv_out" >/dev/null
+}
 
-if [[ ! -f "$SPV_OUT" || "$SHADER_SRC" -nt "$SPV_OUT" ]]; then
-  "$GLSLANG" -V --target-env vulkan1.2 "$SHADER_SRC" -o "$SPV_OUT" >/dev/null
-fi
-if [[ ! -f "$DENOISE_SPV_OUT" || "$DENOISE_SHADER_SRC" -nt "$DENOISE_SPV_OUT" ]]; then
-  "$GLSLANG" -V --target-env vulkan1.2 "$DENOISE_SHADER_SRC" -o "$DENOISE_SPV_OUT" >/dev/null
-fi
-if [[ ! -f "$AA_SPV_OUT" || "$AA_SHADER_SRC" -nt "$AA_SPV_OUT" ]]; then
-  "$GLSLANG" -V --target-env vulkan1.2 "$AA_SHADER_SRC" -o "$AA_SPV_OUT" >/dev/null
-fi
-if [[ ! -f "$RESTIR_GI_SPV_OUT" || "$RESTIR_GI_SHADER_SRC" -nt "$RESTIR_GI_SPV_OUT" ]]; then
-  "$GLSLANG" -V --target-env vulkan1.2 "$RESTIR_GI_SHADER_SRC" -o "$RESTIR_GI_SPV_OUT" >/dev/null
-fi
+ensure_shader_spv "$SHADER_SRC" "$SPV_OUT"
+ensure_shader_spv "$DENOISE_SHADER_SRC" "$DENOISE_SPV_OUT"
+ensure_shader_spv "$AA_SHADER_SRC" "$AA_SPV_OUT"
+ensure_shader_spv "$RESTIR_GI_SHADER_SRC" "$RESTIR_GI_SPV_OUT"
 
 need_cpp_build=0
 if [[ ! -f "$PLUGIN_SO" \
@@ -88,6 +92,10 @@ if [[ ! -f "$PLUGIN_SO" \
 fi
 
 if (( need_cpp_build == 1 )); then
+  if [[ -z "$ISAAC_ROOT" || ! -d "$ISAAC_ROOT" ]]; then
+    echo "usage: $0 /path/to/isaac-sim" >&2
+    exit 2
+  fi
   if [[ ! -d "$USD_DEV_ROOT/include/pxr" ]]; then
     "$ROOT/scripts/bootstrap-usd-dev.sh" "$ISAAC_ROOT" "$ROOT" "$USD_DEV_ROOT" >/dev/null
     # Keep tracked usd-dev.packman.xml clean if bootstrap regenerated it
@@ -108,11 +116,20 @@ fi
 
 # Always sync freshly compiled SPIR-V shaders & plugInfo.json into plugin/ even when C++ sources were unchanged
 mkdir -p "$PLUGIN_DIR"
-cp -f "$ROOT/plugins/hdRadeonPathTracer/plugInfo.json" "$PLUGIN_DIR/plugInfo.json"
-cp -f "$SPV_OUT" "$PLUGIN_DIR/radeon-pathtracer.comp.spv"
-cp -f "$DENOISE_SPV_OUT" "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv"
-cp -f "$AA_SPV_OUT" "$PLUGIN_DIR/radeon-pathtracer-aa.comp.spv"
-cp -f "$RESTIR_GI_SPV_OUT" "$PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv"
+if [[ ! -f "$PLUGIN_DIR/plugInfo.json" || "$ROOT/plugins/hdRadeonPathTracer/plugInfo.json" -nt "$PLUGIN_DIR/plugInfo.json" ]]; then
+  cp -f "$ROOT/plugins/hdRadeonPathTracer/plugInfo.json" "$PLUGIN_DIR/plugInfo.json"
+fi
+for _spv_pair in \
+  "$SPV_OUT:$PLUGIN_DIR/radeon-pathtracer.comp.spv" \
+  "$DENOISE_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" \
+  "$AA_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-aa.comp.spv" \
+  "$RESTIR_GI_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv"; do
+  _src_spv="${_spv_pair%%:*}"
+  _dst_spv="${_spv_pair#*:}"
+  if [[ ! -f "$_dst_spv" || "$_src_spv" -nt "$_dst_spv" ]]; then
+    cp -f "$_src_spv" "$_dst_spv"
+  fi
+done
 
 [[ -f "$PLUGIN_SO" && -f "$PLUGIN_DIR/plugInfo.json" && -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" && -f "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" && -f "$PLUGIN_DIR/radeon-pathtracer-aa.comp.spv" && -f "$PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv" ]] || {
   echo "HdRadeonPathTracer build artifacts incomplete under $PLUGIN_DIR" >&2

@@ -11,13 +11,13 @@ CC_BIN="${CC:-cc}"
   echo "ZLUDA/RADV UUID shim source not found: $SRC" >&2
   exit 2
 }
-command -v "$CC_BIN" >/dev/null 2>&1 || {
-  echo "C compiler not found: $CC_BIN" >&2
-  exit 2
-}
 
 mkdir -p "$OUT_DIR"
 if [[ ! -f "$OUT" || "$SRC" -nt "$OUT" || "$ROOT/compat/radeon_trace.h" -nt "$OUT" ]]; then
+  command -v "$CC_BIN" >/dev/null 2>&1 || {
+    echo "C compiler not found: $CC_BIN" >&2
+    exit 2
+  }
   "$CC_BIN" -shared -fPIC -O2 -Wall -Wextra -Werror -I"$ROOT/compat" "$SRC" -o "$OUT" -ldl
 fi
 

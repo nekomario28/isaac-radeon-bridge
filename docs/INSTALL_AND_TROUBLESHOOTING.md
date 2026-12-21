@@ -20,8 +20,7 @@ cd isaac-radeon-bridge
 
 `./install.sh` automatically:
 - Checks your AMD GPU, Mesa RADV (`VK_KHR_ray_query`), ROCm/HIP, `/dev/kfd`, and `ISAAC_ROOT`.
-- Installs missing host build/Vulkan packages only if needed (`--skip-deps` to skip, `--yes` for non-interactive).
-- Downloads the verified prebuilt bundle (~10 s on Arch/CachyOS ROCm 7 and Ubuntu 24.04 ROCm 6.4) or builds locally from source (patched ZLUDA, RADV UUID shim, Hydra Storm shadow bridge, P17 Vulkan Ray-Query sensors, and `HdRadeonPathTracer`).
+- Downloads the SHA-256-verified prebuilt bundle (~10 s on Arch/CachyOS ROCm 7 and Ubuntu 24.04 ROCm 6.4 — requiring only `curl`, `tar`, and `vulkaninfo`, with no compilers needed) or installs missing host build packages and builds locally from source (patched ZLUDA, RADV UUID shim, Hydra Storm shadow bridge, P17 Vulkan Ray-Query sensors, and `HdRadeonPathTracer`; pass `--skip-deps` to skip package checks, `--yes` for non-interactive).
 - Exposes `isaacsim`, `isaac-sim`, `isaac-sim.newton.sh`, and `isaac-python` in `~/.local/bin` and wires reversible drop-in symlinks inside `$ISAAC_ROOT` (originals are backed up as `*.nvidia-orig`).
 
 3. Launch using the **exact official NVIDIA Isaac Sim commands**:
