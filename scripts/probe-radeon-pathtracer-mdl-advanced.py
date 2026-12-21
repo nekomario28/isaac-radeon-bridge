@@ -332,8 +332,12 @@ def main() -> int:
         aniso_ratio_shift = abs(math.log(max(aniso_rot0_aspect, 1e-3) / max(aniso_rot90_aspect, 1e-3)))
         sss_red_gain = float(np.mean(sss_patch_on[:, :, 0]) - np.mean(sss_patch_off[:, :, 0]))
         sss_on_rb_ratio = float(np.mean(sss_patch_on[:, :, 0]) / max(np.mean(sss_patch_on[:, :, 2]), 1e-4))
-        coat_p99_on = float(np.percentile(coat_patch_on.mean(axis=2), 99.2))
-        coat_p99_off = float(np.percentile(coat_patch_off.mean(axis=2), 99.2))
+        # Restrict clearcoat specular peak check to SphereCoat's interior disk (excludes the bright
+        # backlit floor corner under SphereSSS that enters the left edge of the rectangular crop).
+        cy_grid, cx_grid = np.mgrid[0 : coat_patch_on.shape[0], 0 : coat_patch_on.shape[1]]
+        coat_sphere_mask = ((cx_grid - 107) ** 2 + (cy_grid - 80) ** 2) <= (78 ** 2)
+        coat_p99_on = float(np.percentile(coat_patch_on.mean(axis=2)[coat_sphere_mask], 99.2))
+        coat_p99_off = float(np.percentile(coat_patch_off.mean(axis=2)[coat_sphere_mask], 99.2))
         sheen_lum_on = float(np.mean(sheen_patch_on))
         sheen_lum_off = float(np.mean(sheen_patch_off))
 

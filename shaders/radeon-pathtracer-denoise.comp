@@ -103,9 +103,14 @@ vec3 computeDemodFactor(vec4 ar) {
 }
 
 float maxSpecFilterStep(float rough, bool isGlass) {
-    if (isGlass || rough < 0.045) return 0.0;
-    if (rough < 0.08) return 2.0;
-    if (rough < 0.16) return 8.0;
+    if (isGlass) {
+        if (rough < 0.04) return 0.0;
+        return (rough < 0.14) ? 2.0 : 4.0;
+    }
+    if (rough < 0.025) return 0.0;
+    if (rough < 0.06) return 2.0;
+    if (rough < 0.14) return 4.0;
+    if (rough < 0.28) return 8.0;
     return 16.0;
 }
 
@@ -157,18 +162,25 @@ void main() {
     float specVar0 = 0.0;
     float diffHistLen = 4.0;
     float specHistLen = 4.0;
+    bool hasDiffNbClamp = false;
+    bool hasSpecNbClamp = false;
+    vec3 hiDiffNb = vec3(1e9);
+    vec3 hiSpecNb = vec3(1e9);
 
     if (isFirstPass) {
         vec4 mom = moments[idx];
         diffHistLen = max(cDiffRaw.a, 1.0);
         specHistLen = max(cSpecRaw.a, 1.0);
-        diffVar0 = max(mom.y - mom.x * mom.x, 0.0);
-        specVar0 = max(mom.w - mom.z * mom.z, 0.0);
+        // Scale raw per-frame moment variance by 1/histLen to estimate variance of the accumulated mean.
+        diffVar0 = max(mom.y - mom.x * mom.x, 0.0) / diffHistLen;
+        specVar0 = max(mom.w - mom.z * mom.z, 0.0) / specHistLen;
 
-        // Pass-0 separate 3x3 statistical firefly suppression & spatial variance bootstrap
+        // Pass-0 separate 3x3 statistical firefly suppression & exact scalar-luma spatial variance bootstrap
         if (uPush.blendFactor > 0.05) {
             vec3 dM1 = vec3(0.0), dM2 = vec3(0.0);
             vec3 sM1 = vec3(0.0), sM2 = vec3(0.0);
+            float dLumM1 = 0.0, dLumM2 = 0.0;
+            float sLumM1 = 0.0, sLumM2 = 0.0;
             float dCnt = 0.0, sCnt = 0.0;
             float n0Len0 = length(cND.xyz);
             vec3 n0Init = (n0Len0 > 1e-4) ? (cND.xyz / n0Len0) : vec3(0.0, 0.0, 1.0);
@@ -187,15 +199,21 @@ void main() {
                     if (dot(n0Init, snInit) < 0.85) continue;
 
                     vec3 sd = inDiff[sIdx].rgb;
+                    float sdL = luma(sd);
                     dM1 += sd;
                     dM2 += sd * sd;
+                    dLumM1 += sdL;
+                    dLumM2 += sdL * sdL;
                     dCnt += 1.0;
 
                     vec4 sSA = gbufSpecAlbedo[sIdx];
                     if ((sSA.a < -0.5) == isGlass && abs(gbufAlbedo[sIdx].a - r0) < 0.25) {
                         vec3 ss = inSpec[sIdx].rgb;
+                        float ssL = luma(ss);
                         sM1 += ss;
                         sM2 += ss * ss;
+                        sLumM1 += ssL;
+                        sLumM2 += ssL * ssL;
                         sCnt += 1.0;
                     }
                 }
@@ -208,8 +226,12 @@ void main() {
                 vec3 loD = max(meanD - sigD * 2.2, vec3(0.0));
                 vec3 hiD = meanD + sigD * 2.2 + vec3(0.08);
                 centerDiff = clamp(centerDiff, loD, hiD);
+                // Guard neighbor taps on Pass 0 as well so an isolated neighbor firefly never spreads into 24 pixels.
+                hiDiffNb = meanD + sigD * 3.0 + vec3(0.16);
+                hasDiffNbClamp = true;
                 if (diffHistLen < 3.5) {
-                    float spVarD = luma(varD);
+                    float meanDLum = dLumM1 / dCnt;
+                    float spVarD = max(dLumM2 / dCnt - meanDLum * meanDLum, 0.0);
                     diffVar0 = mix(spVarD, diffVar0, clamp((diffHistLen - 1.0) / 2.5, 0.0, 1.0));
                 }
             }
@@ -225,17 +247,20 @@ void main() {
                 vec3 loS = max(meanS - sigS * kSpec, vec3(0.0));
                 vec3 hiS = meanS + sigS * kSpec + vec3(padSpec);
                 centerSpec = clamp(centerSpec, loS, hiS);
+                hiSpecNb = meanS + sigS * (kSpec + 0.85) + vec3(padSpec + 0.12);
+                hasSpecNbClamp = true;
                 if (specHistLen < 3.5) {
-                    float spVarS = luma(varS);
+                    float meanSLum = sLumM1 / sCnt;
+                    float spVarS = max(sLumM2 / sCnt - meanSLum * meanSLum, 0.0);
                     specVar0 = mix(spVarS, specVar0, clamp((specHistLen - 1.0) / 2.5, 0.0, 1.0));
                 }
             }
         }
         if (diffHistLen < 4.0) {
-            diffVar0 = max(diffVar0, 0.06 / diffHistLen);
+            diffVar0 = max(diffVar0, 0.04 / diffHistLen);
         }
         if (specHistLen < 4.0) {
-            specVar0 = max(specVar0, 0.04 / specHistLen);
+            specVar0 = max(specVar0, 0.03 / specHistLen);
         }
     } else {
         diffVar0 = max(cDiffRaw.a, 0.0);
@@ -260,7 +285,10 @@ void main() {
         float dL0 = luma(centerDiff);
         float sL0 = luma(centerSpec);
 
-        // Exact 1-pixel screen-space tangent-plane depth gradient (min-abs side prevents silhouette bleed)
+        // Projective reciprocal-depth (1/z) tangent-plane gradient:
+        // On any perspective flat plane (such as oblique warehouse aisles), 1/z is strictly linear
+        // in screen space even across +/-32px (step=16), eliminating hyperbolic floor tap rejection
+        // while keeping thin parallel shelf/wall depth stopping crisp!
         int xL = max(int(gid.x) - 1, tileXMin);
         int xR = min(int(gid.x) + 1, tileXMax);
         int yD = max(int(gid.y) - 1, tileYMin);
@@ -269,10 +297,15 @@ void main() {
         float zR = gbufNormalDepth[gid.y * uPush.width + uint(xR)].w;
         float zD = gbufNormalDepth[uint(yD) * uPush.width + gid.x].w;
         float zU = gbufNormalDepth[uint(yU) * uPush.width + gid.x].w;
-        float dzdx = (abs(zR - z0) < abs(z0 - zL)) ? (zR - z0) : (z0 - zL);
-        float dzdy = (abs(zU - z0) < abs(z0 - zD)) ? (zU - z0) : (z0 - zD);
-        if (abs(dzdx) > max(0.06 * z0, 0.04)) dzdx = 0.0;
-        if (abs(dzdy) > max(0.06 * z0, 0.04)) dzdy = 0.0;
+        float invZ0 = 1.0 / max(z0, 1e-3);
+        float invZL = (zL > 5e4) ? invZ0 : (1.0 / max(zL, 1e-3));
+        float invZR = (zR > 5e4) ? invZ0 : (1.0 / max(zR, 1e-3));
+        float invZD = (zD > 5e4) ? invZ0 : (1.0 / max(zD, 1e-3));
+        float invZU = (zU > 5e4) ? invZ0 : (1.0 / max(zU, 1e-3));
+        float dInvZdx = (abs(invZR - invZ0) < abs(invZ0 - invZL)) ? (invZR - invZ0) : (invZ0 - invZL);
+        float dInvZdy = (abs(invZU - invZ0) < abs(invZ0 - invZD)) ? (invZU - invZ0) : (invZ0 - invZD);
+        if (abs(dInvZdx) > 0.08 * invZ0) dInvZdx = 0.0;
+        if (abs(dInvZdy) > 0.08 * invZ0) dInvZdy = 0.0;
 
         // 3x3 Gaussian-filtered variance (SVGF eq. 5) — only fetch active channel(s)
         float gDiffVar = diffVar0;
@@ -299,23 +332,23 @@ void main() {
         float diffStd = sqrt(max(gDiffVar, 0.0));
         float specStd = sqrt(max(gSpecVar, 0.0));
         float stepI_f = float(uPush.stepSize);
-        float sigmaPlane = max(0.018 * z0 + 0.004 * stepI_f, 0.010);
+        float sigmaInvZ = max((0.025 + 0.0012 * stepI_f) * invZ0, 1e-5);
 
         // Diffuse edge-stopping parameters (broad irradiance filter — NO albedo edge blocking!)
         float diffHistBoost = isFirstPass ? mix(1.45, 0.95, clamp((diffHistLen - 1.0) / 14.0, 0.0, 1.0)) : 1.0;
         float sigmaLDiff = max((0.28 + 3.0 * diffStd + 0.22 * dL0) * diffHistBoost, 0.18);
 
         // Specular edge-stopping parameters:
-        // Tight normal power (~220 at low roughness, ~48 at high roughness) because reflected rays rotate at 2x normal angle!
+        // Tight normal power (~96 at low roughness, ~20 at high roughness) because reflected rays rotate at 2x normal angle!
         // Contact reflections (small hitDist0) tighten luminance/normal stopping to stay razor-sharp!
         float hitDistFactor = (hitDist0 >= 500.0)
             ? 1.0
             : clamp(hitDist0 / max(0.18 * z0 + hitDist0, 1e-4), 0.25, 1.0);
-        float specLobeScale = smoothstep(0.045, 0.20, r0) * mix(0.65, 1.0, hitDistFactor);
-        float specNormalPow = mix(96.0, 20.0, smoothstep(0.045, 0.45, r0));
-        float roughSigmaScale = mix(2.0, 3.6, smoothstep(0.06, 0.40, r0));
+        float specLobeScale = smoothstep(0.025, 0.18, r0) * mix(0.65, 1.0, hitDistFactor);
+        float specNormalPow = mix(96.0, 20.0, smoothstep(0.025, 0.45, r0));
+        float roughSigmaScale = mix(2.2, 3.6, smoothstep(0.03, 0.35, r0));
         float specHistBoost = isFirstPass ? mix(1.65, 1.0, clamp((specHistLen - 1.0) / 12.0, 0.0, 1.0)) : 1.0;
-        float sigmaLSpec = max((0.14 + roughSigmaScale * specStd + 0.20 * sL0) * mix(0.65, 1.30, specLobeScale) * specHistBoost, 0.12);
+        float sigmaLSpec = max((0.16 + roughSigmaScale * specStd + 0.20 * sL0) * mix(0.68, 1.30, specLobeScale) * specHistBoost, 0.12);
 
         vec3 dSum = vec3(0.0);
         float dWSum = 0.0;
@@ -326,7 +359,7 @@ void main() {
         float sVarW2Sum = 0.0;
 
         int stepI = int(uPush.stepSize);
-        int specRad = (r0 < 0.08) ? 1 : 2;
+        int specRad = (r0 < 0.05) ? 1 : 2;
         int loopRad = hasDiffuseEnergy ? 2 : specRad;
 
         for (int dy = -loopRad; dy <= loopRad; ++dy) {
@@ -347,30 +380,46 @@ void main() {
                 float nDot = max(dot(n0, sn), 0.0);
                 if (nDot < 1e-3) continue;
 
-                float zExpected = z0 + dzdx * float(ox) + dzdy * float(oy);
-                float dzPlane = abs(sND.w - zExpected) / sigmaPlane;
+                float invZExp = invZ0 + dInvZdx * float(ox) + dInvZdy * float(oy);
+                if (invZExp <= 1e-6) continue;
+                float invZS = 1.0 / max(sND.w, 1e-3);
+                float dzPlane = abs(invZS - invZExp) / sigmaInvZ;
                 float wZ = exp(-dzPlane * dzPlane);
                 float wBase = kx * ky * wZ;
                 if (wBase < 1e-6) continue;
 
                 float sMet = gbufSpecAlbedo[sIdx].a;
                 bool sIsGlass = (sMet < -0.5);
+                bool isCenterTap = (dx == 0 && dy == 0);
+                vec4 sMom = (isFirstPass && !isCenterTap) ? moments[sIdx] : vec4(0.0);
 
                 // 1. Diffuse irradiance tap (no albedo edge-stop -> razor-sharp textures!)
                 if (hasDiffuseEnergy && !sIsGlass && sMet < 0.995) {
-                    vec4 dTap = (dx == 0 && dy == 0) ? vec4(centerDiff, diffVar0) : inDiff[sIdx];
+                    vec4 dTap = isCenterTap ? vec4(centerDiff, diffVar0) : inDiff[sIdx];
+                    vec3 dCol = (isFirstPass && !isCenterTap && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;
+                    float dTapVar = isCenterTap
+                        ? diffVar0
+                        : (isFirstPass
+                            ? (max(sMom.y - sMom.x * sMom.x, 0.0) / max(dTap.a, 1.0))
+                            : max(dTap.a, 0.0));
                     float wND = pow(nDot, 64.0);
-                    float dL = abs(dL0 - luma(dTap.rgb)) / sigmaLDiff;
+                    float dL = abs(dL0 - luma(dCol)) / sigmaLDiff;
                     float wLD = exp(-dL);
                     float wd = wBase * wND * wLD;
-                    dSum += dTap.rgb * wd;
+                    dSum += dCol * wd;
                     dWSum += wd;
-                    dVarW2Sum += wd * wd * max(dTap.a, 0.0);
+                    dVarW2Sum += wd * wd * dTapVar;
                 }
 
                 // 2. Specular lobe-aware tap
                 if (runSpecFilter && (sIsGlass == isGlass) && abs(dx) <= specRad && abs(dy) <= specRad) {
-                    vec4 sTap = (dx == 0 && dy == 0) ? vec4(centerSpec, specVar0) : inSpec[sIdx];
+                    vec4 sTap = isCenterTap ? vec4(centerSpec, specVar0) : inSpec[sIdx];
+                    vec3 sCol = (isFirstPass && !isCenterTap && hasSpecNbClamp) ? min(sTap.rgb, hiSpecNb) : sTap.rgb;
+                    float sTapVar = isCenterTap
+                        ? specVar0
+                        : (isFirstPass
+                            ? (max(sMom.w - sMom.z * sMom.z, 0.0) / max(sTap.a, 1.0))
+                            : max(sTap.a, 0.0));
                     float sr = clamp(gbufAlbedo[sIdx].a, 0.0, 1.0);
                     float dr = abs(r0 - sr);
                     float wR = exp(-dr * dr * 22.0);
@@ -385,12 +434,12 @@ void main() {
                         wHit = exp(-min(dHit * dHit, 8.0) * (1.0 - r0) * 0.35);
                     }
                     float wNS = pow(nDot, specNormalPow);
-                    float sL = abs(sL0 - luma(sTap.rgb)) / sigmaLSpec;
+                    float sL = abs(sL0 - luma(sCol)) / sigmaLSpec;
                     float wLS = exp(-sL);
                     float ws = wBase * wNS * wR * wM * wHit * wLS;
-                    sSum += sTap.rgb * ws;
+                    sSum += sCol * ws;
                     sWSum += ws;
-                    sVarW2Sum += ws * ws * max(sTap.a, 0.0);
+                    sVarW2Sum += ws * ws * sTapVar;
                 }
             }
         }
@@ -402,7 +451,7 @@ void main() {
         }
         if (runSpecFilter && sWSum > 1e-5) {
             vec3 filtS = sSum / sWSum;
-            float specEffBlend = clamp(uPush.blendFactor * smoothstep(0.045, 0.09, r0), 0.0, 1.0);
+            float specEffBlend = clamp(uPush.blendFactor * smoothstep(0.022, 0.055, r0), 0.0, 1.0);
             outSpecCol = mix(centerSpec, filtS, specEffBlend);
             outSpecVar = sVarW2Sum / (sWSum * sWSum);
         }

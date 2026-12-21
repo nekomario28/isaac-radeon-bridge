@@ -521,6 +521,19 @@ inline MdlParsedDefaults parseMdlDefaultsFromText(const std::string& rawSrc, con
             }
         } else if (val == "true" || val == "false") {
             d.bools[key] = (val == "true");
+        } else if (val.rfind("bool(", 0) == 0 && val.back() == ')') {
+            std::string inner = val.substr(5, val.size() - 6);
+            while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.front()))) inner.erase(0, 1);
+            while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.back()))) inner.pop_back();
+            if (inner == "true" || inner == "1") d.bools[key] = true;
+            else if (inner == "false" || inner == "0") d.bools[key] = false;
+        } else if ((val.rfind("float(", 0) == 0 || val.rfind("int(", 0) == 0) && val.back() == ')') {
+            // Core OmniPBR.mdl declares scalar defaults via constructors e.g. `float(0.5)`, `float(0.0)`
+            const size_t lp = val.find('(');
+            std::vector<float> nums;
+            if (lp != std::string::npos && parseMdlFloatList(val.substr(lp + 1, val.size() - lp - 2), nums) && !nums.empty()) {
+                d.floats[key] = nums[0];
+            }
         } else if (key == "opacity_mode" || key == "cutout_opacity_mono_source") {
             if (val.find("mono_alpha") != std::string::npos) d.opacityMode = 0;
             else if (val.find("mono_average") != std::string::npos) d.opacityMode = 1;
@@ -1270,22 +1283,22 @@ public:
             qualityPreset = "balanced";
             return true;
         }
-        if (p == "high" || p == "quality") {
+        if (p == "high" || p == "quality" || p == "production") {
             samplesPerFrame.store(8);
             maxSamples.store(256);
             maxBounces.store(8);
             renderScale.store(1.0f);
             if (engine) engine->setRenderScale(1.0f);
-            qualityPreset = "high";
+            qualityPreset = (p == "production") ? "production" : "high";
             return true;
         }
-        if (p == "ultra" || p == "reference") {
+        if (p == "ultra" || p == "reference" || p == "cinematic") {
             samplesPerFrame.store(16);
             maxSamples.store(512);
             maxBounces.store(8);
             renderScale.store(1.0f);
             if (engine) engine->setRenderScale(1.0f);
-            qualityPreset = "ultra";
+            qualityPreset = (p == "cinematic") ? "cinematic" : "ultra";
             return true;
         }
         return false;
@@ -5084,7 +5097,22 @@ protected:
         engine->setCameraDistortion(camDist);
         engine->setCameraClipRange(nearClip, farClip);
 
-        if (worldToView != _lastWorldToView || proj != _lastProj ||
+        float invView16[16], invProj16[16], viewProj16[16];
+        gfMatrix4dToGlslMat4(viewToWorld, invView16);
+        gfMatrix4dToGlslMat4(invProj, invProj16);
+        gfMatrix4dToGlslMat4(viewProj, viewProj16);
+
+        // Compare float matrices with 1e-5f tolerance so double-precision LSB recompute jitter
+        // that disappears after float conversion never triggers false progressive resets.
+        auto mat4Close = [](const GfMatrix4d& a, const GfMatrix4d& b) {
+            const double* pa = a.GetArray();
+            const double* pb = b.GetArray();
+            for (int i = 0; i < 16; ++i) {
+                if (std::abs(float(pa[i]) - float(pb[i])) > 1e-5f) return false;
+            }
+            return true;
+        };
+        if (!mat4Close(worldToView, _lastWorldToView) || !mat4Close(proj, _lastProj) ||
             width != _lastWidth || height != _lastHeight ||
             isOrtho != _lastIsOrtho ||
             std::abs(apertureRadius - _lastApertureRadius) > 1e-6f ||
@@ -5107,11 +5135,6 @@ protected:
             markAllConverged(true);
             return;
         }
-
-        float invView16[16], invProj16[16], viewProj16[16];
-        gfMatrix4dToGlslMat4(viewToWorld, invView16);
-        gfMatrix4dToGlslMat4(invProj, invProj16);
-        gfMatrix4dToGlslMat4(viewProj, viewProj16);
 
         const size_t nPix = size_t(width) * size_t(height);
         const bool directHalf = (colorBuf != nullptr) && (colorBuf->GetFormat() == HdFormatFloat16Vec4);

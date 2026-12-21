@@ -73,6 +73,15 @@ const float PI = 3.14159265359;
 const float INV_PI = 0.31830988618;
 const float EPS = 1e-4;
 
+uint hashU32(uint v) {
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    v ^= v >> 16u;
+    return v;
+}
+
 uint pcgNext(inout uint state) {
     state = state * 747796405u + 2891336453u;
     uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -219,12 +228,12 @@ void main() {
     float selfCos = (selfDist > 1e-4) ? max(dot(curN, toSelf / selfDist), 0.0) : 0.0;
     float pSelfAtR = (curW > 1e-6 && selfCos > 1e-4) ? (luma(curRad) * selfCos * INV_PI) : 0.0;
 
-    // Seed RNG per pixel & frame with golden-angle rotated spiral sampling
-    uint rng = (px * 1973u) ^ (py * 9277u) ^ ((pc.totalFrameCounter + 1u) * 26699u) ^ 0x517cc1b7u;
+    // Full-avalanche per-pixel + frame RNG with golden-angle rotated spiral sampling (zero pixel collisions)
+    uint rng = hashU32(px ^ hashU32(py ^ hashU32((pc.totalFrameCounter + 1u) ^ 0x517cc1b7u))) | 1u;
     float baseAngle = 2.0 * PI * rand01(rng);
 
     const int K = 6;
-    float radiusPx = (pc.frameIdx > 4u) ? 18.0 : 30.0;
+    float radiusPx = (pc.frameIdx > 4u) ? 10.0 : 16.0;
 
     // Exact Bitterli (2022) Eq. 49 Pairwise MIS:
     // Each valid neighbor k shares pair weight 1/K with canonical sample scaled by mSelf/K,
@@ -383,7 +392,8 @@ void main() {
     float finalW = (winPhat > 1e-6 && totalWSum > 1e-8)
         ? clamp(totalWSum / winPhat, 0.0, 24.0)
         : 0.0;
-    float finalM = min(mSelf + 0.5 * neighborMSum, 16.0);
+    // Moderate spatial-to-temporal M feedback prevents single neighbor winners from snowballing into 16-33px blotches.
+    float finalM = min(mSelf + 0.25 * neighborMSum, 10.0);
 
     // Save spatially-reused reservoir for next-frame temporal propagation
     spatialGiReservoirs[base + 0u] = vec4(winPos, finalW);

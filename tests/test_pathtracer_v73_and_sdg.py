@@ -1403,7 +1403,6 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         """Verify experimental RTX overlay exports, BasicWriter disk output, RenderProduct USD prim, and ROS2 OG specs."""
         import tempfile
         import types
-        from unittest import mock
         import numpy as np
 
         sys.path.insert(0, str(REPO_ROOT / "compat" / "python"))
@@ -1506,12 +1505,12 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("normalize(mix(Nmacro, Nface, 0.28))", pt_src)
         # 2. Glossy dielectric specular bounce floor cuts low-SPP floor reflection variance without extra rays
         self.assertIn("float minDielectricSpec = mix(0.32, 0.15, smoothstep(0.10, 0.55, effRough));", pt_src)
-        # 3. SVGF sentinel specular hit-distance guard + mirror-preserving smoothstep blend
+        # 3. SVGF sentinel specular hit-distance guard + mirror/clear-glass-preserving smoothstep blend
         self.assertIn("if (hitDist0 < 500.0 && sHitDist < 500.0)", den_src)
-        self.assertIn("smoothstep(0.045, 0.09, r0)", den_src)
-        self.assertIn("if (isGlass || rough < 0.045) return 0.0;", den_src)
-        # 4. Noise-guarded RCAS + full scaled-frame FXAA edge search
-        self.assertIn("float cleanGate = 1.0 - smoothstep(0.015, 0.06, spikeAmt);", aa_src)
+        self.assertIn("smoothstep(0.022, 0.055, r0)", den_src)
+        self.assertIn("if (rough < 0.025) return 0.0;", den_src)
+        # 4. Contrast- & noise-gated RCAS + full scaled-frame FXAA edge search
+        self.assertIn("float edgeGate = smoothstep(0.035, 0.10, localContrast);", aa_src)
         self.assertIn("const float kUpSteps[10]", aa_src)
         # 5. Keep full 5-pass blend=1.0 SVGF through 64 SPP (avoid premature raw noise re-injection)
         self.assertIn("atrousPasses = (nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3);", vk_src)
@@ -1525,6 +1524,56 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         sens_src = (REPO_ROOT / "compat/python/isaac_radeon_sensors.py").read_text(encoding="utf-8")
         self.assertIn("existed_any = bool(existing and existing.IsValid())", sens_src)
         self.assertIn("if existed_any and not self._explicit_pose:", sens_src)
+
+    def test_pathtracer_v0715_degrain_and_convergence_fixes(self) -> None:
+        """Regression contract for v0.7.15 SVGF/ReSTIR/RCAS/scene-sync/OIDN de-graining fixes."""
+        pt_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
+        den_src = (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+        gi_src = (REPO_ROOT / "shaders/radeon-pathtracer-restir-gi.comp").read_text(encoding="utf-8")
+        aa_src = (REPO_ROOT / "shaders/radeon-pathtracer-aa.comp").read_text(encoding="utf-8")
+        vk_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        cpp_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+
+        # 1. SVGF Pass-0 fixes: variance read from moments (never histLen), exact scalar-luma variance,
+        #    projective 1/z tangent-plane depth for oblique floors, Pass-0 neighbor firefly clamp, frosted glass support.
+        self.assertIn("diffVar0 = max(mom.y - mom.x * mom.x, 0.0) / diffHistLen;", den_src)
+        self.assertIn("specVar0 = max(mom.w - mom.z * mom.z, 0.0) / specHistLen;", den_src)
+        self.assertIn("max(sMom.y - sMom.x * sMom.x, 0.0) / max(dTap.a, 1.0)", den_src)
+        self.assertIn("max(sMom.w - sMom.z * sMom.z, 0.0) / max(sTap.a, 1.0)", den_src)
+        self.assertIn("float invZ0 = 1.0 / max(z0, 1e-3);", den_src)
+        self.assertIn("float invZExp = invZ0 + dInvZdx * float(ox) + dInvZdy * float(oy);", den_src)
+        self.assertIn("vec3 dCol = (isFirstPass && !isCenterTap && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;", den_src)
+        self.assertIn("vec3 sCol = (isFirstPass && !isCenterTap && hasSpecNbClamp) ? min(sTap.rgb, hiSpecNb) : sTap.rgb;", den_src)
+        self.assertIn("if (rough < 0.04) return 0.0;", den_src)
+
+        # 2. Path tracer core fixes: camera-center Euclidean depth, metallic demod floor 0.28 + 48.0 clamp,
+        #    full-avalanche hashU32 RNG, bounce-1 ReSTIR-DI emissive mesh dedup, unbiased ReSTIR-GI P_elig normalization.
+        self.assertIn("primaryCamDist = isOrtho ? tHit : length(hitPos - vInvView[3].xyz);", pt_src)
+        self.assertIn("primarySpecAlbedo = mix(vec3(1.0), max(albedo, vec3(0.28)), metallic);", pt_src)
+        self.assertIn("if (dsLum > 48.0) dirSpecDemod *= (48.0 / dsLum);", pt_src)
+        self.assertIn("uint hashU32(uint v)", pt_src)
+        self.assertIn("else if (bounce == 1u && prevUsedRestir && sceneHasMeshLights && !prevWasDelta)", pt_src)
+        self.assertIn("float giProbActive = 1.0 - pow(clamp(1.0 - diffProb, 0.0, 0.999), float(spp));", pt_src)
+
+        # 3. ReSTIR-GI spatial anti-blotch radius & M-feedback + full-avalanche RNG
+        self.assertIn("uint hashU32(uint v)", gi_src)
+        self.assertIn("float radiusPx = (pc.frameIdx > 4u) ? 10.0 : 16.0;", gi_src)
+        self.assertIn("float finalM = min(mSelf + 0.25 * neighborMSum, 10.0);", gi_src)
+
+        # 4. Contrast-gated RCAS eliminates flat-surface grain amplification while keeping edge sharpness
+        self.assertIn("float localContrast = srgbLuma(mx4 - mn4);", aa_src)
+        self.assertIn("float edgeGate = smoothstep(0.035, 0.10, localContrast);", aa_src)
+
+        # 5. Scene-sync no-op early-out, direct renderPass moving-camera auto-reset, and 64+ SPP converged-only auto OIDN
+        self.assertIn("bool anyTransformChanged = false;", vk_src)
+        self.assertIn("if (vpDiff > 1e-5f) {", vk_src)
+        self.assertIn("const bool isOidnCheckpoint = (isConvergedFrame && nextAccumSamples >= 64u) ||", vk_src)
+
+        # 6. Hydra MDL float()/int()/bool() default parser, float-tolerance camera compare, and production/cinematic presets
+        self.assertIn('val.rfind("float(", 0) == 0 || val.rfind("int(", 0) == 0', cpp_src)
+        self.assertIn("auto mat4Close = [](const GfMatrix4d& a, const GfMatrix4d& b)", cpp_src)
+        self.assertIn('p == "production"', cpp_src)
+        self.assertIn('p == "cinematic"', cpp_src)
 
 
 if __name__ == "__main__":

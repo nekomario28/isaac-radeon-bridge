@@ -264,8 +264,13 @@ public:
             return false;
         }
         const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
+        // In auto mode, run CPU OIDN only on converged frames with >= 64 accumulated samples
+        // (or every 64 SPP when targetMaxSamples == 0). Keeping realtime (maxSamples=32, 0.67x)
+        // on GPU Split-NRD SVGF avoids 100+ ms CPU stalls and low-SPP raw-input OIDN blotches,
+        // while balanced/high/ultra run OIDN cleanly at final convergence without mid-run popping.
         const bool isConvergedFrame = (targetMaxSamples > 0u && nextAccumSamples >= targetMaxSamples);
-        const bool isOidnCheckpoint = isConvergedFrame || (nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
+        const bool isOidnCheckpoint = (isConvergedFrame && nextAccumSamples >= 64u) ||
+            (targetMaxSamples == 0u && nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
         return (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
     }
 
@@ -1346,12 +1351,25 @@ public:
         bool* outOidnRan = nullptr) {
         if (!sceneReady_ || width == 0 || height == 0) return;
 
+        // Direct renderPass callers (C ABI / standalone) may move the camera without calling resetAccumulation():
+        // detect float viewProj drift > 1e-5f and switch to temporal reprojection instead of ghosting static accum.
+        if (frameIndex_ > 0u && hasPrevFrame_ && activeNumViews_ <= 1u) {
+            float vpDiff = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                vpDiff = std::max(vpDiff, std::abs(viewProj16[i] - prevViewProj_[i]));
+            }
+            if (vpDiff > 1e-5f) {
+                resetAccumulation(/*invalidateHistory=*/false);
+            }
+        }
+
         const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
         const bool allowOidn = enableDenoise && oidn_.available() && denoiserMode_ != "atrous" && denoiserMode_ != "off";
-        // Run Intel OIDN AI Denoiser on converged final frames (and every 64 SPP checkpoint),
-        // while keeping fast GPU-packed Float16 ACES + Vulkan A-Trous for interactive & progressive frames!
+        // Run Intel OIDN AI Denoiser on converged final frames with >= 64 accumulated samples
+        // (avoiding both 32-SPP realtime CPU stalls/blotches and mid-convergence 64-SPP popping).
         const bool isConvergedFrame = (targetMaxSamples > 0u && nextAccumSamples >= targetMaxSamples);
-        const bool isOidnCheckpoint = isConvergedFrame || (nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
+        const bool isOidnCheckpoint = (isConvergedFrame && nextAccumSamples >= 64u) ||
+            (targetMaxSamples == 0u && nextAccumSamples >= 64u && (nextAccumSamples % 64u) == 0u);
         const bool hasCpuColorDst = (outHalfRgba4 != nullptr) || (outRgba8 != nullptr) || (outLinearRgba4 != nullptr);
         const bool useOidn = allowOidn && hasCpuColorDst &&
             (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
@@ -2507,14 +2525,39 @@ private:
         uint32_t lastWrittenVertOffset = UINT32_MAX;
         bool triMatDirty = false;
         bool dcDirty = false;
+        bool anyTransformChanged = false;
+        bool anyInstMetaChanged = false;
+        const bool haveCurInstInfos = (curInstInfos_.size() == size_t(count));
         for (uint32_t i = 0; i < count; ++i) {
             const auto& m = meshes[i];
             auto& lay = cachedInstLayout_[i];
             const uint32_t instFlags = instanceInfoFlags(m);
+            const VkGeometryInstanceFlagsKHR newVkFlags = instanceFlagsForMesh(m, mats);
+            if (!anyTransformChanged) {
+                for (int k = 0; k < 12; ++k) {
+                    if (std::abs(m.transform[k] - lay.prevTransform[k]) > 1e-6f) {
+                        anyTransformChanged = true;
+                        break;
+                    }
+                }
+            }
+            if (!anyInstMetaChanged) {
+                if (m.materialId != lay.lastMaterialId || newVkFlags != lay.vkFlags) {
+                    anyInstMetaChanged = true;
+                } else if (haveCurInstInfos) {
+                    const auto& ci = curInstInfos_[i];
+                    if (ci.flags != instFlags ||
+                        ci.normalRow0[3] != float(m.primId) ||
+                        ci.normalRow1[3] != float(m.instanceId)) {
+                        anyInstMetaChanged = true;
+                    }
+                } else {
+                    anyInstMetaChanged = true;
+                }
+            }
             instInfos.push_back(makeInstanceInfo(
                 lay.indexOffset, lay.vertexOffset, m.materialId, mats.size(), instFlags,
                 m.transform, lay.prevTransform.data(), m.primId, m.instanceId));
-            std::memcpy(lay.prevTransform.data(), m.transform, sizeof(float) * 12);
 
             // Keep per-triangle material SSBO synchronized ONLY for instances with per-triangle GeomSubsets
             // (instances without GeomSubsets read inst.materialId directly, allowing shared BLASes with distinct materials)
@@ -2562,15 +2605,34 @@ private:
                 }
             }
             lay.lastDisplayColorsPtr = m.displayColors;
+            lay.vkFlags = newVkFlags;
 
             VkAccelerationStructureInstanceKHR vkInst{};
             std::memcpy(vkInst.transform.matrix, m.transform, sizeof(float) * 12);
             vkInst.instanceCustomIndex = i & 0x00FFFFFFu;
             vkInst.mask = 0xFF;
             vkInst.instanceShaderBindingTableRecordOffset = 0;
-            vkInst.flags = instanceFlagsForMesh(m, mats);
+            vkInst.flags = newVkFlags;
             vkInst.accelerationStructureReference = lay.blasAddress;
             vkInstances.push_back(vkInst);
+        }
+
+        const bool matsChanged = (mats.size() != lastMaterials_.size()) ||
+            (!mats.empty() && std::memcmp(mats.data(), lastMaterials_.data(), mats.size() * sizeof(GpuMaterialData)) != 0);
+        const bool lightsChanged = (lts.size() != lastLights_.size()) ||
+            (!lts.empty() && std::memcmp(lts.data(), lastLights_.data(), lts.size() * sizeof(GpuLightData)) != 0) ||
+            (domeTint_ != lastDomeTint_) ||
+            (domeEnvToWorld_ != lastDomeEnvToWorld_) ||
+            (domeHasExplicitOffset_ != lastDomeHasExplicitOffset_);
+
+        // No-op Hydra/Fabric resync guard: if transforms, instance metadata, subset/vertex colors,
+        // materials, and lights are all identical, preserve progressive accumulation & skip TLAS rebuild!
+        if (!anyTransformChanged && !anyInstMetaChanged && !triMatDirty && !dcDirty && !matsChanged && !lightsChanged) {
+            return;
+        }
+
+        for (uint32_t i = 0; i < count; ++i) {
+            std::memcpy(cachedInstLayout_[i].prevTransform.data(), meshes[i].transform, sizeof(float) * 12);
         }
 
         // Update instance SSBO + changed material/color SSBOs + TLAS in place (no reallocation!)
@@ -2593,16 +2655,10 @@ private:
             descriptorsNeedUpdate = true;
         }
 
-        const bool matsChanged = (mats.size() != lastMaterials_.size()) ||
-            (!mats.empty() && std::memcmp(mats.data(), lastMaterials_.data(), mats.size() * sizeof(GpuMaterialData)) != 0);
-        const bool lightsChanged = (lts.size() != lastLights_.size()) ||
-            (!lts.empty() && std::memcmp(lts.data(), lastLights_.data(), lts.size() * sizeof(GpuLightData)) != 0) ||
-            (domeTint_ != lastDomeTint_) ||
-            (domeEnvToWorld_ != lastDomeEnvToWorld_) ||
-            (domeHasExplicitOffset_ != lastDomeHasExplicitOffset_);
         if (matsChanged || lightsChanged) {
             hasPrevFrame_ = false;
             hasPrevReservoirs_ = false;
+            hasPrevGiReservoirs_ = false;
             prevFrameWasTemporal_ = false;
             lastMaterials_ = mats;
             lastLights_ = lts;
@@ -2634,15 +2690,17 @@ private:
             descriptorsNeedUpdate = true;
         }
 
-        // Rebuild TLAS in-place into existing storage (no BLAS rebuild, zero allocations!)
-        rebuildTlasInPlace(vkInstances);
+        // Rebuild TLAS in-place only when transforms/flags actually changed (zero allocations!)
+        if (anyTransformChanged || anyInstMetaChanged) {
+            rebuildTlasInPlace(vkInstances);
+            stats_.tlasOnlyUpdates += 1;
+        }
 
         if (descriptorsNeedUpdate && width_ > 0 && height_ > 0) {
             updateDescriptors();
         }
         frameIndex_ = 0;
         stats_.accumulatedSamples = 0;
-        stats_.tlasOnlyUpdates += 1;
     }
 
     // Zero-allocation in-place TLAS rebuild reusing preallocated tlasInstancesBuf_, tlas_.handle, and tlasScratchBuf_.
