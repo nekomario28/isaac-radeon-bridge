@@ -114,7 +114,31 @@ def detect_radeon_drm_device(
     return candidates[0][2]
 
 
-def sample_device(dev_dir: Path) -> dict[str, Any]:
+def _read_cpu_totals(proc_stat: Path = Path("/proc/stat")) -> tuple[int, int] | None:
+    """Return (idle_ticks, total_ticks) from the aggregate `cpu` line of /proc/stat."""
+    txt = _read_text(proc_stat)
+    if not txt:
+        return None
+    for line in txt.splitlines():
+        if line.startswith("cpu "):
+            parts = line.split()[1:]
+            try:
+                vals = [int(p) for p in parts]
+            except ValueError:
+                return None
+            if len(vals) < 4:
+                return None
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            return idle, sum(vals)
+    return None
+
+
+def sample_device(
+    dev_dir: Path | None,
+    cpu_busy_pct: float | None = None,
+) -> dict[str, Any]:
+    if dev_dir is None:
+        return {"cpu_busy_pct": cpu_busy_pct}
     busy = _read_int(dev_dir / "gpu_busy_percent")
     vram_used = _read_int(dev_dir / "mem_info_vram_used")
     vram_total = _read_int(dev_dir / "mem_info_vram_total")
@@ -122,6 +146,7 @@ def sample_device(dev_dir: Path) -> dict[str, Any]:
     temp_c, power_w = _read_hwmon_metrics(dev_dir)
     return {
         "busy_pct": busy,
+        "cpu_busy_pct": cpu_busy_pct,
         "vram_used_mib": (vram_used / (1024.0 * 1024.0)) if vram_used is not None else None,
         "vram_total_mib": (vram_total / (1024.0 * 1024.0)) if vram_total is not None else None,
         "sclk_mhz": sclk_mhz,
@@ -146,6 +171,7 @@ def summarize_samples(
     baseline: dict[str, Any] | None,
 ) -> dict[str, Any]:
     busy_vals = [float(s["busy_pct"]) for s in samples if s.get("busy_pct") is not None]
+    cpu_vals = [float(s["cpu_busy_pct"]) for s in samples if s.get("cpu_busy_pct") is not None]
     vram_vals = [float(s["vram_used_mib"]) for s in samples if s.get("vram_used_mib") is not None]
     sclk_vals = [float(s["sclk_mhz"]) for s in samples if s.get("sclk_mhz") is not None]
     temp_vals = [float(s["temp_c"]) for s in samples if s.get("temp_c") is not None]
@@ -160,6 +186,10 @@ def summarize_samples(
                 break
 
     out: dict[str, Any] = {"sample_count": len(samples)}
+    if cpu_vals:
+        out["cpu_busy_mean_pct"] = round(sum(cpu_vals) / len(cpu_vals), 1)
+        out["cpu_busy_p95_pct"] = round(_percentile(cpu_vals, 95.0), 1)
+        out["cpu_busy_max_pct"] = round(max(cpu_vals), 1)
     if busy_vals:
         out["gpu_busy_mean_pct"] = round(sum(busy_vals) / len(busy_vals), 1)
         out["gpu_busy_p95_pct"] = round(_percentile(busy_vals, 95.0), 1)
@@ -219,26 +249,32 @@ def main(argv: list[str] | None = None) -> int:
     samples: list[dict[str, Any]] = []
     stop_evt = threading.Event()
     interval_s = max(args.interval_ms, 10) / 1000.0
+    prev_cpu = _read_cpu_totals()
 
     def _poll() -> None:
-        assert dev_dir is not None
+        nonlocal prev_cpu
         while not stop_evt.is_set():
-            samples.append(sample_device(dev_dir))
+            cur_cpu = _read_cpu_totals()
+            cpu_pct: float | None = None
+            if prev_cpu is not None and cur_cpu is not None:
+                d_idle = cur_cpu[0] - prev_cpu[0]
+                d_tot = cur_cpu[1] - prev_cpu[1]
+                if d_tot > 0:
+                    cpu_pct = max(0.0, min(100.0, 100.0 * (1.0 - d_idle / float(d_tot))))
+            prev_cpu = cur_cpu
+            samples.append(sample_device(dev_dir, cpu_busy_pct=cpu_pct))
             stop_evt.wait(interval_s)
 
-    poller: threading.Thread | None = None
-    if dev_dir is not None:
-        poller = threading.Thread(target=_poll, daemon=True)
-        poller.start()
+    poller = threading.Thread(target=_poll, daemon=True)
+    poller.start()
 
     t0 = time.perf_counter()
     proc = subprocess.run(cmd)
     wall_s = time.perf_counter() - t0
 
     stop_evt.set()
-    if poller is not None:
-        poller.join(timeout=2.0)
-    if dev_dir is not None and not samples:
+    poller.join(timeout=2.0)
+    if not samples:
         samples.append(sample_device(dev_dir))
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -251,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         "drm_device": str(dev_dir) if dev_dir is not None else None,
         "pci_vendor": _read_text(dev_dir / "vendor") if dev_dir is not None else None,
         "pci_device": _read_text(dev_dir / "device") if dev_dir is not None else None,
-        "telemetry": summarize_samples(samples, baseline) if dev_dir is not None else {},
+        "telemetry": summarize_samples(samples, baseline),
     }
 
     if args.json_out is not None:

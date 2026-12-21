@@ -69,12 +69,14 @@ class TestBenchTelemetry(unittest.TestCase):
 
             baseline = {"vram_used_mib": 1024.0, "vram_total_mib": 16368.0}
             samples = [
-                {"busy_pct": 40, "vram_used_mib": 1536.0, "vram_total_mib": 16368.0, "sclk_mhz": 1800, "temp_c": 58.0, "power_w": 150.0},
-                {"busy_pct": 90, "vram_used_mib": 2560.0, "vram_total_mib": 16368.0, "sclk_mhz": 2124, "temp_c": 65.0, "power_w": 220.0},
-                {"busy_pct": 80, "vram_used_mib": 2048.0, "vram_total_mib": 16368.0, "sclk_mhz": 2000, "temp_c": 62.0, "power_w": 190.0},
+                {"busy_pct": 40, "cpu_busy_pct": 25.0, "vram_used_mib": 1536.0, "vram_total_mib": 16368.0, "sclk_mhz": 1800, "temp_c": 58.0, "power_w": 150.0},
+                {"busy_pct": 90, "cpu_busy_pct": 55.0, "vram_used_mib": 2560.0, "vram_total_mib": 16368.0, "sclk_mhz": 2124, "temp_c": 65.0, "power_w": 220.0},
+                {"busy_pct": 80, "cpu_busy_pct": 40.0, "vram_used_mib": 2048.0, "vram_total_mib": 16368.0, "sclk_mhz": 2000, "temp_c": 62.0, "power_w": 190.0},
             ]
             summary = mod.summarize_samples(samples, baseline)
             self.assertEqual(summary["sample_count"], 3)
+            self.assertAlmostEqual(summary["cpu_busy_mean_pct"], 40.0, places=1)
+            self.assertEqual(summary["cpu_busy_max_pct"], 55.0)
             self.assertAlmostEqual(summary["gpu_busy_mean_pct"], 70.0, places=1)
             self.assertEqual(summary["gpu_busy_max_pct"], 90.0)
             self.assertAlmostEqual(summary["vram_baseline_mib"], 1024.0, places=2)
