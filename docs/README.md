@@ -3,6 +3,7 @@
 Curated documentation for `isaac-radeon-bridge`. All hardware status claims are anchored to measured AMD Radeon RX 7800 XT receipts.
 
 ## Current Status & Frontiers
+- [`BENCHMARKS_AND_METHODOLOGY.md`](BENCHMARKS_AND_METHODOLOGY.md) — Three-tier validation taxonomy (Kernel / Subsystem / Application), exact scene/physics/render configurations, VRAM receipts, and `bench-telemetry.py` reproducibility guide.
 - [`CURRENT_STATUS.md`](CURRENT_STATUS.md) — Global hardware evidence summary, daily-use lane, Newton GPU physics/RL, Storm dynamic shadows, and known boundaries.
 - [`CURRENT_P11_FRONTIER.md`](CURRENT_P11_FRONTIER.md) — Hydra Storm rendering milestone notes and limits.
 - [`CURRENT_P22_FRONTIER.md`](CURRENT_P22_FRONTIER.md) — Linux Vulkan external-memory / DMA-BUF / ROS zero-copy transport frontier.
