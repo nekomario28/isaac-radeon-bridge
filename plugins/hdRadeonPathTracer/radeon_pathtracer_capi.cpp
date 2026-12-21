@@ -318,6 +318,54 @@ int rpt_set_render_scale(void* handle, float scale) {
     return 1;
 }
 
+int rpt_set_camera_distortion(
+    void* handle,
+    int32_t model,
+    float fx,
+    float fy,
+    float cx,
+    float cy,
+    float k1,
+    float k2,
+    float k3,
+    float k4,
+    float k5,
+    float k6,
+    float p1,
+    float p2,
+    float src_width,
+    float src_height,
+    float max_fov_rad) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng) return 0;
+    radeon_pt::CameraDistortion d{};
+    d.model = (model == 1 || model == 2) ? model : 0;
+    d.fx = fx;
+    d.fy = fy;
+    d.cx = cx;
+    d.cy = cy;
+    d.k1 = k1;
+    d.k2 = k2;
+    d.k3 = k3;
+    d.k4 = k4;
+    d.k5 = k5;
+    d.k6 = k6;
+    d.p1 = p1;
+    d.p2 = p2;
+    d.srcWidth = src_width;
+    d.srcHeight = src_height;
+    d.maxFovRad = (max_fov_rad > 0.1f) ? max_fov_rad : 1.56f;
+    eng->setCameraDistortion(d);
+    return 1;
+}
+
+int rpt_set_camera_clip_range(void* handle, float near_clip, float far_clip) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng) return 0;
+    eng->setCameraClipRange(near_clip, far_clip);
+    return 1;
+}
+
 void rpt_reset_accumulation(void* handle, int invalidate_history) {
     auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
     if (eng) eng->resetAccumulation(invalidate_history != 0);
@@ -374,6 +422,66 @@ int rpt_render_frame(
         return 1;
     } catch (const std::exception& e) {
         std::cerr << "[radeon_pathtracer_engine] rpt_render_frame failed: " << e.what() << "\n";
+        return 0;
+    }
+}
+
+int rpt_render_frame_aovs(
+    void* handle,
+    uint32_t width,
+    uint32_t height,
+    const float* inv_view16,
+    const float* inv_proj16,
+    const float* view_proj16,
+    uint32_t spp,
+    uint32_t max_bounces,
+    float exposure,
+    int enable_denoise,
+    int z_up,
+    int flip_y,
+    uint8_t* out_rgba8,
+    float* out_linear_depth,
+    float* out_normal4,
+    int32_t* out_prim_id,
+    int32_t* out_instance_id) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng || !eng->sceneReady() || width == 0u || height == 0u || width > 16384u || height > 16384u ||
+        !inv_view16 || !inv_proj16 || !view_proj16) {
+        return 0;
+    }
+    try {
+        eng->renderPass(
+            width,
+            height,
+            inv_view16,
+            inv_proj16,
+            view_proj16,
+            spp,
+            max_bounces,
+            /*flipY=*/flip_y != 0,
+            /*zUp=*/z_up != 0,
+            exposure,
+            /*outRgba8=*/out_rgba8,
+            /*outDepth=*/nullptr,
+            /*enableDenoise=*/enable_denoise != 0,
+            /*outLinearRgba4=*/nullptr,
+            /*targetMaxSamples=*/0u,
+            /*outHalfRgba4=*/nullptr,
+            /*outNormal4=*/out_normal4,
+            /*outAlbedo4=*/nullptr,
+            /*outPrimId=*/out_prim_id,
+            /*outInstanceId=*/out_instance_id,
+            /*outLinearDepth=*/out_linear_depth,
+            /*isOrtho=*/false,
+            /*apertureRadius=*/0.0f,
+            /*focusDistance=*/1.0f,
+            /*orthoPixelWidth=*/0.0f,
+            /*skipCpuColorReadback=*/(out_rgba8 == nullptr),
+            /*skipCpuDepthReadback=*/true,
+            /*outOidnRan=*/nullptr);
+        return 1;
+    } catch (const std::exception& e) {
+        std::cerr << "[radeon_pathtracer_engine] rpt_render_frame_aovs failed: " << e.what() << "\n";
         return 0;
     }
 }

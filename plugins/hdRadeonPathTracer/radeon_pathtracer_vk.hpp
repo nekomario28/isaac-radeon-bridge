@@ -112,8 +112,45 @@ struct alignas(16) GpuCameraParams {
     float prevViewProj[16]{};    // previous frame viewProj for SVGF-lite temporal reprojection
     float dofParams[4] = {0.0f, 1.0f, 0.0f, 4.0f}; // x=apertureRadius, y=focusDistance, z=orthoPixelWidth, w=lightCdfSamples
     uint32_t tileParams[4]{};    // x=tileW, y=tileH, z=tileCols, w=numViews (<=1=>single view)
+    float lensIntrinsics[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // fx, fy, cx, cy
+    float lensDist0[4] = {0.0f, 0.0f, 0.0f, 0.0f};      // k1, k2, k3, k4
+    float lensDist1[4] = {0.0f, 0.0f, 0.0f, 0.0f};      // k5, k6, p1, p2
+    float lensMeta[4] = {0.0f, 0.0f, 0.0f, 1.56f};      // model (0=ideal,1=pinhole,2=fisheye), srcW, srcH, maxFovRad
+    float clipRange[4] = {0.001f, 1e5f, 0.0f, 0.0f};    // nearClip, farClip
 };
-static_assert(sizeof(GpuCameraParams) == 400);
+static_assert(sizeof(GpuCameraParams) == 480);
+
+struct CameraDistortion {
+    int32_t model = 0; // 0=ideal, 1=opencvPinhole, 2=opencvFisheye
+    float fx = 0.0f;
+    float fy = 0.0f;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float k1 = 0.0f;
+    float k2 = 0.0f;
+    float k3 = 0.0f;
+    float k4 = 0.0f;
+    float k5 = 0.0f;
+    float k6 = 0.0f;
+    float p1 = 0.0f;
+    float p2 = 0.0f;
+    float srcWidth = 0.0f;
+    float srcHeight = 0.0f;
+    float maxFovRad = 1.56f;
+
+    bool operator==(const CameraDistortion& o) const {
+        return model == o.model &&
+            std::abs(fx - o.fx) < 1e-5f && std::abs(fy - o.fy) < 1e-5f &&
+            std::abs(cx - o.cx) < 1e-5f && std::abs(cy - o.cy) < 1e-5f &&
+            std::abs(k1 - o.k1) < 1e-6f && std::abs(k2 - o.k2) < 1e-6f &&
+            std::abs(k3 - o.k3) < 1e-6f && std::abs(k4 - o.k4) < 1e-6f &&
+            std::abs(k5 - o.k5) < 1e-6f && std::abs(k6 - o.k6) < 1e-6f &&
+            std::abs(p1 - o.p1) < 1e-6f && std::abs(p2 - o.p2) < 1e-6f &&
+            std::abs(srcWidth - o.srcWidth) < 1e-3f && std::abs(srcHeight - o.srcHeight) < 1e-3f &&
+            std::abs(maxFovRad - o.maxFovRad) < 1e-4f;
+    }
+    bool operator!=(const CameraDistortion& o) const { return !(*this == o); }
+};
 
 struct GpuViewCamera {
     float invView[16]{};
@@ -288,6 +325,47 @@ public:
         if (!std::isfinite(scale)) return;
         renderScale_ = std::clamp(scale, 0.5f, 1.0f);
         stats_.renderScale = renderScale_;
+    }
+
+    void setCameraDistortion(const CameraDistortion& dist) {
+        if (cameraDistortion_ != dist) {
+            cameraDistortion_ = dist;
+            resetAccumulation(/*invalidateHistory=*/true);
+        }
+    }
+
+    void setCameraClipRange(float nearClip, float farClip) {
+        const float nc = (std::isfinite(nearClip) && nearClip > 1e-5f) ? nearClip : 0.001f;
+        const float fc = (std::isfinite(farClip) && farClip > nc + 1e-3f) ? std::min(farClip, 1e5f) : 1e5f;
+        if (std::abs(nc - cameraNearClip_) > 1e-5f || std::abs(fc - cameraFarClip_) > 1e-2f) {
+            cameraNearClip_ = nc;
+            cameraFarClip_ = fc;
+            resetAccumulation(/*invalidateHistory=*/false);
+        }
+    }
+
+    void setRestirGiEnabled(bool enabled) {
+        if (restirGiEnabled_ != enabled) {
+            restirGiEnabled_ = enabled;
+            resetAccumulation(/*invalidateHistory=*/true);
+        }
+    }
+
+    void setDenoiserMode(const std::string& mode) {
+        if (mode == "auto" || mode == "oidn" || mode == "oidn-always" || mode == "atrous" || mode == "off") {
+            if (denoiserMode_ != mode) {
+                denoiserMode_ = mode;
+                resetAccumulation(/*invalidateHistory=*/false);
+            }
+        }
+    }
+
+    void setOidnQuality(const std::string& quality) {
+        oidn_.setQuality(quality);
+    }
+
+    void setFxaaEnabled(bool enabled) {
+        fxaaEnabled_ = enabled;
     }
 
     float renderScale() const { return renderScale_; }
@@ -1296,7 +1374,8 @@ public:
 
         const bool useFxaa = (!useOidn && scalingActive) ||
             (fxaaEnabled_ && !useOidn && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u));
-        const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ && (apertureRadius <= 1e-6f);
+        const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ &&
+            (apertureRadius <= 1e-6f) && (cameraDistortion_.model == 0);
         const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
         const bool restirActive = restirEnabled_ && (lightCount_ > 1u) && lightCdfReady_;
         const bool restirHasPrev = restirActive && hasPrevReservoirs_ && hasPrevFrame_;
@@ -1351,6 +1430,26 @@ public:
         cam.tileParams[1] = activeTileH_;
         cam.tileParams[2] = activeTileCols_;
         cam.tileParams[3] = activeNumViews_;
+        cam.lensIntrinsics[0] = cameraDistortion_.fx;
+        cam.lensIntrinsics[1] = cameraDistortion_.fy;
+        cam.lensIntrinsics[2] = cameraDistortion_.cx;
+        cam.lensIntrinsics[3] = cameraDistortion_.cy;
+        cam.lensDist0[0] = cameraDistortion_.k1;
+        cam.lensDist0[1] = cameraDistortion_.k2;
+        cam.lensDist0[2] = cameraDistortion_.k3;
+        cam.lensDist0[3] = cameraDistortion_.k4;
+        cam.lensDist1[0] = cameraDistortion_.k5;
+        cam.lensDist1[1] = cameraDistortion_.k6;
+        cam.lensDist1[2] = cameraDistortion_.p1;
+        cam.lensDist1[3] = cameraDistortion_.p2;
+        cam.lensMeta[0] = float(cameraDistortion_.model);
+        cam.lensMeta[1] = cameraDistortion_.srcWidth;
+        cam.lensMeta[2] = cameraDistortion_.srcHeight;
+        cam.lensMeta[3] = cameraDistortion_.maxFovRad;
+        cam.clipRange[0] = cameraNearClip_;
+        cam.clipRange[1] = cameraFarClip_;
+        cam.clipRange[2] = 0.0f;
+        cam.clipRange[3] = 0.0f;
 
         std::memcpy(camUbo_.mapped, &cam, sizeof(cam));
         flush(camUbo_);
@@ -1412,12 +1511,12 @@ public:
 
         int atrousPasses = 0;
         if (useAtrous) {
-            atrousPasses = (nextAccumSamples < 32u) ? 5 : ((nextAccumSamples < 96u) ? 3 : 2);
-            const float blend = (nextAccumSamples <= 4u)
+            atrousPasses = (nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3);
+            const float blend = (nextAccumSamples < 64u)
                 ? 1.0f
-                : ((nextAccumSamples < 32u)
-                    ? std::clamp(1.0f - float(nextAccumSamples - 4u) / 96.0f, 0.80f, 1.0f)
-                    : 0.72f);
+                : ((nextAccumSamples < 192u)
+                    ? std::clamp(1.0f - float(nextAccumSamples - 64u) / 640.0f, 0.88f, 1.0f)
+                    : 0.85f);
             const uint32_t steps[5] = {1u, 2u, 4u, 8u, 16u};
             for (int p = 0; p < atrousPasses; ++p) {
                 VkMemoryBarrier dmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1643,23 +1742,49 @@ public:
             const float v = (float(y) + 0.5f) * (float(traceH) / float(height)) - 0.5f;
             const float cu = std::clamp(u, 0.0f, float(traceW - 1u));
             const float cv = std::clamp(v, 0.0f, float(traceH - 1u));
-            const uint32_t x0 = static_cast<uint32_t>(std::floor(cu));
-            const uint32_t y0 = static_cast<uint32_t>(std::floor(cv));
-            const uint32_t x1 = std::min(x0 + 1u, traceW - 1u);
-            const uint32_t y1 = std::min(y0 + 1u, traceH - 1u);
+            const int x0 = static_cast<int>(std::floor(cu));
+            const int y0 = static_cast<int>(std::floor(cv));
             const float fx = cu - float(x0);
             const float fy = cv - float(y0);
-            const float w00 = (1.0f - fx) * (1.0f - fy);
-            const float w10 = fx * (1.0f - fy);
-            const float w01 = (1.0f - fx) * fy;
-            const float w11 = fx * fy;
-            const size_t i00 = (size_t(y0) * size_t(traceW) + size_t(x0)) * 4u;
-            const size_t i10 = (size_t(y0) * size_t(traceW) + size_t(x1)) * 4u;
-            const size_t i01 = (size_t(y1) * size_t(traceW) + size_t(x0)) * 4u;
-            const size_t i11 = (size_t(y1) * size_t(traceW) + size_t(x1)) * 4u;
-            for (int c = 0; c < 3; ++c) {
-                outRgb[c] = src[i00 + c] * w00 + src[i10 + c] * w10 + src[i01 + c] * w01 + src[i11 + c] * w11;
+            const float fx2 = fx * fx, fx3 = fx2 * fx;
+            const float fy2 = fy * fy, fy3 = fy2 * fy;
+            const float wx[4] = {
+                -0.5f * fx3 + fx2 - 0.5f * fx,
+                 1.5f * fx3 - 2.5f * fx2 + 1.0f,
+                -1.5f * fx3 + 2.0f * fx2 + 0.5f * fx,
+                 0.5f * fx3 - 0.5f * fx2
+            };
+            const float wy[4] = {
+                -0.5f * fy3 + fy2 - 0.5f * fy,
+                 1.5f * fy3 - 2.5f * fy2 + 1.0f,
+                -1.5f * fy3 + 2.0f * fy2 + 0.5f * fy,
+                 0.5f * fy3 - 0.5f * fy2
+            };
+            const int maxX = static_cast<int>(traceW) - 1;
+            const int maxY = static_cast<int>(traceH) - 1;
+            float sum[3] = {0.0f, 0.0f, 0.0f};
+            float mn[3] = {1e9f, 1e9f, 1e9f};
+            float mx[3] = {-1e9f, -1e9f, -1e9f};
+            for (int dy = -1; dy <= 2; ++dy) {
+                const int sy = std::clamp(y0 + dy, 0, maxY);
+                const float wyv = wy[dy + 1];
+                float row[3] = {0.0f, 0.0f, 0.0f};
+                for (int dx = -1; dx <= 2; ++dx) {
+                    const int sx = std::clamp(x0 + dx, 0, maxX);
+                    const size_t idx = (size_t(sy) * size_t(traceW) + size_t(sx)) * 4u;
+                    const float wxv = wx[dx + 1];
+                    for (int c = 0; c < 3; ++c) {
+                        const float val = src[idx + c];
+                        if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) {
+                            mn[c] = std::min(mn[c], val);
+                            mx[c] = std::max(mx[c], val);
+                        }
+                        row[c] += val * wxv;
+                    }
+                }
+                for (int c = 0; c < 3; ++c) sum[c] += row[c] * wyv;
             }
+            for (int c = 0; c < 3; ++c) outRgb[c] = std::clamp(sum[c], mn[c], mx[c]);
         };
 
         const float effExp = std::max(exposure, 0.01f);
@@ -2067,6 +2192,9 @@ private:
     bool restirGiEnabled_ = true;
     bool restirGiSpatialEnabled_ = true;
     bool fxaaEnabled_ = true;
+    CameraDistortion cameraDistortion_{};
+    float cameraNearClip_ = 0.001f;
+    float cameraFarClip_ = 1e5f;
     bool sceneReady_ = false;
     bool sceneHasCutout_ = false;
     bool sceneHasMeshLights_ = false;

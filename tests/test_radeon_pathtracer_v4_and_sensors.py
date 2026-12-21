@@ -44,7 +44,7 @@ class TestHdRadeonPathTracerV4Contracts(unittest.TestCase):
         hd = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
         cm = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "CMakeLists.txt").read_text(encoding="utf-8")
 
-        self.assertIn("static_assert(sizeof(GpuCameraParams) == 400);", vk)
+        self.assertIn("static_assert(sizeof(GpuCameraParams) == 480);", vk)
         self.assertIn("shaderSampledImageArrayNonUniformIndexing", vk)
         self.assertIn("VK_FORMAT_R8G8B8A8_SRGB", vk)
         self.assertIn("VK_FORMAT_R16G16B16A16_SFLOAT", vk)
@@ -121,7 +121,7 @@ class TestExpandedSensorAndReplicatorCompat(unittest.TestCase):
                 sys.meta_path.insert(0, irs._META_FINDER)
             rep = importlib.import_module("omni.replicator.core")
             self.assertIs(rep.AnnotatorRegistry, irs.RadeonAnnotatorRegistry)
-            self.assertEqual(rep.RADEON_REPLICATOR_BACKEND, "vulkan-ray-query-p17")
+            self.assertEqual(rep.RADEON_REPLICATOR_BACKEND, "HdRadeonPathTracer-Vulkan")
             self.assertTrue(callable(rep.create.render_product))
             self.assertTrue(callable(rep.orchestrator.step))
         finally:

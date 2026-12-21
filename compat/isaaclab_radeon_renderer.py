@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-RPT_EXPECTED_ABI_VERSION = 4
+RPT_EXPECTED_ABI_VERSION = 5
 
 
 # ── C ABI Struct Definitions (matching plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp) ──
@@ -235,6 +235,32 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
         lib.rpt_set_render_scale.argtypes = [ctypes.c_void_p, ctypes.c_float]
         lib.rpt_set_render_scale.restype = ctypes.c_int
 
+    if hasattr(lib, "rpt_set_camera_distortion"):
+        lib.rpt_set_camera_distortion.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+        ]
+        lib.rpt_set_camera_distortion.restype = ctypes.c_int
+
+    if hasattr(lib, "rpt_set_camera_clip_range"):
+        lib.rpt_set_camera_clip_range.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float]
+        lib.rpt_set_camera_clip_range.restype = ctypes.c_int
+
     lib.rpt_reset_accumulation.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.rpt_reset_accumulation.restype = None
 
@@ -253,6 +279,28 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
         ctypes.c_int,
     ]
     lib.rpt_render_frame.restype = ctypes.c_int
+
+    if hasattr(lib, "rpt_render_frame_aovs"):
+        lib.rpt_render_frame_aovs.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.rpt_render_frame_aovs.restype = ctypes.c_int
 
     lib.rpt_render_batch.argtypes = [
         ctypes.c_void_p,
@@ -667,6 +715,7 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
     """Extract UsdLux lights (and optional DomeLight HDRI texture path) from a USD stage."""
     lights: list[RptLightDesc] = []
     dome_tint = (0.78, 0.86, 0.98)
+    has_dome = False
     dome_hdri_path: str | None = None
     if stage is None:
         return lights, dome_tint, dome_hdri_path
@@ -674,6 +723,15 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
         from pxr import Gf, UsdGeom, UsdLux  # type: ignore
     except Exception:
         return lights, dome_tint, dome_hdri_path
+
+    def _norm_area_intensity(p: float, area: float, normalize_area: bool) -> float:
+        if p > 200.0:
+            v = max(0.2, min(p / 1000.0, 500.0))
+        else:
+            v = max(0.1, min(p, 80.0))
+        if normalize_area and area > 1e-4:
+            v = max(0.05, min(v / area, 500.0))
+        return v
 
     xform_cache = UsdGeom.XformCache()
     for prim in stage.Traverse():
@@ -687,6 +745,7 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
         col = (float(color_attr[0]), float(color_attr[1]), float(color_attr[2])) if color_attr is not None else (1.0, 1.0, 1.0)
         intensity = float(api.GetIntensityAttr().Get() or 1.0)
         exposure = float(api.GetExposureAttr().Get() or 0.0)
+        normalize_area = bool(api.GetNormalizeAttr().Get() or False)
         eff_intensity = intensity * (2.0 ** exposure)
 
         xform = xform_cache.GetLocalToWorldTransform(prim)
@@ -696,16 +755,36 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
         right_vec = xform.TransformDir(Gf.Vec3d(1.0, 0.0, 0.0)).GetNormalized()
         up_vec = xform.TransformDir(Gf.Vec3d(0.0, 1.0, 0.0)).GetNormalized()
 
+        # UsdLuxShapingAPI spotlight cone angle, softness, and focus exponent
+        def _read_light_float(names: tuple[str, ...], default: float) -> float:
+            for nm in names:
+                a = prim.GetAttribute(nm)
+                if a and a.IsValid():
+                    val = a.Get()
+                    if val is not None:
+                        return float(val)
+            return default
+
+        cone_deg = _read_light_float(("inputs:shaping:cone:angle", "shaping:cone:angle"), 180.0)
+        cone_half_rad = (
+            math.radians(max(0.5, min(cone_deg, 179.5)))
+            if 0.0 < cone_deg < 179.9
+            else 0.0
+        )
+        cone_soft = max(0.0, min(_read_light_float(("inputs:shaping:cone:softness", "shaping:cone:softness"), 0.0), 1.0))
+        cone_focus = max(0.0, _read_light_float(("inputs:shaping:focus", "shaping:focus"), 0.0))
+
         ld = RptLightDesc()
         ld.color[0], ld.color[1], ld.color[2] = col
         ld.right_vec[0], ld.right_vec[1], ld.right_vec[2], ld.right_vec[3] = (
-            float(right_vec[0]), float(right_vec[1]), float(right_vec[2]), 0.0
+            float(right_vec[0]), float(right_vec[1]), float(right_vec[2]), float(cone_soft)
         )
         ld.up_vec[0], ld.up_vec[1], ld.up_vec[2], ld.up_vec[3] = (
-            float(up_vec[0]), float(up_vec[1]), float(up_vec[2]), 0.0
+            float(up_vec[0]), float(up_vec[1]), float(up_vec[2]), float(cone_focus)
         )
 
         if type_name == "DomeLight":
+            has_dome = True
             dome_scale = max(0.25, min(eff_intensity * 0.0003 if eff_intensity > 20.0 else eff_intensity * 0.85, 1.15))
             dome_tint = (col[0] * dome_scale, col[1] * dome_scale, col[2] * dome_scale)
             tex_attr = prim.GetAttribute("inputs:texture:file") or prim.GetAttribute("texture:file")
@@ -717,6 +796,8 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
             ld.type = 4.0
             ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = 0.0, 0.0, 1.0
             ld.intensity = dome_scale
+            ld.right_vec[3] = 0.0
+            ld.up_vec[3] = 0.0
             ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = 0.0, 0.0, 0.0, 1.0
             lights.append(ld)
         elif type_name == "DistantLight":
@@ -729,39 +810,41 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
             ld.intensity = max(0.8, min(eff_intensity * 0.0012 if eff_intensity > 50.0 else eff_intensity, 4.5))
             ld.size_params[0] = math.radians(max(angle_deg, 0.5)) * 0.5
             ld.size_params[1] = 0.0
-            ld.size_params[2] = 0.0
+            ld.size_params[2] = float(cone_half_rad)
             ld.size_params[3] = 1.0
             lights.append(ld)
         elif type_name == "SphereLight":
-            radius = float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.25)
+            radius = max(float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.25), 0.05)
             ld.type = 1.0
             ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = float(pos[0]), float(pos[1]), float(pos[2])
-            ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
-            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, radius, 0.0, 1.0
+            ld.intensity = _norm_area_intensity(eff_intensity, math.pi * radius * radius, normalize_area)
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, radius, float(cone_half_rad), 1.0
             lights.append(ld)
         elif type_name == "RectLight":
-            w = float(prim.GetAttribute("inputs:width").Get() or prim.GetAttribute("width").Get() or 2.0)
-            h = float(prim.GetAttribute("inputs:height").Get() or prim.GetAttribute("height").Get() or 2.0)
+            w = max(float(prim.GetAttribute("inputs:width").Get() or prim.GetAttribute("width").Get() or 2.0), 0.05)
+            h = max(float(prim.GetAttribute("inputs:height").Get() or prim.GetAttribute("height").Get() or 2.0), 0.05)
             ld.type = 2.0
             ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = float(pos[0]), float(pos[1]), float(pos[2])
-            ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
-            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = w, h, 0.0, 1.0
+            ld.intensity = _norm_area_intensity(eff_intensity, w * h, normalize_area)
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = w, h, float(cone_half_rad), 1.0
             lights.append(ld)
         elif type_name == "DiskLight":
-            radius = float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.5)
+            radius = max(float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.5), 0.05)
             ld.type = 3.0
             ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = float(pos[0]), float(pos[1]), float(pos[2])
-            ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
-            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, radius, 0.0, 1.0
+            ld.intensity = _norm_area_intensity(eff_intensity, math.pi * radius * radius, normalize_area)
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, radius, float(cone_half_rad), 1.0
             lights.append(ld)
         elif type_name == "CylinderLight":
-            radius = float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.15)
-            length = float(prim.GetAttribute("inputs:length").Get() or prim.GetAttribute("length").Get() or 1.0)
+            radius = max(float(prim.GetAttribute("inputs:radius").Get() or prim.GetAttribute("radius").Get() or 0.15), 0.02)
+            length = max(float(prim.GetAttribute("inputs:length").Get() or prim.GetAttribute("length").Get() or 1.0), 0.05)
             ld.type = 5.0
             ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = float(pos[0]), float(pos[1]), float(pos[2])
-            ld.intensity = max(0.5, eff_intensity * 0.002 if eff_intensity > 200.0 else eff_intensity)
-            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, length, 0.0, 1.0
+            ld.intensity = _norm_area_intensity(eff_intensity, 2.0 * math.pi * radius * length, normalize_area)
+            ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, length, float(cone_half_rad), 1.0
             lights.append(ld)
+    if lights and not has_dome:
+        dome_tint = (0.0, 0.0, 0.0)
     return lights, dome_tint, dome_hdri_path
 
 
@@ -1164,6 +1247,73 @@ if _ISAACLAB_AVAILABLE:
             self.cfg.render_scale = s
             if self._lib is not None and self._engine and hasattr(self._lib, "rpt_set_render_scale"):
                 self._lib.rpt_set_render_scale(self._engine, ctypes.c_float(s))
+
+        def set_camera_distortion(
+            self,
+            *,
+            model: str | int = 0,
+            fx: float = 0.0,
+            fy: float = 0.0,
+            cx: float = 0.0,
+            cy: float = 0.0,
+            k1: float = 0.0,
+            k2: float = 0.0,
+            k3: float = 0.0,
+            k4: float = 0.0,
+            k5: float = 0.0,
+            k6: float = 0.0,
+            p1: float = 0.0,
+            p2: float = 0.0,
+            src_width: float = 0.0,
+            src_height: float = 0.0,
+            max_fov_rad: float = 1.56,
+        ) -> bool:
+            """Configure GPU hardware OpenCV Pinhole (1) or OpenCV Fisheye (2) lens distortion."""
+            if isinstance(model, str):
+                m_low = model.strip().lower()
+                if m_low in ("opencvpinhole", "pinhole", "plumb_bob", "rational_polynomial"):
+                    m_id = 1
+                elif m_low in ("opencvfisheye", "fisheye", "equidistant", "kannala_brandt"):
+                    m_id = 2
+                else:
+                    m_id = 0
+            else:
+                m_id = int(model) if int(model) in (1, 2) else 0
+            if self._lib is None or not self._engine or not hasattr(self._lib, "rpt_set_camera_distortion"):
+                return False
+            return bool(
+                self._lib.rpt_set_camera_distortion(
+                    self._engine,
+                    ctypes.c_int32(m_id),
+                    ctypes.c_float(float(fx)),
+                    ctypes.c_float(float(fy)),
+                    ctypes.c_float(float(cx)),
+                    ctypes.c_float(float(cy)),
+                    ctypes.c_float(float(k1)),
+                    ctypes.c_float(float(k2)),
+                    ctypes.c_float(float(k3)),
+                    ctypes.c_float(float(k4)),
+                    ctypes.c_float(float(k5)),
+                    ctypes.c_float(float(k6)),
+                    ctypes.c_float(float(p1)),
+                    ctypes.c_float(float(p2)),
+                    ctypes.c_float(float(src_width)),
+                    ctypes.c_float(float(src_height)),
+                    ctypes.c_float(float(max_fov_rad)),
+                )
+            )
+
+        def set_camera_clip_range(self, near_clip: float, far_clip: float) -> bool:
+            """Configure camera primary-ray near/far clipping range in meters."""
+            if self._lib is None or not self._engine or not hasattr(self._lib, "rpt_set_camera_clip_range"):
+                return False
+            return bool(
+                self._lib.rpt_set_camera_clip_range(
+                    self._engine,
+                    ctypes.c_float(float(near_clip)),
+                    ctypes.c_float(float(far_clip)),
+                )
+            )
 
         def set_semantic_class_map(self, prim_to_class_id: dict[int, int]) -> None:
             """Register a prim_id -> semantic class_id LUT evaluated directly on GPU."""

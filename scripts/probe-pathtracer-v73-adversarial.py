@@ -134,7 +134,7 @@ def run_capi_adversarial() -> dict:
 
     try:
         # 0. Structural ABI handshake, Vulkan<->HIP PCI BDF coherence & monotonic AOV generation contract
-        assert int(lib.rpt_abi_version()) == 4, f"unexpected rpt_abi_version: {lib.rpt_abi_version()}"
+        assert int(lib.rpt_abi_version()) == 5, f"unexpected rpt_abi_version: {lib.rpt_abi_version()}"
         assert int(lib.rpt_aov_generation(eng)) == 0, "fresh engine must start at aov_generation == 0"
         vk_name = lib.rpt_device_name(eng).decode("utf-8", errors="replace")
         vk_bdf = lib.rpt_device_pci_bus_id(eng).decode("utf-8", errors="replace").strip().lower()

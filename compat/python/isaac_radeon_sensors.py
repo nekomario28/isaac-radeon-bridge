@@ -134,6 +134,8 @@ def _extract_stage_triangles_usd(
         imageable = UsdGeom.Imageable(prim)
         if imageable.ComputeVisibility() == UsdGeom.Tokens.invisible:
             continue
+        if imageable.ComputePurpose() in (UsdGeom.Tokens.guide, UsdGeom.Tokens.proxy):
+            continue
         xform = xcache.GetLocalToWorldTransform(prim)
         if prim.IsA(UsdGeom.Mesh):
             mesh = UsdGeom.Mesh(prim)
@@ -425,6 +427,7 @@ class RadeonCamera:
         self._dt = dt
         self._max_range = float(max_range)
         pos = translation if translation is not None else position
+        self._explicit_pose = pos is not None or orientation is not None
         self._position = np.array(pos if pos is not None else [0.0, 0.0, 1.0], dtype=np.float64)
         self._orientation = np.array(
             orientation if orientation is not None else [1.0, 0.0, 0.0, 0.0], dtype=np.float64
@@ -477,15 +480,32 @@ class RadeonCamera:
             stage = omni.usd.get_context().get_stage()
             if stage is not None:
                 self._stage = stage
-                cam = UsdGeom.Camera.Define(stage, self.prim_path)
-                cam.CreateFocalLengthAttr(self._focal_length_mm)
-                cam.CreateHorizontalApertureAttr(self._horizontal_aperture_mm)
-                xf = UsdGeom.Xformable(cam.GetPrim())
-                xf.ClearXformOpOrder()
-                xf.AddTranslateOp().Set(Gf.Vec3d(*self._position.tolist()))
-                w, x, y, z = self._orientation.tolist()
-                xf.AddOrientOp().Set(Gf.Quatf(float(w), Gf.Vec3f(float(x), float(y), float(z))))
+                existing = stage.GetPrimAtPath(self.prim_path)
+                existed_valid = bool(existing and existing.IsValid() and existing.IsA(UsdGeom.Camera))
+                cam = UsdGeom.Camera(existing) if existed_valid else UsdGeom.Camera.Define(stage, self.prim_path)
                 self._prim = cam.GetPrim()
+                if existed_valid and not self._explicit_pose:
+                    # Preserve existing camera intrinsics & world pose authored on the USD stage (e.g. rep.functional.create.camera)
+                    fl = cam.GetFocalLengthAttr().Get()
+                    hap = cam.GetHorizontalApertureAttr().Get()
+                    if fl is not None and float(fl) > 0.0:
+                        self._focal_length_mm = float(fl)
+                    if hap is not None and float(hap) > 0.0:
+                        self._horizontal_aperture_mm = float(hap)
+                    m = UsdGeom.XformCache().GetLocalToWorldTransform(self._prim)
+                    self._position = np.array([m[3][0], m[3][1], m[3][2]], dtype=np.float64)
+                    q = m.ExtractRotationQuat()
+                    im = q.GetImaginary()
+                    self._orientation = np.array([q.GetReal(), im[0], im[1], im[2]], dtype=np.float64)
+                else:
+                    if not existed_valid:
+                        cam.CreateFocalLengthAttr(self._focal_length_mm)
+                        cam.CreateHorizontalApertureAttr(self._horizontal_aperture_mm)
+                    xf = UsdGeom.Xformable(self._prim)
+                    xf.ClearXformOpOrder()
+                    xf.AddTranslateOp().Set(Gf.Vec3d(*self._position.tolist()))
+                    w, x, y, z = self._orientation.tolist()
+                    xf.AddOrientOp().Set(Gf.Quatf(float(w), Gf.Vec3f(float(x), float(y), float(z))))
         except Exception:
             pass
         self._initialized = True
@@ -648,15 +668,27 @@ class RadeonCamera:
     def _render_aovs(self) -> dict[str, Any]:
         w, h = self.resolution
         K = self.get_intrinsics_matrix()
-        fx = max(abs(float(K[0, 0])), 1e-6)
-        fy = max(abs(float(K[1, 1])), 1e-6)
-        cx, cy = float(K[0, 2]), float(K[1, 2])
+        dist = None
+        if self._prim is not None:
+            try:
+                from isaac_radeon_rtx_sdg import compute_distorted_camera_rays, read_usd_camera_distortion
 
-        xs = (np.arange(w, dtype=np.float32) + 0.5 - cx) / fx
-        ys = -(np.arange(h, dtype=np.float32) + 0.5 - cy) / fy
-        gx, gy = np.meshgrid(xs, ys)
-        dirs_cam = np.stack([gx, gy, -np.ones_like(gx)], axis=-1).reshape(-1, 3)
-        dirs_cam /= np.maximum(np.linalg.norm(dirs_cam, axis=1, keepdims=True), 1e-8)
+                dist = read_usd_camera_distortion(self._prim, w, h)
+                if dist.get("model_id", 0) in (1, 2):
+                    dirs_cam, _ = compute_distorted_camera_rays(w, h, K, dist)
+                else:
+                    dist = None
+            except Exception:
+                dist = None
+        if dist is None:
+            fx = max(abs(float(K[0, 0])), 1e-6)
+            fy = max(abs(float(K[1, 1])), 1e-6)
+            cx, cy = float(K[0, 2]), float(K[1, 2])
+            xs = (np.arange(w, dtype=np.float32) + 0.5 - cx) / fx
+            ys = -(np.arange(h, dtype=np.float32) + 0.5 - cy) / fy
+            gx, gy = np.meshgrid(xs, ys)
+            dirs_cam = np.stack([gx, gy, -np.ones_like(gx)], axis=-1).reshape(-1, 3)
+            dirs_cam /= np.maximum(np.linalg.norm(dirs_cam, axis=1, keepdims=True), 1e-8)
 
         rot = _quat_wxyz_to_rot_matrix(tuple(self._orientation.tolist())).astype(np.float32)
         dirs_world = dirs_cam @ rot.T
@@ -896,7 +928,7 @@ class RadeonRenderProduct:
 
     def __init__(
         self,
-        camera: str | RadeonCamera,
+        camera: Any,
         resolution: tuple[int, int] = (640, 480),
         *,
         name: str = "",
@@ -905,12 +937,80 @@ class RadeonRenderProduct:
         if isinstance(camera, RadeonCamera):
             self.camera = camera
             self.camera_prim_path = camera.prim_path
+        elif hasattr(camera, "GetPath"):
+            self.camera_prim_path = str(camera.GetPath())
+            self.camera = RadeonCamera(prim_path=self.camera_prim_path, resolution=self.resolution)
+            self.camera.initialize()
+        elif hasattr(camera, "paths") and getattr(camera, "paths"):
+            self.camera_prim_path = str(camera.paths[0])
+            self.camera = RadeonCamera(prim_path=self.camera_prim_path, resolution=self.resolution)
+            self.camera.initialize()
         else:
             self.camera_prim_path = str(camera)
             self.camera = RadeonCamera(prim_path=self.camera_prim_path, resolution=self.resolution)
             self.camera.initialize()
         self.path = name or f"/Render/RadeonRenderProduct_{abs(hash((self.camera_prim_path, self.resolution))) & 0xFFFF:04x}"
         self.hydra_texture = None
+        self._ensure_usd_render_product()
+
+    def _ensure_usd_render_product(self) -> None:
+        """Define `UsdRender.Product` prim in the stage Session Layer so OgnIsaacCreateRenderProduct & ViewportManager work."""
+        if "omni.usd" not in sys.modules:
+            return
+        try:
+            import omni.usd  # type: ignore
+            from pxr import Gf, Sdf, Usd, UsdRender  # type: ignore
+
+            stage = omni.usd.get_context().get_stage()
+            if stage is None:
+                return
+            w, h = self.resolution
+            with Usd.EditContext(stage, stage.GetSessionLayer()):
+                rp = UsdRender.Product.Define(stage, self.path)
+                rp.CreateResolutionAttr().Set(Gf.Vec2i(int(w), int(h)))
+                if self.camera_prim_path.startswith("/"):
+                    rp.CreateCameraRel().SetTargets([Sdf.Path(self.camera_prim_path)])
+        except Exception:
+            pass
+
+    def _ensure_sdg_gate_nodes(self) -> None:
+        """Create standard `/Render/PostProcess/SDGPipeline/*IsaacSimulationGate` nodes when OmniGraph is loaded."""
+        if "omni.graph.core" not in sys.modules:
+            return
+        try:
+            import omni.graph.core as og  # type: ignore
+            import omni.usd  # type: ignore
+
+            stage = omni.usd.get_context().get_stage()
+            if stage is None:
+                return
+            rp_leaf = str(self.path).rsplit("/", 1)[-1]
+            if not rp_leaf:
+                return
+            graph_path = "/Render/PostProcess/SDGPipeline"
+            gate_names = (
+                f"{rp_leaf}_LdrColorSDIsaacSimulationGate",
+                f"{rp_leaf}_DistanceToImagePlaneSDIsaacSimulationGate",
+                f"{rp_leaf}_PostProcessDispatchIsaacSimulationGate",
+            )
+            missing = [n for n in gate_names if not stage.GetPrimAtPath(f"{graph_path}/{n}").IsValid()]
+            if not missing:
+                return
+            keys = og.Controller.Keys
+            graph_spec: Any = graph_path if stage.GetPrimAtPath(graph_path).IsValid() else {
+                "graph_path": graph_path,
+                "evaluator_name": "push",
+                "pipeline_stage": og.GraphPipelineStage.GRAPH_PIPELINE_STAGE_POSTRENDER,
+            }
+            og.Controller.edit(
+                graph_spec,
+                {
+                    keys.CREATE_NODES: [(n, "isaacsim.core.nodes.IsaacSimulationGate") for n in missing],
+                    keys.SET_VALUES: [(f"{n}.inputs:step", 1) for n in missing],
+                },
+            )
+        except Exception:
+            pass
 
     def destroy(self) -> None:
         self.camera.close()
@@ -919,20 +1019,53 @@ class RadeonRenderProduct:
 class RadeonAnnotatorRegistry:
     """Drop-in registry matching `omni.replicator.core.AnnotatorRegistry`."""
 
-    @staticmethod
-    def get_annotator(annotator_name: str, **kwargs: Any) -> RadeonReplicatorAnnotator:
-        del kwargs
-        return RadeonReplicatorAnnotator(annotator_name)
+    _default_annotators: list[str] = []
+    _node_annotators: dict[str, dict[str, Any]] = {}
+    _upstream: Any = None
 
-    @staticmethod
-    def get_registered_annotators() -> list[str]:
-        return sorted(RadeonReplicatorAnnotator.SUPPORTED_TYPES)
+    @classmethod
+    def get_annotator(cls, annotator_name: str, **kwargs: Any) -> RadeonReplicatorAnnotator:
+        if annotator_name in RadeonReplicatorAnnotator.SUPPORTED_TYPES:
+            return RadeonReplicatorAnnotator(annotator_name, device=str(kwargs.get("device", "cpu")))
+        if cls._upstream is not None and hasattr(cls._upstream, "get_annotator"):
+            return cls._upstream.get_annotator(annotator_name, **kwargs)
+        return RadeonReplicatorAnnotator(annotator_name, device=str(kwargs.get("device", "cpu")))
+
+    @classmethod
+    def get_registered_annotators(cls) -> list[str]:
+        names = set(RadeonReplicatorAnnotator.SUPPORTED_TYPES) | set(cls._node_annotators.keys())
+        if cls._upstream is not None and hasattr(cls._upstream, "get_registered_annotators"):
+            try:
+                names.update(cls._upstream.get_registered_annotators())
+            except Exception:
+                pass
+        return sorted(names)
+
+    @classmethod
+    def register_annotator_from_node(cls, *args: Any, **kwargs: Any) -> None:
+        name = str(kwargs.get("name", args[0] if args else ""))
+        if name:
+            cls._node_annotators[name] = {"args": args, "kwargs": kwargs}
+        if cls._upstream is not None and hasattr(cls._upstream, "register_annotator_from_node"):
+            try:
+                cls._upstream.register_annotator_from_node(*args, **kwargs)
+            except Exception:
+                pass
+
+    @classmethod
+    def unregister_annotator(cls, name: str) -> None:
+        cls._node_annotators.pop(str(name), None)
+        if cls._upstream is not None and hasattr(cls._upstream, "unregister_annotator"):
+            try:
+                cls._upstream.unregister_annotator(name)
+            except Exception:
+                pass
 
 
 class _RadeonReplicatorCreateNamespace:
     @staticmethod
     def render_product(
-        camera: str | RadeonCamera,
+        camera: Any,
         resolution: tuple[int, int] = (640, 480),
         *,
         name: str = "",
@@ -942,7 +1075,28 @@ class _RadeonReplicatorCreateNamespace:
         return RadeonRenderProduct(camera=camera, resolution=resolution, name=name)
 
 
+class _RadeonReplicatorStatus:
+    STOPPED = "STOPPED"
+    STOPPING = "STOPPING"
+    STARTED = "STARTED"
+
+
 class _RadeonReplicatorOrchestratorNamespace:
+    _capture_on_play: bool = True
+    Status = _RadeonReplicatorStatus
+
+    @classmethod
+    def get_status(cls) -> str:
+        return cls.Status.STOPPED
+
+    @classmethod
+    def stop(cls) -> None:
+        return None
+
+    @classmethod
+    def set_capture_on_play(cls, value: bool) -> None:
+        cls._capture_on_play = bool(value)
+
     @staticmethod
     def step(rt_subframes: int = 1, delta_time: float | None = None, pause_timeline: bool = False) -> None:
         del rt_subframes, delta_time, pause_timeline
@@ -954,10 +1108,52 @@ class _RadeonReplicatorOrchestratorNamespace:
                 app.update()
         except Exception:
             pass
+        try:
+            from isaac_radeon_rtx_sdg import trigger_active_replicator_writers
+
+            trigger_active_replicator_writers()
+        except Exception:
+            pass
+
+    @staticmethod
+    def wait_until_complete() -> None:
+        return None
+
+
+def _convert_annotator_device(val: Any, device: str) -> Any:
+    dev = str(device or "cpu").strip().lower()
+    if dev == "cpu":
+        return val
+    if dev.startswith("cuda"):
+        def _to_gpu(arr: Any) -> Any:
+            if not isinstance(arr, np.ndarray) or arr.dtype.fields is not None:
+                return arr
+            try:
+                import torch  # type: ignore
+
+                if torch.cuda.is_available():
+                    return torch.as_tensor(np.ascontiguousarray(arr), device=dev)
+            except Exception:
+                pass
+            try:
+                import warp as wp  # type: ignore
+
+                if wp.is_cuda_available():
+                    return wp.array(np.ascontiguousarray(arr), device=dev if ":" in dev else "cuda:0")
+            except Exception:
+                pass
+            return arr
+
+        if isinstance(val, dict) and "data" in val:
+            out = dict(val)
+            out["data"] = _to_gpu(val["data"])
+            return out
+        return _to_gpu(val)
+    return val
 
 
 class RadeonReplicatorAnnotator:
-    """Replicator-compatible AOV annotator backed by RadeonCamera (Vulkan P17 / Hydra)."""
+    """Replicator-compatible AOV annotator backed by Vulkan PathTracer / P17 / Hydra."""
 
     SUPPORTED_TYPES: frozenset[str] = frozenset({
         "rgb",
@@ -972,10 +1168,19 @@ class RadeonReplicatorAnnotator:
         "instance_id_segmentation",
         "instance_segmentation",
         "bounding_box_2d_tight",
+        "bounding_box_2d_loose",
+        "bounding_box_3d",
         "pointcloud",
+        "motion_vectors",
     })
 
-    def __init__(self, annotator_name: str, camera: RadeonCamera | None = None) -> None:
+    def __init__(
+        self,
+        annotator_name: str,
+        camera: RadeonCamera | None = None,
+        *,
+        device: str = "cpu",
+    ) -> None:
         if annotator_name not in self.SUPPORTED_TYPES:
             raise ValueError(
                 f"Unsupported Radeon annotator {annotator_name!r}; "
@@ -984,6 +1189,7 @@ class RadeonReplicatorAnnotator:
         self.name = str(annotator_name)
         self._camera: RadeonCamera | None = camera
         self._owns_camera = False
+        self._default_device = str(device or "cpu")
 
     def attach(self, render_products: Any) -> None:
         self.detach()
@@ -1019,29 +1225,58 @@ class RadeonReplicatorAnnotator:
         except Exception:
             pass
 
-    def get_data(self, device: str = "cpu") -> Any:
-        del device
+    def get_data(self, device: str | None = None) -> Any:
         if self._camera is None:
             raise RuntimeError(f"RadeonReplicatorAnnotator({self.name!r}) is not attached to a camera")
-        aovs = self._camera._render_aovs()
+        eff_device = self._default_device if device is None else str(device)
+        # Prefer Vulkan PathTracer AOVs when live USD stage is active and caller did not inject override triangles
+        aovs: dict[str, Any] | None = None
+        if self._camera._override_triangles is None and self._camera._stage is not None:
+            try:
+                from isaac_radeon_rtx_sdg import RadeonCameraSensor
+
+                w, h = self._camera.resolution
+                aovs = RadeonCameraSensor(self._camera.prim_path, resolution=(h, w))._render_all()
+            except Exception:
+                aovs = None
+        if aovs is None:
+            aovs = self._camera._render_aovs()
+            if self.name == "bounding_box_2d_loose" and "bounding_box_2d_loose" not in aovs:
+                aovs["bounding_box_2d_loose"] = aovs["bounding_box_2d_tight"]
+            elif self.name == "bounding_box_3d" and "bounding_box_3d" not in aovs:
+                from isaac_radeon_rtx_sdg import BBOX_3D_DTYPE
+
+                aovs["bounding_box_3d"] = {
+                    "data": np.zeros((0,), dtype=BBOX_3D_DTYPE),
+                    "info": {"idToLabels": {"0": {"class": "BACKGROUND"}}, "primPaths": [], "backend": aovs["backend"]},
+                }
+            elif self.name == "motion_vectors" and "motion_vectors" not in aovs:
+                w, h = self._camera.resolution
+                aovs["motion_vectors"] = np.zeros((h, w, 2), dtype=np.float32)
+
         if self.name in ("rgba", "LdrColor"):
-            return aovs["rgba"]
-        if self.name == "rgb":
-            return aovs["rgb"]
-        if self.name in ("distance_to_image_plane", "depth"):
-            return aovs["distance_to_image_plane"]
-        if self.name == "distance_to_camera":
-            return aovs["distance_to_camera"]
-        if self.name == "normals":
-            return aovs["normals"]
-        if self.name == "prim_id":
-            return aovs["prim_id"]
-        return aovs[self.name]
+            val = aovs["rgba"]
+        elif self.name == "rgb":
+            val = aovs["rgb"]
+        elif self.name in ("distance_to_image_plane", "depth"):
+            val = aovs["distance_to_image_plane"]
+        elif self.name == "distance_to_camera":
+            val = aovs["distance_to_camera"]
+        elif self.name == "normals":
+            val = aovs["normals"]
+        elif self.name == "prim_id":
+            val = aovs["prim_id"]
+        else:
+            val = aovs[self.name]
+        return _convert_annotator_device(val, eff_device)
 
 
 def create_radeon_annotator(annotator_name: str, camera: RadeonCamera | None = None) -> RadeonReplicatorAnnotator:
     """Factory matching `omni.replicator.core.AnnotatorRegistry.get_annotator(name)`."""
     return RadeonReplicatorAnnotator(annotator_name, camera=camera)
+
+
+RadeonAnnotatorRegistry._default_annotators = sorted(RadeonReplicatorAnnotator.SUPPORTED_TYPES)
 
 
 class RadeonLidar:
@@ -1066,6 +1301,7 @@ class RadeonLidar:
         self.name = str(name)
         self.config_file_name = str(config_file_name)
         pos = translation if translation is not None else position
+        self._explicit_pose = pos is not None or orientation is not None
         self._position = np.array(pos if pos is not None else [0.0, 0.0, 0.5], dtype=np.float64)
         self._orientation = np.array(
             orientation if orientation is not None else [1.0, 0.0, 0.0, 0.0], dtype=np.float64
@@ -1108,9 +1344,17 @@ class RadeonLidar:
             stage = omni.usd.get_context().get_stage()
             if stage is not None:
                 self._stage = stage
-                xf = UsdGeom.Xform.Define(stage, self.prim_path)
-                xf.ClearXformOpOrder()
-                xf.AddTranslateOp().Set(Gf.Vec3d(*self._position.tolist()))
+                existing = stage.GetPrimAtPath(self.prim_path)
+                if existing and existing.IsValid() and not self._explicit_pose:
+                    m = UsdGeom.XformCache().GetLocalToWorldTransform(existing)
+                    self._position = np.array([m[3][0], m[3][1], m[3][2]], dtype=np.float64)
+                    q = m.ExtractRotationQuat()
+                    im = q.GetImaginary()
+                    self._orientation = np.array([q.GetReal(), im[0], im[1], im[2]], dtype=np.float64)
+                else:
+                    xf = UsdGeom.Xform.Define(stage, self.prim_path)
+                    xf.ClearXformOpOrder()
+                    xf.AddTranslateOp().Set(Gf.Vec3d(*self._position.tolist()))
         except Exception:
             pass
         self._initialized = True
@@ -1213,23 +1457,36 @@ class RadeonLidar:
 class RadeonExperimentalLidar:
     """Drop-in adapter for `isaacsim.sensors.experimental.rtx.Lidar`."""
 
-    def __init__(self, paths: list[str]) -> None:
+    def __init__(self, paths: list[str], *, config: str = "Example_Rotary", prims: list[Any] | None = None) -> None:
         self.paths = list(paths)
+        self.config = str(config or "Example_Rotary")
+        self.prims = list(prims) if prims is not None else []
 
     @classmethod
     def create(
         cls,
-        paths: str | list[str],
+        path: str | list[str] | None = None,
         *,
-        config: str = "",
+        paths: str | list[str] | None = None,
+        config: str = "Example_Rotary",
         tick_rate: float | None = None,
         translations: Any = None,
+        positions: Any = None,
         orientations: Any = None,
         attributes: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> RadeonExperimentalLidar:
-        del config, kwargs
-        path_list = [paths] if isinstance(paths, str) else list(paths)
+        del kwargs
+        raw = path if path is not None else paths
+        if raw is None:
+            raise ValueError("Lidar.create() requires `path` or `paths`")
+        path_list = [raw] if isinstance(raw, str) else list(raw)
+        cfg_name = str(config or "Example_Rotary")
+        is_2d = "2d" in cfg_name.lower()
+        eff_rate = float(tick_rate) if tick_rate is not None else 10.0
+        eff_firing = 3600 if is_2d else 18000
+        pos_list = translations if translations is not None else positions
+        created_prims: list[Any] = []
         try:
             import omni.usd
             from pxr import Gf, Sdf, UsdGeom
@@ -1240,16 +1497,19 @@ class RadeonExperimentalLidar:
                     xf = UsdGeom.Xform.Define(stage, p)
                     xf.ClearXformOpOrder()
                     prim = xf.GetPrim()
-                    if translations is not None and idx < len(translations):
-                        t = translations[idx]
-                        xf.AddTranslateOp().Set(Gf.Vec3d(float(t[0]), float(t[1]), float(t[2])))
-                    if orientations is not None and idx < len(orientations):
-                        q = orientations[idx]
-                        xf.AddOrientOp().Set(Gf.Quatf(float(q[0]), float(q[1]), float(q[2]), float(q[3])))
-                    if tick_rate is not None:
-                        prim.CreateAttribute("omni:sensor:Core:scanRateBaseHz", Sdf.ValueTypeNames.Float).Set(
-                            float(tick_rate)
-                        )
+                    if pos_list is not None:
+                        t = pos_list[idx] if (hasattr(pos_list, "__len__") and len(pos_list) > 0 and hasattr(pos_list[0], "__len__")) else pos_list
+                        if t is not None and len(t) >= 3:
+                            xf.AddTranslateOp().Set(Gf.Vec3d(float(t[0]), float(t[1]), float(t[2])))
+                    if orientations is not None:
+                        q = orientations[idx] if (hasattr(orientations, "__len__") and len(orientations) > 0 and hasattr(orientations[0], "__len__")) else orientations
+                        if q is not None and len(q) >= 4:
+                            xf.AddOrientOp().Set(Gf.Quatf(float(q[0]), Gf.Vec3f(float(q[1]), float(q[2]), float(q[3]))))
+                    prim.CreateAttribute("omni:sensor:Core:scanRateBaseHz", Sdf.ValueTypeNames.Float).Set(eff_rate)
+                    prim.CreateAttribute("omni:sensor:Core:nearRangeM", Sdf.ValueTypeNames.Float).Set(0.2)
+                    prim.CreateAttribute("omni:sensor:Core:farRangeM", Sdf.ValueTypeNames.Float).Set(100.0)
+                    prim.CreateAttribute("omni:sensor:Core:patternFiringRateHz", Sdf.ValueTypeNames.Int).Set(eff_firing)
+                    prim.CreateAttribute("omni:sensor:Core:config", Sdf.ValueTypeNames.String).Set(cfg_name)
                     for k, v in (attributes or {}).items():
                         if isinstance(v, bool):
                             prim.CreateAttribute(k, Sdf.ValueTypeNames.Bool).Set(v)
@@ -1259,9 +1519,50 @@ class RadeonExperimentalLidar:
                             prim.CreateAttribute(k, Sdf.ValueTypeNames.Float).Set(v)
                         else:
                             prim.CreateAttribute(k, Sdf.ValueTypeNames.String).Set(str(v))
+                    created_prims.append(prim)
         except Exception:
             pass
-        return cls(path_list)
+        return cls(path_list, config=cfg_name, prims=created_prims)
+
+
+class _ReplicatorOverlayLoader(importlib.abc.Loader):
+    """Wrap the real `omni.replicator.core` loader to overlay Radeon Vulkan SDG endpoints on import."""
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    def create_module(self, spec: Any) -> Any:
+        fn = getattr(self._wrapped, "create_module", None)
+        return fn(spec) if callable(fn) else None
+
+    def exec_module(self, module: types.ModuleType) -> None:
+        self._wrapped.exec_module(module)
+        try:
+            from isaac_radeon_rtx_sdg import patch_loaded_replicator_module
+
+            patch_loaded_replicator_module(module)
+        except Exception:
+            pass
+
+
+class _ExperimentalRtxOverlayLoader(importlib.abc.Loader):
+    """Wraps real `isaacsim.sensors.experimental.rtx` to preserve registry/config/util exports."""
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    def create_module(self, spec: Any) -> Any:
+        fn = getattr(self._wrapped, "create_module", None)
+        return fn(spec) if callable(fn) else None
+
+    def exec_module(self, module: types.ModuleType) -> None:
+        self._wrapped.exec_module(module)
+        try:
+            from isaac_radeon_rtx_sdg import patch_loaded_experimental_rtx_module
+
+            patch_loaded_experimental_rtx_module(module)
+        except Exception:
+            pass
 
 
 class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -1272,23 +1573,40 @@ class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader
     def __init__(self) -> None:
         self._probing_parent = False
 
-    def _other_finder_has(self, fullname: str, path: Any, target: Any) -> bool:
+    def _find_other_spec(self, fullname: str, path: Any, target: Any) -> Any:
         self._probing_parent = True
         try:
             for finder in sys.meta_path:
                 if finder is self:
                     continue
                 fn = getattr(finder, "find_spec", None)
-                if callable(fn) and fn(fullname, path, target) is not None:
-                    return True
-            return False
+                if callable(fn):
+                    spec = fn(fullname, path, target)
+                    if spec is not None:
+                        return spec
+            return None
         finally:
             self._probing_parent = False
 
+    def _other_finder_has(self, fullname: str, path: Any, target: Any) -> bool:
+        return self._find_other_spec(fullname, path, target) is not None
+
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        if fullname == "isaacsim.sensors.experimental.rtx":
+            if not self._probing_parent:
+                other = self._find_other_spec(fullname, path, target)
+                if other is not None and getattr(other, "loader", None) is not None:
+                    other.loader = _ExperimentalRtxOverlayLoader(other.loader)
+                    return other
+            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
         if fullname in _SENSOR_TARGET_MODULES:
             return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
         if fullname in _REPLICATOR_TARGET_MODULES and os.environ.get("ISAAC_RADEON_REPLICATOR_COMPAT", "0") == "1":
+            if not self._probing_parent:
+                other = self._find_other_spec(fullname, path, target)
+                if other is not None and getattr(other, "loader", None) is not None:
+                    other.loader = _ReplicatorOverlayLoader(other.loader)
+                    return other
             return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
         if not self._probing_parent and fullname in self._PARENT_NAMESPACES:
             if not self._other_finder_has(fullname, path, target):
@@ -1309,19 +1627,32 @@ class _RadeonSensorMetaFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader
         elif module.__name__ in ("isaacsim.sensors.rtx", "isaacsim.sensors.rtx.lidar_rtx"):
             setattr(module, "LidarRtx", RadeonLidar)
         elif module.__name__ == "isaacsim.sensors.experimental.rtx":
-            setattr(module, "Lidar", RadeonExperimentalLidar)
-            setattr(module, "LidarRtx", RadeonLidar)
-            setattr(module, "Camera", RadeonCamera)
+            from isaac_radeon_rtx_sdg import patch_loaded_experimental_rtx_module
+
+            patch_loaded_experimental_rtx_module(module)
         elif module.__name__ == "omni.isaac.sensor":
             setattr(module, "Camera", RadeonCamera)
             setattr(module, "LidarRtx", RadeonLidar)
         elif module.__name__ == "omni.replicator.core":
+            from isaac_radeon_rtx_sdg import (
+                RadeonBasicWriter,
+                RadeonDiskBackend,
+                _RadeonReplicatorBackendsNamespace,
+                _RadeonReplicatorFunctionalNamespace,
+                _RadeonReplicatorWritersNamespace,
+            )
+
             setattr(module, "AnnotatorRegistry", RadeonAnnotatorRegistry)
             setattr(module, "create", _RadeonReplicatorCreateNamespace)
+            setattr(module, "functional", _RadeonReplicatorFunctionalNamespace)
+            setattr(module, "backends", _RadeonReplicatorBackendsNamespace)
+            setattr(module, "writers", _RadeonReplicatorWritersNamespace)
             setattr(module, "orchestrator", _RadeonReplicatorOrchestratorNamespace)
+            setattr(module, "DiskBackend", RadeonDiskBackend)
+            setattr(module, "BasicWriter", RadeonBasicWriter)
             setattr(module, "RadeonRenderProduct", RadeonRenderProduct)
             setattr(module, "RadeonReplicatorAnnotator", RadeonReplicatorAnnotator)
-            setattr(module, "RADEON_REPLICATOR_BACKEND", "vulkan-ray-query-p17")
+            setattr(module, "RADEON_REPLICATOR_BACKEND", "HdRadeonPathTracer-Vulkan")
 
 
 _META_FINDER = _RadeonSensorMetaFinder()
@@ -1372,10 +1703,10 @@ def install_official_sensor_aliases() -> None:
     setattr(rtx_mod, "LidarRtx", RadeonLidar)
     rtx_sub = _ensure_pkg("isaacsim.sensors.rtx.lidar_rtx")
     setattr(rtx_sub, "LidarRtx", RadeonLidar)
+    from isaac_radeon_rtx_sdg import patch_loaded_experimental_rtx_module
+
     exp_rtx_mod = _ensure_pkg("isaacsim.sensors.experimental.rtx")
-    setattr(exp_rtx_mod, "Lidar", RadeonExperimentalLidar)
-    setattr(exp_rtx_mod, "LidarRtx", RadeonLidar)
-    setattr(exp_rtx_mod, "Camera", RadeonCamera)
+    patch_loaded_experimental_rtx_module(exp_rtx_mod)
     legacy_mod = _ensure_pkg("omni.isaac.sensor")
     setattr(legacy_mod, "Camera", RadeonCamera)
     setattr(legacy_mod, "LidarRtx", RadeonLidar)

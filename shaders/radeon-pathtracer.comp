@@ -117,6 +117,11 @@ layout(std140, binding = 10, set = 0) uniform CameraParams {
     mat4 prevViewProj;   // previous frame viewProj for SVGF-lite temporal reprojection
     vec4 dofParams;      // x = apertureRadius (m), y = focusDistance (m), z = orthoPixelWidth (m), w = lightCdfSamples
     uvec4 tileParams;    // x = tileW (0=>full), y = tileH (0=>full), z = tileCols, w = numViews (<=1=>single view)
+    vec4 lensIntrinsics; // x = fx, y = fy, z = cx, w = cy (pixel units for lensMeta.yz)
+    vec4 lensDist0;      // x = k1, y = k2, z = k3, w = k4
+    vec4 lensDist1;      // x = k5, y = k6, z = p1, w = p2
+    vec4 lensMeta;       // x = model (0=ideal, 1=opencvPinhole, 2=opencvFisheye), y = srcW, z = srcH, w = maxFovRad
+    vec4 clipRange;      // x = nearClip (m), y = farClip (m), z = 0, w = 0
 } uCam;
 
 // texMeta[id] = (flags/reserved, width, height, (mipCount << 8))
@@ -434,13 +439,18 @@ mat3 envToWorldMat() {
     return mat3(uCam.domeEnvX.xyz, uCam.domeEnvY.xyz, uCam.domeEnvZ.xyz);
 }
 
-float coneAttenuation(float cosOffAxis, float halfAngleRad, float softness) {
-    if (halfAngleRad <= 0.0 || halfAngleRad >= PI) return 1.0;
+float coneAttenuation(float cosOffAxis, float halfAngleRad, float softness, float focus) {
+    float atten = 1.0;
+    if (focus > 1e-4) {
+        if (cosOffAxis <= 0.0) return 0.0;
+        atten *= pow(cosOffAxis, min(focus, 128.0));
+    }
+    if (halfAngleRad <= 0.0 || halfAngleRad >= PI) return atten;
     float cosCut = cos(halfAngleRad);
-    if (softness <= 1e-4) return step(cosCut, cosOffAxis);
+    if (softness <= 1e-4) return atten * step(cosCut, cosOffAxis);
     float cosStart = cos(halfAngleRad * (1.0 - clamp(softness, 0.0, 1.0)));
-    if (abs(cosStart - cosCut) < 1e-5) return step(cosCut, cosOffAxis);
-    return smoothstep(cosCut, cosStart, cosOffAxis);
+    if (abs(cosStart - cosCut) < 1e-5) return atten * step(cosCut, cosOffAxis);
+    return atten * smoothstep(cosCut, cosStart, cosOffAxis);
 }
 
 // ── Orthonormal Basis (Duff et al. 2017) ─────────────────────────────────────
@@ -945,9 +955,9 @@ vec3 evalAreaLightIntersection(
 
         if (t > 0.0) {
             float coneAtten = 1.0;
-            if (L.sizeParams.z > 0.0 && L.sizeParams.z < PI) {
+            if ((L.sizeParams.z > 0.0 && L.sizeParams.z < PI) || L.upVec.w > 1e-4) {
                 vec3 spotAxis = normalize(cross(L.upVec.xyz, L.rightVec.xyz));
-                coneAtten = coneAttenuation(dot(spotAxis, -rd), L.sizeParams.z, L.rightVec.w);
+                coneAtten = coneAttenuation(dot(spotAxis, -rd), L.sizeParams.z, L.rightVec.w, L.upVec.w);
             }
             hitLightT = t;
             float effPdfLight = useCdf ? (pdfLight * max(lightCdf[i].y, 1e-6) * cdfK) : pdfLight;
@@ -1114,11 +1124,11 @@ float evalLightSampleUnshadowed(
     }
 
     float coneAtten = 1.0;
-    if (L.sizeParams.z > 0.0 && L.sizeParams.z < PI) {
+    if ((L.sizeParams.z > 0.0 && L.sizeParams.z < PI) || L.upVec.w > 1e-4) {
         vec3 spotAxis = (ltype == 0)
             ? -normalize(L.posDirType.xyz)
             : normalize(cross(L.upVec.xyz, L.rightVec.xyz));
-        coneAtten = coneAttenuation(dot(spotAxis, -lDir), L.sizeParams.z, L.rightVec.w);
+        coneAtten = coneAttenuation(dot(spotAxis, -lDir), L.sizeParams.z, L.rightVec.w, L.upVec.w);
         if (coneAtten <= 1e-5) return 0.0;
     }
 
@@ -1546,11 +1556,11 @@ void evalDirectLightingSplit(
         }
 
         float coneAtten = 1.0;
-        if (L.sizeParams.z > 0.0 && L.sizeParams.z < PI) {
+        if ((L.sizeParams.z > 0.0 && L.sizeParams.z < PI) || L.upVec.w > 1e-4) {
             vec3 spotAxis = (ltype == 0)
                 ? -normalize(L.posDirType.xyz)
                 : normalize(cross(L.upVec.xyz, L.rightVec.xyz));
-            coneAtten = coneAttenuation(dot(spotAxis, -lDir), L.sizeParams.z, L.rightVec.w);
+            coneAtten = coneAttenuation(dot(spotAxis, -lDir), L.sizeParams.z, L.rightVec.w, L.upVec.w);
             if (coneAtten <= 1e-5) continue;
         }
 
@@ -1819,11 +1829,83 @@ void main() {
         }
         vec2 ndc = vec2(u * 2.0 - 1.0, 1.0 - v * 2.0);
 
-        vec4 pNear = vInvProj * vec4(ndc, -1.0, 1.0);
-        vec4 pMid  = vInvProj * vec4(ndc,  0.0, 1.0);
-        vec3 vNear = pNear.xyz / (abs(pNear.w) > 1e-7 ? pNear.w : 1.0);
-        vec3 vMid  = pMid.xyz  / (abs(pMid.w)  > 1e-7 ? pMid.w  : 1.0);
-        vec3 vDir  = normalize(vMid - vNear);
+        vec3 vNear;
+        vec3 vDir;
+        bool lensRayValid = true;
+        int lensModel = int(uCam.lensMeta.x + 0.5);
+        if (!isOrtho && lensModel > 0 && uCam.lensIntrinsics.x > 1e-4 && uCam.lensIntrinsics.y > 1e-4) {
+            float imgW = (uCam.lensMeta.y > 0.5) ? uCam.lensMeta.y : float(tileW);
+            float imgH = (uCam.lensMeta.z > 0.5) ? uCam.lensMeta.z : float(tileH);
+            float px = u * imgW;
+            float py = v * imgH;
+            float xd = (px - uCam.lensIntrinsics.z) / uCam.lensIntrinsics.x;
+            float yd = (py - uCam.lensIntrinsics.w) / uCam.lensIntrinsics.y;
+            vNear = vec3(0.0);
+            if (lensModel == 2) {
+                // OpenCV Fisheye (Kannala-Brandt equidistant: r_d = theta * (1 + k1*t^2 + k2*t^4 + k3*t^6 + k4*t^8))
+                float rd = length(vec2(xd, yd));
+                float k1 = uCam.lensDist0.x;
+                float k2 = uCam.lensDist0.y;
+                float k3 = uCam.lensDist0.z;
+                float k4 = uCam.lensDist0.w;
+                float maxTheta = (uCam.lensMeta.w > 0.1) ? min(uCam.lensMeta.w, 1.56) : 1.56;
+                float theta = clamp(rd, 0.0, maxTheta);
+                for (int it = 0; it < 6; ++it) {
+                    float t2 = theta * theta;
+                    float t4 = t2 * t2;
+                    float t6 = t4 * t2;
+                    float t8 = t4 * t4;
+                    float poly = 1.0 + k1 * t2 + k2 * t4 + k3 * t6 + k4 * t8;
+                    float dpoly = 1.0 + 3.0 * k1 * t2 + 5.0 * k2 * t4 + 7.0 * k3 * t6 + 9.0 * k4 * t8;
+                    float stepT = (theta * poly - rd) / (abs(dpoly) > 1e-5 ? dpoly : 1.0);
+                    theta = clamp(theta - stepT, 0.0, 1.65);
+                }
+                if (theta > maxTheta + 0.02 || rd > maxTheta * 2.5) {
+                    lensRayValid = false;
+                    vDir = vec3(0.0, 0.0, -1.0);
+                } else if (rd > 1e-7) {
+                    float sT = sin(theta);
+                    vDir = normalize(vec3((xd / rd) * sT, -(yd / rd) * sT, -cos(theta)));
+                } else {
+                    vDir = vec3(0.0, 0.0, -1.0);
+                }
+            } else {
+                // OpenCV Pinhole Rational (k1..k6 radial + p1,p2 tangential) via damped fixed-point inversion
+                float k1 = uCam.lensDist0.x;
+                float k2 = uCam.lensDist0.y;
+                float k3 = uCam.lensDist0.z;
+                float k4 = uCam.lensDist0.w;
+                float k5 = uCam.lensDist1.x;
+                float k6 = uCam.lensDist1.y;
+                float p1 = uCam.lensDist1.z;
+                float p2 = uCam.lensDist1.w;
+                float xu = xd;
+                float yu = yd;
+                for (int it = 0; it < 8; ++it) {
+                    float r2 = min(xu * xu + yu * yu, 16.0);
+                    float r4 = r2 * r2;
+                    float r6 = r4 * r2;
+                    float num = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
+                    float den = 1.0 + k4 * r2 + k5 * r4 + k6 * r6;
+                    float kr = clamp(num / (abs(den) > 1e-4 ? den : 1.0), 0.1, 10.0);
+                    float dx = 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu);
+                    float dy = p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu;
+                    xu = (xd - dx) / kr;
+                    yu = (yd - dy) / kr;
+                }
+                vDir = normalize(vec3(xu, -yu, -1.0));
+            }
+        } else {
+            vec4 pNear = vInvProj * vec4(ndc, -1.0, 1.0);
+            vec4 pMid  = vInvProj * vec4(ndc,  0.0, 1.0);
+            vNear = pNear.xyz / (abs(pNear.w) > 1e-7 ? pNear.w : 1.0);
+            vec3 vMid = pMid.xyz / (abs(pMid.w) > 1e-7 ? pMid.w : 1.0);
+            vDir = normalize(vMid - vNear);
+        }
+
+        if (!lensRayValid) {
+            continue;
+        }
 
         vec3 rayOrig;
         vec3 rayDir;
@@ -1875,12 +1957,16 @@ void main() {
         vec3 giSampleNormal = vec3(0.0, 0.0, 1.0);
 
         uint rFlags = ((uCam.counts.w & 2u) != 0u) ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
+        float primaryTMin = (lensModel > 0) ? max(EPS, uCam.clipRange.x) : EPS;
+        float primaryTMax = clamp(uCam.clipRange.y, primaryTMin + 1e-2, 1e5);
         for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
+            float rayTMin = (bounce == 0u) ? primaryTMin : EPS;
+            float rayTMax = (bounce == 0u) ? primaryTMax : 1e5;
             rayQueryEXT rq;
             rayQueryInitializeEXT(
                 rq, uTlas,
                 rFlags,
-                0xFF, rayOrig, EPS, rayDir, 1e5
+                0xFF, rayOrig, rayTMin, rayDir, rayTMax
             );
             while (rayQueryProceedEXT(rq)) {
                 if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -2111,6 +2197,7 @@ void main() {
             float bumpFactor = materials[matId].glassTintPad.w;
             vec4 mAniso = materials[matId].anisoParams;
             float anisotropy = clamp(mAniso.x, -0.98, 0.98);
+            vec3 Nmacro = Nface;
             bool needTangentFrame = (mTexIds.y != -1 && bumpFactor > 1e-4) || (abs(anisotropy) > 1e-3);
             vec3 surfT, surfB;
             if (needTangentFrame) {
@@ -2201,7 +2288,10 @@ void main() {
                     primaryDiffAlbedo = (sheenWeight > 1e-4 || sssWeight > 0.01) ? max(albedo, vec3(0.05)) : albedo;
                     primarySpecAlbedo = mix(vec3(1.0), max(albedo, vec3(0.08)), metallic);
                 }
-                frameNormalDist += vec4(Nface, tHit);
+                vec3 gbufN = (mTexIds.y != -1 && bumpFactor > 1e-4)
+                    ? normalize(mix(Nmacro, Nface, 0.28))
+                    : Nface;
+                frameNormalDist += vec4(gbufN, tHit);
                 frameDiffAlbSum += primaryDiffAlbedo;
                 frameSpecAlbSum += primarySpecAlbedo;
                 frameRoughSum += roughness;
@@ -2389,7 +2479,8 @@ void main() {
             vec3 F0 = mix(vec3(0.04), albedo, metallic);
             vec3 F_view = F_Schlick(NdotV_s, F0);
             float fMax = max(F_view.r, max(F_view.g, F_view.b));
-            float baseSpecFrac = clamp(mix(max(fMax, 0.15), 1.0, metallic), 0.15, 1.0);
+            float minDielectricSpec = mix(0.32, 0.15, smoothstep(0.10, 0.55, effRough));
+            float baseSpecFrac = clamp(mix(max(fMax, minDielectricSpec), 1.0, metallic), minDielectricSpec, 1.0);
             float specProb = (1.0 - coatProb) * baseSpecFrac;
 
             SurfaceBSDF bsdf;

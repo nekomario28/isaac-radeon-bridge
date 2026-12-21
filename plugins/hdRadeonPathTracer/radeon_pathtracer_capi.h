@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define RPT_ABI_VERSION 4u
+#define RPT_ABI_VERSION 5u
 
 typedef struct RptMeshDesc {
     uint64_t geometry_key;
@@ -112,6 +112,25 @@ int rpt_update_mesh_vertices(
     uint32_t vert_count);
 
 int rpt_set_render_scale(void* handle, float scale);
+int rpt_set_camera_distortion(
+    void* handle,
+    int32_t model,
+    float fx,
+    float fy,
+    float cx,
+    float cy,
+    float k1,
+    float k2,
+    float k3,
+    float k4,
+    float k5,
+    float k6,
+    float p1,
+    float p2,
+    float src_width,
+    float src_height,
+    float max_fov_rad);
+int rpt_set_camera_clip_range(void* handle, float near_clip, float far_clip);
 void rpt_reset_accumulation(void* handle, int invalidate_history);
 
 int rpt_render_frame(
@@ -127,6 +146,25 @@ int rpt_render_frame(
     int enable_denoise,
     int z_up,
     int flip_y);
+
+int rpt_render_frame_aovs(
+    void* handle,
+    uint32_t width,
+    uint32_t height,
+    const float* inv_view16,
+    const float* inv_proj16,
+    const float* view_proj16,
+    uint32_t spp,
+    uint32_t max_bounces,
+    float exposure,
+    int enable_denoise,
+    int z_up,
+    int flip_y,
+    uint8_t* out_rgba8,
+    float* out_linear_depth,
+    float* out_normal4,
+    int32_t* out_prim_id,
+    int32_t* out_instance_id);
 
 int rpt_render_batch(
     void* handle,

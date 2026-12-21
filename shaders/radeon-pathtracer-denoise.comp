@@ -104,9 +104,8 @@ vec3 computeDemodFactor(vec4 ar) {
 
 float maxSpecFilterStep(float rough, bool isGlass) {
     if (isGlass || rough < 0.045) return 0.0;
-    if (rough < 0.07) return 2.0;
-    if (rough < 0.16) return 4.0;
-    if (rough < 0.32) return 8.0;
+    if (rough < 0.08) return 2.0;
+    if (rough < 0.16) return 8.0;
     return 16.0;
 }
 
@@ -309,12 +308,14 @@ void main() {
         // Specular edge-stopping parameters:
         // Tight normal power (~220 at low roughness, ~48 at high roughness) because reflected rays rotate at 2x normal angle!
         // Contact reflections (small hitDist0) tighten luminance/normal stopping to stay razor-sharp!
-        float hitDistFactor = clamp(hitDist0 / max(0.18 * z0 + hitDist0, 1e-4), 0.12, 1.0);
-        float specLobeScale = smoothstep(0.04, 0.24, r0) * mix(0.45, 1.0, hitDistFactor);
-        float specNormalPow = mix(220.0, 48.0, clamp(r0, 0.0, 1.0));
-        float roughSigmaScale = mix(1.45, 2.85, smoothstep(0.08, 0.45, r0));
-        float specHistBoost = isFirstPass ? mix(1.50, 1.0, clamp((specHistLen - 1.0) / 10.0, 0.0, 1.0)) : 1.0;
-        float sigmaLSpec = max((0.08 + roughSigmaScale * specStd + 0.16 * sL0) * mix(0.55, 1.25, specLobeScale) * specHistBoost, 0.07);
+        float hitDistFactor = (hitDist0 >= 500.0)
+            ? 1.0
+            : clamp(hitDist0 / max(0.18 * z0 + hitDist0, 1e-4), 0.25, 1.0);
+        float specLobeScale = smoothstep(0.045, 0.20, r0) * mix(0.65, 1.0, hitDistFactor);
+        float specNormalPow = mix(96.0, 20.0, smoothstep(0.045, 0.45, r0));
+        float roughSigmaScale = mix(2.0, 3.6, smoothstep(0.06, 0.40, r0));
+        float specHistBoost = isFirstPass ? mix(1.65, 1.0, clamp((specHistLen - 1.0) / 12.0, 0.0, 1.0)) : 1.0;
+        float sigmaLSpec = max((0.14 + roughSigmaScale * specStd + 0.20 * sL0) * mix(0.65, 1.30, specLobeScale) * specHistBoost, 0.12);
 
         vec3 dSum = vec3(0.0);
         float dWSum = 0.0;
@@ -325,7 +326,7 @@ void main() {
         float sVarW2Sum = 0.0;
 
         int stepI = int(uPush.stepSize);
-        int specRad = (r0 < 0.16) ? 1 : 2;
+        int specRad = (r0 < 0.08) ? 1 : 2;
         int loopRad = hasDiffuseEnergy ? 2 : specRad;
 
         for (int dy = -loopRad; dy <= loopRad; ++dy) {
@@ -372,13 +373,17 @@ void main() {
                     vec4 sTap = (dx == 0 && dy == 0) ? vec4(centerSpec, specVar0) : inSpec[sIdx];
                     float sr = clamp(gbufAlbedo[sIdx].a, 0.0, 1.0);
                     float dr = abs(r0 - sr);
-                    float wR = exp(-dr * dr * 72.0);
+                    float wR = exp(-dr * dr * 22.0);
                     float dm = abs(m0 - clamp(sMet, 0.0, 1.0));
                     float wM = exp(-dm * dm * 24.0);
-                    // Hit-distance edge stopping prevents distant ceiling reflections bleeding into sharp contact reflections
+                    // Hit-distance edge stopping prevents distant ceiling reflections bleeding into sharp contact reflections,
+                    // while never blocking pixels whose low-SPP samples missed the specular lobe (sentinel >= 500m).
                     float sHitDist = max(emitGbuf[sIdx].a, 0.0);
-                    float dHit = abs(hitDist0 - sHitDist) / max(0.35 * max(hitDist0, sHitDist), 0.15);
-                    float wHit = exp(-min(dHit * dHit, 12.0) * (1.0 - r0) * 0.5);
+                    float wHit = 1.0;
+                    if (hitDist0 < 500.0 && sHitDist < 500.0) {
+                        float dHit = abs(hitDist0 - sHitDist) / max(0.55 * max(hitDist0, sHitDist), 0.25);
+                        wHit = exp(-min(dHit * dHit, 8.0) * (1.0 - r0) * 0.35);
+                    }
                     float wNS = pow(nDot, specNormalPow);
                     float sL = abs(sL0 - luma(sTap.rgb)) / sigmaLSpec;
                     float wLS = exp(-sL);
@@ -397,7 +402,7 @@ void main() {
         }
         if (runSpecFilter && sWSum > 1e-5) {
             vec3 filtS = sSum / sWSum;
-            float specEffBlend = clamp(uPush.blendFactor * mix(0.45, 1.0, specLobeScale), 0.0, 1.0);
+            float specEffBlend = clamp(uPush.blendFactor * smoothstep(0.045, 0.09, r0), 0.0, 1.0);
             outSpecCol = mix(centerSpec, filtS, specEffBlend);
             outSpecVar = sVarW2Sum / (sWSum * sWSum);
         }

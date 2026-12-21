@@ -875,9 +875,11 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
             self.assertIn("device_bdf_missing", actions)
             self.assertIn("device_bdf_malformed", actions)
 
-        # 3. Structural wiring guards: unified C/C++ headers, ABI v4, PCI BDF exports, and quoted Docker heredoc
+        # 3. Structural wiring guards: unified C/C++ headers, ABI v5, PCI BDF exports, and quoted Docker heredoc
         capi_h = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h").read_text(encoding="utf-8")
-        self.assertIn("#define RPT_ABI_VERSION 4u", capi_h)
+        self.assertIn("#define RPT_ABI_VERSION 5u", capi_h)
+        self.assertIn("rpt_set_camera_distortion", capi_h)
+        self.assertIn("rpt_set_camera_clip_range", capi_h)
         self.assertIn("rpt_device_pci_bus_id", capi_h)
 
         vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
@@ -1358,6 +1360,162 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
             # 4) restore() removes Session-Layer overrides and prunes empty Session-Layer prim specs cleanly
             self.assertEqual(bridge.restore(stage), 1)
             self.assertIsNone(stage.GetSessionLayer().GetPrimAtPath("/World/DropCube"))
+
+    def test_v0714_abi_v5_shader_and_launcher_parity_contracts(self) -> None:
+        """Pin C ABI v5, GPU OpenCV distortion/clipping/spot-focus/leftHanded shader, and launcher parity."""
+        capi_h = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h").read_text(encoding="utf-8")
+        capi_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
+        shader = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
+        renderer = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
+        env_sh = (REPO_ROOT / "scripts/radeon-compat-env.sh").read_text(encoding="utf-8")
+        dockerfile = (REPO_ROOT / "docker/Dockerfile.isaac-radeon-overlay").read_text(encoding="utf-8")
+
+        self.assertIn("#define RPT_ABI_VERSION 5u", capi_h)
+        for token in (
+            "rpt_set_camera_distortion",
+            "rpt_set_camera_clip_range",
+            "max_fov_rad",
+            "near_clip",
+            "far_clip",
+        ):
+            self.assertIn(token, capi_h)
+        self.assertIn("rpt_set_camera_distortion", capi_cpp)
+        self.assertIn("rpt_set_camera_clip_range", capi_cpp)
+        self.assertIn("rpt_set_camera_distortion", renderer)
+        self.assertIn("rpt_set_camera_clip_range", renderer)
+        # Shader OpenCV Pinhole (model=1) & Fisheye (model=2), clip range, spot focus
+        self.assertIn("int lensModel = int(uCam.lensMeta.x + 0.5);", shader)
+        self.assertIn("if (lensModel == 2)", shader)
+        self.assertIn("uCam.clipRange.x", shader)
+        self.assertIn("float coneAttenuation(float cosOffAxis, float halfAngleRad, float softness, float focus)", shader)
+
+        # Default Replicator + Sensor compat in both host env script and Docker overlay
+        self.assertIn("ISAAC_RADEON_REPLICATOR_COMPAT", env_sh)
+        self.assertIn("ISAAC_RADEON_REPLICATOR_COMPAT=1", dockerfile)
+
+        # Launcher parity across fabric & streaming launchers
+        for launcher_name in ("isaac-sim.fabric.sh", "isaac-sim.streaming.sh"):
+            src = (REPO_ROOT / launcher_name).read_text(encoding="utf-8")
+            self.assertIn("--radeon-pathtracer", src, f"{launcher_name} missing --radeon-pathtracer")
+            self.assertIn("ensure-hd-radeon-pathtracer.sh", src, f"{launcher_name} missing auto-build hook")
+
+    def test_v0714_experimental_rtx_overlay_replicator_and_ros2_router(self) -> None:
+        """Verify experimental RTX overlay exports, BasicWriter disk output, RenderProduct USD prim, and ROS2 OG specs."""
+        import tempfile
+        import types
+        from unittest import mock
+        import numpy as np
+
+        sys.path.insert(0, str(REPO_ROOT / "compat" / "python"))
+        import isaac_radeon_rtx_sdg as sdg
+        import isaac_radeon_sensors as sens
+
+        # 1. patch_loaded_experimental_rtx_module preserves upstream symbols & exports registry APIs
+        fake_mod = types.ModuleType("isaacsim.sensors.experimental.rtx")
+        fake_mod.UPSTREAM_SENTINEL = "preserved"
+        sdg.patch_loaded_experimental_rtx_module(fake_mod)
+        self.assertEqual(fake_mod.UPSTREAM_SENTINEL, "preserved")
+        for sym in (
+            "RtxCamera",
+            "CameraSensor",
+            "TiledCameraSensor",
+            "Lidar",
+            "LidarSensor",
+            "register_writer_spec",
+            "unregister_writer_spec",
+            "register_annotator_spec",
+            "unregister_annotator_spec",
+            "SUPPORTED_LIDAR_CONFIGS",
+        ):
+            self.assertTrue(hasattr(fake_mod, sym), f"missing experimental RTX export: {sym}")
+
+        # Registry roundtrip works cleanly
+        fake_mod.register_writer_spec("test_custom_writer", {"node": "dummy"})
+        self.assertIn("test_custom_writer", sdg.WRITER_SPEC)
+        fake_mod.unregister_writer_spec("test_custom_writer")
+        self.assertNotIn("test_custom_writer", sdg.WRITER_SPEC)
+
+        # 2. RadeonBasicWriter + RadeonDiskBackend writes non-empty RGB PNG + JSON + NPY
+        with tempfile.TemporaryDirectory() as td:
+            cam = sens.RadeonCamera("/World/TestCam", resolution=(16, 12))
+            v0 = np.array([[-1.0, -1.0, -2.0]], dtype=np.float32)
+            v1 = np.array([[1.0, -1.0, -2.0]], dtype=np.float32)
+            v2 = np.array([[0.0, 1.0, -2.0]], dtype=np.float32)
+            cam._override_triangles = (v0, v1, v2)
+            rp = sens.RadeonRenderProduct(cam, resolution=(16, 12))
+            writer = sdg.RadeonBasicWriter()
+            writer.initialize(
+                output_dir=td,
+                rgb=True,
+                distance_to_image_plane=True,
+                bounding_box_2d_tight=True,
+                bounding_box_2d_loose=True,
+                bounding_box_3d=True,
+                motion_vectors=True,
+            )
+            writer.attach([rp])
+            writer.write()
+            files = {p.name for p in Path(td).iterdir()}
+            self.assertIn("rgb_0000.png", files)
+            self.assertIn("distance_to_image_plane_0000.npy", files)
+            self.assertIn("bounding_box_2d_tight_0000.npy", files)
+            self.assertIn("bounding_box_2d_loose_0000.npy", files)
+            self.assertIn("bounding_box_3d_0000.npy", files)
+            self.assertIn("motion_vectors_0000.npy", files)
+            self.assertGreater((Path(td) / "rgb_0000.png").stat().st_size, 64)
+            writer.detach()
+
+        # 3. RadeonReplicatorAnnotator honors default device & explicit override
+        ann = sens.RadeonAnnotatorRegistry.get_annotator("rgb", device="cpu")
+        self.assertEqual(ann._default_device, "cpu")
+        self.assertTrue(hasattr(sens.RadeonRenderProduct, "_ensure_usd_render_product"))
+
+        # 4. ROS 2 OG router supports PointCloud2, extra camera AOVs, and SDGPipeline gate step
+        router_src = (
+            REPO_ROOT / "extensions/isaac.radeon.stage.autoroute/isaac_radeon_stage_autoroute/ros2_og_router.py"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "ROS2RtxLidarHelper",
+            "distance_to_camera_topic",
+            "normals_topic",
+            "semantic_topic",
+            "instance_id_topic",
+            "LdrColorSD",
+            "DistanceToImagePlaneSD",
+            "PostProcessDispatch",
+            "equidistant",
+            "rational_polynomial",
+        ):
+            self.assertIn(token, router_src)
+
+        # 5. Newton zero-extent Box collider Session-Layer auto-sanitization present in extension.py
+        ext_src = (
+            REPO_ROOT / "extensions/isaac.radeon.stage.autoroute/isaac_radeon_stage_autoroute/extension.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("def _sanitize_newton_zero_extent_colliders", ext_src)
+        self.assertIn("stage.GetSessionLayer()", ext_src)
+
+    def test_pathtracer_v0714_grain_and_upscale_aa_guards(self) -> None:
+        pt_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
+        den_src = (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+        aa_src = (REPO_ROOT / "shaders/radeon-pathtracer-aa.comp").read_text(encoding="utf-8")
+        vk_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+
+        # 1. Macro-blended G-buffer normal prevents high-frequency bump maps from shattering SVGF/temporal reprojection
+        self.assertIn("vec3 Nmacro = Nface;", pt_src)
+        self.assertIn("normalize(mix(Nmacro, Nface, 0.28))", pt_src)
+        # 2. Glossy dielectric specular bounce floor cuts low-SPP floor reflection variance without extra rays
+        self.assertIn("float minDielectricSpec = mix(0.32, 0.15, smoothstep(0.10, 0.55, effRough));", pt_src)
+        # 3. SVGF sentinel specular hit-distance guard + mirror-preserving smoothstep blend
+        self.assertIn("if (hitDist0 < 500.0 && sHitDist < 500.0)", den_src)
+        self.assertIn("smoothstep(0.045, 0.09, r0)", den_src)
+        self.assertIn("if (isGlass || rough < 0.045) return 0.0;", den_src)
+        # 4. Noise-guarded RCAS + full scaled-frame FXAA edge search
+        self.assertIn("float cleanGate = 1.0 - smoothstep(0.015, 0.06, spikeAmt);", aa_src)
+        self.assertIn("const float kUpSteps[10]", aa_src)
+        # 5. Keep full 5-pass blend=1.0 SVGF through 64 SPP (avoid premature raw noise re-injection)
+        self.assertIn("atrousPasses = (nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3);", vk_src)
+        self.assertIn("const float blend = (nextAccumSamples < 64u)", vk_src)
 
 
 if __name__ == "__main__":

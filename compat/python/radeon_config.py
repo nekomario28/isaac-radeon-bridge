@@ -215,7 +215,11 @@ ENV_CATALOG: dict[str, dict[str, Any]] = {
     "ISAAC_RADEON_ALLOW_MULTI_GPU": {"type": "bool", "default": False, "layer": "SINGLE_GPU", "desc": "Opt in to multi-GPU when ISAAC_RADEON_SINGLE_GPU_DEFAULT=1."},
     "ISAAC_RADEON_SENSOR_COMPAT": {"type": "bool", "default": False, "layer": "SENSORS", "desc": "Enable RadeonCamera / RadeonLidar compatibility aliases."},
     "ISAAC_RADEON_REPLICATOR_COMPAT": {"type": "bool", "default": False, "layer": "SENSORS", "desc": "Enable Radeon Replicator compatibility aliases."},
+    "ISAAC_RADEON_SENSOR_PATHTRACER": {"type": "bool", "default": True, "layer": "SENSORS", "desc": "Use Vulkan HdRadeonPathTracer C-ABI engine for experimental RTX camera & Replicator RGB/AOVs."},
+    "ISAAC_RADEON_SENSOR_SPP": {"type": "int", "default": 8, "min": 1, "max": 256, "layer": "SENSORS", "desc": "Samples per pixel for RadeonCameraSensor / Replicator PathTracer renders."},
     "ISAAC_RADEON_FORCE_CPU_RAYCAST": {"type": "bool", "default": False, "layer": "SENSORS", "desc": "Force CPU raycast fallback instead of P17 Vulkan ray-query backend."},
+    "ISAAC_RADEON_OG_PATHTRACER_RGB": {"type": "bool", "default": False, "layer": "ROS2_ROUTER", "desc": "Use Vulkan PathTracer for ROS2CameraHelper RGB/normals instead of fast P17 shading."},
+    "ISAAC_RADEON_NEWTON_SANITIZE_COLLIDERS": {"type": "bool", "default": True, "layer": "NEWTON", "desc": "Auto-sanitize zero-extent non-plane colliders in USD Session Layer for Newton Play."},
     "ISAAC_RADEON_DISABLE_GLINTEROP_SEMAPHORE_FIX": {"type": "bool", "default": False, "layer": "STORM_SHIM", "desc": "Kill switch for OpenGL semaphore interop guard in pxr-storm-shadow-shim."},
 }
 

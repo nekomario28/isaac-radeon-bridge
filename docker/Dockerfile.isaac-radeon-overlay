@@ -170,6 +170,7 @@ ENV ISAAC_ROOT=/isaac-sim \
     ISAAC_RADEON_BRIDGE_ROOT=/opt/isaac-radeon-bridge \
     ISAAC_RADEON_ZLUDA_DIR=/opt/isaac-radeon-bridge/_deps/zluda-v7-preview.3/zluda \
     ISAAC_RADEON_SENSOR_COMPAT=1 \
+    ISAAC_RADEON_REPLICATOR_COMPAT=1 \
     PATH="/root/.local/bin:/opt/isaac-radeon-bridge:/opt/rocm/bin:${PATH}"
 
 WORKDIR /workspace

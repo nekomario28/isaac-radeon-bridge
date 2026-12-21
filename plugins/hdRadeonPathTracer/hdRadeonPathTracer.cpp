@@ -71,6 +71,7 @@
 #include "pxr/usd/sdr/registry.h"
 #include "pxr/usd/sdr/shaderNode.h"
 #include "pxr/usd/usd/stage.h"
+#include "pxr/base/gf/vec2i.h"
 #include "pxr/usd/usdShade/material.h"
 #include "pxr/usd/usdShade/shader.h"
 #include "pxr/usd/usdUtils/stageCache.h"
@@ -111,6 +112,10 @@ TF_DEFINE_PRIVATE_TOKENS(
     (denoise)
     (stageUpAxis)
     (renderScale)
+    (restirGi)
+    (denoiserMode)
+    (oidnQuality)
+    (fxaa)
 );
 
 std::string resolveSpirvFile(const char* envVar, const char* filename) {
@@ -1003,6 +1008,7 @@ struct LightRecord {
     float length = 1.0f;
     float coneHalfAngleRad = 0.0f; // 0 = no cone shaping
     float coneSoftness = 0.0f;     // [0..1]
+    float coneFocus = 0.0f;        // UsdLuxShapingAPI shaping:focus exponent
     bool normalize = false;        // UsdLux inputs:normalize (constant flux regardless of area)
     int32_t hdriTexId = -1;
     bool visible = true;
@@ -1222,6 +1228,12 @@ public:
     std::atomic<int> maxSamples{128};
     std::atomic<int> maxBounces{6};
     std::atomic<float> exposure{1.0f};
+    bool hasRestirGiOverride = false;
+    bool restirGiOverride = true;
+    std::string denoiserModeOverride;
+    std::string oidnQualityOverride;
+    bool hasFxaaOverride = false;
+    bool fxaaOverride = true;
     std::atomic<float> renderScale{1.0f};
     std::atomic<bool> denoiseEnabled{true};
     std::atomic<bool> logStats{false};
@@ -1436,6 +1448,10 @@ public:
                 const std::string restirGiSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_RESTIR_GI_SPV", "radeon-pathtracer-restir-gi.comp.spv");
                 engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv, restirGiSpv);
                 engine->setRenderScale(renderScale.load());
+                if (hasRestirGiOverride) engine->setRestirGiEnabled(restirGiOverride);
+                if (!denoiserModeOverride.empty()) engine->setDenoiserMode(denoiserModeOverride);
+                if (!oidnQualityOverride.empty()) engine->setOidnQuality(oidnQualityOverride);
+                if (hasFxaaOverride) engine->setFxaaEnabled(fxaaOverride);
                 std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v7.3 initialized on: "
                           << engine->deviceName()
                           << " (Preset: " << qualityPreset
@@ -1747,6 +1763,7 @@ public:
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
                 gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
+                gl.upVec[3] = lr.coneFocus;
             } else if (lr.typeId == HdPrimTypeTokens->rectLight) {
                 gl.posDirType[0] = float(pos[0]);
                 gl.posDirType[1] = float(pos[1]);
@@ -1761,6 +1778,7 @@ public:
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
                 gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
+                gl.upVec[3] = lr.coneFocus;
             } else if (lr.typeId == HdPrimTypeTokens->diskLight) {
                 gl.posDirType[0] = float(pos[0]);
                 gl.posDirType[1] = float(pos[1]);
@@ -1773,6 +1791,7 @@ public:
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
                 gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
+                gl.upVec[3] = lr.coneFocus;
             } else if (lr.typeId == HdPrimTypeTokens->cylinderLight) {
                 gl.posDirType[0] = float(pos[0]);
                 gl.posDirType[1] = float(pos[1]);
@@ -1787,6 +1806,7 @@ public:
                 gl.rightVec[0] = float(rightX[0]); gl.rightVec[1] = float(rightX[1]); gl.rightVec[2] = float(rightX[2]);
                 gl.rightVec[3] = lr.coneSoftness;
                 gl.upVec[0] = float(upY[0]); gl.upVec[1] = float(upY[1]); gl.upVec[2] = float(upY[2]);
+                gl.upVec[3] = lr.coneFocus;
             } else if (lr.typeId == TfToken("portalLight") || lr.typeId == HdPrimTypeTokens->pluginLight) {
                 gl.posDirType[0] = float(pos[0]);
                 gl.posDirType[1] = float(pos[1]);
@@ -2423,6 +2443,7 @@ private:
         }
 
         const bool hasAnyDisplayColor = dcIsConstant || dcIsVertex || dcIsUniform || hasTriDisplayColors;
+        const bool flipWinding = (_topology.GetOrientation() == HdTokens->leftHanded);
 
         if (hasTriUvs || hasTriUvs1 || hasTriNorms || normIsUniform || hasTriDisplayColors || dcIsUniform) {
             // Unroll triangles to preserve exact face-varying / uniform UVs, normals, and displayColors
@@ -2439,14 +2460,15 @@ private:
                     ? HdMeshUtil::DecodeFaceIndexFromCoarseFaceParam(_rawPrimParams[t])
                     : -1;
                 for (int k = 0; k < 3; ++k) {
-                    const uint32_t vi = static_cast<uint32_t>(std::clamp(tri[k], 0, int(numPts) - 1));
+                    const int kk = (flipWinding && k > 0) ? (3 - k) : k;
+                    const uint32_t vi = static_cast<uint32_t>(std::clamp(tri[kk], 0, int(numPts) - 1));
                     const GfVec3f& p = _rawPoints[vi];
                     _record.positions.push_back(p[0]);
                     _record.positions.push_back(p[1]);
                     _record.positions.push_back(p[2]);
 
                     if (hasTriUvs) {
-                        const GfVec2f& uv = triUvs[t * 3 + k];
+                        const GfVec2f& uv = triUvs[t * 3 + kk];
                         _record.uvs.push_back(uv[0]);
                         _record.uvs.push_back(uv[1]);
                     } else if (uvIsVertex) {
@@ -2456,7 +2478,7 @@ private:
                     }
 
                     if (hasTriUvs1) {
-                        const GfVec2f& uv1 = triUvs1[t * 3 + k];
+                        const GfVec2f& uv1 = triUvs1[t * 3 + kk];
                         _record.uvs1.push_back(uv1[0]);
                         _record.uvs1.push_back(uv1[1]);
                     } else if (uv1IsVertex) {
@@ -2466,7 +2488,7 @@ private:
                     }
 
                     if (hasTriNorms) {
-                        const GfVec3f& n = triNorms[t * 3 + k];
+                        const GfVec3f& n = triNorms[t * 3 + kk];
                         _record.normals.push_back(n[0]);
                         _record.normals.push_back(n[1]);
                         _record.normals.push_back(n[2]);
@@ -2485,7 +2507,7 @@ private:
 
                     if (hasAnyDisplayColor) {
                         GfVec3f dc(1.0f, 1.0f, 1.0f);
-                        if (hasTriDisplayColors) dc = triDisplayColors[t * 3 + k];
+                        if (hasTriDisplayColors) dc = triDisplayColors[t * 3 + kk];
                         else if (dcIsUniform) dc = _rawDisplayColors[std::clamp(coarseFace, 0, int(numFaces) - 1)];
                         else if (dcIsVertex) dc = _rawDisplayColors[vi];
                         else if (dcIsConstant) dc = _rawDisplayColors[0];
@@ -2539,8 +2561,8 @@ private:
             _record.indices.reserve(numTris * 3);
             for (const GfVec3i& tri : _rawTriIndices) {
                 _record.indices.push_back(static_cast<uint32_t>(tri[0]));
-                _record.indices.push_back(static_cast<uint32_t>(tri[1]));
-                _record.indices.push_back(static_cast<uint32_t>(tri[2]));
+                _record.indices.push_back(static_cast<uint32_t>(flipWinding ? tri[2] : tri[1]));
+                _record.indices.push_back(static_cast<uint32_t>(flipWinding ? tri[1] : tri[2]));
             }
         }
 
@@ -4331,6 +4353,7 @@ public:
             }
         }
         lr.coneSoftness = std::clamp(readFloat(HdLightTokens->shapingConeSoftness, 0.0f), 0.0f, 1.0f);
+        lr.coneFocus = std::max(readFloat(HdLightTokens->shapingFocus, 0.0f), 0.0f);
 
         std::string hdriPath;
         if (_typeId == HdPrimTypeTokens->domeLight) {
@@ -4973,6 +4996,94 @@ protected:
             }
         }
 
+        // Read OpenCV lens distortion (OmniLensDistortionOpenCvFisheyeAPI / OpenCvPinholeAPI)
+        // and clippingRange from the active USD Camera prim via UsdUtilsStageCache.
+        radeon_pt::CameraDistortion camDist{};
+        float nearClip = 0.001f;
+        float farClip = 1e5f;
+        if (hdCam) {
+            const GfRange1f clipR = hdCam->GetClippingRange();
+            if (!clipR.IsEmpty()) {
+                if (std::isfinite(clipR.GetMin()) && clipR.GetMin() > 1e-5f) nearClip = clipR.GetMin();
+                if (std::isfinite(clipR.GetMax()) && clipR.GetMax() > nearClip + 1e-3f) farClip = std::min(clipR.GetMax(), 1e5f);
+            }
+            if (!isOrtho) {
+                const SdfPath camId = hdCam->GetId();
+                if (!camId.IsEmpty()) {
+                    const auto cachedStages = UsdUtilsStageCache::Get().GetAllStages();
+                    for (const UsdStageRefPtr& stage : cachedStages) {
+                        if (!stage) continue;
+                        const UsdPrim camPrim = stage->GetPrimAtPath(camId);
+                        if (!camPrim) continue;
+                        std::string modelStr;
+                        if (UsdAttribute mAttr = camPrim.GetAttribute(TfToken("omni:lensdistortion:model"))) {
+                            VtValue mv;
+                            if (mAttr.Get(&mv)) {
+                                if (mv.IsHolding<std::string>()) modelStr = mv.UncheckedGet<std::string>();
+                                else if (mv.IsHolding<TfToken>()) modelStr = mv.UncheckedGet<TfToken>().GetString();
+                            }
+                        }
+                        if (modelStr == "opencvPinhole" || modelStr == "opencvFisheye") {
+                            const std::string pfx = (modelStr == "opencvFisheye")
+                                ? "omni:lensdistortion:opencvFisheye:"
+                                : "omni:lensdistortion:opencvPinhole:";
+                            auto readCamFloat = [&](const char* suffix, float defVal) -> float {
+                                UsdAttribute a = camPrim.GetAttribute(TfToken(pfx + suffix));
+                                if (!a) return defVal;
+                                VtValue v;
+                                if (!a.Get(&v)) return defVal;
+                                if (v.IsHolding<float>()) return v.UncheckedGet<float>();
+                                if (v.IsHolding<double>()) return float(v.UncheckedGet<double>());
+                                if (v.IsHolding<int>()) return float(v.UncheckedGet<int>());
+                                return defVal;
+                            };
+                            camDist.model = (modelStr == "opencvFisheye") ? 2 : 1;
+                            camDist.fx = readCamFloat("fx", 0.0f);
+                            camDist.fy = readCamFloat("fy", 0.0f);
+                            camDist.cx = readCamFloat("cx", float(width) * 0.5f);
+                            camDist.cy = readCamFloat("cy", float(height) * 0.5f);
+                            camDist.k1 = readCamFloat("k1", 0.0f);
+                            camDist.k2 = readCamFloat("k2", 0.0f);
+                            camDist.k3 = readCamFloat("k3", 0.0f);
+                            camDist.k4 = readCamFloat("k4", 0.0f);
+                            if (camDist.model == 1) {
+                                camDist.k5 = readCamFloat("k5", 0.0f);
+                                camDist.k6 = readCamFloat("k6", 0.0f);
+                                camDist.p1 = readCamFloat("p1", 0.0f);
+                                camDist.p2 = readCamFloat("p2", 0.0f);
+                            }
+                            camDist.srcWidth = readCamFloat("nominalWidth", 0.0f);
+                            camDist.srcHeight = readCamFloat("nominalHeight", 0.0f);
+                            if (UsdAttribute szAttr = camPrim.GetAttribute(TfToken(pfx + "imageSize"))) {
+                                VtValue szV;
+                                if (szAttr.Get(&szV)) {
+                                    if (szV.IsHolding<GfVec2i>()) {
+                                        const GfVec2i sz = szV.UncheckedGet<GfVec2i>();
+                                        if (sz[0] > 0 && sz[1] > 0) {
+                                            camDist.srcWidth = float(sz[0]);
+                                            camDist.srcHeight = float(sz[1]);
+                                        }
+                                    } else if (szV.IsHolding<GfVec2f>()) {
+                                        const GfVec2f sz = szV.UncheckedGet<GfVec2f>();
+                                        if (sz[0] > 0.0f && sz[1] > 0.0f) {
+                                            camDist.srcWidth = sz[0];
+                                            camDist.srcHeight = sz[1];
+                                        }
+                                    }
+                                }
+                            }
+                            if (camDist.fx <= 1e-4f || camDist.fy <= 1e-4f) {
+                                camDist.model = 0;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        engine->setCameraDistortion(camDist);
+        engine->setCameraClipRange(nearClip, farClip);
+
         if (worldToView != _lastWorldToView || proj != _lastProj ||
             width != _lastWidth || height != _lastHeight ||
             isOrtho != _lastIsOrtho ||
@@ -5267,6 +5378,10 @@ public:
             {"A-Trous Denoiser", _settingTokens->denoise, VtValue(true)},
             {"Stage Up Axis", _settingTokens->stageUpAxis, VtValue(std::string("auto"))},
             {"Render Scale", _settingTokens->renderScale, VtValue(1.0f)},
+            {"ReSTIR-GI", _settingTokens->restirGi, VtValue(true)},
+            {"Denoiser Mode", _settingTokens->denoiserMode, VtValue(std::string("auto"))},
+            {"OIDN Quality", _settingTokens->oidnQuality, VtValue(std::string("balanced"))},
+            {"FXAA", _settingTokens->fxaa, VtValue(true)},
         };
     }
 
@@ -5309,6 +5424,40 @@ public:
                 std::lock_guard<std::mutex> lock(_renderParam->mutex);
                 if (_renderParam->engine) _renderParam->engine->setRenderScale(sc);
             }
+        } else if (key == _settingTokens->restirGi) {
+            bool en = true;
+            if (value.IsHolding<bool>()) en = value.UncheckedGet<bool>();
+            else if (value.IsHolding<int>()) en = (value.UncheckedGet<int>() != 0);
+            std::lock_guard<std::mutex> lock(_renderParam->mutex);
+            _renderParam->hasRestirGiOverride = true;
+            _renderParam->restirGiOverride = en;
+            if (_renderParam->engine) _renderParam->engine->setRestirGiEnabled(en);
+        } else if (key == _settingTokens->denoiserMode) {
+            std::string s;
+            if (value.IsHolding<std::string>()) s = toLowerCopy(value.UncheckedGet<std::string>());
+            else if (value.IsHolding<TfToken>()) s = toLowerCopy(value.UncheckedGet<TfToken>().GetString());
+            if (s == "auto" || s == "oidn" || s == "oidn-always" || s == "atrous" || s == "off") {
+                std::lock_guard<std::mutex> lock(_renderParam->mutex);
+                _renderParam->denoiserModeOverride = s;
+                if (_renderParam->engine) _renderParam->engine->setDenoiserMode(s);
+            }
+        } else if (key == _settingTokens->oidnQuality) {
+            std::string s;
+            if (value.IsHolding<std::string>()) s = toLowerCopy(value.UncheckedGet<std::string>());
+            else if (value.IsHolding<TfToken>()) s = toLowerCopy(value.UncheckedGet<TfToken>().GetString());
+            if (s == "fast" || s == "balanced" || s == "high") {
+                std::lock_guard<std::mutex> lock(_renderParam->mutex);
+                _renderParam->oidnQualityOverride = s;
+                if (_renderParam->engine) _renderParam->engine->setOidnQuality(s);
+            }
+        } else if (key == _settingTokens->fxaa) {
+            bool en = true;
+            if (value.IsHolding<bool>()) en = value.UncheckedGet<bool>();
+            else if (value.IsHolding<int>()) en = (value.UncheckedGet<int>() != 0);
+            std::lock_guard<std::mutex> lock(_renderParam->mutex);
+            _renderParam->hasFxaaOverride = true;
+            _renderParam->fxaaOverride = en;
+            if (_renderParam->engine) _renderParam->engine->setFxaaEnabled(en);
         }
     }
 

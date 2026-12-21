@@ -12,12 +12,23 @@ export RESOURCE_NAME="IsaacSim"
 export OLD_PYTHONPATH="${PYTHONPATH:-}"
 
 no_ros_env=false
+with_ros2=false
+force_pathtracer=""
 kit_args=()
 for arg in "$@"; do
   case "$arg" in
     --no-ros-env)
       no_ros_env=true
       echo "Skipping automatic ROS environment setup"
+      ;;
+    --with-ros2)
+      with_ros2=true
+      ;;
+    --radeon-pathtracer)
+      force_pathtracer="1"
+      ;;
+    --storm)
+      force_pathtracer="0"
       ;;
     *)
       kit_args+=("$arg")
@@ -28,11 +39,30 @@ done
 # shellcheck source=scripts/radeon-compat-env.sh
 source "$ROOT/scripts/radeon-compat-env.sh"
 isaac_radeon_configure_runtime_env "$ROOT"
+isaac_radeon_apply_renderer_mode "$ROOT" "$force_pathtracer"
+
+if [[ "${ISAAC_RADEON_PATHTRACER:-}" == "1" ]]; then
+  if [[ -z "${ISAAC_RADEON_PATHTRACER_PLUGIN_DIR:-}" && -x "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" ]]; then
+    pt_dir="$("$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" "$ISAAC_ROOT")"
+    export ISAAC_RADEON_PATHTRACER_PLUGIN_DIR="$pt_dir"
+    export PXR_PLUGINPATH_NAME="$pt_dir${PXR_PLUGINPATH_NAME:+:$PXR_PLUGINPATH_NAME}"
+  fi
+  kit_args+=("--/pxr/rendermode=HdRadeonRendererPlugin")
+elif [[ "${ISAAC_RADEON_PATHTRACER:-}" == "0" ]]; then
+  kit_args+=("--/pxr/rendermode=HdStormRendererPlugin")
+elif [[ "${ISAAC_RADEON_AUTO_PATHTRACER:-0}" == "1" ]]; then
+  kit_args+=("--/pxr/rendermode=HdRadeonRendererPlugin")
+fi
 
 if [[ "$no_ros_env" == false && -f "$ROOT/setup_ros_env.sh" ]]; then
   # shellcheck source=setup_ros_env.sh
   source "$ROOT/setup_ros_env.sh"
 fi
 
+extra_args=("--ext-folder" "$ROOT/extensions")
+if [[ "$with_ros2" == true ]]; then
+  extra_args+=("--enable" "isaac.radeon.ros2.cpu")
+fi
+
 exec "$ISAAC_ROOT/kit/kit" "$ROOT/compat/apps/isaacsim.exp.full.streaming.kit" \
-  --no-window "--ext-folder" "$ROOT/extensions" "${kit_args[@]}"
+  --no-window "${extra_args[@]}" "${kit_args[@]}"

@@ -268,6 +268,19 @@ public:
     bool available() const { return ready_; }
     const std::string& backendName() const { return backendName_; }
 
+    void setQuality(const std::string& q) {
+        int nextQ = 0;
+        if (q == "fast" || q == "4") nextQ = 4;
+        else if (q == "balanced" || q == "5") nextQ = 5;
+        else if (q == "high" || q == "6") nextQ = 6;
+        else return;
+        qualityOverride_ = nextQ;
+        if (ready_ && filter_ && pSetFilterInt_ && pCommitFilter_) {
+            pSetFilterInt_(filter_, "quality", qualityOverride_);
+            pCommitFilter_(filter_);
+        }
+    }
+
     // Denoises linear HDR vec4 buffers (16-byte pixel stride, reading xyz as FLOAT3)
     // and writes denoised linear HDR xyz (preserving alpha=1.0) into outRgba4.
     bool denoiseRgba4(

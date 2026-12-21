@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -225,8 +226,10 @@ def _apply_newton_radeon_compat() -> bool:
     cfg = getattr(ns, "cfg", None)
     if cfg is None:
         return False
+    patched = False
     if getattr(cfg, "use_cuda_graph", False):
         cfg.use_cuda_graph = False
+        patched = True
         try:
             import carb.settings
 
@@ -237,8 +240,222 @@ def _apply_newton_radeon_compat() -> bool:
             "[isaac.radeon.stage.autoroute] Disabled Newton CUDA conditional graph capture "
             "(use_cuda_graph=False) for ZLUDA/Radeon compatibility"
         )
-        return True
-    return False
+
+    # Zero-impact fallback for official Omniverse open-sheet architectural wall colliders
+    # (e.g. `small_warehouse_digital_twin.usd`'s `POLYFACE_*` walls) that have zero enclosed 3D
+    # volume and cause MuJoCo 3.12's `MjSpec.compile()` to raise
+    # `Error: mesh volume is too small ... Try setting inertia to shell` or
+    # `Error: eigenvalue of mesh inertia must be positive`.
+    # Normal solid meshes never hit the retry path.
+    try:
+        import re
+        import mujoco  # type: ignore
+
+        spec_cls = getattr(mujoco, "MjSpec", None)
+        if spec_cls is not None and not getattr(spec_cls, "_radeon_shell_retry_patched", False):
+            orig_compile = spec_cls.compile
+
+            def _compile_with_shell_mesh_fallback(self, *args, **kwargs):
+                inertia_ns = getattr(mujoco, "mjtMeshInertia", None)
+                shell_enum = getattr(inertia_ns, "mjMESH_INERTIA_SHELL", None)
+                legacy_enum = getattr(inertia_ns, "mjMESH_INERTIA_LEGACY", None)
+                if shell_enum is None:
+                    return orig_compile(self, *args, **kwargs)
+                mesh_by_name = {
+                    str(getattr(m, "name", "")): m
+                    for m in getattr(self, "meshes", ())
+                    if getattr(m, "name", None)
+                }
+                upgraded: dict[str, int] = {}
+                for _attempt in range(128):
+                    try:
+                        return orig_compile(self, *args, **kwargs)
+                    except Exception as exc:
+                        msg = str(exc)
+                        if (
+                            "mesh volume is too small" not in msg
+                            and "eigenvalue of mesh inertia must be positive" not in msg
+                        ):
+                            raise
+                        m_name = None
+                        m_match = re.search(r"Element name '([^']+)'", msg)
+                        if m_match:
+                            m_name = m_match.group(1)
+                        else:
+                            m_match = re.search(r":\s+([^\s]+)", msg)
+                            if m_match:
+                                m_name = m_match.group(1)
+                        target = mesh_by_name.get(m_name or "")
+                        if target is not None:
+                            stage_idx = upgraded.get(m_name or "", 0)
+                            if stage_idx == 0:
+                                target.inertia = shell_enum
+                                upgraded[m_name or ""] = 1
+                                continue
+                            if stage_idx == 1 and legacy_enum is not None:
+                                target.inertia = legacy_enum
+                                upgraded[m_name or ""] = 2
+                                continue
+                        # Fallback: if name wasn't found once, promote all remaining meshes to SHELL once
+                        if "__all__" not in upgraded:
+                            upgraded["__all__"] = 1
+                            for mm in mesh_by_name.values():
+                                try:
+                                    mm.inertia = shell_enum
+                                except Exception:
+                                    pass
+                            continue
+                        raise
+                return orig_compile(self, *args, **kwargs)
+
+            spec_cls.compile = _compile_with_shell_mesh_fallback  # type: ignore[method-assign]
+            spec_cls._radeon_shell_retry_patched = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    return patched
+
+
+def _sanitize_newton_zero_extent_colliders(stage) -> list[str]:
+    """Sanitize zero-extent non-plane colliders in USD Session Layer for Newton 0.6.1 compatibility.
+
+    Official Omniverse assets (e.g. `small_warehouse_digital_twin.usd`) can contain `Cube` or
+    other non-plane shapes with `PhysicsCollisionAPI` whose `size` or effective world scale on at
+    least one axis is zero, which causes Newton 0.6.1 to raise
+    `ValueError: Only plane shapes are allowed to have a size of zero` on Play.
+    All repairs are written strictly into `stage.GetSessionLayer()` so source USD files remain untouched.
+    """
+    if stage is None or os.environ.get("ISAAC_RADEON_NEWTON_SANITIZE_COLLIDERS", "1") == "0":
+        return []
+    try:
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+    except Exception:
+        return []
+
+    repaired: list[str] = []
+    eps = 1e-4
+    min_dim = 1e-3
+    xcache = UsdGeom.XformCache(Usd.TimeCode.Default())
+    sess = stage.GetSessionLayer()
+    if sess is None:
+        return []
+
+    with Usd.EditContext(stage, sess):
+        for prim in stage.Traverse():
+            if not prim.IsActive():
+                continue
+            tname = str(prim.GetTypeName() or "")
+            if tname not in ("Cube", "Sphere", "Cylinder", "Cone", "Capsule", "Mesh"):
+                continue
+            has_col = prim.HasAPI(UsdPhysics.CollisionAPI)
+            if not has_col:
+                ca = prim.GetAttribute("physics:collisionEnabled")
+                has_col = bool(ca and ca.IsValid() and ca.Get())
+            if not has_col:
+                continue
+            col_en_attr = prim.GetAttribute("physics:collisionEnabled")
+            if col_en_attr and col_en_attr.IsValid() and col_en_attr.Get() is False:
+                continue
+
+            changed = False
+            # Compute world transform determinant & axis lengths.
+            # When det3 < 0 (any odd-axis reflection), Warp's `wp.transform_decompose()` negates ALL 3
+            # scale components to preserve det(R)=+1, causing Newton's `SolverMuJoCo` (`np.any(size > 0.0)`)
+            # to raise `AssertionError: Only plane shapes are allowed to have a size of zero`
+            # (e.g. floor tapes in `small_warehouse_digital_twin.usd`).
+            m = xcache.GetLocalToWorldTransform(prim)
+            det3 = (
+                float(m[0][0]) * (float(m[1][1]) * float(m[2][2]) - float(m[1][2]) * float(m[2][1]))
+                - float(m[0][1]) * (float(m[1][0]) * float(m[2][2]) - float(m[1][2]) * float(m[2][0]))
+                + float(m[0][2]) * (float(m[1][0]) * float(m[2][1]) - float(m[1][1]) * float(m[2][0]))
+            )
+            ax_lens = [
+                math.sqrt(m[r][0] * m[r][0] + m[r][1] * m[r][1] + m[r][2] * m[r][2])
+                for r in range(3)
+            ]
+
+            # 0) Reflected or flat/degenerate Mesh collider
+            if tname == "Mesh":
+                if det3 < -1e-12 or any(L < eps for L in ax_lens):
+                    prim.CreateAttribute("physics:collisionEnabled", Sdf.ValueTypeNames.Bool).Set(False)
+                    changed = True
+                else:
+                    approx_attr = prim.GetAttribute("physics:approximation")
+                    approx = str(approx_attr.Get() or "").strip() if (approx_attr and approx_attr.IsValid()) else ""
+                    if approx in ("boundingCube", "boundingSphere"):
+                        pts = UsdGeom.Mesh(prim).GetPointsAttr().Get()
+                        if pts and len(pts) >= 2:
+                            xs = [float(p[0]) for p in pts]
+                            ys = [float(p[1]) for p in pts]
+                            zs = [float(p[2]) for p in pts]
+                            spans = (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+                            if any(sp < eps for sp in spans):
+                                prim.CreateAttribute("physics:approximation", Sdf.ValueTypeNames.Token).Set("none")
+                                changed = True
+                if changed:
+                    repaired.append(str(prim.GetPath()))
+                continue
+
+            # 1) Check intrinsic geometric dimension attributes (size / radius / height)
+            if tname == "Cube":
+                sz_a = UsdGeom.Cube(prim).GetSizeAttr()
+                sz = float(sz_a.Get()) if (sz_a and sz_a.IsValid() and sz_a.Get() is not None) else 2.0
+                if abs(sz) < eps:
+                    sz_a.Set(min_dim)
+                    changed = True
+            elif tname == "Sphere":
+                ra = UsdGeom.Sphere(prim).GetRadiusAttr()
+                rv = float(ra.Get()) if (ra and ra.IsValid() and ra.Get() is not None) else 1.0
+                if abs(rv) < eps:
+                    ra.Set(min_dim)
+                    changed = True
+            elif tname in ("Cylinder", "Cone", "Capsule"):
+                for aname in ("radius", "height"):
+                    a = prim.GetAttribute(aname)
+                    if a and a.IsValid() and a.Get() is not None and abs(float(a.Get())) < eps:
+                        a.Set(min_dim)
+                        changed = True
+
+            # 2) Check effective world-space reflection / scale axes (catches reflected or flattened Cube/Sphere colliders)
+            if det3 < -1e-12:
+                prim.CreateAttribute("physics:collisionEnabled", Sdf.ValueTypeNames.Bool).Set(False)
+                changed = True
+            elif any(L < eps for L in ax_lens):
+                # Try clamping local xformOp:scale in Session Layer if it caused the zero axis
+                scale_fixed = False
+                sc_attr = prim.GetAttribute("xformOp:scale")
+                if sc_attr and sc_attr.IsValid() and sc_attr.Get() is not None:
+                    sv = sc_attr.Get()
+                    if any(abs(float(sv[i])) < eps for i in range(3)):
+                        ns = [
+                            (math.copysign(min_dim, float(sv[i])) if float(sv[i]) != 0.0 else min_dim)
+                            if abs(float(sv[i])) < eps
+                            else float(sv[i])
+                            for i in range(3)
+                        ]
+                        try:
+                            if isinstance(sv, Gf.Vec3d):
+                                sc_attr.Set(Gf.Vec3d(*ns))
+                            else:
+                                sc_attr.Set(Gf.Vec3f(*ns))
+                            scale_fixed = True
+                            changed = True
+                        except Exception:
+                            scale_fixed = False
+                if not scale_fixed:
+                    # Ancestor has zero scale (e.g. hidden/degenerate group) -> disable degenerate collider in Session Layer
+                    prim.CreateAttribute("physics:collisionEnabled", Sdf.ValueTypeNames.Bool).Set(False)
+                    changed = True
+
+            if changed:
+                repaired.append(str(prim.GetPath()))
+
+    if repaired:
+        carb.log_info(
+            f"[isaac.radeon.stage.autoroute] Sanitized {len(repaired)} zero-extent collider(s) "
+            f"in USD Session Layer for Newton compatibility: {repaired[:8]}"
+        )
+    return repaired
 
 
 class _NewtonFabricToUsdBridge:
@@ -448,6 +665,13 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         if os.environ.get("ISAAC_RADEON_DISABLE_AUTOROUTE", "0") == "1":
             return
         _ensure_compat_python_path()
+        if os.environ.get("ISAAC_RADEON_REPLICATOR_COMPAT", "0") == "1":
+            try:
+                from isaac_radeon_rtx_sdg import patch_loaded_replicator_module
+
+                patch_loaded_replicator_module()
+            except Exception:
+                pass
         asyncio.ensure_future(self._apply_newton_compat_async())
 
         # Schedule native HdRadeonPathTracer activation after viewport init (unless caller forced Storm).
@@ -527,10 +751,11 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
         if event.type == play_ev:
             self._playing = True
             _apply_newton_radeon_compat()
-            if os.environ.get("ISAAC_RADEON_AUTOROUTE_ROS2", "1") != "0":
-                ctx = omni.usd.get_context()
-                stage = ctx.get_stage() if ctx is not None else None
-                if stage is not None:
+            ctx = omni.usd.get_context()
+            stage = ctx.get_stage() if ctx is not None else None
+            if stage is not None:
+                _sanitize_newton_zero_extent_colliders(stage)
+                if os.environ.get("ISAAC_RADEON_AUTOROUTE_ROS2", "1") != "0":
                     self._router.start_for_stage(stage)
         elif event.type in (stop_ev, pause_ev):
             self._playing = False
@@ -620,6 +845,7 @@ class RadeonStageAutoRouteExtension(omni.ext.IExt):
 
             from usd_rtx_router import route_stage_in_place
 
+            _sanitize_newton_zero_extent_colliders(stage)
             routed = route_stage_in_place(
                 stage,
                 disable_rtx_nodes=True,

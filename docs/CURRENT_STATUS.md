@@ -7,6 +7,22 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT & Ubuntu 24.04 Docker receipts on `main` (2026-12-21, `v0.7.14` — GPU OpenCV Distortion / C ABI v5, `isaacsim.sensors.experimental.rtx` & Replicator SDG Compat, Live ROS 2 Camera/LiDAR Topic Delivery, Newton Zero-Extent Collider Sanitization, & Path Tracer De-Graining)
+
+- **Official Unmodified Isaac Sim 6.0.1 Sensor, Distortion, Replicator SDG, ROS 2, & Importer Verification (RX 7800 XT)**:
+  - `isaacsim.sensors.experimental.rtx/camera_annotator_devices.py --test`: `EXIT=0`, **`3/3 [PASS]`** (pre-allocated Warp `cuda:0` `out=` buffers vs CPU parity for RGB, depth, and pointcloud).
+  - `isaacsim.sensors.experimental.rtx/camera_opencv_pinhole.py --test` & `camera_opencv_fisheye.py --test`: `EXIT=0`, GPU OpenCV radial/tangential & equidistant fisheye PNG renders visually verified (`217,777 B` / `543,990 B`).
+  - `isaacsim.sensors.experimental.rtx/camera_tiled.py --test`: `EXIT=0`, 2×2 tiled & per-camera batched RGB/depth PNGs verified zero seam bleed.
+  - `isaacsim.replicator.examples/sdg_getting_started_01.py --test` (no extra env vars): `EXIT=0`, **`[SDG][Test][PASS]`** with real `rgb_*.png`, `bounding_box_2d_tight_*.npy`, labels & prim-path JSONs.
+  - **Live ROS 2 Separate-Process `rclpy` Subscriber Delivery**:
+    - `isaacsim.ros2.bridge/camera_periodic.py --test`: `EXIT=0` (real Session-Layer `UsdRender.Product` prim resolved cleanly by `OgnIsaacCreateRenderProduct` & `OgnROS2CameraInfoHelper`); separate `rclpy` subscriber received `/rgb` (`1280×720` `rgb8`, `2,764,800 B`), `/depth` (`32FC1`, `3,686,400 B`), and `/camera_info` (`plumb_bob`, `fx=1462.86`).
+    - `isaacsim.ros2.bridge/rtx_lidar.py --test`: `EXIT=0`; separate `rclpy` subscriber received `/point_cloud` (`18` msgs, `5,760` pts `x,y,z,intensity`, `92,160 B`) and `/scan` (`18` msgs, `360` rays, `319` valid hits, `min_r=5.46 m`).
+  - **Newton `small_warehouse_digital_twin.usd` GPU Play**: **`NEWTON_DIGITAL_TWIN_PLAY=PASS`** — `isaac.radeon.stage.autoroute` auto-sanitized `6` degenerate zero-extent colliders in the USD Session Layer (source USD unmodified) and stepped 25 Newton GPU physics ticks cleanly.
+  - **Official Importers**: `urdf_import.py --test` (`1 succeeded, 0 failed`, `carter.urdf -> carter.usda`) and `mjcf_import.py --test` (`1 succeeded, 0 failed`, `nv_ant.xml -> nv_ant.usda`).
+- **Path Tracer Graininess Root-Cause Fixes (`shaders/radeon-pathtracer*.comp`, `plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp`, `oidn_denoiser.hpp`)**:
+  - Fixed 5 non-intentional grain root causes (macro-blended normal-map G-buffer, glossy dielectric specular floor, SVGF sentinel hitDist & mirror/glass smoothstep guards, noise-guarded RCAS + full scaled-frame FXAA + Catmull-Rom OIDN upscale, and 5-pass A-Trous through 64 SPP), reducing warehouse floor high-frequency noise by ~37% with zero FPS regression (`full_warehouse.usd` & `small_warehouse_digital_twin.usd` showcase PNGs refreshed and visually inspected).
+- **Ubuntu 24.04 Docker Plugin Build & Container ABI Smoke (`./scripts/build-ubuntu-pathtracer-docker.sh`)**: zero host RPATH, `-Wl,-z,defs` clean, and **`UBUNTU24_V0714_ABI_SMOKE=PASS abi_version=5`** inside `ghcr.io/nekomario28/isaac-radeon-bridge:v0.7.13` (verified symbols `rpt_set_camera_distortion`, `rpt_set_camera_clip_range`, `rpt_aov_generation`, `rpt_device_pci_bus_id`).
+
 ### Fresh RX 7800 XT & Ubuntu 24.04 Docker receipts on `main` (2026-12-21, `v0.7.13` — Omniverse Warehouse MDL/UE4 Real-Time Vulkan Path Tracing, 1024 Bindless Textures + Stage Reclamation, Content-Hash BLAS Dedup, & Newton GPU Coexistence)
 
 - **Omniverse Warehouse MDL Path Tracing + Newton GPU Visual Coexistence (`./python.sh -B scripts/probe-warehouse-mdl-pathtracer.py`, `compat/apps/isaacsim.exp.full.newton.kit`, `1047×580` `realtime` preset)**: **`WAREHOUSE_MDL_PATHTRACER_VERIFY=PASS`**

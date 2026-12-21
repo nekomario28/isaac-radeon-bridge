@@ -122,6 +122,9 @@ _SINGLE_GPU_ENABLED = _parse_env_bool(
     "ISAAC_RADEON_SINGLE_GPU_DEFAULT", False, trace_layer="SINGLE_GPU"
 ) and not _parse_env_bool("ISAAC_RADEON_ALLOW_MULTI_GPU", False, trace_layer="SINGLE_GPU")
 _ROCM_TORCH_DIR = _active_rocm_torch_dir()
+_REPLICATOR_COMPAT_ENABLED = _parse_env_bool(
+    "ISAAC_RADEON_REPLICATOR_COMPAT", False, trace_layer="SENSORS"
+)
 
 
 class _SimulationAppLoaderWrapper(importlib.abc.Loader):
@@ -142,18 +145,25 @@ class _SimulationAppLoaderWrapper(importlib.abc.Loader):
             if isinstance(cfg, dict) and cfg.get("multi_gpu") is True:
                 cfg["multi_gpu"] = False
                 _trace_event("SINGLE_GPU", "default_multi_gpu_disabled", module=getattr(module, "__name__", ""))
-        if _ROCM_TORCH_DIR and sim_cls is not None:
+        if (_ROCM_TORCH_DIR or _REPLICATOR_COMPAT_ENABLED) and sim_cls is not None:
             orig_init = getattr(sim_cls, "__init__", None)
             if callable(orig_init) and not getattr(orig_init, "_isaac_radeon_rocm_torch_wrapped", False):
 
                 def _wrapped_init(self_app: Any, *args: Any, **kwargs: Any) -> None:
-                    if "torch" not in sys.modules:
+                    if _ROCM_TORCH_DIR and "torch" not in sys.modules:
                         _preload_system_libdrm()
                         try:
                             importlib.import_module("torch")
                         except Exception:
                             pass
                     orig_init(self_app, *args, **kwargs)
+                    if _REPLICATOR_COMPAT_ENABLED:
+                        try:
+                            from isaac_radeon_rtx_sdg import patch_loaded_replicator_module
+
+                            patch_loaded_replicator_module()
+                        except Exception:
+                            pass
 
                 _wrapped_init._isaac_radeon_rocm_torch_wrapped = True  # type: ignore[attr-defined]
                 sim_cls.__init__ = _wrapped_init
@@ -188,7 +198,7 @@ if _ROCM_TORCH_DIR:
     if _ROCM_TORCH_FINDER not in sys.meta_path:
         sys.meta_path.insert(0, _ROCM_TORCH_FINDER)
 
-if _SINGLE_GPU_ENABLED or _ROCM_TORCH_DIR:
+if _SINGLE_GPU_ENABLED or _ROCM_TORCH_DIR or _REPLICATOR_COMPAT_ENABLED:
     _SIM_APP_COMPAT_FINDER = _SimulationAppCompatFinder()
     if _SIM_APP_COMPAT_FINDER not in sys.meta_path:
         sys.meta_path.insert(0, _SIM_APP_COMPAT_FINDER)
