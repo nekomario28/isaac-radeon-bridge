@@ -481,24 +481,30 @@ class RadeonCamera:
             if stage is not None:
                 self._stage = stage
                 existing = stage.GetPrimAtPath(self.prim_path)
-                existed_valid = bool(existing and existing.IsValid() and existing.IsA(UsdGeom.Camera))
-                cam = UsdGeom.Camera(existing) if existed_valid else UsdGeom.Camera.Define(stage, self.prim_path)
-                self._prim = cam.GetPrim()
-                if existed_valid and not self._explicit_pose:
-                    # Preserve existing camera intrinsics & world pose authored on the USD stage (e.g. rep.functional.create.camera)
-                    fl = cam.GetFocalLengthAttr().Get()
-                    hap = cam.GetHorizontalApertureAttr().Get()
-                    if fl is not None and float(fl) > 0.0:
-                        self._focal_length_mm = float(fl)
-                    if hap is not None and float(hap) > 0.0:
-                        self._horizontal_aperture_mm = float(hap)
+                existed_any = bool(existing and existing.IsValid())
+                existed_cam = bool(existed_any and existing.IsA(UsdGeom.Camera))
+                if existed_any:
+                    self._prim = existing
+                    cam = UsdGeom.Camera(existing) if existed_cam else None
+                else:
+                    cam = UsdGeom.Camera.Define(stage, self.prim_path)
+                    self._prim = cam.GetPrim()
+                if existed_any and not self._explicit_pose:
+                    # Preserve existing prim type (e.g. Xform/OmniLidar/Camera), intrinsics & authored USD pose
+                    if cam is not None:
+                        fl = cam.GetFocalLengthAttr().Get()
+                        hap = cam.GetHorizontalApertureAttr().Get()
+                        if fl is not None and float(fl) > 0.0:
+                            self._focal_length_mm = float(fl)
+                        if hap is not None and float(hap) > 0.0:
+                            self._horizontal_aperture_mm = float(hap)
                     m = UsdGeom.XformCache().GetLocalToWorldTransform(self._prim)
                     self._position = np.array([m[3][0], m[3][1], m[3][2]], dtype=np.float64)
                     q = m.ExtractRotationQuat()
                     im = q.GetImaginary()
                     self._orientation = np.array([q.GetReal(), im[0], im[1], im[2]], dtype=np.float64)
                 else:
-                    if not existed_valid:
+                    if not existed_any and cam is not None:
                         cam.CreateFocalLengthAttr(self._focal_length_mm)
                         cam.CreateHorizontalApertureAttr(self._horizontal_aperture_mm)
                     xf = UsdGeom.Xformable(self._prim)

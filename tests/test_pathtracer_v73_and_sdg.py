@@ -1521,6 +1521,11 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         il_src = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
         self.assertIn("if lights and not has_dome and not has_distant:", il_src)
 
+        # 7. RadeonCamera.initialize() must never overwrite existing non-Camera prims (e.g. Xform/OmniLidar) or clobber their pose
+        sens_src = (REPO_ROOT / "compat/python/isaac_radeon_sensors.py").read_text(encoding="utf-8")
+        self.assertIn("existed_any = bool(existing and existing.IsValid())", sens_src)
+        self.assertIn("if existed_any and not self._explicit_pose:", sens_src)
+
 
 if __name__ == "__main__":
     unittest.main()
