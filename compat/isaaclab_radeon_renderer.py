@@ -716,6 +716,7 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
     lights: list[RptLightDesc] = []
     dome_tint = (0.78, 0.86, 0.98)
     has_dome = False
+    has_distant = False
     dome_hdri_path: str | None = None
     if stage is None:
         return lights, dome_tint, dome_hdri_path
@@ -801,6 +802,7 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
             ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = 0.0, 0.0, 0.0, 1.0
             lights.append(ld)
         elif type_name == "DistantLight":
+            has_distant = True
             angle_deg = float(prim.GetAttribute("inputs:angle").Get() or prim.GetAttribute("angle").Get() or 1.0)
             ld.type = 0.0
             # Path tracer distant light stores direction TOWARD the light (-emit_dir).
@@ -843,8 +845,8 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
             ld.intensity = _norm_area_intensity(eff_intensity, 2.0 * math.pi * radius * length, normalize_area)
             ld.size_params[0], ld.size_params[1], ld.size_params[2], ld.size_params[3] = radius, length, float(cone_half_rad), 1.0
             lights.append(ld)
-    if lights and not has_dome:
-        dome_tint = (0.0, 0.0, 0.0)
+    if lights and not has_dome and not has_distant:
+        dome_tint = (0.06, 0.06, 0.065)
     return lights, dome_tint, dome_hdri_path
 
 

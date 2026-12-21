@@ -1517,6 +1517,10 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("atrousPasses = (nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3);", vk_src)
         self.assertIn("const float blend = (nextAccumSamples < 64u)", vk_src)
 
+        # 6. Outdoor DistantLight-only scenes in kitless renderer must preserve sky dome tint (matching HdRadeonPathTracer)
+        il_src = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
+        self.assertIn("if lights and not has_dome and not has_distant:", il_src)
+
 
 if __name__ == "__main__":
     unittest.main()
