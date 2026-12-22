@@ -94,6 +94,17 @@ isaac_radeon_configure_runtime_env() {
     fi
   fi
 
+  # gfx115x APUs (Strix Halo / Strix Point / Krackan): MIOpen's default exhaustive find fails on the first
+  # convolution ("Invalid elapsed time", miopenStatusUnknownError; seen with the rocm7.2 and rocm10.2 PyTorch
+  # wheels on a Radeon 8060S). FAST find works. An explicit MIOPEN_FIND_MODE is respected.
+  if [[ -z "${MIOPEN_FIND_MODE:-}" && -r "$root/scripts/rocm-version.sh" ]]; then
+    # shellcheck source=scripts/rocm-version.sh
+    source "$root/scripts/rocm-version.sh"
+    if isaac_radeon_host_is_gfx115x; then
+      export MIOPEN_FIND_MODE=FAST
+    fi
+  fi
+
   # Preserve caller's shell options (so `source setup_python_env.sh` in an
   # interactive bash shell never leaks `set -euo pipefail` from common-env.sh),
   # plus caller's PYTHONNOUSERSITE / ISAAC_RADEON_WARP_VERSION.

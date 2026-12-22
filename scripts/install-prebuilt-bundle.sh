@@ -11,6 +11,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/rocm-version.sh
+source "$ROOT/scripts/rocm-version.sh"
 VER="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 REPO_SLUG="${ISAAC_RADEON_RELEASE_REPO:-nekomario28/isaac-radeon-bridge}"
 RELEASE_TAG="${ISAAC_RADEON_PREBUILT_TAG:-v${VER}}"
@@ -58,12 +60,12 @@ version_ge() {
 }
 
 detect_prebuilt_profile() {
+  # ROCm 7.x and ROCm 10.x both ship libamdhip64.so.7, so they share one prebuilt ABI family.
   local hip_soname=""
-  if [[ -f /opt/rocm/lib/libamdhip64.so.7 || -f /usr/lib/libamdhip64.so.7 || -f /usr/lib64/libamdhip64.so.7 ]]; then
-    hip_soname="rocm7"
-  elif [[ -f /opt/rocm/lib/libamdhip64.so.6 || -f /usr/lib/libamdhip64.so.6 || -f /usr/lib64/libamdhip64.so.6 ]]; then
-    hip_soname="rocm6.4"
-  fi
+  case "$(isaac_radeon_hip_soname_major)" in
+    7) hip_soname="rocm7" ;;
+    6) hip_soname="rocm6.4" ;;
+  esac
 
   local distro_id="" distro_like=""
   if [[ -r /etc/os-release ]]; then
@@ -86,6 +88,17 @@ detect_prebuilt_profile() {
     return 0
   fi
 
+  if [[ "$hip_soname" == "rocm7" ]]; then
+    # Non-Arch hosts with a libamdhip64.so.7 runtime (ROCm 7.x, or ROCm 10.x such as Ubuntu 26.10 +
+    # ROCm 10.2) can run the arch-rocm7 bundle: it links only against the HIP .so.7 SONAME, and its
+    # newest glibc requirement is GLIBC_2.44 (libnvcuda.so). Older glibc falls back to source build.
+    if [[ -n "$host_glibc" ]] && version_ge "$host_glibc" "2.44"; then
+      echo "arch-rocm7"
+      return 0
+    fi
+    return 1
+  fi
+
   if [[ "$hip_soname" == "rocm6.4" ]]; then
     # ubuntu24.04-rocm6.4 binaries require GLIBC_2.38+ (Ubuntu 24.04 / Debian 13+).
     # Skip older glibc hosts (e.g. Ubuntu 22.04 glibc 2.35) so they fall back cleanly to source build.
@@ -103,10 +116,8 @@ PROFILE="$(detect_prebuilt_profile 2>/dev/null || true)"
 if [[ -z "$OVERRIDE_URL" ]]; then
   if [[ -z "$PROFILE" ]]; then
     _id="$(. /etc/os-release 2>/dev/null && printf '%s' "${ID:-unknown}" || echo unknown)"
-    _hip="none"
-    [[ -f /opt/rocm/lib/libamdhip64.so.7 || -f /usr/lib/libamdhip64.so.7 || -f /usr/lib64/libamdhip64.so.7 ]] && _hip="rocm7"
-    [[ "$_hip" == "none" ]] && [[ -f /opt/rocm/lib/libamdhip64.so.6 || -f /usr/lib/libamdhip64.so.6 || -f /usr/lib64/libamdhip64.so.6 ]] && _hip="rocm6.4"
-    echo "PREBUILT_UNAVAILABLE=no-matching-profile (detected ${_id}:${_hip}; prebuilt bundles target arch-rocm7 and ubuntu24.04-rocm6.4)" >&2
+    _hip="$(isaac_radeon_rocm_generation)"
+    echo "PREBUILT_UNAVAILABLE=no-matching-profile (detected ${_id}:${_hip:-none}, ROCm $(isaac_radeon_rocm_version || true), glibc $(detect_host_glibc_version); prebuilt bundles target arch-rocm7 [any libamdhip64.so.7 host with glibc >= 2.44] and ubuntu24.04-rocm6.4)" >&2
     exit 1
   fi
   ASSET="isaac-radeon-prebuilt-${RELEASE_TAG}-${PROFILE}-x86_64.tar.gz"

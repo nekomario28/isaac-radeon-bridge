@@ -10,6 +10,28 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
   - `0.x.0` (minor) is reserved strictly for breaking CLI/API/packaging changes or coarse-grained architectural milestones.
   - `1.0.0` will be tagged once all target workflows are stable across RDNA2/RDNA3/RDNA4.
 
+## [Unreleased]
+
+Strix Halo (`gfx1151`, Radeon 8060S) bring-up, ROCm 10.x PyTorch, and Isaac Lab on Kit + GPU PhysX with path-traced cameras.
+
+### Added
+- **ROCm 10.x PyTorch overlay** (`scripts/rocm-version.sh`, `scripts/setup-radeon-env.sh`, `scripts/run-isaaclab-radeon.sh`, `scripts/install-prebuilt-bundle.sh`): the wheel index follows the host ROCm (`torch==2.16.0+rocm10.2` on ROCm 10.2; rocm7.2 instead of rocm7.1 on `gfx115x`, where the 7.1 wheel crashes in hsa-runtime).
+- **TorchScript decorator shim** (`compat/python/isaac_radeon_torch_compat.py`): identity `torch.jit.script` / `export` / `unused` / `ignore` on torch builds without TorchScript, so Isaac Lab `v3.0.0` imports.
+- **Body-mounted camera poses without Fabric GPU interop** (`compat/python/isaac_radeon_lab_frames.py`).
+- **Lens distortion for Isaac Lab cameras** (`compat/isaaclab_radeon_renderer.py`): `spawn.distortion` reaches `set_camera_distortion` per camera.
+- **Look taken from USD under a render-only model** (`compat/isaaclab_radeon_renderer.py`, `ISAAC_RADEON_PT_USD_LOOK`): materials resolved through USD bindings (including `strongerThanDescendants`), OmniPBR tint, default looks for library MDL materials referenced by URL, sRGB model colours linearised; material and light inputs followed per frame; static prims follow USD pose and `xformOp:scale`; proportional intensity and exposure mapping with colour temperature; domes hidden from cameras (`visibleInPrimaryRay`) drawn black behind the scene; `.exr` dome textures through OpenCV.
+- **`RadeonPathTracerRendererCfg.engine_group`** and **`temporal_history`**: an engine of its own per camera size (cameras of different sizes on one engine rebuild every render target on each camera call; the renderer now says so once), and frames rendered from scratch on request.
+- **`ISAAC_RADEON_PT_SCENE_DUMP`**, **`ISAAC_RADEON_PT_USD_VISIBILITY`**, **`ISAAC_RADEON_LAB_BODY_FRAME_POSES`**, **`ISAAC_RADEON_PT_VIEWPORT_UPDATES`**, **`ISAAC_RADEON_PT_ALWAYS_UPLOAD_MESHES`** environment switches.
+- `tests/test_strix_halo_rocm10_and_lab_kit.py`.
+
+### Fixed
+- **Kit startup deadlock** on many-core hosts: carb plugins are pre-loaded before `SimulationApp` (`compat/python/sitecustomize.py`).
+- **Vulkan ray-query device selection** on a single-APU host (`tools/p15-vulkan-ray-backend.cpp`).
+- **Mixed torch under Kit**: lazily imported submodules (`torch._dynamo`) and `typing_extensions` now come from the ROCm overlay, not Isaac Sim's bundled torch.
+- **MIOpen on `gfx115x`**: `MIOPEN_FIND_MODE=FAST` by default (`scripts/radeon-compat-env.sh`).
+- **Per-step mesh vertex uploads** (`compat/isaaclab_radeon_renderer.py`): `update_geometries` sent every mesh's vertices to the engine once per camera per step (a vertex copy, a normal rebuild and a BLAS refit per instance), rigid or not. A mesh is now sent only when its vertices differ from what the engine holds. Isaac Lab manipulation scene with 8 envs, 2 cameras and 216 mesh instances on a Radeon 8060S: 0.69 -> 1.22 steps/s.
+- **`RadeonPathTracerRenderer` under PhysX** (`compat/isaaclab_radeon_renderer.py`): no `KeyError` for bodies the scene data provider does not publish (they keep their rest pose); a duplicate fixed joint no longer stops the render model's USD import; collider-and-visual prims are drawn.
+
 ## [0.7.15] - 2026-12-21
 
 Patch release completing a **deep 7-track shader/denoiser/ReSTIR/scene-sync de-graining and convergence overhaul** of `HdRadeonPathTracer`, eliminating root-cause Pass-0 SVGF variance type confusion, oblique-floor perspective depth rejection, isolated firefly bleed, glossy specular shelf speckling, metallic demodulation blowup, RNG pixel collisions, ReSTIR-DI emissive double-counting, ReSTIR-GI multi-SPP bias & blotch snowballing, flat-surface RCAS noise amplification, no-op scene-sync accumulation resets, and premature 32-SPP CPU OIDN stalls/blotches.

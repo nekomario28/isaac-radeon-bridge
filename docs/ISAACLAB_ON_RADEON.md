@@ -77,3 +77,86 @@ ISAAC_RADEON_RENDERER=pathtracer ./scripts/run-isaaclab-radeon.sh train --task I
 1. **Discrete GPU Pinning**: On systems with an AMD Ryzen iGPU + discrete Radeon dGPU, `scripts/common-env.sh` (`isaac_radeon_detect_hip_dgpu_index`) automatically resolves the discrete Radeon HIP ordinal via KFD topology so both PyTorch ROCm and Warp ZLUDA agree on `cuda:0`.
 2. **Hardware CUDA Graphs Enabled by Default (`use_cuda_graph=true`)**: `compat/isaaclab-radeon-site/sitecustomize.py` automatically sets `m.opt.graph_conditional = False` in `mujoco_warp._src.io.put_model` (avoiding CUDA 12.4 `CU_GRAPH_NODE_TYPE_CONDITIONAL` `WHILE` nodes not yet supported by ROCm HIP), while ZLUDA Patch `0012` fixes ROCm HIP's `hipGraphInstantiateFlagAutoFreeOnLaunch` async replay race on paired `MemAllocNode`/`MemFreeNode` graphs. This delivers up to **`11.61×` simulation speedup** (`2,693 → 31,266 env-steps/s` on 256-env `Isaac-Cartpole-Direct` with `0.0 MB` VRAM growth). Pass `env.sim.physics.use_cuda_graph=false` to opt out, or `ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL=1` / `ISAAC_RADEON_CAMERA_FALLBACK=0` to disable individual hooks.
 3. **Clean Isolation**: `_deps/IsaacLab` and `_deps/isaaclab-venv` live entirely under gitignored `_deps/` and never modify `$ISAAC_ROOT`.
+
+## ROCm 10.x PyTorch (`torch 2.16.0+rocm10.2`)
+
+On a host with ROCm 10.x, `scripts/rocm-version.sh` selects the matching wheel index (validated: ROCm 10.2 on
+`gfx1151` / Radeon 8060S; `ISAACLAB_RADEON_VERIFY=PASS`, regression suite 17/17 with the notes in the hardware matrix).
+Four differences from the rocm7.x wheels are handled by the bridge:
+
+1. **No TorchScript.** `torch.jit.script` / `trace` are gone, and Isaac Lab `v3.0.0` decorates about 50 math helpers
+   with `@torch.jit.script`. `compat/python/isaac_radeon_torch_compat.py` restores the decorators as identity
+   functions (the helpers run as plain Python, as they do under `PYTORCH_JIT=0`). Saving a scripted module is not
+   available on these wheels: export policies with ONNX or `torch.export`.
+2. **`typing_extensions`.** The wheel needs a newer one than Isaac Sim's prebundle; it is taken from the overlay.
+3. **Lazy submodules under Kit.** Kit's extension importer answers for dotted names such as `torch._dynamo` (first
+   imported by the first optimizer step) from Isaac Sim's bundled torch. The overlay finder now resolves submodules of
+   overlay packages itself and stays first on `sys.meta_path` after `SimulationApp` starts.
+4. **MIOpen find mode.** The default exhaustive find still fails on `gfx115x` (`miopenStatusUnknownError` on the first
+   convolution). `scripts/radeon-compat-env.sh` exports `MIOPEN_FIND_MODE=FAST` on these APUs unless it is already set.
+
+## Isaac Lab on Kit + GPU PhysX with cameras
+
+A task that needs PhysX (for example SDF colliders) can run Isaac Lab `v3.0.0` on Kit instead of Newton, with its
+cameras rendered by `RadeonPathTracerRendererCfg`:
+
+- **Experience file.** Exclude `isaacsim.pip.newton` and `omni.warp.core` (as Isaac Lab's own kit files do) and put
+  pip `warp-lang>=1.17`, `newton==1.6.1`, `newton-usd-schemas` and `mujoco-warp` on `PYTHONPATH`. Kit's bundled Warp
+  1.13 cannot import Isaac Lab 3.0 (`@wp.struct` fails), and a mix of the two Warp copies fails at import.
+- **`/physics/fabricUseGPUInterop=false`.** With it on, `omni.cubric` CUDA kernels fail under ZLUDA and Kit crashes
+  once a camera exists. With it off, Fabric world poses of prims under moving bodies are stale, so
+  `compat/python/isaac_radeon_lab_frames.py` corrects `FabricFrameView` world poses from the body transforms the scene
+  data provider publishes (`ISAAC_RADEON_LAB_BODY_FRAME_POSES=0` turns that off). Set
+  `CameraCfg.update_latest_camera_pose=True` on cameras mounted on moving links.
+- **Render model.** Under PhysX the renderer builds a Newton model of the stage only to draw it. For that model it
+  skips a second fixed joint between the same two bodies (Newton's importer cannot merge it; PhysX is unaffected),
+  keeps rest poses for bodies PhysX does not publish (kinematic or disabled bodies), keeps authored meshes, and draws
+  the gprims USD marks visible (so a prim that is both collider and visual is drawn; `ISAAC_RADEON_PT_USD_VISIBILITY=0`
+  restores Newton's shape flags). `ISAAC_RADEON_PT_SCENE_DUMP=<file.json>` writes the list of shapes and whether each
+  is drawn.
+- **Lens distortion.** `spawn.distortion` (`OpenCvPinholeDistortionCfg` / `OpenCvFisheyeDistortionCfg`) is passed to
+  the path tracer per camera. Measured on a Radeon 8060S with known-direction markers around a `k1 = -0.0656`
+  equidistant fisheye (880x360): median 0.70 px, 95th percentile 2.7 px out to 70-90 degrees off axis.
+- **Look taken from USD** (`ISAAC_RADEON_PT_USD_LOOK`, on by default when physics is not Newton; `0` restores the
+  previous behaviour). The render model is built once, but events keep editing the stage, so the renderer reads the
+  look from USD and follows it:
+  - a shape's material is the one USD resolves for its prim (`ComputeBoundMaterial`, so a
+    `strongerThanDescendants` binding on a parent wins); `UsdPreviewSurface`, OmniPBR (`diffuse_tint` times the
+    constant) and OmniSurface inputs are read, and a library MDL referenced by URL without authored inputs (`Paper`,
+    `Rubber_Smooth`, `Plastic_Thick_Translucent`, ...) gets an approximate default from a small table instead of
+    mid-grey. Model colours, which Isaac Lab stores sRGB-encoded, are linearised;
+  - material inputs and light inputs (intensity, exposure, colour, colour temperature, visibility) are checked each
+    frame and pushed in place when they change;
+  - static prims take pose and size from USD, so an event that moves, turns or rescales one (`xformOp:scale` on a
+    unit cube) is drawn as the stage has it. A change of pose or size of a static prim, of a material binding, of
+    visibility, or of the dome texture uploads the scene again (about 7 s for one environment with a 1k EXR sky);
+  - light intensity times `2^exposure` is mapped proportionally, with one factor for lamps and the dome. The default
+    mapping has floors, ceilings and a change of scale below 200, which turns exposure randomisation into jumps;
+  - a dome with `visible_in_primary_ray=False` lights the scene and pixels whose primary ray leaves the scene are
+    black, as in RTX. This is a mask applied after the render: silhouette pixels can keep a trace of the sky;
+  - `.exr` dome textures load through OpenCV (`OPENCV_IO_ENABLE_OPENEXR=1` is set before the first decode).
+
+  What stays different from RTX: tone mapping (ACES filmic here), absolute brightness (matched by eye and by mean
+  level against RTX frames of the same scene, not photometric), image-driven transmission (such a surface is opaque),
+  dome rotation after the upload, and depth of field.
+- **Speed.** Measured on a Radeon 8060S with a manipulation scene of 8 envs, a 640x360 and an 880x360 camera per env
+  (216 mesh instances), 2 samples per pixel, 4 bounces, denoiser on, while other jobs loaded the CPU:
+  - mesh vertices are sent to the engine only when they change (before: every mesh, once per camera per step):
+    0.69 -> 1.22 steps/s. `ISAAC_RADEON_PT_ALWAYS_UPLOAD_MESHES=1` restores the old behaviour;
+  - `ISAAC_RADEON_PT_VIEWPORT_UPDATES=0` stops the Kit viewport's own frame per app update, which nothing looks at in
+    a headless camera run: 1-5 %. It is not the default, because `render_mode="rgb_array"` reads the viewport;
+  - cameras with equal renderer configs share one renderer and one engine, and an engine holds render targets for
+    one tile size. Two camera sizes on one engine (here 640x360 and 880x360) make it free and reallocate every
+    render target, and the Python side import the output buffers again, on every camera call; the renderer says so
+    once. `RadeonPathTracerRendererCfg(engine_group="...")` gives a camera size its own renderer, engine and scene
+    upload: 1.80 -> 1.94 steps/s, with frames that differ only in their noise pattern (the engine seeds it from its
+    frame count);
+  - a shared engine also loses its frame history at every call. To keep that behaviour with separate engines (each
+    frame a function of the scene state alone, nothing carried over a reset) set `temporal_history=False`. With the
+    history kept, the pinhole camera's frames had a quarter less noise and were 3 % brighter in the mean; the
+    fisheye camera's frames did not change;
+  - what remains is the path tracing itself: the GPU was 90 % busy during these runs;
+  - `samples_per_frame=1` is 1.3x faster and 1-4 % darker after the denoiser; `max_bounces=3` is 1.1x faster and
+    6-7 % darker, `max_bounces=2` 1.2-1.3x faster and 15-26 % darker in an enclosed scene; `render_scale` does nothing
+    for batched views (the engine applies it to a single view only); without the denoiser the frames are not usable
+    at these sample counts.

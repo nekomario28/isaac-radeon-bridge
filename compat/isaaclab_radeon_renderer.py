@@ -24,6 +24,7 @@ import ctypes
 import logging
 import math
 import os
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Sequence
@@ -711,8 +712,14 @@ def build_camera_matrices_glsl_batch(
     return inv_views16, inv_projs16, view_projs16
 
 
-def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, float, float], str | None]:
-    """Extract UsdLux lights (and optional DomeLight HDRI texture path) from a USD stage."""
+def _extract_usd_lights(
+    stage: Any, linear: bool = False
+) -> tuple[list[RptLightDesc], tuple[float, float, float], str | None]:
+    """Extract UsdLux lights (and optional DomeLight HDRI texture path) from a USD stage.
+
+    ``linear``: map intensity x 2^exposure proportionally (the same factors as the default mapping has at its usual
+    operating point, without its floors, ceilings and the switch of scale below 200), so that a scene which
+    randomises exposure gets proportionally brighter and darker frames."""
     lights: list[RptLightDesc] = []
     dome_tint = (0.78, 0.86, 0.98)
     has_dome = False
@@ -726,6 +733,9 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
         return lights, dome_tint, dome_hdri_path
 
     def _norm_area_intensity(p: float, area: float, normalize_area: bool) -> float:
+        if linear:
+            v = max(0.0, p / 1000.0)
+            return min(v / area, 500.0) if (normalize_area and area > 1e-4) else min(v, 500.0)
         if p > 200.0:
             v = max(0.2, min(p / 1000.0, 500.0))
         else:
@@ -742,8 +752,19 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
         if "Light" not in type_name:
             continue
         api = UsdLux.LightAPI(prim)
+        try:
+            if UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible:
+                continue  # a hidden light does not emit
+        except Exception:
+            pass
         color_attr = api.GetColorAttr().Get()
         col = (float(color_attr[0]), float(color_attr[1]), float(color_attr[2])) if color_attr is not None else (1.0, 1.0, 1.0)
+        try:
+            if api.GetEnableColorTemperatureAttr().Get():
+                bb = UsdLux.BlackbodyTemperatureAsRgb(float(api.GetColorTemperatureAttr().Get() or 6500.0))
+                col = (col[0] * float(bb[0]), col[1] * float(bb[1]), col[2] * float(bb[2]))
+        except Exception:
+            pass
         intensity = float(api.GetIntensityAttr().Get() or 1.0)
         exposure = float(api.GetExposureAttr().Get() or 0.0)
         normalize_area = bool(api.GetNormalizeAttr().Get() or False)
@@ -786,7 +807,11 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
 
         if type_name == "DomeLight":
             has_dome = True
-            dome_scale = max(0.25, min(eff_intensity * 0.0003 if eff_intensity > 20.0 else eff_intensity * 0.85, 1.15))
+            if linear:
+                # the same factor as the area lights, so that sky fill and lamps keep the ratio USD gives them
+                dome_scale = max(0.0, min(eff_intensity * 0.001, 64.0))
+            else:
+                dome_scale = max(0.25, min(eff_intensity * 0.0003 if eff_intensity > 20.0 else eff_intensity * 0.85, 1.15))
             dome_tint = (col[0] * dome_scale, col[1] * dome_scale, col[2] * dome_scale)
             tex_attr = prim.GetAttribute("inputs:texture:file") or prim.GetAttribute("texture:file")
             if tex_attr and tex_attr.IsValid():
@@ -809,7 +834,10 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
             ld.pos_dir[0], ld.pos_dir[1], ld.pos_dir[2] = (
                 float(-dir_vec[0]), float(-dir_vec[1]), float(-dir_vec[2])
             )
-            ld.intensity = max(0.8, min(eff_intensity * 0.0012 if eff_intensity > 50.0 else eff_intensity, 4.5))
+            if linear:
+                ld.intensity = max(0.0, min(eff_intensity * 0.0012, 50.0))
+            else:
+                ld.intensity = max(0.8, min(eff_intensity * 0.0012 if eff_intensity > 50.0 else eff_intensity, 4.5))
             ld.size_params[0] = math.radians(max(angle_deg, 0.5)) * 0.5
             ld.size_params[1] = 0.0
             ld.size_params[2] = float(cone_half_rad)
@@ -850,8 +878,134 @@ def _extract_usd_lights(stage: Any) -> tuple[list[RptLightDesc], tuple[float, fl
     return lights, dome_tint, dome_hdri_path
 
 
-def _extract_usd_pbr_materials(stage: Any) -> dict[str, dict[str, Any]]:
-    """Extract PBR material properties (`UsdPreviewSurface` / MaterialX / OmniPBR) keyed by USD prim path."""
+def _usd_dome_hidden_from_camera(stage: Any) -> bool:
+    """True when the stage's dome light lights the scene but is not shown to cameras (``visibleInPrimaryRay`` off,
+    which Isaac Lab's ``DomeLightCfg.visible_in_primary_ray=False`` authors): RTX then draws black behind the scene."""
+    try:
+        from pxr import UsdGeom  # type: ignore
+
+        found = False
+        for prim in stage.Traverse():
+            if prim.GetTypeName() != "DomeLight" or not prim.IsActive():
+                continue
+            if UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible:
+                continue
+            found = True
+            for name in ("visibleInPrimaryRay", "inputs:visibleInPrimaryRay"):
+                a = prim.GetAttribute(name)
+                if a and a.IsValid() and a.Get() is not None:
+                    if bool(a.Get()):
+                        return False
+                    break
+            else:
+                return False  # not authored: visible
+        return found
+    except Exception:
+        return False
+
+
+def _srgb_to_linear(rgb: Sequence[float]) -> tuple[float, float, float]:
+    out = []
+    for c in rgb[:3]:
+        c = min(max(float(c), 0.0), 1.0)
+        out.append(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
+    return (out[0], out[1], out[2])
+
+
+def _usd_world_pose(stage: Any, prim_path: str, xform_cache: Any = None) -> tuple[np.ndarray, np.ndarray] | None:
+    """World position and rotation (quaternion x, y, z, w) of a prim as USD has it now, or None. For a static shape
+    this is the pose Newton's importer stored when the model was built."""
+    try:
+        from pxr import UsdGeom  # type: ignore
+
+        prim = stage.GetPrimAtPath(prim_path) if stage is not None and str(prim_path).startswith("/") else None
+        if not prim or not prim.IsValid() or not prim.IsA(UsdGeom.Xformable):
+            return None
+        m = (xform_cache or UsdGeom.XformCache()).GetLocalToWorldTransform(prim)
+        t = m.ExtractTranslation()
+        m.Orthonormalize()
+        q = m.ExtractRotationQuat()
+        im = q.GetImaginary()
+        return (
+            np.array([t[0], t[1], t[2]], dtype=np.float32),
+            np.array([im[0], im[1], im[2], q.GetReal()], dtype=np.float32),
+        )
+    except Exception:
+        return None
+
+
+def _maybe_stop_viewport_updates() -> bool:
+    """``ISAAC_RADEON_PT_VIEWPORT_UPDATES=0``: stop the Kit viewport's own frames. Under Kit every app update renders
+    the viewport through the active Hydra delegate as well, which nothing looks at in a headless camera run. Left on
+    by default, because ``render_mode="rgb_array"`` (``--video``) reads the viewport."""
+    if os.environ.get("ISAAC_RADEON_PT_VIEWPORT_UPDATES", "").strip().lower() not in ("0", "false", "off"):
+        return False
+    try:
+        from omni.kit.viewport.utility import get_active_viewport  # type: ignore
+
+        viewport = get_active_viewport()
+        if viewport is None:
+            return False
+        viewport.updates_enabled = False
+        logger.info("RadeonPathTracerRenderer: Kit viewport updates are off (ISAAC_RADEON_PT_VIEWPORT_UPDATES=0).")
+        return True
+    except Exception:
+        return False
+
+
+def _mesh_vertex_mark(vertices: Any) -> tuple[int, int] | None:
+    """Fingerprint of a mesh's vertex array (count, CRC-32 of the float32 data), or None if it cannot be read."""
+    try:
+        arr = np.ascontiguousarray(vertices, dtype=np.float32)
+        return (int(arr.size), zlib.crc32(memoryview(arr).cast("B")))
+    except Exception:
+        return None
+
+
+def _usd_world_scale(stage: Any, prim_path: str, xform_cache: Any = None) -> np.ndarray | None:
+    """World scale of a prim along its own axes as USD has it now, or None."""
+    try:
+        from pxr import UsdGeom  # type: ignore
+
+        prim = stage.GetPrimAtPath(prim_path) if stage is not None and str(prim_path).startswith("/") else None
+        if not prim or not prim.IsValid() or not prim.IsA(UsdGeom.Xformable):
+            return None
+        m = (xform_cache or UsdGeom.XformCache()).GetLocalToWorldTransform(prim)
+        return np.array([m.GetRow3(i).GetLength() for i in range(3)], dtype=np.float64)
+    except Exception:
+        return None
+
+
+def _bound_material_prim(stage: Any, prim_path: str) -> Any:
+    """The material USD resolves for a prim (direct, inherited, ``strongerThanDescendants`` and collection bindings),
+    or None."""
+    try:
+        from pxr import UsdShade  # type: ignore
+
+        prim = stage.GetPrimAtPath(prim_path) if stage is not None and str(prim_path).startswith("/") else None
+        if not prim or not prim.IsValid():
+            return None
+        mat, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
+        return mat.GetPrim() if mat and mat.GetPrim().IsValid() else None
+    except Exception:
+        return None
+
+
+# Approximate default looks (linear albedo) of Omniverse library MDL materials, by module name. Scenes reference these
+# by URL without authoring any input, so there is nothing to read from USD; without an entry such a surface is mid-grey.
+_MDL_LOOK_DEFAULTS: dict[str, dict[str, Any]] = {
+    "paper": {"albedo": (0.80, 0.80, 0.78), "roughness": 0.9, "metallic": 0.0},
+    "rubber_smooth": {"albedo": (0.02, 0.02, 0.02), "roughness": 0.55, "metallic": 0.0},
+    "plastic_thick_translucent": {"albedo": (0.78, 0.78, 0.76), "roughness": 0.35, "metallic": 0.0},
+    "plastic_abs": {"albedo": (0.03, 0.03, 0.03), "roughness": 0.4, "metallic": 0.0},
+    "aluminum_anodized": {"albedo": (0.55, 0.55, 0.57), "roughness": 0.35, "metallic": 1.0},
+    "aluminum_cast": {"albedo": (0.60, 0.60, 0.62), "roughness": 0.5, "metallic": 1.0},
+}
+
+
+def _extract_usd_pbr_materials(stage: Any, material_prims: Sequence[Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Extract PBR material properties (`UsdPreviewSurface` / MaterialX / OmniPBR / OmniSurface) keyed by USD prim
+    path; with ``material_prims``, read just those materials and key by material path."""
     if stage is None:
         return {}
     try:
@@ -904,14 +1058,32 @@ def _extract_usd_pbr_materials(stage: Any) -> dict[str, dict[str, Any]]:
                         shaders.append(UsdShade.Shader(child))
             for sh in shaders:
                 p = sh.GetPrim()
-                for name in ("inputs:diffuseColor", "inputs:base_color", "inputs:diffuse_color_constant"):
+                for name in ("inputs:diffuseColor", "inputs:base_color", "inputs:diffuse_color_constant",
+                             "inputs:diffuse_reflection_color"):
                     a = p.GetAttribute(name)
                     if a and a.IsValid() and a.Get() is not None:
                         v = a.Get()
                         if hasattr(v, "__len__") and len(v) >= 3:
                             props["albedo"] = (float(v[0]), float(v[1]), float(v[2]))
                             break
-                for name in ("inputs:roughness", "inputs:specular_roughness", "inputs:reflection_roughness_constant"):
+                # OmniPBR: albedo = diffuse_color_constant (MDL default 0.2) x diffuse_tint
+                a = p.GetAttribute("inputs:diffuse_tint")
+                if a and a.IsValid() and a.Get() is not None and len(a.Get()) >= 3:
+                    base = props.get("albedo", (0.2, 0.2, 0.2))
+                    t = a.Get()
+                    props["albedo"] = (base[0] * float(t[0]), base[1] * float(t[1]), base[2] * float(t[2]))
+                # OmniSurface: thin-walled / transmissive plastics. A transmission weight driven by an image is not
+                # reproduced, so such a surface stays opaque rather than turning into clear glass.
+                a = p.GetAttribute("inputs:enable_specular_transmission")
+                if a and a.IsValid() and a.Get():
+                    wimg = p.GetAttribute("inputs:specular_transmission_weight_image")
+                    wimg_val = wimg.Get() if wimg and wimg.IsValid() else None
+                    if not (wimg_val is not None and getattr(wimg_val, "path", "")):
+                        w = p.GetAttribute("inputs:specular_transmission_weight")
+                        wv = w.Get() if w and w.IsValid() else None
+                        props["transmission"] = max(0.0, min(float(wv if wv is not None else 0.0), 1.0))
+                for name in ("inputs:roughness", "inputs:specular_roughness", "inputs:reflection_roughness_constant",
+                             "inputs:specular_reflection_roughness"):
                     a = p.GetAttribute(name)
                     if a and a.IsValid() and a.Get() is not None:
                         props["roughness"] = max(0.02, min(float(a.Get()), 1.0))
@@ -960,10 +1132,20 @@ def _extract_usd_pbr_materials(stage: Any) -> dict[str, dict[str, Any]]:
                         tpath = _resolve_connected_texture(sh, cand_names)
                         if tpath is not None:
                             props[key] = tpath
+                if "albedo" not in props and "albedo_tex" not in props:
+                    # An MDL module that is not read here (Omniverse's remote material library): its own default look
+                    mdl = p.GetAttribute("info:mdl:sourceAsset")
+                    mdl_val = mdl.Get() if mdl and mdl.IsValid() else None
+                    stem = os.path.splitext(os.path.basename(str(getattr(mdl_val, "path", "") or "")))[0].lower()
+                    for key, val in _MDL_LOOK_DEFAULTS.get(stem, {}).items():
+                        props.setdefault(key, val)
         except Exception:
             pass
         mat_props_cache[mpath] = props
         return props
+
+    if material_prims is not None:
+        return {str(mp.GetPath()): _read_material(mp) for mp in material_prims if mp is not None and mp.IsValid()}
 
     prim_to_mat: dict[str, dict[str, Any]] = {}
     for prim in stage.Traverse():
@@ -985,6 +1167,20 @@ def _load_image_rgba32f(path: str) -> np.ndarray | None:
     """Load an RGB/RGBA image (PNG/JPG/HDR/EXR if supported) into contiguous float32 (H, W, 4)."""
     if not path or not os.path.isfile(path):
         return None
+    if path.lower().endswith((".exr", ".hdr")):
+        try:
+            # OpenCV ships its OpenEXR codec switched off; the switch is read at the first EXR decode.
+            os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
+            import cv2  # type: ignore
+
+            bgr = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+            if bgr is not None and bgr.ndim == 3 and bgr.shape[-1] >= 3:
+                arr = np.asarray(bgr[..., [2, 1, 0]], dtype=np.float32)
+                arr = np.clip(np.nan_to_num(arr, nan=0.0, posinf=65000.0, neginf=0.0), 0.0, 65000.0)
+                arr = np.concatenate([arr, np.ones((*arr.shape[:2], 1), dtype=np.float32)], axis=-1)
+                return np.ascontiguousarray(arr)
+        except Exception:
+            pass
     try:
         from PIL import Image  # type: ignore
 
@@ -1056,6 +1252,192 @@ except Exception:
     _ISAACLAB_AVAILABLE = False
 
 
+def _lens_model_from_camera_cfg(cfg: Any, width: int, height: int) -> dict[str, Any] | None:
+    """Arguments for `set_camera_distortion` from Isaac Lab's ``spawn.distortion`` (OpenCV pinhole / fisheye), or
+    None for an ideal pinhole. Same source Isaac Lab's Newton Warp renderer uses; Kit RTX reads the equivalent
+    ``omni:lensdistortion:*`` attributes from the camera prim."""
+    dist = getattr(getattr(cfg, "spawn", None), "distortion", None)
+    model = str(getattr(dist, "model", "") or "")
+    if dist is None or model not in ("opencvFisheye", "opencvPinhole"):
+        return None
+    try:
+        fx, fy = float(dist.fx), float(dist.fy)
+        cx, cy = float(dist.cx), float(dist.cy)
+    except (TypeError, ValueError):
+        return None
+    if fx <= 1e-4 or fy <= 1e-4:
+        return None
+    size = getattr(dist, "image_size", None)
+    try:
+        src_w, src_h = float(size[0]), float(size[1])
+    except (TypeError, ValueError, IndexError):
+        src_w, src_h = float(width), float(height)
+    apply = bool(getattr(dist, "apply_lens_distortion", True))  # False: calibrated intrinsics, zero coefficients
+
+    def _coef(name: str) -> float:
+        return float(getattr(dist, name, 0.0) or 0.0) if apply else 0.0
+
+    out: dict[str, Any] = {
+        "model": model, "fx": fx, "fy": fy, "cx": cx, "cy": cy,
+        "k1": _coef("k1"), "k2": _coef("k2"), "k3": _coef("k3"), "k4": _coef("k4"),
+        "src_width": src_w, "src_height": src_h,
+    }
+    if model == "opencvPinhole":
+        out.update(k5=_coef("k5"), k6=_coef("k6"), p1=_coef("p1"), p2=_coef("p2"))
+    else:
+        # Isaac Lab gives the full angular domain; the shader takes the largest angle from the optical axis
+        out["max_fov_rad"] = min(0.5 * float(getattr(dist, "max_fov", math.pi) or math.pi), 1.56)
+    return out
+
+
+_WARNED: set[str] = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    if key not in _WARNED:
+        _WARNED.add(key)
+        print(f"[isaac-radeon] RadeonPathTracerRenderer: {message}", flush=True)
+
+
+def _scene_dump_diagnosis(stage: Any, look_props: dict[str, Any]) -> dict[str, Any]:
+    """Extra detail for ISAAC_RADEON_PT_SCENE_DUMP: is this the stage the app edits, and what do the materials hold."""
+    out: dict[str, Any] = {}
+    try:
+        from pxr import Usd, UsdShade
+
+        from isaaclab.sim import get_current_stage
+
+        cur = get_current_stage()
+        out["renderer_stage_is_current_stage"] = bool(cur is stage or cur == stage)
+        out["renderer_stage_root"] = stage.GetRootLayer().identifier if stage else None
+        out["current_stage_root"] = cur.GetRootLayer().identifier if cur else None
+        mats = {}
+        for mpath, props in look_props.items():
+            mp = stage.GetPrimAtPath(mpath)
+            shaders = {}
+            for sp in Usd.PrimRange(mp):
+                if sp.IsA(UsdShade.Shader):
+                    shaders[sp.GetName()] = {
+                        "id": str(UsdShade.Shader(sp).GetIdAttr().Get()),
+                        "mdl": str(getattr(sp.GetAttribute("info:mdl:sourceAsset").Get(), "path", "")),
+                        "inputs": {i.GetBaseName(): str(i.Get())[:60] for i in UsdShade.Shader(sp).GetInputs()},
+                    }
+            mats[mpath] = {"props": {k: (list(v) if isinstance(v, tuple) else v) for k, v in props.items()}, "shaders": shaders}
+        out["materials"] = mats
+    except Exception as exc:
+        out["error"] = repr(exc)
+    return out
+
+
+def _physics_is_newton() -> bool:
+    """False under Kit + PhysX, where the Newton model exists only to feed this renderer."""
+    try:
+        sim = SimulationContext.instance()
+        return "newton" in type(getattr(getattr(sim, "cfg", None), "physics", None)).__name__.lower()
+    except Exception:
+        return True
+
+
+def _usd_shape_draw_mask(stage: Any, shape_labels: Sequence[Any], flag_visible: Sequence[bool]) -> list[bool] | None:
+    """Which shapes of a render-only model to draw so that the picture holds what Kit RTX would show: the gprims
+    that are visible in USD with purpose default/render.
+
+    Newton's importer marks collision shapes hidden (``hide_collision_shapes``), which is right when every collider
+    has a separate visual mesh. Many stages also have prims that are both (a light box's walls, a floor, primitive
+    props): those must be drawn, and prims hidden in USD must not be. A shape without a USD gprim keeps its flag.
+    Shapes sharing one prim are drawn once (the visible-flagged one when there is one).
+    """
+    if stage is None or not shape_labels:
+        return None
+    try:
+        from pxr import UsdGeom
+    except Exception:
+        return None
+    verdict: dict[str, bool | None] = {}
+    for label in {str(lbl) for lbl in shape_labels}:
+        prim = stage.GetPrimAtPath(label) if label.startswith("/") else None
+        if not prim or not prim.IsValid() or not prim.IsA(UsdGeom.Gprim):
+            verdict[label] = None
+            continue
+        img = UsdGeom.Imageable(prim)
+        verdict[label] = (
+            img.ComputeVisibility() != UsdGeom.Tokens.invisible
+            and img.ComputePurpose() in (UsdGeom.Tokens.default_, UsdGeom.Tokens.render)
+        )
+    has_flagged = {str(lbl) for lbl, vis in zip(shape_labels, flag_visible) if vis}
+    drawn: set[str] = set()
+    mask: list[bool] = []
+    for lbl, vis in zip(shape_labels, flag_visible):
+        key = str(lbl)
+        usd = verdict.get(key)
+        if usd is None:
+            mask.append(bool(vis))
+        elif not usd or key in drawn or (not vis and key in has_flagged):
+            mask.append(False)
+        else:
+            drawn.add(key)
+            mask.append(True)
+    return mask
+
+
+def _duplicate_fixed_joint_paths(stage: Any, root_path: str = "/") -> list[str]:
+    """Fixed joints that share their body pair with another joint (e.g. the asset's own world-base joint plus the
+    one ``fix_root_link=True`` adds). Newton's USD importer can only merge revolute and prismatic joints and raises
+    on these; a render-only model does not need them."""
+    from pxr import Usd, UsdPhysics
+
+    root = stage.GetPseudoRoot() if root_path in ("", "/") else stage.GetPrimAtPath(root_path)
+    if not root or not root.IsValid():
+        return []
+    groups: dict[frozenset, list[Any]] = {}
+    for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
+        if not prim.IsA(UsdPhysics.Joint):
+            continue
+        joint = UsdPhysics.Joint(prim)
+        b0, b1 = joint.GetBody0Rel().GetTargets(), joint.GetBody1Rel().GetTargets()
+        key = frozenset((str(b0[0]) if b0 else "", str(b1[0]) if b1 else ""))
+        groups.setdefault(key, []).append(prim)
+    out: list[str] = []
+    for prims in groups.values():
+        if len(prims) < 2:
+            continue
+        fixed = [p for p in prims if p.IsA(UsdPhysics.FixedJoint)]
+        keep_first = len(fixed) == len(prims)
+        out.extend(str(p.GetPath()) for i, p in enumerate(fixed) if not (keep_first and i == 0))
+    return out
+
+
+def _install_render_model_import_guard() -> None:
+    """When physics is not Newton (Kit + PhysX), the Newton model only feeds this renderer: let its USD import skip
+    duplicate fixed joints instead of failing. PhysX keeps every joint; nothing changes for Newton physics."""
+    try:
+        import newton
+    except Exception:
+        return
+    cls = newton.ModelBuilder
+    if getattr(cls, "_isaac_radeon_add_usd_guard", False):
+        return
+    orig_add_usd = cls.add_usd
+
+    def add_usd(self: Any, source: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            sim = SimulationContext.instance()
+            physics_name = type(getattr(getattr(sim, "cfg", None), "physics", None)).__name__.lower()
+            if "newton" not in physics_name and hasattr(source, "GetPrimAtPath"):
+                # a render-only model wants the authored meshes, not collision approximations of them
+                kwargs.setdefault("skip_mesh_approximation", True)
+                extra = _duplicate_fixed_joint_paths(source, str(kwargs.get("root_path", "/")))
+                if extra:
+                    kwargs["ignore_paths"] = [*(kwargs.get("ignore_paths") or ()), *extra]
+                    _trace_event("PATHTRACER", "render_model_skip_duplicate_fixed_joints", count=len(extra))
+        except Exception:
+            pass
+        return orig_add_usd(self, source, *args, **kwargs)
+
+    cls.add_usd = add_usd
+    cls._isaac_radeon_add_usd_guard = True
+
+
 if _ISAACLAB_AVAILABLE:
 
     @configclass
@@ -1106,6 +1488,17 @@ if _ISAACLAB_AVAILABLE:
         render_scale: float = 1.0
         """Internal path-tracing render scale in [0.5, 1.0] (1.0 = native, 0.67 = 1080p 60 FPS upscaled)."""
 
+        engine_group: str = ""
+        """Label that separates engines. Cameras with equal configs share one renderer, and so one engine, and an
+        engine holds render targets for one tile size: when cameras of different resolutions share it, every camera
+        call frees and reallocates all of them and drops the temporal history. Configs that differ in this label get
+        a renderer, an engine and a scene upload each; use one label per camera resolution."""
+
+        temporal_history: bool = True
+        """Keep the previous frame for the engine's temporal accumulation and reuse (its default). False renders
+        every frame from scratch: a frame then depends on the scene state alone and nothing carries over a reset,
+        at the price of more noise at the same sample count."""
+
         def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
             out = {
                 RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
@@ -1148,6 +1541,7 @@ if _ISAACLAB_AVAILABLE:
             self.orientations_np: np.ndarray | None = None
             self.intrinsics_np: np.ndarray | None = None
             self.cos_theta_cache: dict[tuple[float, float, float, float], Any] = {}
+            self.lens_model: dict[str, Any] | None = _lens_model_from_camera_cfg(spec.cfg, self.width, self.height)
 
 
     class RadeonPathTracerRenderer(BaseRenderer):
@@ -1176,10 +1570,19 @@ if _ISAACLAB_AVAILABLE:
             self._dome_tint_cpu: tuple[float, float, float] = (0.72, 0.82, 0.96)
             self._hdri_yaw_rad: float = 0.0
             self._deformable_mesh_refs: list[tuple[int, Any, int]] = []
+            # id(mesh source) -> fingerprint of the vertices the engine holds (see update_geometries)
+            self._mesh_vertex_marks: dict[int, tuple[int, int]] = {}
+            self._always_upload_mesh_vertices = os.environ.get(
+                "ISAAC_RADEON_PT_ALWAYS_UPLOAD_MESHES", ""
+            ).strip().lower() in ("1", "true", "on")
             self._semantic_class_lut_gpu: Any = None
             self._gpu_xform_cache: dict[str, Any] = {}
 
             from isaaclab_newton.physics import NewtonBackendCfg
+
+            # here, not at module import: this module is first imported while configs resolve, before Kit (and pxr)
+            # exist, and an early `import newton` would cache "no USD support"
+            _install_render_model_import_guard()
 
             sim = SimulationContext.instance()
             self.newton_cfg = NewtonBackendCfg(physics_cfg=sim.cfg.physics, device=sim.device)
@@ -1191,7 +1594,24 @@ if _ISAACLAB_AVAILABLE:
             sim = SimulationContext.instance()
             self.backend = sim.get_or_create_backend(self.newton_cfg)
             self._scene_data_provider = sim.get_scene_data_provider()
-            self._transform_mapping = self._scene_data_provider.create_mapping(list(self.backend.model.body_label))
+            # The physics backend does not have to publish every body of the render model: under Kit + PhysX, bodies
+            # that are static, kinematic props or have their rigid body disabled are in the Newton render model but
+            # not among the published transforms. Map those to None (create_mapping raises KeyError on a named body
+            # without a source) and keep them at the model's rest pose.
+            body_labels = list(self.backend.model.body_label)
+            published = set(getattr(self._scene_data_provider.backend, "transform_paths", None) or body_labels)
+            mapped_labels = [label if label in published else None for label in body_labels]
+            self._unpublished_body_count = sum(1 for label in mapped_labels if label is None)
+            self._rest_pose_buffer = None
+            if self._unpublished_body_count:
+                logger.info(
+                    "RadeonPathTracerRenderer: %d of %d render-model bodies are not published by the physics backend;"
+                    " they stay at their rest pose.", self._unpublished_body_count, len(body_labels),
+                )
+                self._rest_pose_buffer = wp.clone(self.backend.model.body_q)
+            self._transform_mapping = self._scene_data_provider.create_mapping(mapped_labels)
+            self._static_usd_scale0 = self._static_usd_scales_now()  # as the model was built from the stage
+            _maybe_stop_viewport_updates()
 
             lib_path, spv, denoise_spv, aa_spv, gi_spv = resolve_engine_artifacts()
             self._lib = _load_engine_library(lib_path)
@@ -1373,6 +1793,181 @@ if _ISAACLAB_AVAILABLE:
                 self._materials_cpu = updated
             return ok
 
+        def _usd_look_signature_now(self) -> tuple[Any, ...] | None:
+            """Values of the USD attributes that decide materials and lights; cheap enough to read every frame."""
+            slots = getattr(self, "_usd_look_slots", None)
+            stage = getattr(self, "_stage", None)
+            if slots is None or stage is None:
+                return None
+            watch = getattr(self, "_usd_look_watch", None)
+            if watch is None:
+                from pxr import Usd  # type: ignore
+
+                mat_attrs: list[Any] = []
+                for mpath in slots:
+                    mprim = stage.GetPrimAtPath(mpath)
+                    if not mprim or not mprim.IsValid():
+                        continue
+                    for sp in Usd.PrimRange(mprim):  # the material and its shaders
+                        for a in sp.GetAttributes():
+                            name = a.GetName()
+                            if name.startswith("inputs:") and "texture" not in name and "image" not in name:
+                                mat_attrs.append(a)
+                light_attrs: list[Any] = []
+                for prim in stage.Traverse():
+                    if "Light" in prim.GetTypeName():
+                        light_attrs.extend(
+                            a for a in prim.GetAttributes()
+                            if a.GetName().startswith("inputs:") or a.GetName() == "visibility"
+                        )
+                watch = self._usd_look_watch = (mat_attrs, light_attrs)
+
+            def _val(a: Any) -> Any:
+                v = a.Get()
+                if hasattr(v, "path"):
+                    return str(v.path)
+                return tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v
+
+            return (tuple(_val(a) for a in watch[0]), tuple(_val(a) for a in watch[1]))
+
+        def _static_usd_scales_now(self) -> dict[str, np.ndarray]:
+            """USD world scale of the prim behind each static shape of the render model. The model stores a shape's
+            size once, when it is built; an event that resizes a static prim afterwards (xformOp:scale on a unit
+            cube) is followed through the ratio to this."""
+            out: dict[str, np.ndarray] = {}
+            try:
+                from pxr import UsdGeom  # type: ignore
+
+                stage = self._stage
+                if stage is None:
+                    from isaaclab.sim import get_current_stage
+
+                    stage = get_current_stage()
+                model = self.backend.model
+                labels = list(getattr(model, "shape_label", None) or [])
+                bodies = model.shape_body.numpy()
+                cache = UsdGeom.XformCache()
+                for si, lbl in enumerate(labels):
+                    if si < len(bodies) and int(bodies[si]) < 0 and str(lbl) not in out:
+                        sc = _usd_world_scale(stage, str(lbl), cache)
+                        if sc is not None:
+                            out[str(lbl)] = sc
+            except Exception as exc:
+                _warn_once("usd-scale", f"static prim sizes are not followed ({exc!r})")
+            return out
+
+        def _usd_structure_now(self) -> tuple[Any, ...]:
+            """What a material or light value update cannot express: which prims are drawn, which material each one
+            resolves to, and the dome texture."""
+            labels, flags, use_visibility, is_static = self._usd_struct_inputs
+            stage = self._stage
+            mask = _usd_shape_draw_mask(stage, labels, flags) if use_visibility else None
+            mask = tuple(mask) if mask is not None else tuple(flags)
+            mats: dict[str, Any] = {}
+            xform_cache = None
+            for lbl, drawn, static in zip(labels, mask, is_static):
+                if drawn and lbl not in mats:
+                    mp = _bound_material_prim(stage, lbl)
+                    pose = None
+                    if static:  # a static prim's pose is fixed at upload
+                        if xform_cache is None:
+                            from pxr import UsdGeom  # type: ignore
+
+                            xform_cache = UsdGeom.XformCache()
+                        wp_pose = _usd_world_pose(stage, lbl, xform_cache)
+                        if wp_pose is not None:
+                            wp_scale = _usd_world_scale(stage, lbl, xform_cache)
+                            pose = tuple(
+                                round(float(v), 5)
+                                for v in (*wp_pose[0], *wp_pose[1], *(wp_scale if wp_scale is not None else ()))
+                            )
+                    mats[lbl] = (str(mp.GetPath()) if mp is not None else None, pose)
+            dome_attrs = getattr(self, "_usd_dome_texture_attrs", None)
+            if dome_attrs is None:
+                dome_attrs = []
+                for prim in stage.Traverse():
+                    if prim.GetTypeName() == "DomeLight":
+                        for name in ("inputs:texture:file", "texture:file"):
+                            a = prim.GetAttribute(name)
+                            if a and a.IsValid():
+                                dome_attrs.append(a)
+                                break
+                self._usd_dome_texture_attrs = dome_attrs
+            dome = tuple(str(getattr(a.Get(), "path", a.Get())) for a in dome_attrs)
+            return (mask, tuple(mats.items()), dome, _usd_dome_hidden_from_camera(stage))
+
+        def _sync_usd_look(self) -> None:
+            """Under a render-only model, follow what USD says after the scene upload: material and light values
+            (colour, exposure and colour-temperature randomisation at reset) are pushed to the engine; a change of
+            structure (a prim hidden or shown, a material rebound, another dome texture) uploads the scene again.
+            Startup events can make such changes after the first upload."""
+            if getattr(self, "_usd_look_slots", None) is None:
+                return
+            try:
+                sig = self._usd_look_signature_now()
+            except Exception as exc:
+                _warn_once("usd-look", f"USD material and light tracking is off ({exc!r})")
+                return
+            last = getattr(self, "_usd_look_signature", None)
+            self._usd_look_checks = getattr(self, "_usd_look_checks", 0) + 1
+            if sig is None or (sig == last and self._usd_look_checks > 3):
+                return
+            if self._usd_struct_sig is not None and (sig != last or self._usd_look_checks <= 3):
+                try:
+                    struct = self._usd_structure_now()
+                except Exception as exc:
+                    struct = self._usd_struct_sig
+                    _warn_once("usd-structure", f"USD structure tracking is off ({exc!r})")
+                if struct != self._usd_struct_sig:
+                    logger.info("RadeonPathTracerRenderer: the stage changed after the scene upload; uploading again.")
+                    if os.environ.get("ISAAC_RADEON_PT_SCENE_DUMP"):
+                        print("[isaac-radeon] stage changed after the scene upload; uploading again", flush=True)
+                    refs = getattr(self, "_deformable_mesh_refs", None)
+                    if refs is not None:
+                        refs.clear()
+                    self._mesh_vertex_marks.clear()
+                    self._scene_uploaded = False
+                    self._ensure_scene_uploaded()
+                    self._usd_look_signature = self._usd_look_signature_now()
+                    return
+            if sig == last:
+                return
+            self._usd_look_signature = sig
+            if last is None:
+                return  # first frame: the upload just read these values
+            stage = self._stage
+            if sig[0] != last[0] and self._materials_cpu and hasattr(self._lib, "rpt_update_materials"):
+                slots = self._usd_look_slots
+                prims = [stage.GetPrimAtPath(m) for m in slots]
+                props_by_mat = _extract_usd_pbr_materials(stage, [mp for mp in prims if mp and mp.IsValid()])
+                updated: list[RptMaterialDesc] = []
+                for base in self._materials_cpu:
+                    md = RptMaterialDesc()
+                    ctypes.memmove(ctypes.byref(md), ctypes.byref(base), ctypes.sizeof(RptMaterialDesc))
+                    updated.append(md)
+                for mpath, mids in slots.items():
+                    props = props_by_mat.get(mpath) or {}
+                    for mid, fallback_rgb in mids.items():
+                        if mid >= len(updated):
+                            continue
+                        md = updated[mid]
+                        rgb = props.get("albedo", fallback_rgb)
+                        if rgb is not None:
+                            md.albedo[0], md.albedo[1], md.albedo[2] = float(rgb[0]), float(rgb[1]), float(rgb[2])
+                        md.roughness = float(props.get("roughness", 0.5))
+                        md.metallic = float(props.get("metallic", 0.0))
+                        md.transmission = float(props.get("transmission", 0.0))
+                        em = props.get("emissive", (0.0, 0.0, 0.0))
+                        md.emissive[0], md.emissive[1], md.emissive[2] = float(em[0]), float(em[1]), float(em[2])
+                        md.emissive_strength = float(props.get("emissive_strength", 0.0))
+                arr = (RptMaterialDesc * len(updated))(*updated)
+                if self._lib.rpt_update_materials(self._engine, len(updated), arr) == 1:
+                    self._materials_cpu = updated
+            if sig[1] != last[1] and hasattr(self._lib, "rpt_update_lights"):
+                lights, dome_tint, _ = _extract_usd_lights(stage, linear=True)  # only reached with the USD look
+                if lights or not self._lights_cpu:
+                    self.randomize_lighting(lights=lights, dome_tint=dome_tint)
+
         def randomize_lighting(
             self,
             *,
@@ -1462,12 +2057,32 @@ if _ISAACLAB_AVAILABLE:
             pass
 
         def update_geometries(self) -> None:
+            """Push changed mesh vertices (deformables) to the engine.
+
+            Every mesh of the model is a candidate, and this is called once per camera per step, so vertices are
+            sent only when they differ from what the engine holds: a rigid scene of 200 meshes otherwise pays 200
+            vertex copies, normal rebuilds and BLAS refits per camera per step for nothing
+            (``ISAAC_RADEON_PT_ALWAYS_UPLOAD_MESHES=1`` restores that)."""
             if not self._scene_uploaded or not self._deformable_mesh_refs:
                 return
+            always = self._always_upload_mesh_vertices
+            marks = self._mesh_vertex_marks
+            checked: dict[int, bool] = {}  # per mesh source, shared by the instances that draw it
             for inst_idx, mesh_src, expected_verts in self._deformable_mesh_refs:
                 verts = getattr(mesh_src, "vertices", None)
                 if verts is None:
                     continue
+                if not always:
+                    key = id(mesh_src)
+                    changed = checked.get(key)
+                    if changed is None:
+                        mark = _mesh_vertex_mark(verts)
+                        changed = mark is None or marks.get(key) != mark
+                        if mark is not None:
+                            marks[key] = mark
+                        checked[key] = changed
+                    if not changed:
+                        continue
                 v_arr = np.asarray(verts, dtype=np.float32).reshape(-1, 3)
                 if v_arr.shape[0] != expected_verts:
                     continue
@@ -1541,7 +2156,14 @@ if _ISAACLAB_AVAILABLE:
                             except Exception:
                                 pass
 
-            lights, dome_tint, dome_hdri_path = _extract_usd_lights(self._stage)
+            usd_look_mode = os.environ.get("ISAAC_RADEON_PT_USD_LOOK", "auto").strip().lower()
+            usd_look = self._stage is not None and (
+                usd_look_mode in ("1", "true", "on") or (usd_look_mode == "auto" and not _physics_is_newton())
+            )
+            lights, dome_tint, dome_hdri_path = _extract_usd_lights(self._stage, linear=usd_look)
+            # the engine always shows its environment to primary rays; where USD hides the dome from cameras, pixels
+            # whose primary ray left the scene are blacked out after the render
+            self._hide_env_from_camera = bool(usd_look and _usd_dome_hidden_from_camera(self._stage))
             if not lights and self.cfg.create_default_light:
                 lights, dome_tint = _default_studio_lights()
 
@@ -1621,9 +2243,11 @@ if _ISAACLAB_AVAILABLE:
                 clearcoat: float | None = None,
                 emissive: tuple[float, float, float] = (0.0, 0.0, 0.0),
                 emissive_strength: float = 0.0,
+                slot: Any = None,
             ) -> int:
                 cc = (0.08 if metallic < 0.5 else 0.0) if clearcoat is None else float(clearcoat)
                 mkey = (
+                    slot,
                     round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3),
                     round(roughness, 3), round(metallic, 3), tex_id,
                     normal_tex_id, roughness_tex_id, metallic_tex_id,
@@ -1662,9 +2286,24 @@ if _ISAACLAB_AVAILABLE:
                 mat_cache[mkey] = mid
                 return mid
 
+            look_mat_of_label: dict[str, str | None] = {}
+            look_props: dict[str, dict[str, Any]] = {}
+            look_slots: dict[str, dict[int, Any]] = {}
+
             visible_flag = int(newton.ShapeFlags.VISIBLE)
+            flag_visible = [
+                shape_flags is None or (int(shape_flags[si]) & visible_flag) != 0 for si in range(shape_count)
+            ]
+            draw_mask = flag_visible
+            usd_visibility = os.environ.get("ISAAC_RADEON_PT_USD_VISIBILITY", "auto").strip().lower()
+            if usd_visibility in ("1", "true", "on") or (usd_visibility == "auto" and not _physics_is_newton()):
+                try:
+                    draw_mask = _usd_shape_draw_mask(self._stage, shape_labels[:shape_count], flag_visible) or flag_visible
+                except Exception:
+                    draw_mask = flag_visible
+            look_debug: dict[int, Any] = {}
             for si in range(shape_count):
-                if shape_flags is not None and (int(shape_flags[si]) & visible_flag) == 0:
+                if not (draw_mask[si] if si < len(draw_mask) else flag_visible[si]):
                     continue
                 gtype = int(shape_types[si])
                 sx, sy, sz = float(shape_scales[si, 0]), float(shape_scales[si, 1]), float(shape_scales[si, 2])
@@ -1760,7 +2399,24 @@ if _ISAACLAB_AVAILABLE:
                     roughness, metallic = 0.36, 0.12
 
                 usd_props: dict[str, Any] = {}
-                if usd_mat_map and si < len(shape_labels):
+                look_slot = None
+                if usd_look and si < len(shape_labels):
+                    # Render-only model: take the look USD resolves for this prim, one engine material per USD
+                    # material, so a change to that material (domain randomisation) can be pushed later.
+                    lbl = str(shape_labels[si])
+                    if lbl not in look_mat_of_label:
+                        mp = _bound_material_prim(self._stage, lbl)
+                        look_mat_of_label[lbl] = str(mp.GetPath()) if mp is not None else None
+                        if mp is not None and look_mat_of_label[lbl] not in look_props:
+                            look_props.update(_extract_usd_pbr_materials(self._stage, [mp]))
+                    mpath = look_mat_of_label[lbl]
+                    rgb = _srgb_to_linear(rgb)  # Newton / Isaac Lab shape colours are sRGB-encoded
+                    if mpath is not None:
+                        usd_props = dict(look_props.get(mpath) or {})
+                        look_slot = ("usd", mpath, tex_id)
+                        roughness, metallic = 0.5, 0.0  # UsdPreviewSurface / OmniPBR defaults
+                        usd_props.setdefault("clearcoat", 0.0)
+                elif usd_mat_map and si < len(shape_labels):
                     lbl = str(shape_labels[si])
                     usd_props = usd_mat_map.get(lbl, {})
                     if not usd_props and "/" in lbl:
@@ -1790,14 +2446,48 @@ if _ISAACLAB_AVAILABLE:
                     clearcoat=usd_props.get("clearcoat"),
                     emissive=usd_props.get("emissive", (0.0, 0.0, 0.0)),
                     emissive_strength=float(usd_props.get("emissive_strength", 0.0)),
+                    slot=look_slot,
                 )
+                if look_slot is not None:
+                    look_slots.setdefault(look_slot[1], {})[mat_id] = (rgb if "albedo" not in usd_props else None)
+                look_debug[si] = {
+                    "material": look_slot[1] if look_slot is not None else None,
+                    "albedo": [round(float(c), 4) for c in rgb],
+                    "roughness": round(float(roughness), 3),
+                    "metallic": round(float(metallic), 3),
+                    "mat_id": int(mat_id),
+                }
 
                 body_idx = int(shape_bodies[si])
                 l_pos = shape_xforms[si, :3].astype(np.float32).copy()
                 l_quat = shape_xforms[si, 3:7].astype(np.float32).copy()
+                if (
+                    usd_look
+                    and body_idx < 0
+                    and si < len(shape_labels)
+                    and gtype in (int(newton.GeoType.MESH), int(newton.GeoType.BOX), int(newton.GeoType.SPHERE))
+                ):
+                    # A static prim moved in USD after the model was built (a reset event turning a mat, say).
+                    usd_pose = _usd_world_pose(self._stage, str(shape_labels[si]))
+                    if usd_pose is not None:
+                        l_pos, l_quat = usd_pose
+                    scale0 = getattr(self, "_static_usd_scale0", {}).get(str(shape_labels[si]))
+                    scale_now = _usd_world_scale(self._stage, str(shape_labels[si])) if scale0 is not None else None
+                    if scale_now is not None and bool(np.all(scale0 > 1e-9)):
+                        ratio = scale_now / scale0
+                        if gtype == int(newton.GeoType.SPHERE):
+                            ratio = np.full(3, float(ratio.mean()))
+                        scale_for_xform = (scale_for_xform * ratio).astype(np.float32)
+                if body_idx < 0:
+                    look_debug[si]["static_pos"] = [round(float(v), 4) for v in l_pos]
+                    look_debug[si]["scale"] = [round(float(v), 4) for v in scale_for_xform]
                 inst_idx = len(instances)
                 if isinstance(src, newton.Mesh) and src.vertices is not None:
                     self._deformable_mesh_refs.append((inst_idx, src, int(pos_arr.shape[0])))
+                    if id(src) not in self._mesh_vertex_marks:
+                        mark = _mesh_vertex_mark(src.vertices)
+                        if mark is not None:
+                            self._mesh_vertex_marks[id(src)] = mark
 
                 instances.append(
                     _ShapeInstanceRecord(
@@ -1848,6 +2538,47 @@ if _ISAACLAB_AVAILABLE:
             if not mat_descs:
                 _get_mat_id((0.6, 0.6, 0.6), 0.5, 0.0, -1)
 
+            dump_path = os.environ.get("ISAAC_RADEON_PT_SCENE_DUMP", "").strip()
+            if dump_path:
+                try:
+                    import json as _json
+
+                    _json.dump(
+                        {
+                            "shape_count": shape_count,
+                            "body_count": int(model.body_count),
+                            "lights": len(lights),
+                            "light_list": [
+                                {"type": float(ld.type), "intensity": round(float(ld.intensity), 4),
+                                 "color": [round(float(c), 3) for c in ld.color]}
+                                for ld in lights
+                            ],
+                            "dome_tint": list(dome_tint),
+                            "dome_hdri": dome_hdri_path,
+                            "dome_hdri_loaded": env_tex_id >= 0,
+                            "dome_hidden_from_camera": bool(getattr(self, "_hide_env_from_camera", False)),
+                            "usd_look": bool(usd_look),
+                            "diagnosis": _scene_dump_diagnosis(self._stage, look_props),
+                            "unpublished_bodies": int(getattr(self, "_unpublished_body_count", 0)),
+                            "shapes": [
+                                {
+                                    "i": si,
+                                    "label": str(shape_labels[si]) if si < len(shape_labels) else "",
+                                    "body": int(shape_bodies[si]),
+                                    "type": int(shape_types[si]),
+                                    "flag_visible": bool(flag_visible[si]),
+                                    "drawn": bool(draw_mask[si]) if si < len(draw_mask) else bool(flag_visible[si]),
+                                    **look_debug.get(si, {}),
+                                }
+                                for si in range(shape_count)
+                            ],
+                        },
+                        open(dump_path, "w"),
+                        indent=1,
+                    )
+                except Exception:
+                    pass
+
             mesh_arr = (RptMeshDesc * len(mesh_descs))(*mesh_descs)
             mat_arr = (RptMaterialDesc * len(mat_descs))(*mat_descs)
             light_arr = (RptLightDesc * len(lights))(*lights) if lights else None
@@ -1869,6 +2600,23 @@ if _ISAACLAB_AVAILABLE:
             self._materials_cpu = list(mat_descs)
             self._lights_cpu = list(lights)
             self._dome_tint_cpu = (float(dome_tint[0]), float(dome_tint[1]), float(dome_tint[2]))
+            self._usd_look_slots = look_slots if usd_look else None
+            self._usd_look_watch = None
+            self._usd_look_signature = None
+            self._usd_look_checks = 0
+            self._usd_struct_inputs = (
+                [str(lbl) for lbl in shape_labels[:shape_count]],
+                list(flag_visible),
+                draw_mask is not flag_visible,
+                [int(b) < 0 for b in shape_bodies[:shape_count]],
+            )
+            self._usd_struct_sig = None
+            if usd_look:
+                try:
+                    self._usd_struct_sig = self._usd_structure_now()
+                except Exception as exc:
+                    self._usd_struct_sig = None
+                    _warn_once("usd-structure", f"USD structure tracking is off ({exc!r})")
             self._instances = instances
             self._gpu_xform_cache.clear()
             if instances:
@@ -1903,7 +2651,14 @@ if _ISAACLAB_AVAILABLE:
                 return
             backend, provider = self.backend, self._scene_data_provider
             poses = SceneDataFormat.Transform()
-            if provider.get_transforms(poses, mapping=self._transform_mapping, count=backend.model.body_count):
+            rest = getattr(self, "_rest_pose_buffer", None)
+            if rest is not None:
+                # Unpublished bodies are skipped by the conversion, so their slots keep the rest pose. That needs
+                # our own output array: a passthrough binding is provider-owned and zero-filled for unmapped slots.
+                poses.transforms = rest
+            if provider.get_transforms(
+                poses, mapping=self._transform_mapping, count=backend.model.body_count, allow_passthrough=rest is None
+            ):
                 backend.state_0.body_q = poses.transforms
 
             ts = int(provider.backend.transforms_timestamp)
@@ -2142,13 +2897,31 @@ if _ISAACLAB_AVAILABLE:
             import torch
 
             self._ensure_scene_uploaded()
+            self._sync_usd_look()  # may upload the scene again, so before the transforms
             self._sync_dynamic_transforms()
 
             if render_data.positions_np is None or render_data.orientations_np is None or render_data.intrinsics_np is None:
                 return
 
+            # Lens model of this camera (several cameras share one engine, so it is set per render call).
+            lens = getattr(render_data, "lens_model", None)
+            lens_key = tuple(sorted(lens.items())) if lens else ()
+            if getattr(self, "_applied_lens_key", None) != lens_key:
+                if self.set_camera_distortion(**lens) if lens else self.set_camera_distortion(model=0):
+                    self._applied_lens_key = lens_key
+
             n_views = int(render_data.positions_np.shape[0])
             w, h = render_data.width, render_data.height
+            tile = (int(w), int(h), n_views)
+            last_tile = getattr(self, "_last_tile", None)
+            if last_tile is not None and last_tile != tile:
+                _warn_once(
+                    "engine-shared-by-sizes",
+                    f"cameras of different sizes share one engine ({last_tile[0]}x{last_tile[1]} x{last_tile[2]} and "
+                    f"{tile[0]}x{tile[1]} x{tile[2]}), which rebuilds every render target on each camera call. "
+                    "Give each size its own engine: RadeonPathTracerRendererCfg(engine_group=...).",
+                )
+            self._last_tile = tile
             far_clip = render_data.far_clip if render_data.far_clip is not None else float(self.cfg.max_distance)
             outs = render_data.output_data
 
@@ -2185,6 +2958,8 @@ if _ISAACLAB_AVAILABLE:
                 )
                 c_cols = ctypes.c_uint32(1)
                 c_rows = ctypes.c_uint32(1)
+                if not getattr(self.cfg, "temporal_history", True):
+                    self._lib.rpt_reset_accumulation(self._engine, 1)
                 ok = self._lib.rpt_render_batch(
                     self._engine,
                     w,
@@ -2221,6 +2996,13 @@ if _ISAACLAB_AVAILABLE:
 
                 if need_color:
                     color_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "color").as_torch_tensor(), mode="bilinear")
+                    if getattr(self, "_hide_env_from_camera", False):
+                        miss_d = _unpack_tiles(self._get_mapped_aov(aw, ah, "normal").as_torch_tensor(), mode="nearest")[
+                            :, :, :, 3:4
+                        ]
+                        color_tiles = torch.where(
+                            (~torch.isfinite(miss_d)) | (miss_d > 5.0e4), torch.zeros_like(color_tiles), color_tiles
+                        )
                     need_srgb = str(RenderBufferKind.RGBA) in outs or str(RenderBufferKind.RGB) in outs
                     srgb_u8 = self._linear_to_srgb_u8(color_tiles[:, :, :, :3]) if need_srgb else None
                     if str(RenderBufferKind.RGBA) in outs:
@@ -2320,6 +3102,13 @@ if _ISAACLAB_AVAILABLE:
                         color_t = self._resize_aov_hwc(
                             self._get_mapped_aov(w, h, "color").as_torch_tensor(), h, w, mode="bilinear"
                         )  # (H, W, 4) fp16
+                        if getattr(self, "_hide_env_from_camera", False):
+                            miss_d = self._resize_aov_hwc(
+                                self._get_mapped_aov(w, h, "normal").as_torch_tensor(), h, w, mode="nearest"
+                            )[:, :, 3:4]
+                            color_t = torch.where(
+                                (~torch.isfinite(miss_d)) | (miss_d > 5.0e4), torch.zeros_like(color_t), color_t
+                            )
                         need_srgb = str(RenderBufferKind.RGBA) in outs or str(RenderBufferKind.RGB) in outs
                         srgb_u8 = self._linear_to_srgb_u8(color_t[:, :, :3]) if need_srgb else None
                         if str(RenderBufferKind.RGBA) in outs:
