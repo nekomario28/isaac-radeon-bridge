@@ -382,6 +382,16 @@ def test_isaaclab_radeon_sitecustomize_hooks(monkeypatch) -> None:
     import sys
     import types
 
+    for env_key in (
+        "ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL",
+        "ISAAC_RADEON_RENDERER",
+        "ISAAC_RADEON_PT_SPP",
+        "ISAAC_RADEON_PT_BOUNCES",
+        "ISAAC_RADEON_PT_DENOISE",
+        "ISAAC_RADEON_PT_RENDER_SCALE",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
     sc_path = ROOT / "compat" / "isaaclab-radeon-site" / "sitecustomize.py"
     spec = importlib.util.spec_from_file_location("_test_isaaclab_sitecustomize", sc_path)
     assert spec is not None and spec.loader is not None
