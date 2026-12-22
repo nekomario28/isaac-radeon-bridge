@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/rocm-version.sh
+source "$ROOT/scripts/rocm-version.sh"
 MODE="doctor"
 APPLY_INSTALL=0
 JSON_OUT=0
@@ -352,13 +354,10 @@ if [[ "$MODE" == "install-rocm-torch" ]]; then
   rocm_idx="${PYTORCH_ROCM_INDEX:-}"
   rocm_spec="${PYTORCH_ROCM_SPEC:-}"
   if [[ -z "$rocm_idx" ]]; then
-    if [[ -f /opt/rocm/lib/libamdhip64.so.7 || -f /usr/lib/libamdhip64.so.7 || -f /usr/lib64/libamdhip64.so.7 ]]; then
-      rocm_idx="https://download.pytorch.org/whl/rocm7.1"
-      rocm_spec="${rocm_spec:-torch==2.11.0+rocm7.1}"
-    else
-      rocm_idx="https://download.pytorch.org/whl/rocm6.4"
-      rocm_spec="${rocm_spec:-torch==2.9.1+rocm6.4}"
-    fi
+    # Host ROCm release -> matching wheel: rocm10.x (torch==2.16.0+rocm10.2 on ROCm 10.2),
+    # rocm7.1 (torch==2.11.0+rocm7.1; rocm7.2 on gfx115x APUs), or torch==2.9.1+rocm6.4.
+    IFS='|' read -r rocm_idx _default_rocm_spec <<<"$(isaac_radeon_default_rocm_torch)"
+    rocm_spec="${rocm_spec:-$_default_rocm_spec}"
   else
     rocm_spec="${rocm_spec:-torch}"
   fi
@@ -422,13 +421,8 @@ mesa_ver=""
 if [[ -n "${vk_summary:-}" ]]; then
   mesa_ver="$(grep -m 1 -oE 'Mesa [0-9]+\.[0-9]+\.[0-9]+[^[:space:])]*' <<<"$vk_summary" || true)"
 fi
-rocm_ver=""
-for _rv in /opt/rocm/.info/version /opt/rocm/.info/version-rocm; do
-  if [[ -r "$_rv" ]]; then
-    rocm_ver="$(head -n 1 "$_rv" | tr -d '\r\n')"
-    break
-  fi
-done
+# ROCm 10 keeps .info/version under /opt/rocm/core-<ver>/, not /opt/rocm/ (see rocm-version.sh).
+rocm_ver="$(isaac_radeon_rocm_version)"
 bridge_ver="$(tr -d '\r\n' < "$ROOT/VERSION" 2>/dev/null || echo unknown)"
 bridge_sha="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 rocm_torch_dir=""

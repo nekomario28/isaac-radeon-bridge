@@ -82,6 +82,7 @@ def _copy_minimal_bridge_tree(dst: Path) -> None:
         "setup_python_env.sh",
         "setup_ros_env.sh",
         "scripts/common-env.sh",
+        "scripts/rocm-version.sh",
         "scripts/radeon-compat-env.sh",
         "scripts/setup-radeon-env.sh",
         "scripts/install-prebuilt-bundle.sh",
@@ -354,3 +355,43 @@ def test_kitless_allow_no_isaac_and_rocm64_torch_pinning(tmp_path: Path) -> None
     compose_text = (REPO / "docker/compose.yml").read_text(encoding="utf-8")
     assert ":-~/isaacsim" not in compose_text
     assert "${ISAAC_ROOT:-${HOME}/isaacsim}" in compose_text
+
+
+def _rocm_helper(expr: str, **extra_env: str) -> str:
+    env = os.environ.copy()
+    for k in ("ISAAC_RADEON_ROCM_VERSION", "ISAAC_RADEON_GPU_GFX", "ROCM_PATH"):
+        env.pop(k, None)
+    env.update(extra_env)
+    script = f'set -euo pipefail\nsource "{REPO}/scripts/rocm-version.sh"\n{expr}\n'
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_rocm_version_helper_maps_host_rocm_to_torch_wheel(tmp_path: Path) -> None:
+    # ROCm 10 keeps libamdhip64.so.7, so the wheel must be chosen from the ROCm release, not the SONAME.
+    assert _rocm_helper("isaac_radeon_rocm_generation", ISAAC_RADEON_ROCM_VERSION="10.2.0") == "rocm10"
+    assert _rocm_helper("isaac_radeon_default_rocm_torch", ISAAC_RADEON_ROCM_VERSION="10.2.0") == (
+        "https://download.pytorch.org/whl/rocm10.2|torch==2.16.0+rocm10.2"
+    )
+    assert _rocm_helper("isaac_radeon_default_rocm_torch", ISAAC_RADEON_ROCM_VERSION="10.0.1") == (
+        "https://download.pytorch.org/whl/rocm10.0|torch==2.15.0+rocm10.0"
+    )
+    # ROCm 7: rocm7.1 by default, rocm7.2 on gfx115x APUs (the 7.1 wheel's HIP runtime crashes there).
+    assert _rocm_helper(
+        "isaac_radeon_default_rocm_torch", ISAAC_RADEON_ROCM_VERSION="7.1.1", ISAAC_RADEON_GPU_GFX="gfx1101"
+    ) == "https://download.pytorch.org/whl/rocm7.1|torch==2.11.0+rocm7.1"
+    assert _rocm_helper(
+        "isaac_radeon_default_rocm_torch", ISAAC_RADEON_ROCM_VERSION="7.2.0", ISAAC_RADEON_GPU_GFX="gfx1151"
+    ) == "https://download.pytorch.org/whl/rocm7.2|torch==2.11.0+rocm7.2"
+    assert _rocm_helper(
+        "isaac_radeon_default_rocm_torch", ISAAC_RADEON_ROCM_VERSION="6.4.3", ISAAC_RADEON_GPU_GFX="gfx1101"
+    ) == "https://download.pytorch.org/whl/rocm6.4|torch==2.9.1+rocm6.4"
+
+    # ROCm 10 layout: <prefix>/.info/version holds the release, with an optional "-build" suffix.
+    prefix = tmp_path / "core-10.2"
+    (prefix / ".info").mkdir(parents=True)
+    (prefix / ".info" / "version").write_text("10.2.0-77\n", encoding="utf-8")
+    assert _rocm_helper("isaac_radeon_rocm_version", ROCM_PATH=str(prefix)) == "10.2.0"
+
+    # All three consumers share the helper instead of guessing from the SONAME.
+    for rel in ("scripts/setup-radeon-env.sh", "scripts/run-isaaclab-radeon.sh", "scripts/install-prebuilt-bundle.sh"):
+        assert 'source "$ROOT/scripts/rocm-version.sh"' in (REPO / rel).read_text(encoding="utf-8")

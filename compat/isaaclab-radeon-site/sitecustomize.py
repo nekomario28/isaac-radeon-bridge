@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.abc
+import importlib.util
 import importlib.machinery
 import math
 import os
@@ -239,7 +240,23 @@ class _RadeonMetaPathFinder(importlib.abc.MetaPathFinder):
         return None
 
 
+def _install_torch_compat() -> None:
+    """PyTorch for ROCm 10.x has no TorchScript; keep Isaac Lab's `@torch.jit.script` helpers importable."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python", "isaac_radeon_torch_compat.py")
+        spec = importlib.util.spec_from_file_location("isaac_radeon_torch_compat", path)
+        if spec is None or spec.loader is None:
+            return
+        module = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("isaac_radeon_torch_compat", module)
+        spec.loader.exec_module(module)
+        module.install()
+    except Exception:
+        pass
+
+
 def _install_hooks() -> None:
+    _install_torch_compat()
     need_mjw = not _env_bool("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", False)
     need_cam = _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True)
     if not (need_mjw or need_cam):
