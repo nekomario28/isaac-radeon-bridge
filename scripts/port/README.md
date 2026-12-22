@@ -18,6 +18,7 @@ Everything in this folder runs **without a GPU**. What must follow on the GPU is
 | `contact_friction_probe.py` | A 1 kg box sliding on μ = 0.5 ground: reports the contact-view friction methods the release has and checks normal and friction force. CPU or GPU PhysX. |
 | `isaaclab_smoke.py` | Isaac Lab's launcher, imports, simulation context and one rigid object. On CPU it ends at Isaac Lab's first pinned host-memory allocation, which needs a CUDA device (`LOAD_NEEDS_CUDA`). |
 | `plugin_load.py --plugin-dir build/hd-radeon-pathtracer/plugin` | Loads the Hydra render plugin through USD's plugin registry inside the new release's process: every symbol must resolve and Hydra must list the renderer. No render delegate is created, so no Vulkan ray query is needed. |
+| `patch_check.py` | Enables the sensor and replicator extensions, imports the modules the bridge patches and calls the bridge's own patch functions, one recorded step each. Compare the output with a control run on the working release. |
 | `gpu_watch.py PID OUT.json` | GPU time, GPU memory, opened device nodes and mapped GPU libraries of a process tree. Used by `load-nogpu.sh` to prove a run stayed off the GPU. |
 
 ## Order of work
@@ -51,11 +52,13 @@ loads, but is never asked for a frame), and no Isaac Lab asset (pinned memory). 
 | new error kinds in the start log | – | – | none |
 | `contact_friction_probe.py` | normal 9.81 N, net friction API absent | – | normal 9.81 N, friction −4.905 N |
 | `isaaclab_smoke.py` | – | – | launcher, imports, simulation context; then `LOAD_NEEDS_CUDA` |
+| `patch_check.py` | 17 steps pass | – | the same 17 steps pass: `Camera` and `LidarRtx` resolve to the bridge's classes, the replicator and experimental-RTX patches apply. The only difference is one new name (`SPGNode`) in the experimental RTX module |
 | `plugin_load.py` | – | – | the prebuilt plugin (compiled against 6.0.1's USD) loads and Hydra lists `HdRadeonRendererPlugin`; so does one rebuilt against 6.2.0's headers |
 | PhysX GPU kernels | 61 modules, 485 kernels | | 61 modules, 485 kernels, nothing new |
 
 The remaining WARNs on 6.2.0 are the exact pins in `apps/*.kit` (13 of 76 match) and the changed Python
 modules behind the names the bridge patches (`simulation_app.py`, camera, lidar, replicator, Newton).
+`patch_check.py` shows the patches still apply; whether the patched code behaves needs frames, so the GPU.
 
 ## What still needs the GPU
 
