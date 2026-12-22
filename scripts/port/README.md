@@ -4,8 +4,8 @@ Tools for answering "what breaks when the bridge meets a new Isaac Sim release" 
 spent, and for handing the result on to the GPU runs. They were written for the 6.0.1 → 6.2.0 port;
 none of them is specific to those two releases.
 
-Everything in this folder runs **without a GPU**. What must follow on the GPU, and how far that has got for
-6.2.0, is at the end.
+Everything in this folder runs **without a GPU**. What must follow on the GPU, and the result for 6.2.0,
+is at the end.
 
 ## The tools
 
@@ -80,30 +80,65 @@ scripts/run-radeon-regression-suite.sh --full
 
 ### Result for 6.2.0 on the GPU
 
-Radeon 8060S (Strix Halo, gfx1151), Mesa RADV, ZLUDA. Same checkout; nothing was changed for the GPU.
+Radeon 8060S (Strix Halo, gfx1151), Mesa RADV, ZLUDA, Ubuntu 26.10. Same checkout; nothing was changed
+for the GPU.
 
 | Step | Result |
 |---|---|
 | 1. `load_app.py --physics gpu` | `LOAD_OK` in 12 s: Kit 110.4.0, 270 extensions, Warp 1.17.0 lists `cuda:0` as the Radeon through ZLUDA, GPU dynamics on, the body lands. The app's render mode is `HdRadeonRendererPlugin`. |
 | 2. `probe-zluda-physx-modules.py --strict-functions` | 61 of 61 PhysX 110.4 modules load, 485 of 485 functions resolve. |
 | 3. `contact_friction_probe.py --physics gpu` | `FRICTION_OK`: normal 9.81 N, friction −4.905 N (expected 4.905). |
-| 4. `run-radeon-regression-suite.sh --quick` | Stopped early, after 8 of 11 gates. Not completed: `physx-mesh-collisions` (running when stopped), `physx-gpu-cpu-parity`, `pathtracer-v72`. |
-| 4. `run-radeon-regression-suite.sh --full` | Not run. |
+| 4. `run-radeon-regression-suite.sh --full` | 15 of 17 gates pass. The two failures are not in the renderer or in PhysX; see below. |
 
-What this shows: GPU PhysX through ZLUDA works on 6.2.0 as far as a start, the kernel modules and one
-contact probe go.
+The 17 gates, and whether each one actually starts Isaac Sim 6.2.0:
 
-What it does not show: **no frame has been rendered inside 6.2.0 yet.** The three quick gates that run
-inside Kit were not completed. The hardware gates that passed before the stop (`kitless-pathtracer`,
-`pathtracer-v73-kitless-v2`, `pathtracer-v73-adversarial`, `isaaclab-cuda-graph`) run in the kitless Isaac
-Lab environment, which does not load Isaac Sim, so they say nothing about the new release.
+| Gate | Starts 6.2.0 | Result |
+|---|---|---|
+| `static-audit`, `pytest`, `zluda-patches`, `doctor-json` | no (offline) | pass |
+| `kitless-pathtracer`, `pathtracer-v73-kitless-v2`, `pathtracer-v73-adversarial`, `isaaclab-cuda-graph` | no (kitless Isaac Lab environment) | pass |
+| `pathtracer-restir-gi`, `p22-two-process-ipc` | no (standalone) | pass |
+| `physx-mesh-collisions` | yes | pass |
+| `physx-gpu-cpu-parity` | yes | pass |
+| `pathtracer-v72` | yes | pass |
+| `pathtracer-multicam-rl` | yes | pass |
+| `nav2-closed-loop` | yes | pass |
+| `official-compat` | yes | **fail**, 8 of 11 cases; 11 of 11 once the host has `libxml2.so.2` |
+| `storm-visual-fidelity` | yes | **fail** at the dependency solver; passes with the app file's pins lifted |
 
-One gate failed in that run for a reason unrelated to 6.2.0: `pytest`, 1 of 287 tests.
-`test_isaaclab_radeon_sitecustomize_hooks` compares the renderer settings exactly and does not clear
-`ISAAC_RADEON_PT_RENDER_SCALE`, which the caller had exported for the multi-camera gate. Without the
-variable the test passes. Run the offline gates without it.
+So the path tracer renders inside Kit 110.4 and GPU PhysX matches CPU PhysX there, with the plugin and
+the ZLUDA build made for 6.0.1.
 
-If the viewport gates fail on 6.2.0 while the offscreen path tracer works, rebuild the USD-dependent
-binaries against the new release's headers (`scripts/bootstrap-usd-dev.sh`, then
-`scripts/ensure-hd-radeon-pathtracer.sh`) before looking further: the prebuilt plugin was compiled
-against 6.0.1's USD build. `plugin_load.py` shows that it loads; only a rendered frame proves the rest.
+**`official-compat`.** `isaac_sim_full_editor` and `isaac_sim_newton_editor` stop with
+`libxml2.so.2: cannot open shared object file` from `omni.kit.asset_converter`, whose bundled FBX SDK
+asks for that name. This is the host issue in `docs/CACHYOS_COMPAT.md`, not a change in 6.2.0: 6.0.1 needs
+the same on this distribution. With the name present, all 11 cases pass. (Here it was provided by a
+symlink to the extension's own `libxml2.so.16`, the shortcut that document advises against. It lets the
+editors load; FBX import was not tested.) The third case, `imu_sensor`, hit its 120 s limit in the first
+run and passed in 78 s in the second. It also times out on 6.0.1 on this machine. The cause is not found.
+
+**`storm-visual-fidelity`.** `apps/isaac.radeon.storm.window.kit` pins exact versions, and four of its
+seven are 6.0.1's: `omni.kit.mainwindow` 1.0.3 (6.2.0 has 1.0.4), `omni.kit.viewport.utility` 2.0.1
+(2.1.2), `omni.kit.viewport.window` 109.0.2 (110.0.5) and `omni.usd` 1.16.0 (1.19.11). With those pins
+lifted in a scratch copy, the gate passes on 6.2.0, all four checks. The file is unchanged here because
+`static-audit.sh` holds one version table for every file in `apps/`: re-pinning is one change for all of
+them.
+
+The pytest gate needs `ISAAC_RADEON_PT_RENDER_SCALE` unset: `test_isaaclab_radeon_sitecustomize_hooks`
+compares the renderer settings exactly and does not clear it. Run the offline gates without the
+variable and the hardware gates with whatever the machine needs.
+
+Beyond the gates, an Isaac Lab manager-based task with two cameras (one of them fisheye) was run on Kit
+through `python.sh` with the `radeon_pathtracer` renderer (`docs/ISAACLAB_ON_RADEON.md`), on 6.2.0 and on 6.0.1:
+
+| Check | 6.0.1 | 6.2.0 |
+|---|---|---|
+| Markers at known directions, reprojection error, fisheye camera (median) | 0.70 px | 0.70 px |
+| Same, pinhole camera (median) | 0.97 px | 0.82 px |
+| Open-loop replay of recorded joint commands, 3 environments, 3,638 steps | reference | joint and object trajectories identical to the last bit |
+| Scripted closed-loop batch, 8 environments, both cameras | 8 of 8 succeed | 8 of 8 succeed, 2.2 steps/s |
+
+The viewport gates did not need it on 6.2.0, but if they fail on a later release while the offscreen path
+tracer works, rebuild the USD-dependent binaries against that release's headers
+(`scripts/bootstrap-usd-dev.sh`, then `scripts/ensure-hd-radeon-pathtracer.sh`) before looking further:
+the prebuilt plugin was compiled against 6.0.1's USD build. `plugin_load.py` shows that it loads; only a
+rendered frame proves the rest.
