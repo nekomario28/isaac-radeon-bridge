@@ -2543,39 +2543,40 @@ if _ISAACLAB_AVAILABLE:
                 try:
                     import json as _json
 
-                    _json.dump(
-                        {
-                            "shape_count": shape_count,
-                            "body_count": int(model.body_count),
-                            "lights": len(lights),
-                            "light_list": [
-                                {"type": float(ld.type), "intensity": round(float(ld.intensity), 4),
-                                 "color": [round(float(c), 3) for c in ld.color]}
-                                for ld in lights
-                            ],
-                            "dome_tint": list(dome_tint),
-                            "dome_hdri": dome_hdri_path,
-                            "dome_hdri_loaded": env_tex_id >= 0,
-                            "dome_hidden_from_camera": bool(getattr(self, "_hide_env_from_camera", False)),
-                            "usd_look": bool(usd_look),
-                            "diagnosis": _scene_dump_diagnosis(self._stage, look_props),
-                            "unpublished_bodies": int(getattr(self, "_unpublished_body_count", 0)),
-                            "shapes": [
-                                {
-                                    "i": si,
-                                    "label": str(shape_labels[si]) if si < len(shape_labels) else "",
-                                    "body": int(shape_bodies[si]),
-                                    "type": int(shape_types[si]),
-                                    "flag_visible": bool(flag_visible[si]),
-                                    "drawn": bool(draw_mask[si]) if si < len(draw_mask) else bool(flag_visible[si]),
-                                    **look_debug.get(si, {}),
-                                }
-                                for si in range(shape_count)
-                            ],
-                        },
-                        open(dump_path, "w"),
-                        indent=1,
-                    )
+                    with open(dump_path, "w", encoding="utf-8") as _dump_fh:
+                        _json.dump(
+                            {
+                                "shape_count": shape_count,
+                                "body_count": int(model.body_count),
+                                "lights": len(lights),
+                                "light_list": [
+                                    {"type": float(ld.type), "intensity": round(float(ld.intensity), 4),
+                                     "color": [round(float(c), 3) for c in ld.color]}
+                                    for ld in lights
+                                ],
+                                "dome_tint": list(dome_tint),
+                                "dome_hdri": dome_hdri_path,
+                                "dome_hdri_loaded": env_tex_id >= 0,
+                                "dome_hidden_from_camera": bool(getattr(self, "_hide_env_from_camera", False)),
+                                "usd_look": bool(usd_look),
+                                "diagnosis": _scene_dump_diagnosis(self._stage, look_props),
+                                "unpublished_bodies": int(getattr(self, "_unpublished_body_count", 0)),
+                                "shapes": [
+                                    {
+                                        "i": si,
+                                        "label": str(shape_labels[si]) if si < len(shape_labels) else "",
+                                        "body": int(shape_bodies[si]),
+                                        "type": int(shape_types[si]),
+                                        "flag_visible": bool(flag_visible[si]),
+                                        "drawn": bool(draw_mask[si]) if si < len(draw_mask) else bool(flag_visible[si]),
+                                        **look_debug.get(si, {}),
+                                    }
+                                    for si in range(shape_count)
+                                ],
+                            },
+                            _dump_fh,
+                            indent=1,
+                        )
                 except Exception:
                     pass
 
