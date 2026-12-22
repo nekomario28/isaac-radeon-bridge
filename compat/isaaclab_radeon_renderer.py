@@ -24,6 +24,7 @@ import ctypes
 import logging
 import math
 import os
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Sequence
@@ -933,6 +934,34 @@ def _usd_world_pose(stage: Any, prim_path: str, xform_cache: Any = None) -> tupl
         return None
 
 
+def _maybe_stop_viewport_updates() -> bool:
+    """``ISAAC_RADEON_PT_VIEWPORT_UPDATES=0``: stop the Kit viewport's own frames. Under Kit every app update renders
+    the viewport through the active Hydra delegate as well, which nothing looks at in a headless camera run. Left on
+    by default, because ``render_mode="rgb_array"`` (``--video``) reads the viewport."""
+    if os.environ.get("ISAAC_RADEON_PT_VIEWPORT_UPDATES", "").strip().lower() not in ("0", "false", "off"):
+        return False
+    try:
+        from omni.kit.viewport.utility import get_active_viewport  # type: ignore
+
+        viewport = get_active_viewport()
+        if viewport is None:
+            return False
+        viewport.updates_enabled = False
+        logger.info("RadeonPathTracerRenderer: Kit viewport updates are off (ISAAC_RADEON_PT_VIEWPORT_UPDATES=0).")
+        return True
+    except Exception:
+        return False
+
+
+def _mesh_vertex_mark(vertices: Any) -> tuple[int, int] | None:
+    """Fingerprint of a mesh's vertex array (count, CRC-32 of the float32 data), or None if it cannot be read."""
+    try:
+        arr = np.ascontiguousarray(vertices, dtype=np.float32)
+        return (int(arr.size), zlib.crc32(memoryview(arr).cast("B")))
+    except Exception:
+        return None
+
+
 def _usd_world_scale(stage: Any, prim_path: str, xform_cache: Any = None) -> np.ndarray | None:
     """World scale of a prim along its own axes as USD has it now, or None."""
     try:
@@ -1459,6 +1488,17 @@ if _ISAACLAB_AVAILABLE:
         render_scale: float = 1.0
         """Internal path-tracing render scale in [0.5, 1.0] (1.0 = native, 0.67 = 1080p 60 FPS upscaled)."""
 
+        engine_group: str = ""
+        """Label that separates engines. Cameras with equal configs share one renderer, and so one engine, and an
+        engine holds render targets for one tile size: when cameras of different resolutions share it, every camera
+        call frees and reallocates all of them and drops the temporal history. Configs that differ in this label get
+        a renderer, an engine and a scene upload each; use one label per camera resolution."""
+
+        temporal_history: bool = True
+        """Keep the previous frame for the engine's temporal accumulation and reuse (its default). False renders
+        every frame from scratch: a frame then depends on the scene state alone and nothing carries over a reset,
+        at the price of more noise at the same sample count."""
+
         def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
             out = {
                 RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
@@ -1530,6 +1570,11 @@ if _ISAACLAB_AVAILABLE:
             self._dome_tint_cpu: tuple[float, float, float] = (0.72, 0.82, 0.96)
             self._hdri_yaw_rad: float = 0.0
             self._deformable_mesh_refs: list[tuple[int, Any, int]] = []
+            # id(mesh source) -> fingerprint of the vertices the engine holds (see update_geometries)
+            self._mesh_vertex_marks: dict[int, tuple[int, int]] = {}
+            self._always_upload_mesh_vertices = os.environ.get(
+                "ISAAC_RADEON_PT_ALWAYS_UPLOAD_MESHES", ""
+            ).strip().lower() in ("1", "true", "on")
             self._semantic_class_lut_gpu: Any = None
             self._gpu_xform_cache: dict[str, Any] = {}
 
@@ -1566,6 +1611,7 @@ if _ISAACLAB_AVAILABLE:
                 self._rest_pose_buffer = wp.clone(self.backend.model.body_q)
             self._transform_mapping = self._scene_data_provider.create_mapping(mapped_labels)
             self._static_usd_scale0 = self._static_usd_scales_now()  # as the model was built from the stage
+            _maybe_stop_viewport_updates()
 
             lib_path, spv, denoise_spv, aa_spv, gi_spv = resolve_engine_artifacts()
             self._lib = _load_engine_library(lib_path)
@@ -1879,6 +1925,7 @@ if _ISAACLAB_AVAILABLE:
                     refs = getattr(self, "_deformable_mesh_refs", None)
                     if refs is not None:
                         refs.clear()
+                    self._mesh_vertex_marks.clear()
                     self._scene_uploaded = False
                     self._ensure_scene_uploaded()
                     self._usd_look_signature = self._usd_look_signature_now()
@@ -2010,12 +2057,32 @@ if _ISAACLAB_AVAILABLE:
             pass
 
         def update_geometries(self) -> None:
+            """Push changed mesh vertices (deformables) to the engine.
+
+            Every mesh of the model is a candidate, and this is called once per camera per step, so vertices are
+            sent only when they differ from what the engine holds: a rigid scene of 200 meshes otherwise pays 200
+            vertex copies, normal rebuilds and BLAS refits per camera per step for nothing
+            (``ISAAC_RADEON_PT_ALWAYS_UPLOAD_MESHES=1`` restores that)."""
             if not self._scene_uploaded or not self._deformable_mesh_refs:
                 return
+            always = self._always_upload_mesh_vertices
+            marks = self._mesh_vertex_marks
+            checked: dict[int, bool] = {}  # per mesh source, shared by the instances that draw it
             for inst_idx, mesh_src, expected_verts in self._deformable_mesh_refs:
                 verts = getattr(mesh_src, "vertices", None)
                 if verts is None:
                     continue
+                if not always:
+                    key = id(mesh_src)
+                    changed = checked.get(key)
+                    if changed is None:
+                        mark = _mesh_vertex_mark(verts)
+                        changed = mark is None or marks.get(key) != mark
+                        if mark is not None:
+                            marks[key] = mark
+                        checked[key] = changed
+                    if not changed:
+                        continue
                 v_arr = np.asarray(verts, dtype=np.float32).reshape(-1, 3)
                 if v_arr.shape[0] != expected_verts:
                     continue
@@ -2417,6 +2484,10 @@ if _ISAACLAB_AVAILABLE:
                 inst_idx = len(instances)
                 if isinstance(src, newton.Mesh) and src.vertices is not None:
                     self._deformable_mesh_refs.append((inst_idx, src, int(pos_arr.shape[0])))
+                    if id(src) not in self._mesh_vertex_marks:
+                        mark = _mesh_vertex_mark(src.vertices)
+                        if mark is not None:
+                            self._mesh_vertex_marks[id(src)] = mark
 
                 instances.append(
                     _ShapeInstanceRecord(
@@ -2841,6 +2912,16 @@ if _ISAACLAB_AVAILABLE:
 
             n_views = int(render_data.positions_np.shape[0])
             w, h = render_data.width, render_data.height
+            tile = (int(w), int(h), n_views)
+            last_tile = getattr(self, "_last_tile", None)
+            if last_tile is not None and last_tile != tile:
+                _warn_once(
+                    "engine-shared-by-sizes",
+                    f"cameras of different sizes share one engine ({last_tile[0]}x{last_tile[1]} x{last_tile[2]} and "
+                    f"{tile[0]}x{tile[1]} x{tile[2]}), which rebuilds every render target on each camera call. "
+                    "Give each size its own engine: RadeonPathTracerRendererCfg(engine_group=...).",
+                )
+            self._last_tile = tile
             far_clip = render_data.far_clip if render_data.far_clip is not None else float(self.cfg.max_distance)
             outs = render_data.output_data
 
@@ -2877,6 +2958,8 @@ if _ISAACLAB_AVAILABLE:
                 )
                 c_cols = ctypes.c_uint32(1)
                 c_rows = ctypes.c_uint32(1)
+                if not getattr(self.cfg, "temporal_history", True):
+                    self._lib.rpt_reset_accumulation(self._engine, 1)
                 ok = self._lib.rpt_render_batch(
                     self._engine,
                     w,
