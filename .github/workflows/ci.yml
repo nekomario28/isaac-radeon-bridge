@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   static-and-unit-tests:
     name: Static Audit & Pytest
@@ -20,26 +24,44 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install test dependencies
-        run: python3 -m pip install --quiet pytest numpy
-      - name: Run full pytest suite
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-          PYTHONPATH: "."
-        run: python3 -m pytest -p no:cacheprovider tests/
-      - name: Run static audit
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: bash scripts/static-audit.sh
+      - name: Install test & lint dependencies
+        run: python3 -m pip install --quiet pytest numpy ruff pyyaml
+      - name: Check root shell scripts & workflow YAML syntax
+        run: |
+          set -euo pipefail
+          for f in *.sh; do
+            bash -n "$f"
+          done
+          python3 - <<'PY'
+          import pathlib, yaml
+          for p in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              yaml.safe_load(p.read_text(encoding="utf-8"))
+          print("WORKFLOW_YAML_SYNTAX=PASS")
+          PY
+      - name: Check Python fatal lint errors (ruff)
+        run: ruff check --no-cache .
       - name: Verify ZLUDA dual-series upstream patches
         run: bash scripts/verify-zluda-upstream-patch-series.sh
-      - name: Run offline regression suite and verify receipt guard
+      - name: Run offline regression suite (static-audit, pytest, zluda-patches, doctor-json)
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           PYTHONPATH: "."
         run: |
-          bash scripts/run-radeon-regression-suite.sh --offline --json-summary /tmp/ci-offline-receipt.json
-          python3 scripts/check-regression-receipt.py /tmp/ci-offline-receipt.json --expected-profile offline --expected-sha "${GITHUB_SHA}"
+          set -euo pipefail
+          bash scripts/run-radeon-regression-suite.sh --offline \
+            --log-dir /tmp/ci-offline-logs \
+            --json-summary /tmp/ci-offline-receipt.json
+          python3 scripts/check-regression-receipt.py /tmp/ci-offline-receipt.json \
+            --expected-profile offline \
+            --expected-sha "${GITHUB_SHA}"
+      - name: Dump failed gate logs
+        if: failure()
+        run: |
+          for log in /tmp/ci-offline-logs/*.log; do
+            [[ -f "$log" ]] || continue
+            echo "===== $(basename "$log") (tail) ====="
+            tail -n 120 "$log"
+          done
 
   ros2-rolling-colcon:
     name: ROS 2 Rolling Colcon & Pluginlib

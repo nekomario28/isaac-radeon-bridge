@@ -1,30 +1,9 @@
 name: p9-effort
 
+# Manual self-hosted hardware gate (invoked via workflow_dispatch or ci-final-regression.yml;
+# never auto-triggered on fork PRs so external contributors get fast, clean GitHub-hosted CI).
 on:
-  pull_request:
-    branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '**/*p22*'
-      - 'ros2/vulkan_buffer*/**'
-      - '**/*p6*'
-      - '**/*p7*'
-      - '**/*p8*'
-      - '**/*p10*'
-      - '**/*p11*'
-      - '**/*p12*'
-      - '**/*p13*'
-      - '**/*p14*'
-      - '**/*p15*'
-      - '**/*p16*'
-      - '**/*p17*'
-      - '**/*p18*'
-      - '**/*p19*'
-      - '**/*p20*'
-      - '**/*p21*'
   workflow_dispatch:
-
 permissions:
   contents: write
 

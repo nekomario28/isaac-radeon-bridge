@@ -1,17 +1,9 @@
 name: p11-storm-dome-separation
 
+# Manual self-hosted hardware gate (invoked via workflow_dispatch or ci-final-regression.yml;
+# never auto-triggered on fork PRs so external contributors get fast, clean GitHub-hosted CI).
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - 'scripts/classify-p11-dome-separation.py'
-      - 'scripts/p11-probe-storm-dome-separation.py'
-      - 'scripts/run-p11-storm-dome-separation.sh'
-      - 'scripts/run-p11-storm-visual-fidelity.sh'
-      - 'tests/test_p11_dome_separation_classifier.py'
-      - '.github/workflows/p11-storm-dome-separation.yml'
   workflow_dispatch:
-
 permissions:
   contents: read
 

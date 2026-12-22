@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import re
 import subprocess
 import sys
 import unittest
@@ -45,9 +46,7 @@ class CIPhaseImpactTests(unittest.TestCase):
         self.assertEqual(impact.classify(["tests/test_p21_review_safety.py"]), ["p21", "p22"])
 
     def test_p22_only_is_local(self):
-        self.assertEqual(
-            impact.classify(["tools/p22-linux-native-caps.cpp"]), ["p22"]
-        )
+        self.assertEqual(impact.classify(["tools/p22-linux-native-caps.cpp"]), ["p22"])
 
     def test_shared_runtime_file_is_conservative_all(self):
         self.assertEqual(
@@ -66,98 +65,53 @@ class CIPhaseImpactTests(unittest.TestCase):
 
     def test_multiple_phase_changes_union_dependency_closure(self):
         self.assertEqual(
-            impact.classify(
-                ["tools/p18-vulkan-async-lidar.cpp", "tools/p20-zero-copy-interop.cpp"]
-            ),
+            impact.classify(["tools/p18-vulkan-async-lidar.cpp", "tools/p20-zero-copy-interop.cpp"]),
             ["p18", "p19", "p20", "p21", "p22"],
         )
 
-    def test_workflow_paths_ignore_matches_impact_map(self):
-        config = impact.load_map()
-        all_phases = config["hardware_phases"]
-        self.assertIn("**/*.md", config["static_only_patterns"])
-        for phase, filename in WORKFLOWS.items():
-            with self.subTest(phase=phase):
-                text = (ROOT / ".github" / "workflows" / filename).read_text(
-                    encoding="utf-8"
-                )
-                trigger = text[: text.index("\npermissions:")]
-                self.assertIn("pull_request:", trigger)
-                self.assertIn("workflow_dispatch:", trigger)
-                allowed = set(config["workflow_inputs"][phase])
-                if "paths-ignore:" in trigger:
-                    self.assertIn("'docs/**'", trigger)
-                    self.assertIn("'**/*.md'", trigger)
-                    for candidate in all_phases:
-                        pattern = f"'**/*{candidate}*'"
-                        if candidate in allowed:
-                            self.assertNotIn(pattern, trigger)
-                        else:
-                            self.assertIn(pattern, trigger)
-                else:
-                    # Strict allowlist `paths:` trigger: verify it does not match docs, markdown, or unrelated phases.
-                    self.assertIn("paths:", trigger)
-                    self.assertNotIn("'docs/", trigger)
-                    self.assertNotIn(".md'", trigger)
-                    for candidate in all_phases:
-                        if candidate not in allowed:
-                            self.assertNotIn(candidate, trigger)
-
-    def test_historical_workflows_ignore_p22_ros_owned_packages(self):
-        for phase, filename in WORKFLOWS.items():
-            if phase == "p22":
+    def test_self_hosted_workflows_never_trigger_on_pull_requests(self):
+        """All self-hosted hardware workflows must be workflow_dispatch-only so fork PRs stay clean & safe."""
+        wf_dir = ROOT / ".github" / "workflows"
+        for wf in sorted(wf_dir.glob("*.yml")):
+            text = wf.read_text(encoding="utf-8")
+            if "runs-on: self-hosted" not in text:
                 continue
-            with self.subTest(phase=phase):
-                text = (ROOT / ".github" / "workflows" / filename).read_text(
-                    encoding="utf-8"
-                )
+            with self.subTest(workflow=wf.name):
                 trigger = text[: text.index("\npermissions:")]
-                if "paths-ignore:" in trigger:
-                    self.assertIn("'ros2/vulkan_buffer*/**'", trigger)
-                else:
-                    self.assertIn("paths:", trigger)
-                    self.assertNotIn("ros2/vulkan_buffer", trigger)
+                self.assertNotRegex(trigger, re.compile(r"^\s*pull_request\b", re.M))
+                self.assertNotRegex(trigger, re.compile(r"^\s*pull_request_target\b", re.M))
+                self.assertRegex(trigger, re.compile(r"^\s*workflow_dispatch\b", re.M))
 
-    def test_legacy_p22_capability_workflow_ignores_downstream_transport(self):
-        text = (ROOT / ".github" / "workflows" / WORKFLOWS["p22"]).read_text(
-            encoding="utf-8"
-        )
-        trigger = text[: text.index("\npermissions:")]
-        for path in (
-            ".github/workflows/p22-rosidl-buffer-backend.yml",
-            "experiments/sensory_lite/p22_ros_transport_backend.py",
-            "experiments/sensory_lite/vulkan_scene_cache_p22_ros.py",
-            "scripts/classify-p22-native-two-process.py",
-            "scripts/probe-p22-native-two-process.py",
-            "scripts/probe-p22-real-ros-two-process.py",
-            "scripts/run-p22-native-two-process.sh",
-            "tests/p22_scm_broker_serve.cpp",
-            "tests/p22_scm_rights_broker.cpp",
-            "tests/p22_vulkan_receiver_process.cpp",
-            "tests/test_p22_native_two_process_contract.py",
-            "tests/test_p22_real_ros_two_process_contract.py",
-            "tests/test_p22_rosidl_buffer_backend_contract.py",
-            "tools/p22-rosidl-export-bridge.cpp",
-            "ros2/**",
-        ):
-            with self.subTest(path=path):
-                self.assertIn(f"'{path}'", trigger)
+    def test_pr_workflows_are_hosted_minimal_permission_with_concurrency(self):
+        """Every workflow triggered by pull_request must run on GitHub-hosted ubuntu runners with concurrency."""
+        wf_dir = ROOT / ".github" / "workflows"
+        pr_workflows = []
+        for wf in sorted(wf_dir.glob("*.yml")):
+            text = wf.read_text(encoding="utf-8")
+            trigger = text[: text.index("\npermissions:")]
+            if not re.search(r"^\s*pull_request\b", trigger, re.M):
+                continue
+            pr_workflows.append(wf.name)
+            with self.subTest(workflow=wf.name):
+                self.assertNotIn("runs-on: self-hosted", text)
+                self.assertRegex(text, re.compile(r"^concurrency:", re.M), msg=f"{wf.name} missing concurrency block")
+                self.assertRegex(
+                    text,
+                    re.compile(r"^permissions:\n  contents: read\b", re.M),
+                    msg=f"{wf.name} must use read-only contents",
+                )
+        self.assertIn("ci.yml", pr_workflows)
+        self.assertLessEqual(len(pr_workflows), 2, f"Unexpected PR workflows: {pr_workflows}")
 
     def test_p22_workflow_guards_forks_and_uses_canonical_evidence_dir(self):
-        text = (ROOT / ".github" / "workflows" / WORKFLOWS["p22"]).read_text(
-            encoding="utf-8"
-        )
-        self.assertIn(
-            "github.event.pull_request.head.repo.full_name == github.repository", text
-        )
+        text = (ROOT / ".github" / "workflows" / WORKFLOWS["p22"]).read_text(encoding="utf-8")
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
         self.assertIn("mkdir -p .ci/p22", text)
         self.assertIn("git add -f .ci/p22", text)
         self.assertNotIn(".ci/p22-capabilities", text)
 
     def test_final_regression_is_manual_exact_head_sequential_and_attempt_isolated(self):
-        text = (ROOT / ".github" / "workflows" / "ci-final-regression.yml").read_text(
-            encoding="utf-8"
-        )
+        text = (ROOT / ".github" / "workflows" / "ci-final-regression.yml").read_text(encoding="utf-8")
         trigger = text[: text.index("\npermissions:")]
         self.assertIn("workflow_dispatch:", trigger)
         self.assertNotIn("pull_request:", trigger)
@@ -180,6 +134,25 @@ class CIPhaseImpactTests(unittest.TestCase):
         self.assertIn("event=workflow_dispatch", text)
         self.assertIn("head_sha ==", text)
         self.assertIn('test "$conclusion" = "success"', text)
+
+    def test_contributor_onboarding_files_present_and_valid(self):
+        import tomllib
+
+        pr_tmpl = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        self.assertTrue(pr_tmpl.is_file())
+        self.assertIn("run-radeon-regression-suite.sh --offline", pr_tmpl.read_text(encoding="utf-8"))
+
+        contributing = ROOT / "CONTRIBUTING.md"
+        self.assertTrue(contributing.is_file())
+        self.assertIn("run-radeon-regression-suite.sh --offline", contributing.read_text(encoding="utf-8"))
+
+        security = ROOT / "SECURITY.md"
+        self.assertTrue(security.is_file())
+        self.assertIn("workflow_dispatch", security.read_text(encoding="utf-8"))
+
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(pyproject["tool"]["pytest"]["ini_options"]["testpaths"], ["tests"])
+        self.assertIn("E9", pyproject["tool"]["ruff"]["lint"]["select"])
 
 
 if __name__ == "__main__":

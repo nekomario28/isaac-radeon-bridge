@@ -9,6 +9,7 @@ __pycache__/
 *.png
 !docs/assets/*.png
 .pytest_cache/
+.ruff_cache/
 
 extensions/*/bin/*.so*
 

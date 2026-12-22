@@ -1,8 +1,7 @@
 name: repair-provider-source
 
+# Manual maintenance workflow only (previously used for one-off v21 provider source repair).
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
