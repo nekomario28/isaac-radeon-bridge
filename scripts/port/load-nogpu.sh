@@ -68,7 +68,7 @@ python3 -I "$HERE/gpu_watch.py" "$pid" "$OUT/gpu.json" 1 > "$OUT/gpu_watch.txt" 
 wait "$pid"; rc=$?
 wait
 echo "rc=$rc" | tee -a "$OUT/run.txt"
-grep -a -E '^\[load|LOAD_|FRICTION_' "$OUT/kit.log" | tail -20 | cut -c1-700
+grep -a -E '^\[(load|patch)|LOAD_|FRICTION_|PATCH_CHECK' "$OUT/kit.log" | tail -24 | cut -c1-700
 cat "$OUT/gpu_watch.txt"
 echo "results: $OUT"
 exit $rc
