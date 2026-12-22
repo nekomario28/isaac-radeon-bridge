@@ -10,7 +10,32 @@ export PYTHONNOUSERSITE="${PYTHONNOUSERSITE:-1}"
 # registry releases can be API-incompatible with Isaac 6 extensions, so keep
 # every project Kit launch on the known-compatible extension unless a workflow
 # explicitly opts out for a compatibility experiment.
+# The 1.12.0 default applies to Isaac Sim 6.0.x only: isaac_radeon_add_ext_folders() replaces a defaulted
+# value by the omni.warp.core the tree itself ships on any other release (6.2.0 ships 1.17.0, the version
+# Isaac Lab 3.0 needs). An explicit ISAAC_RADEON_WARP_VERSION is always kept.
+if [[ -z "${ISAAC_RADEON_WARP_VERSION:-}" ]]; then
+  export ISAAC_RADEON_WARP_VERSION_DEFAULTED=1
+fi
 export ISAAC_RADEON_WARP_VERSION="${ISAAC_RADEON_WARP_VERSION:-1.12.0}"
+
+# "6.2" from an Isaac Sim tree's VERSION file ("6.2.0-rc.14+release..."); empty when it cannot be read.
+isaac_radeon_isaac_minor_version() {
+  local isaac="$1" v=""
+  [[ -r "$isaac/VERSION" ]] && v="$(head -n1 "$isaac/VERSION" 2>/dev/null)"
+  if [[ "$v" =~ ^([0-9]+)\.([0-9]+) ]]; then
+    printf '%s.%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  fi
+}
+
+# The omni.warp.core version an Isaac Sim tree ships in extscache; empty unless there is exactly one.
+isaac_radeon_shipped_warp_version() {
+  local isaac="$1" d n=0 ver=""
+  for d in "$isaac"/extscache/omni.warp.core-*; do
+    [[ -d "$d" ]] || continue
+    n=$((n + 1)); ver="${d##*/omni.warp.core-}"; ver="${ver%%+*}"
+  done
+  [[ "$n" -eq 1 ]] && printf '%s\n' "$ver"
+}
 
 isaac_radeon_runner_worker_pid() {
   local pid="$$" args parent
@@ -296,19 +321,29 @@ isaac_radeon_add_ext_folders() {
     fi
   done
 
+  local isaac_minor shipped_warp
+  isaac_minor="$(isaac_radeon_isaac_minor_version "$isaac")"
+  if [[ "${ISAAC_RADEON_WARP_VERSION_DEFAULTED:-0}" == "1" && -n "$isaac_minor" && "$isaac_minor" != "6.0" ]]; then
+    shipped_warp="$(isaac_radeon_shipped_warp_version "$isaac")"
+    if [[ -n "$shipped_warp" ]]; then
+      export ISAAC_RADEON_WARP_VERSION="$shipped_warp"
+    fi
+  fi
   if [[ "${ISAAC_RADEON_DISABLE_WARP_PIN:-0}" != "1" ]]; then
     ISAAC_RADEON_EXT_ARGS+=(--enable "omni.warp.core-${ISAAC_RADEON_WARP_VERSION}")
   fi
 
-  # Isaac Sim 6.0.x has an Isaac-specific extension registry in addition to
-  # Kit's default/sdk registries. This is the endpoint used by the official
-  # IsaacSim 6.0 repo_precache_exts configuration. Keep it in the common Kit
-  # launch contract so an evicted Isaac-only package can resolve normally.
+  # Isaac Sim has an Isaac-specific extension registry in addition to Kit's
+  # default/sdk registries, one per release line (isaacsim/prod/6.0, 6.2, ...).
+  # It is the endpoint of the official repo_precache_exts configuration. Keep
+  # it in the common Kit launch contract so an evicted Isaac-only package can
+  # resolve normally. The release line comes from the tree's VERSION file.
   if [[ "${ISAAC_RADEON_DISABLE_ISAAC_REGISTRY:-0}" != "1" ]]; then
+    local registry_line="${isaac_minor:-6.0}"
     ISAAC_RADEON_EXT_ARGS+=(
       --/app/extensions/registryEnabled=1
-      --/exts/omni.kit.registry.nucleus/registries/2/name=isaacsim/prod/6.0
-      --/exts/omni.kit.registry.nucleus/registries/2/url=https://ovextensionsprod.blob.core.windows.net/exts/isaacsim/prod/6.0/shared
+      "--/exts/omni.kit.registry.nucleus/registries/2/name=isaacsim/prod/${registry_line}"
+      "--/exts/omni.kit.registry.nucleus/registries/2/url=https://ovextensionsprod.blob.core.windows.net/exts/isaacsim/prod/${registry_line}/shared"
     )
   fi
 }
