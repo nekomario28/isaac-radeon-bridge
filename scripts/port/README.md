@@ -4,7 +4,8 @@ Tools for answering "what breaks when the bridge meets a new Isaac Sim release" 
 spent, and for handing the result on to the GPU runs. They were written for the 6.0.1 → 6.2.0 port;
 none of them is specific to those two releases.
 
-Everything in this folder runs **without a GPU**. What must follow on the GPU is listed at the end.
+Everything in this folder runs **without a GPU**. What must follow on the GPU, and how far that has got for
+6.2.0, is at the end.
 
 ## The tools
 
@@ -43,7 +44,7 @@ release, so the user's own Kit caches are not touched. The Isaac Sim tree is onl
 Limits of this mode: no ZLUDA, no GPU PhysX, no path tracer, no rendering through the Hydra plugin (it
 loads, but is never asked for a frame), and no Isaac Lab asset (pinned memory). A clean result here means the release is worth GPU time, nothing more.
 
-## Result for 6.0.1 → 6.2.0
+## Result for 6.0.1 → 6.2.0, without a GPU
 
 | Check | 6.0.1 (control) | 6.2.0 before the port commit | 6.2.0 with it |
 |---|---|---|---|
@@ -60,7 +61,7 @@ The remaining WARNs on 6.2.0 are the exact pins in `apps/*.kit` (13 of 76 match)
 modules behind the names the bridge patches (`simulation_app.py`, camera, lidar, replicator, Newton).
 `patch_check.py` shows the patches still apply; whether the patched code behaves needs frames, so the GPU.
 
-## What still needs the GPU
+## On the GPU
 
 In this order; each is cheap to read when it fails.
 
@@ -76,6 +77,31 @@ python3 scripts/probe-zluda-physx-modules.py --physx-gpu "$ISAAC_ROOT"/extscache
 scripts/run-radeon-regression-suite.sh --quick
 scripts/run-radeon-regression-suite.sh --full
 ```
+
+### Result for 6.2.0 on the GPU
+
+Radeon 8060S (Strix Halo, gfx1151), Mesa RADV, ZLUDA. Same checkout; nothing was changed for the GPU.
+
+| Step | Result |
+|---|---|
+| 1. `load_app.py --physics gpu` | `LOAD_OK` in 12 s: Kit 110.4.0, 270 extensions, Warp 1.17.0 lists `cuda:0` as the Radeon through ZLUDA, GPU dynamics on, the body lands. The app's render mode is `HdRadeonRendererPlugin`. |
+| 2. `probe-zluda-physx-modules.py --strict-functions` | 61 of 61 PhysX 110.4 modules load, 485 of 485 functions resolve. |
+| 3. `contact_friction_probe.py --physics gpu` | `FRICTION_OK`: normal 9.81 N, friction −4.905 N (expected 4.905). |
+| 4. `run-radeon-regression-suite.sh --quick` | Stopped early, after 8 of 11 gates. Not completed: `physx-mesh-collisions` (running when stopped), `physx-gpu-cpu-parity`, `pathtracer-v72`. |
+| 4. `run-radeon-regression-suite.sh --full` | Not run. |
+
+What this shows: GPU PhysX through ZLUDA works on 6.2.0 as far as a start, the kernel modules and one
+contact probe go.
+
+What it does not show: **no frame has been rendered inside 6.2.0 yet.** The three quick gates that run
+inside Kit were not completed. The hardware gates that passed before the stop (`kitless-pathtracer`,
+`pathtracer-v73-kitless-v2`, `pathtracer-v73-adversarial`, `isaaclab-cuda-graph`) run in the kitless Isaac
+Lab environment, which does not load Isaac Sim, so they say nothing about the new release.
+
+One gate failed in that run for a reason unrelated to 6.2.0: `pytest`, 1 of 287 tests.
+`test_isaaclab_radeon_sitecustomize_hooks` compares the renderer settings exactly and does not clear
+`ISAAC_RADEON_PT_RENDER_SCALE`, which the caller had exported for the multi-camera gate. Without the
+variable the test passes. Run the offline gates without it.
 
 If the viewport gates fail on 6.2.0 while the offscreen path tracer works, rebuild the USD-dependent
 binaries against the new release's headers (`scripts/bootstrap-usd-dev.sh`, then
