@@ -11,7 +11,7 @@ readme = "README.md"
 
 [dependencies]
 "omni.usd" = {}
-"isaacsim.core.simulation_manager" = { version = "=1.15.6" }
+"isaacsim.core.simulation_manager" = { version = "=1.17.4" }
 "omni.physics.tensors" = {}
 
 [[native.plugin]]
