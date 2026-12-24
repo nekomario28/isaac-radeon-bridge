@@ -1,20 +1,9 @@
 name: p11-storm-viewport
 
+# Manual self-hosted hardware gate (invoked via workflow_dispatch or ci-final-regression.yml;
+# never auto-triggered on fork PRs so external contributors get fast, clean GitHub-hosted CI).
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - 'apps/isaac.radeon.storm.window.kit'
-      - 'scripts/run-storm-window.sh'
-      - 'scripts/probe-pxr-viewport.py'
-      - 'scripts/classify-p11-storm-viewport.py'
-      - 'scripts/classification-field.py'
-      - 'scripts/common-env.sh'
-      - 'scripts/zenity-noninteractive.sh'
-      - 'experiments/sensory_lite/png_lite.py'
-      - '.github/workflows/p11-storm-viewport.yml'
   workflow_dispatch:
-
 permissions:
   contents: write
 

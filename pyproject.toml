@@ -1,0 +1,21 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["-p", "no:cacheprovider"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+exclude = [
+  "_deps",
+  "build",
+  "dist",
+  "results",
+  ".runtime",
+  ".git",
+]
+
+[tool.ruff.lint]
+# Enforce zero-false-positive fatal checks across the repo (syntax, undefined names, invalid syntax)
+# so external PRs get immediate feedback without blocking on historical style debt.
+select = ["E9", "F63", "F7", "F82"]

@@ -1,10 +1,9 @@
 name: runner-health
 
+# Manual self-hosted hardware gate (invoked via workflow_dispatch or ci-final-regression.yml;
+# never auto-triggered on fork PRs so external contributors get fast, clean GitHub-hosted CI).
 on:
-  pull_request:
-    branches: [feat/p18-async-gpu-lidar]
   workflow_dispatch:
-
 permissions:
   contents: read
 

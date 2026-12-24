@@ -1,49 +1,9 @@
 name: p22-linux-native-capabilities
 
+# Manual self-hosted hardware gate (invoked via workflow_dispatch or ci-final-regression.yml;
+# never auto-triggered on fork PRs so external contributors get fast, clean GitHub-hosted CI).
 on:
-  pull_request:
-    branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '**/*p6*'
-      - '**/*p7*'
-      - '**/*p8*'
-      - '**/*p9*'
-      - '**/*p10*'
-      - '**/*p11*'
-      - '**/*p12*'
-      # Phase 2 has its own affected-only hardware gate. Keep the historical
-      # Phase 0/1 capability contract from re-running for transport-overlay work.
-      - 'tools/p22-p21-transport-overlay.cpp'
-      - 'tools/p22-vk-create-device-wrap.cpp'
-      - 'tools/p22-vk-external-memory-wrap.cpp'
-      - 'experiments/sensory_lite/vulkan_scene_cache_p22.py'
-      - 'experiments/sensory_lite/p22_transport_backend.py'
-      - 'scripts/run-p22-phase2-same-allocation.sh'
-      - 'scripts/probe-p22-phase2-same-allocation.py'
-      - 'scripts/classify-p22-phase2-same-allocation.py'
-      - 'tests/test_p22_phase2_same_allocation.py'
-      - '.github/workflows/p22-phase2-same-allocation.yml'
-      # Native two-process and ROS BufferBackend transport are downstream of
-      # the already-proven capability contract and have dedicated correctness gates.
-      - '.github/workflows/p22-rosidl-buffer-backend.yml'
-      - 'experiments/sensory_lite/p22_ros_transport_backend.py'
-      - 'experiments/sensory_lite/vulkan_scene_cache_p22_ros.py'
-      - 'scripts/classify-p22-native-two-process.py'
-      - 'scripts/probe-p22-native-two-process.py'
-      - 'scripts/probe-p22-real-ros-two-process.py'
-      - 'scripts/run-p22-native-two-process.sh'
-      - 'tests/p22_scm_broker_serve.cpp'
-      - 'tests/p22_scm_rights_broker.cpp'
-      - 'tests/p22_vulkan_receiver_process.cpp'
-      - 'tests/test_p22_native_two_process_contract.py'
-      - 'tests/test_p22_real_ros_two_process_contract.py'
-      - 'tests/test_p22_rosidl_buffer_backend_contract.py'
-      - 'tools/p22-rosidl-export-bridge.cpp'
-      - 'ros2/**'
   workflow_dispatch:
-
 permissions:
   contents: write
 
