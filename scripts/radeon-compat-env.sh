@@ -82,6 +82,39 @@ isaac_radeon_preflight_hint() {
   fi
 }
 
+# The caller's Warp pin around a `source common-env.sh`, which sets a default when there is none.
+# save:    remembers the value, whether it was a default of this shell, and nothing else
+# restore: puts back exactly that. A value this shell had only as a default (an earlier
+#          `source common-env.sh` here) goes back as a default: not exported, flag 1. An exported
+#          value came from the environment, so it is explicit whatever flag was inherited with it.
+isaac_radeon_warp_state_save() {
+  _IRB_WARP_VER_WAS_SET=0 _IRB_WARP_VER="" _IRB_WARP_DEFAULTED=0
+  if [[ -v ISAAC_RADEON_WARP_VERSION ]]; then
+    _IRB_WARP_VER_WAS_SET=1
+    _IRB_WARP_VER="$ISAAC_RADEON_WARP_VERSION"
+    if [[ "${ISAAC_RADEON_WARP_VERSION_DEFAULTED:-0}" == "1" \
+          && "$(declare -p ISAAC_RADEON_WARP_VERSION 2>/dev/null)" != "declare -x"* ]]; then
+      _IRB_WARP_DEFAULTED=1
+    fi
+  fi
+}
+
+isaac_radeon_warp_state_restore() {
+  if [[ "${_IRB_WARP_VER_WAS_SET:-0}" == "1" ]]; then
+    if [[ "$_IRB_WARP_DEFAULTED" == "1" ]]; then
+      export -n ISAAC_RADEON_WARP_VERSION 2>/dev/null || true
+      ISAAC_RADEON_WARP_VERSION="$_IRB_WARP_VER"
+    else
+      export ISAAC_RADEON_WARP_VERSION="$_IRB_WARP_VER"
+    fi
+    ISAAC_RADEON_WARP_VERSION_DEFAULTED="$_IRB_WARP_DEFAULTED"
+    export -n ISAAC_RADEON_WARP_VERSION_DEFAULTED
+  else
+    unset ISAAC_RADEON_WARP_VERSION ISAAC_RADEON_WARP_VERSION_DEFAULTED
+  fi
+  unset _IRB_WARP_VER_WAS_SET _IRB_WARP_VER _IRB_WARP_DEFAULTED
+}
+
 isaac_radeon_configure_runtime_env() {
   local root="${1:-$(isaac_radeon_resolve_repo_root)}"
   local isaac="${2:-}"
@@ -116,15 +149,11 @@ isaac_radeon_configure_runtime_env() {
   fi
 
   local py_no_user_was_set=0 saved_py_no_user=""
-  local warp_ver_was_set=0 saved_warp_ver=""
   if [[ -v PYTHONNOUSERSITE ]]; then
     py_no_user_was_set=1
     saved_py_no_user="$PYTHONNOUSERSITE"
   fi
-  if [[ -v ISAAC_RADEON_WARP_VERSION ]]; then
-    warp_ver_was_set=1
-    saved_warp_ver="$ISAAC_RADEON_WARP_VERSION"
-  fi
+  isaac_radeon_warp_state_save
 
   # shellcheck source=scripts/common-env.sh
   source "$root/scripts/common-env.sh"
@@ -142,11 +171,7 @@ isaac_radeon_configure_runtime_env() {
   else
     unset PYTHONNOUSERSITE
   fi
-  if (( warp_ver_was_set == 1 )); then
-    export ISAAC_RADEON_WARP_VERSION="$saved_warp_ver"
-  else
-    unset ISAAC_RADEON_WARP_VERSION
-  fi
+  isaac_radeon_warp_state_restore
 
   export ISAAC_RADEON_BRIDGE_ROOT="$root"
   if [[ -n "$isaac" ]]; then

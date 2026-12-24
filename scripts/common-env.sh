@@ -13,10 +13,20 @@ export PYTHONNOUSERSITE="${PYTHONNOUSERSITE:-1}"
 # The 1.12.0 default applies to Isaac Sim 6.0.x only: isaac_radeon_add_ext_folders() replaces a defaulted
 # value by the omni.warp.core the tree itself ships on any other release (6.2.0 ships 1.17.0, the version
 # Isaac Lab 3.0 needs). An explicit ISAAC_RADEON_WARP_VERSION is always kept.
+#
+# "Defaulted" is a fact about this shell only, so neither the flag nor a defaulted value is exported:
+# a child process decides again from its own environment. Otherwise a child that sets
+# ISAAC_RADEON_WARP_VERSION explicitly would inherit DEFAULTED=1 and lose its pin, and a child that sets
+# nothing would inherit the parent's default as if it were an explicit choice. An explicit value arrives
+# through the environment, keeps its export attribute and so reaches every child.
 if [[ -z "${ISAAC_RADEON_WARP_VERSION:-}" ]]; then
-  export ISAAC_RADEON_WARP_VERSION_DEFAULTED=1
+  export -n ISAAC_RADEON_WARP_VERSION 2>/dev/null || true
+  ISAAC_RADEON_WARP_VERSION="1.12.0"
+  ISAAC_RADEON_WARP_VERSION_DEFAULTED=1
+else
+  ISAAC_RADEON_WARP_VERSION_DEFAULTED=0
 fi
-export ISAAC_RADEON_WARP_VERSION="${ISAAC_RADEON_WARP_VERSION:-1.12.0}"
+export -n ISAAC_RADEON_WARP_VERSION_DEFAULTED
 
 # "6.2" from an Isaac Sim tree's VERSION file ("6.2.0-rc.14+release..."); empty when it cannot be read.
 isaac_radeon_isaac_minor_version() {
@@ -27,14 +37,17 @@ isaac_radeon_isaac_minor_version() {
   fi
 }
 
-# The omni.warp.core version an Isaac Sim tree ships in extscache; empty unless there is exactly one.
+# The omni.warp.core version an Isaac Sim tree ships in extscache; empty when there is none. A tree can
+# hold more than one (a second version cached from the registry): the highest wins.
 isaac_radeon_shipped_warp_version() {
-  local isaac="$1" d n=0 ver=""
+  local isaac="$1" d ver versions=()
   for d in "$isaac"/extscache/omni.warp.core-*; do
     [[ -d "$d" ]] || continue
-    n=$((n + 1)); ver="${d##*/omni.warp.core-}"; ver="${ver%%+*}"
+    ver="${d##*/omni.warp.core-}"; ver="${ver%%+*}"
+    [[ "$ver" =~ ^[0-9]+(\.[0-9]+)*$ ]] && versions+=("$ver")
   done
-  [[ "$n" -eq 1 ]] && printf '%s\n' "$ver"
+  (( ${#versions[@]} > 0 )) || return 0
+  printf '%s\n' "${versions[@]}" | sort -V | tail -n 1
 }
 
 isaac_radeon_runner_worker_pid() {
@@ -326,7 +339,7 @@ isaac_radeon_add_ext_folders() {
   if [[ "${ISAAC_RADEON_WARP_VERSION_DEFAULTED:-0}" == "1" && -n "$isaac_minor" && "$isaac_minor" != "6.0" ]]; then
     shipped_warp="$(isaac_radeon_shipped_warp_version "$isaac")"
     if [[ -n "$shipped_warp" ]]; then
-      export ISAAC_RADEON_WARP_VERSION="$shipped_warp"
+      ISAAC_RADEON_WARP_VERSION="$shipped_warp"   # still a default: not exported, see the top of this file
     fi
   fi
   if [[ "${ISAAC_RADEON_DISABLE_WARP_PIN:-0}" != "1" ]]; then
