@@ -34,16 +34,22 @@ def started(path):
     return out
 
 
-control, new = sys.argv[1], sys.argv[2]
-a, b = signatures(control), signatures(new)
-ea, eb = started(control), started(new)
-print(f"extensions started: control {len(ea)}, new {len(eb)}")
-print(f"  only in new ({len(set(eb) - set(ea))}):", ", ".join(sorted(set(eb) - set(ea))) or "none")
-print(f"  only in control ({len(set(ea) - set(eb))}):", ", ".join(sorted(set(ea) - set(eb))) or "none")
-for level in ("Fatal", "Error", "Warning"):
-    na = [k for k in a if k[0] == level]; nb = [k for k in b if k[0] == level]
-    fresh = [k for k in nb if k not in a]
-    gone = [k for k in na if k not in b]
-    print(f"{level}: control {len(na)} kinds, new {len(nb)} kinds; {len(fresh)} only in new, {len(gone)} only in control")
-    for k in fresh[: (40 if level != "Warning" else 15)]:
-        print(f"   + {b[k][:260]}")
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    control, new = argv[0], argv[1]
+    a, b = signatures(control), signatures(new)
+    ea, eb = started(control), started(new)
+    print(f"extensions started: control {len(ea)}, new {len(eb)}")
+    print(f"  only in new ({len(set(eb) - set(ea))}):", ", ".join(sorted(set(eb) - set(ea))) or "none")
+    print(f"  only in control ({len(set(ea) - set(eb))}):", ", ".join(sorted(set(ea) - set(eb))) or "none")
+    for level in ("Fatal", "Error", "Warning"):
+        na = [k for k in a if k[0] == level]; nb = [k for k in b if k[0] == level]
+        fresh = [k for k in nb if k not in a]
+        gone = [k for k in na if k not in b]
+        print(f"{level}: control {len(na)} kinds, new {len(nb)} kinds; {len(fresh)} only in new, {len(gone)} only in control")
+        for k in fresh[: (40 if level != "Warning" else 15)]:
+            print(f"   + {b[k][:260]}")
+
+
+if __name__ == "__main__":
+    main()

@@ -88,7 +88,6 @@ view = sim_view.create_rigid_contact_view("/World/box", filter_patterns=["/World
 res["frontend"] = frontend
 res["friction_methods"] = sorted(m for m in dir(view) if "friction" in m.lower())
 res["has_net_friction"] = hasattr(view, "get_net_friction_contact_forces")
-dt = float(settings.get("/app/player/targetRunLoopFrequency") or 60.0)
 dt = 1.0 / 60.0
 
 
