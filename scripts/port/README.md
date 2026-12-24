@@ -88,7 +88,7 @@ for the GPU.
 | 1. `load_app.py --physics gpu` | `LOAD_OK` in 12 s: Kit 110.4.0, 270 extensions, Warp 1.17.0 lists `cuda:0` as the Radeon through ZLUDA, GPU dynamics on, the body lands. The app's render mode is `HdRadeonRendererPlugin`. |
 | 2. `probe-zluda-physx-modules.py --strict-functions` | 61 of 61 PhysX 110.4 modules load, 485 of 485 functions resolve. |
 | 3. `contact_friction_probe.py --physics gpu` | `FRICTION_OK`: normal 9.81 N, friction −4.905 N (expected 4.905). |
-| 4. `run-radeon-regression-suite.sh --full` | 15 of 17 gates pass. The two failures are not in the renderer or in PhysX; see below. |
+| 4. `run-radeon-regression-suite.sh --full` | 16 of 17 gates pass. The one failure is a time limit in one example; see below. |
 
 The 17 gates, and whether each one actually starts Isaac Sim 6.2.0:
 
@@ -102,30 +102,15 @@ The 17 gates, and whether each one actually starts Isaac Sim 6.2.0:
 | `pathtracer-v72` | yes | pass |
 | `pathtracer-multicam-rl` | yes | pass |
 | `nav2-closed-loop` | yes | pass |
-| `official-compat` | yes | **fail**, 8 of 11 cases; 11 of 11 once the host has `libxml2.so.2` |
-| `storm-visual-fidelity` | yes | **fail** at the dependency solver; passes with the app file's pins lifted |
+| `storm-visual-fidelity` | yes | pass |
+| `official-compat` | yes | **fail**, 10 of 11 cases: `imu_sensor` exceeds its 120 s limit |
 
 So the path tracer renders inside Kit 110.4 and GPU PhysX matches CPU PhysX there, with the plugin and
 the ZLUDA build made for 6.0.1.
 
-**`official-compat`.** `isaac_sim_full_editor` and `isaac_sim_newton_editor` stop with
-`libxml2.so.2: cannot open shared object file` from `omni.kit.asset_converter`, whose bundled FBX SDK
-asks for that name. This is the host issue in `docs/CACHYOS_COMPAT.md`, not a change in 6.2.0: 6.0.1 needs
-the same on this distribution. With the name present, all 11 cases pass. (Here it was provided by a
-symlink to the extension's own `libxml2.so.16`, the shortcut that document advises against. It lets the
-editors load; FBX import was not tested.) The third case, `imu_sensor`, hit its 120 s limit in the first
-run and passed in 78 s in the second. It also times out on 6.0.1 on this machine. The cause is not found.
+**`official-compat`.** `imu_sensor` runs into its 120 s limit: 10 of the 11 cases pass. It took 78 s in one run of four on this machine and more than 120 s in the other three, and it times out on 6.0.1 here as well, so it is the limit against this example's speed on this APU and not the release. The two editor cases need `libxml2.so.2` on the host (`docs/CACHYOS_COMPAT.md`), as on 6.0.1; here the name came from a symlink to the extension's own `libxml2.so.16`, the shortcut that document advises against, so the editors load and FBX import is untested.
 
-**`storm-visual-fidelity`.** `apps/isaac.radeon.storm.window.kit` pins exact versions, and four of its
-seven are 6.0.1's: `omni.kit.mainwindow` 1.0.3 (6.2.0 has 1.0.4), `omni.kit.viewport.utility` 2.0.1
-(2.1.2), `omni.kit.viewport.window` 109.0.2 (110.0.5) and `omni.usd` 1.16.0 (1.19.11). With those pins
-lifted in a scratch copy, the gate passes on 6.2.0, all four checks. The file is unchanged here because
-`static-audit.sh` holds one version table for every file in `apps/`: re-pinning is one change for all of
-them.
-
-The pytest gate needs `ISAAC_RADEON_PT_RENDER_SCALE` unset: `test_isaaclab_radeon_sitecustomize_hooks`
-compares the renderer settings exactly and does not clear it. Run the offline gates without the
-variable and the hardware gates with whatever the machine needs.
+**`apps/*.kit`.** The exact pins in the 12 app files and the lock table in `static-audit.sh` are 6.2.0's (18 of the 26 pinned extensions changed version). Each app file was also started on 6.2.0 and checked with `audit-runtime-extension-versions.py`: every pin resolves and is the version that loads. Before the re-pin, `storm-visual-fidelity` stopped at the dependency solver.
 
 Beyond the gates, an Isaac Lab manager-based task with two cameras (one of them fisheye) was run on Kit
 through `python.sh` with the `radeon_pathtracer` renderer (`docs/ISAACLAB_ON_RADEON.md`), on 6.2.0 and on 6.0.1:

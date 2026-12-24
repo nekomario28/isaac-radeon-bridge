@@ -12,6 +12,16 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 
 ## [Unreleased]
 
+**Isaac Sim 6.2.0** is the supported release from here on (Kit 110.4, PhysX 110.4.4, Warp 1.17.0); 6.0.1 no longer starts with these app files.
+
+### Changed
+- **App files, extension registry and Warp follow the installed release** (`compat/apps/*.kit`, `scripts/common-env.sh`): the registry line comes from the tree's `VERSION`, and the Warp default is the tree's own `omni.warp.core` outside 6.0.x. An explicit `ISAAC_RADEON_WARP_VERSION` is kept.
+- **`apps/*.kit` exact pins and the `static-audit.sh` lock table** are 6.2.0's.
+- A defaulted `ISAAC_RADEON_WARP_VERSION` is no longer exported to child processes; only an explicit one is.
+
+### Added
+- **`scripts/port/`**: GPU-free checks for porting to a new Isaac Sim release (ABI and kernel inventories, app-file sync, a start without a GPU, plugin and patch checks), with `tests/test_port_tools.py`.
+
 Strix Halo (`gfx1151`, Radeon 8060S) bring-up, ROCm 10.x PyTorch, and Isaac Lab on Kit + GPU PhysX with path-traced cameras.
 
 ### Added
