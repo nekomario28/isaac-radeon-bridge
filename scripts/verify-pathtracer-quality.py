@@ -122,9 +122,28 @@ def region_metrics(img: np.ndarray, ref: np.ndarray) -> dict[str, dict[str, floa
             - rsub[1:-1, :-2]
             - rsub[1:-1, 2:]
         )
+        # 8x box-downsampled Laplacian catches low-frequency 15-40px mottled cloud blotches
+        # that 1:1 3x3 high-frequency Laplacian is blind to.
+        h8, w8 = (sub.shape[0] // 8) * 8, (sub.shape[1] // 8) * 8
+        if h8 >= 24 and w8 >= 24:
+            d8 = sub[:h8, :w8].reshape(h8 // 8, 8, w8 // 8, 8, 3).mean(axis=(1, 3))
+            lap8 = float(
+                np.abs(
+                    4.0 * d8[1:-1, 1:-1]
+                    - d8[:-2, 1:-1]
+                    - d8[2:, 1:-1]
+                    - d8[1:-1, :-2]
+                    - d8[1:-1, 2:]
+                ).mean()
+            )
+        else:
+            lap8 = 0.0
+        dark_pct = float((sub.max(axis=2) < 12.0).mean() * 100.0)
         out[name] = {
             "lap_mean": float(lap.mean()),
             "lap_p95": float(np.percentile(lap, 95)),
+            "lap8": lap8,
+            "dark_pct": dark_pct,
             "ref_lap": float(rlap.mean()),
             "mean_diff": float(sub.mean() - rsub.mean()),
             "psnr": compute_psnr(sub, rsub),
@@ -327,13 +346,18 @@ def main() -> int:
             regs = report["modes"][m]["regions"]
             if regs["red_wall"]["lap_mean"] > 1.2:
                 failures.append(f"{m} red_wall lap={regs['red_wall']['lap_mean']:.2f} > 1.2")
-            if regs["ceiling"]["lap_mean"] > 2.0:
-                failures.append(f"{m} ceiling lap={regs['ceiling']['lap_mean']:.2f} > 2.0")
+            if regs["ceiling"]["lap_mean"] > 2.0 or regs["ceiling"]["lap8"] > 2.2:
+                failures.append(
+                    f"{m} ceiling noisy/blotchy: lap={regs['ceiling']['lap_mean']:.2f}, lap8={regs['ceiling']['lap8']:.2f}"
+                )
+            if regs["back_wall"]["lap8"] > 2.0:
+                failures.append(f"{m} back_wall low-freq blotches: lap8={regs['back_wall']['lap8']:.2f} > 2.0")
             if regs["floor"]["lap_mean"] > 2.0:
                 failures.append(f"{m} floor lap={regs['floor']['lap_mean']:.2f} > 2.0")
-            if regs["glass_sphere"]["lap_mean"] > 2.5 or regs["glass_sphere"]["lap_p95"] > 8.0:
+            if regs["glass_sphere"]["lap_mean"] > 2.5 or regs["glass_sphere"]["lap_p95"] > 8.0 or regs["glass_sphere"]["dark_pct"] > 0.25:
                 failures.append(
-                    f"{m} glass_sphere noisy: lap={regs['glass_sphere']['lap_mean']:.2f}, p95={regs['glass_sphere']['lap_p95']:.1f}"
+                    f"{m} glass_sphere noisy/TIR-black: lap={regs['glass_sphere']['lap_mean']:.2f}, "
+                    f"p95={regs['glass_sphere']['lap_p95']:.1f}, dark%={regs['glass_sphere']['dark_pct']:.2f}%"
                 )
             if abs(regs["floor"]["mean_diff"]) > 8.0:
                 failures.append(f"{m} floor mean bias={regs['floor']['mean_diff']:+.2f} exceeds +/-8.0 vs GT")

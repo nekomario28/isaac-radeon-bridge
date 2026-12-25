@@ -409,9 +409,13 @@ void main() {
         vec3 refr = refract(-V, Nface, eta);
         bool hasRefr = (length(refr) >= 1e-5);
 
-        if (uWf.bounce + 1u < maxBounces) {
+        // Dedicated glass/transmission bounce budget (+6 extra bounces) so grazing TIR rays always exit cleanly!
+        uint glassMaxBounces = min(maxBounces + 6u, 12u);
+        if (uWf.bounce + 1u < glassMaxBounces) {
             uint nextFlags = (rFlags & ~6u) | (2u << 1u) | 1u;
-            if (uWf.bounce == 0u && frontFace && !isThinWalled && rough < 0.06 && hasRefr) {
+            bool allowSplit = ((uWf.bounce <= 1u && frontFace) || (uWf.bounce <= 2u && !frontFace))
+                && !isThinWalled && rough < 0.06 && hasRefr;
+            if (allowSplit) {
                 // Wavefront Split-Fresnel: enqueue BOTH deterministic reflection & refraction (ZERO rayQueryEXT!)
                 if (fresnel > 1e-4) {
                     enqueueNextRay(reflOrig, reflDir, throughput * fresnel, minBounceRough, pixelIdx, rng, nextFlags, totalRayDist, 0.0);
@@ -619,10 +623,11 @@ void main() {
     // World-Space Radiance Hash-Grid Cache (NVIDIA SHaRC early termination on S->D / bounce>=2 + terminal bounce!)
     bool rcWantEarly = radianceCacheActive && !isGlass && effRough >= 0.40 && metallic < 0.5 &&
         ((primaryLobe == 2u && uWf.bounce >= 1u) || (uWf.bounce >= 2u));
-    bool rcWantTail = radianceCacheActive && !isGlass && (uWf.bounce > 0u) && (uWf.bounce + 1u == maxBounces) && effRough >= 0.25;
+    bool rcWantTail = radianceCacheActive && !isGlass && (uWf.bounce > 0u) && (uWf.bounce + 1u >= maxBounces) && effRough >= 0.25;
     if (rcWantEarly || rcWantTail) {
         bool rcValid = false;
-        vec3 cachedInd = rcQuery(hitPos, Nface, uCam.invView[3].xyz, rcWantEarly ? 6.0 : 2.0, rng, rcValid);
+        float minConf = rcWantEarly ? ((primaryLobe == 2u && uWf.bounce >= 1u) ? 3.0 : 6.0) : 2.0;
+        vec3 cachedInd = rcQuery(hitPos, Nface, uCam.invView[3].xyz, minConf, rng, rcValid);
         if (rcValid) {
             vec3 rcKd = (vec3(1.0) - F_view) * (1.0 - metallic);
             vec3 rcTail = throughput * rcKd * albedo * cachedInd;

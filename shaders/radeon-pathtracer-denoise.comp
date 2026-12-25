@@ -305,9 +305,11 @@ void main() {
         float stepI_f = float(uPush.stepSize);
         float sigmaInvZ = max((0.025 + 0.0012 * stepI_f) * invZ0, 1e-5);
 
-        // Diffuse edge-stopping parameters (broad irradiance filter — NO albedo edge blocking!)
+        // Diffuse edge-stopping parameters (broad irradiance filter — NO albedo edge blocking!).
+        // Tighten luma edge-stopping smoothly on wide passes (step >= 8) so dark AO creases don't echo 16px onto bright walls.
         float diffHistBoost = isFirstPass ? mix(1.45, 0.95, clamp((diffHistLen - 1.0) / 14.0, 0.0, 1.0)) : 1.0;
-        float sigmaLDiff = max((0.28 + 3.0 * diffStd + 0.22 * dL0) * diffHistBoost, 0.18);
+        float wideStepLumaTighten = (uPush.stepSize >= 8u) ? 0.72 : 1.0;
+        float sigmaLDiff = max((0.28 + 3.0 * diffStd + 0.22 * dL0) * diffHistBoost * wideStepLumaTighten, 0.14);
 
         // Specular edge-stopping parameters:
         // Tight normal power (~96 at low roughness, ~20 at high roughness) because reflected rays rotate at 2x normal angle!
@@ -333,14 +335,32 @@ void main() {
         int specRad = (!isGlass && r0 < 0.05) ? 1 : 2;
         int loopRad = hasDiffuseEnergy ? 2 : specRad;
 
+        // Deterministic 4x4 interleaved sub-step jitter on wide passes (step >= 8) breaks axis-aligned
+        // straight-line corner crease echo (classic SVGF step-16 ringing) while staying 100% temporally stable!
+        int jitterX = 0;
+        int jitterY = 0;
+        if (stepI >= 8) {
+            const int kBayer4[16] = int[16](
+                 0,  8,  2, 10,
+                12,  4, 14,  6,
+                 3, 11,  1,  9,
+                15,  7, 13,  5
+            );
+            int bx = kBayer4[((gid.y & 3u) << 2u) | (gid.x & 3u)] - 8;
+            int by = kBayer4[(((gid.y + 2u) & 3u) << 2u) | ((gid.x + 1u) & 3u)] - 8;
+            jitterX = (bx * stepI) >> 5;
+            jitterY = (by * stepI) >> 5;
+        }
+
         for (int dy = -loopRad; dy <= loopRad; ++dy) {
-            int oy = dy * stepI;
-            int sy = clamp(int(gid.y) + oy, tileYMin, tileYMax);
-            float ky = kKernel[abs(dy)];
             for (int dx = -loopRad; dx <= loopRad; ++dx) {
-                int ox = dx * stepI;
+                bool isCenterTap = (dx == 0 && dy == 0);
+                int ox = dx * stepI + (isCenterTap ? 0 : jitterX);
+                int oy = dy * stepI + (isCenterTap ? 0 : jitterY);
                 int sx = clamp(int(gid.x) + ox, tileXMin, tileXMax);
+                int sy = clamp(int(gid.y) + oy, tileYMin, tileYMax);
                 float kx = kKernel[abs(dx)];
+                float ky = kKernel[abs(dy)];
                 uint sIdx = uint(sy) * uPush.width + uint(sx);
 
                 vec4 sND = gbufNormalDepth[sIdx];
@@ -348,7 +368,6 @@ void main() {
 
                 float sMet = gbufSpecAlbedo[sIdx].a;
                 bool sIsGlass = (sMet < -0.5);
-                bool isCenterTap = (dx == 0 && dy == 0);
                 vec4 sMom = (isFirstPass && !isCenterTap) ? moments[sIdx] : vec4(0.0);
 
                 // Silhouette background-diffuse tap: when foreground is glass/pure-metal (z0) but

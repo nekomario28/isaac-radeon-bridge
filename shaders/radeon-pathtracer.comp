@@ -1510,6 +1510,8 @@ void evalDirectLightingReSTIR(
 void evalDirectLightingSplit(
     vec3 P, vec3 N, vec3 Ng, vec3 V,
     SurfaceBSDF bsdf,
+    bool useQmcLight,
+    vec2 qmcLightUv,
     inout uint rng,
     out vec3 outDiffIrrad,
     out vec3 outSpecRad) {
@@ -1535,6 +1537,9 @@ void evalDirectLightingSplit(
         int ltype = int(L.posDirType.w + 0.5);
         if (ltype == 4) continue;
 
+        float lu1 = (useQmcLight && sIdx == 0u) ? qmcLightUv.x : rand01(rng);
+        float lu2 = (useQmcLight && sIdx == 0u) ? qmcLightUv.y : rand01(rng);
+
         vec3 lDir = vec3(0.0);
         float lDist = 1e6;
         vec3 li = vec3(0.0);
@@ -1546,8 +1551,8 @@ void evalDirectLightingSplit(
             float sinHalf = max(L.sizeParams.x, 0.005);
             vec3 t, b;
             buildBasis(sunDir, t, b);
-            float r = sqrt(rand01(rng)) * sinHalf;
-            float phi = 2.0 * PI * rand01(rng);
+            float r = sqrt(lu1) * sinHalf;
+            float phi = 2.0 * PI * lu2;
             lDir = normalize(sunDir + t * (r * cos(phi)) + b * (r * sin(phi)));
             lDist = 1e5;
             li = L.colorIntensity.rgb * L.colorIntensity.a;
@@ -1559,8 +1564,8 @@ void evalDirectLightingSplit(
             vec3 dirC = toCenter / dist;
             vec3 t, b;
             buildBasis(dirC, t, b);
-            float r = sqrt(rand01(rng)) * radius;
-            float phi = 2.0 * PI * rand01(rng);
+            float r = sqrt(lu1) * radius;
+            float phi = 2.0 * PI * lu2;
             vec3 samplePos = L.posDirType.xyz + t * (r * cos(phi)) + b * (r * sin(phi));
             vec3 toSample = samplePos - P;
             float sDist2 = dot(toSample, toSample);
@@ -1573,8 +1578,8 @@ void evalDirectLightingSplit(
         } else if (ltype == 2) {
             float w = max(L.sizeParams.x, 0.05);
             float h = max(L.sizeParams.y, 0.05);
-            float sx = (rand01(rng) - 0.5) * w;
-            float sy = (rand01(rng) - 0.5) * h;
+            float sx = (lu1 - 0.5) * w;
+            float sy = (lu2 - 0.5) * h;
             vec3 samplePos = L.posDirType.xyz + L.rightVec.xyz * sx + L.upVec.xyz * sy;
             vec3 lightN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
             vec3 toSample = samplePos - P;
@@ -1589,8 +1594,8 @@ void evalDirectLightingSplit(
             useMis = true;
         } else if (ltype == 3) {
             float radius = max(L.sizeParams.x, 0.05);
-            float r = sqrt(rand01(rng)) * radius;
-            float phi = 2.0 * PI * rand01(rng);
+            float r = sqrt(lu1) * radius;
+            float phi = 2.0 * PI * lu2;
             vec3 samplePos = L.posDirType.xyz + L.rightVec.xyz * (r * cos(phi)) + L.upVec.xyz * (r * sin(phi));
             vec3 lightN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
             vec3 toSample = samplePos - P;
@@ -1774,7 +1779,7 @@ vec3 evalDirectLighting(
     SurfaceBSDF bsdf,
     inout uint rng) {
     vec3 dIrr, sp;
-    evalDirectLightingSplit(P, N, Ng, V, bsdf, rng, dIrr, sp);
+    evalDirectLightingSplit(P, N, Ng, V, bsdf, false, vec2(0.0), rng, dIrr, sp);
     vec3 diffAlb = (bsdf.sheenWeight > 1e-4 || bsdf.sssWeight > 0.01) ? max(bsdf.albedo, vec3(0.05)) : bsdf.albedo;
     return dIrr * diffAlb + sp;
 }
@@ -1940,6 +1945,8 @@ void main() {
     float shiftB1 = rand01(shiftSeed);
     float shiftB2 = rand01(shiftSeed);
     float shiftLobe = rand01(shiftSeed);
+    float shiftLightU = rand01(shiftSeed);
+    float shiftLightV = rand01(shiftSeed);
 
     for (uint s = 0u; s < spp; ++s) {
         uint sampleIdx = ((frameIdx > 0u) ? frameIdx : temporalSeq) * spp + s + 1u;
@@ -2104,7 +2111,12 @@ void main() {
         uint rFlags = ((uCam.counts.w & 2u) != 0u) ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
         float primaryTMin = (lensModel > 0) ? max(EPS, uCam.clipRange.x) : EPS;
         float primaryTMax = clamp(uCam.clipRange.y, primaryTMin + 1e-2, 1e5);
-        for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
+        // Separate dielectric glass/transmission bounce budget (+8 extra steps) so grazing glass
+        // Total Internal Reflection (TIR) rays always escape instead of dying pitch-black at maxBounces!
+        uint opaqueBounces = 0u;
+        uint transBounces = 0u;
+        uint maxSteps = maxBounces + 8u;
+        for (uint bounce = 0u; bounce < maxSteps; ++bounce) {
             float rayTMin = (bounce == 0u) ? primaryTMin : EPS;
             float rayTMax = (bounce == 0u) ? primaryTMax : 1e5;
             rayQueryEXT rq;
@@ -2520,7 +2532,7 @@ void main() {
                 float fresnel = F_Dielectric(cosI, etaI, etaT);
 
                 // Exact Split-Fresnel on primary smooth glass hits AND bounce-1 specular->glass hits
-                // (e.g. glass reflected inside chrome): zero Fresnel coin-flip speckles!
+                // (e.g. glass reflected inside chrome): covers sky, analytical area lights, AND emissive meshes!
                 if ((bounce == 0u || (bounce == 1u && primaryLobe == 2)) && entering && !isThinWalled && roughness < 0.06) {
                     vec3 R = reflect(rayDir, H);
                     if (dot(R, NgFace) <= 0.0) R = reflect(rayDir, NgFace);
@@ -2542,8 +2554,19 @@ void main() {
                     float reflGeomT = reflHitGeom ? rayQueryGetIntersectionTEXT(rqRefl, true) : 1e5;
                     float reflLightT = reflGeomT;
                     vec3 reflLightRad = evalAreaLightIntersection(reflOrig, R, reflGeomT, false, 0.0, true, reflLightT);
-                    if (reflLightT < reflGeomT || !reflHitGeom) {
-                        vec3 reflRad = (reflLightT < reflGeomT) ? reflLightRad : evalEnvironment(R, false, true);
+                    bool canSplitRefl = (reflLightT < reflGeomT || !reflHitGeom);
+                    vec3 reflRad = (reflLightT < reflGeomT) ? reflLightRad : evalEnvironment(R, false, true);
+                    if (!canSplitRefl && reflHitGeom) {
+                        uint rInst = rayQueryGetIntersectionInstanceCustomIndexEXT(rqRefl, true);
+                        uint rPrim = rayQueryGetIntersectionPrimitiveIndexEXT(rqRefl, true);
+                        uint rMatId = resolveTriMaterialId(rInst, instances[rInst].indexOffset, rPrim);
+                        vec4 rEm = materials[rMatId].emissiveStrength;
+                        if (rEm.a > 1e-4 && max(rEm.r, max(rEm.g, rEm.b)) > 1e-4) {
+                            reflRad = rEm.rgb * rEm.a;
+                            canSplitRefl = true;
+                        }
+                    }
+                    if (canSplitRefl) {
                         float rLum = dot(reflRad, vec3(0.2126, 0.7152, 0.0722));
                         if (rLum > 16.0) reflRad *= (16.0 / rLum);
                         vec3 T = refract(rayDir, H, etaI / etaT);
@@ -2556,6 +2579,8 @@ void main() {
                             rayOrig = hitPos - NgFace * EPS * 2.0;
                             rayDir = normalize(T);
                         }
+                        transBounces += 1u;
+                        if (transBounces >= 8u) break;
                         prevWasDelta = true;
                         prevUsedRestir = false;
                         prevBrdfPdf = 0.0;
@@ -2563,10 +2588,101 @@ void main() {
                     }
                 }
 
-                // Stratified Fresnel on primary glass cleanly balances reflection vs refraction across samples
-                float uFresnel = (bounce == 0u && spp >= 2u)
-                    ? ((float(s) + rand01(rng)) / float(spp))
-                    : rand01(rng);
+                // Exact Split-Fresnel on smooth glass internal EXIT (non-TIR): eliminates shattered
+                // 1-SPP coin-flip confetti on internal lamp/sky highlights inside glass & chrome-in-glass!
+                if (!entering && !isThinWalled && roughness < 0.06 && bounce <= 2u && fresnel > 0.005 && fresnel < 0.995) {
+                    vec3 T_exit = refract(rayDir, H, etaI / etaT);
+                    if (dot(T_exit, T_exit) >= 1e-6) {
+                        vec3 R_in = reflect(rayDir, H);
+                        if (dot(R_in, NgFace) <= 0.0) R_in = reflect(rayDir, NgFace);
+                        R_in = normalize(R_in);
+                        vec3 inOrig = hitPos + NgFace * EPS * 2.0;
+                        rayQueryEXT rqIn1;
+                        rayQueryInitializeEXT(rqIn1, uTlas, rFlags, 0xFF, inOrig, EPS, R_in, 1e4);
+                        while (rayQueryProceedEXT(rqIn1)) {}
+                        if (rayQueryGetIntersectionTypeEXT(rqIn1, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                            float tIn1 = rayQueryGetIntersectionTEXT(rqIn1, true);
+                            uint inInst = rayQueryGetIntersectionInstanceCustomIndexEXT(rqIn1, true);
+                            uint inPrim = rayQueryGetIntersectionPrimitiveIndexEXT(rqIn1, true);
+                            uint inMat = resolveTriMaterialId(inInst, instances[inInst].indexOffset, inPrim);
+                            if (materials[inMat].roughnessIorTrans.z > 0.05) {
+                                vec2 b2 = rayQueryGetIntersectionBarycentricsEXT(rqIn1, true);
+                                float bw0 = 1.0 - b2.x - b2.y;
+                                InstanceData inst2 = instances[inInst];
+                                uint ii0 = indices[inst2.indexOffset + inPrim * 3u + 0u] + inst2.vertexOffset;
+                                uint ii1 = indices[inst2.indexOffset + inPrim * 3u + 1u] + inst2.vertexOffset;
+                                uint ii2 = indices[inst2.indexOffset + inPrim * 3u + 2u] + inst2.vertexOffset;
+                                mat3 nMat2 = transpose(mat3(inst2.normalRow0.xyz, inst2.normalRow1.xyz, inst2.normalRow2.xyz));
+                                vec3 ng2L = cross(vertices[ii1].xyz - vertices[ii0].xyz, vertices[ii2].xyz - vertices[ii0].xyz);
+                                vec3 n2L = normals[ii0].xyz * bw0 + normals[ii1].xyz * b2.x + normals[ii2].xyz * b2.y;
+                                vec3 Ng2 = (length(ng2L) > 1e-8) ? normalize(nMat2 * normalize(ng2L)) : -R_in;
+                                vec3 N2 = (length(n2L) > 1e-6) ? normalize(nMat2 * normalize(n2L)) : Ng2;
+                                if (dot(Ng2, R_in) > 0.0) { // exiting glass back to air
+                                    vec3 N2f = -N2;
+                                    vec3 Ng2f = -Ng2;
+                                    if (dot(N2f, Ng2f) < 0.0) N2f = Ng2f;
+                                    float ior2 = max(materials[inMat].roughnessIorTrans.y, 1.01);
+                                    float cos2 = clamp(dot(-R_in, N2f), 0.0, 1.0);
+                                    float f2 = F_Dielectric(cos2, ior2, 1.0);
+                                    vec3 T2 = refract(R_in, N2f, ior2);
+                                    if (dot(T2, T2) >= 1e-6) {
+                                        T2 = normalize(T2);
+                                        vec3 p2 = inOrig + R_in * tIn1 - Ng2f * EPS * 2.0;
+                                        rayQueryEXT rqIn2;
+                                        rayQueryInitializeEXT(rqIn2, uTlas, rFlags, 0xFF, p2, EPS, T2, 1e5);
+                                        while (rayQueryProceedEXT(rqIn2)) {
+                                            if (rayQueryGetIntersectionTypeEXT(rqIn2, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                                                uint cI = rayQueryGetIntersectionInstanceCustomIndexEXT(rqIn2, false);
+                                                uint cP = rayQueryGetIntersectionPrimitiveIndexEXT(rqIn2, false);
+                                                vec2 cB = rayQueryGetIntersectionBarycentricsEXT(rqIn2, false);
+                                                if (checkCandidateAlpha(cI, cP, cB)) rayQueryConfirmIntersectionEXT(rqIn2);
+                                            }
+                                        }
+                                        bool hit2 = (rayQueryGetIntersectionTypeEXT(rqIn2, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+                                        float gT2 = hit2 ? rayQueryGetIntersectionTEXT(rqIn2, true) : 1e5;
+                                        float lT2 = gT2;
+                                        vec3 lRad2 = evalAreaLightIntersection(p2, T2, gT2, false, 0.0, true, lT2);
+                                        bool splitExitOk = (lT2 < gT2 || !hit2);
+                                        vec3 outRad2 = (lT2 < gT2) ? lRad2 : evalEnvironment(T2, false, true);
+                                        if (!splitExitOk && hit2) {
+                                            uint hI = rayQueryGetIntersectionInstanceCustomIndexEXT(rqIn2, true);
+                                            uint hP = rayQueryGetIntersectionPrimitiveIndexEXT(rqIn2, true);
+                                            uint hM = resolveTriMaterialId(hI, instances[hI].indexOffset, hP);
+                                            vec4 hEm = materials[hM].emissiveStrength;
+                                            if (hEm.a > 1e-4 && max(hEm.r, max(hEm.g, hEm.b)) > 1e-4) {
+                                                outRad2 = hEm.rgb * hEm.a;
+                                                splitExitOk = true;
+                                            }
+                                        }
+                                        if (splitExitOk) {
+                                            vec3 sigma2 = -log(max(materials[inMat].glassTintPad.rgb, vec3(0.05))) * 1.2;
+                                            vec3 beer2 = exp(-sigma2 * tIn1);
+                                            float oLum = dot(outRad2, vec3(0.2126, 0.7152, 0.0722));
+                                            if (oLum > 16.0) outRad2 *= (16.0 / oLum);
+                                            sampleSpecDemod += throughput * fresnel * beer2 * (1.0 - f2) * outRad2;
+                                            throughput *= (1.0 - fresnel);
+                                            rayOrig = hitPos - NgFace * EPS * 2.0;
+                                            rayDir = normalize(T_exit);
+                                            transBounces += 1u;
+                                            if (transBounces >= 8u) break;
+                                            prevWasDelta = true;
+                                            prevUsedRestir = false;
+                                            prevBrdfPdf = 0.0;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Stratified Golden-Ratio / R2 QMC Fresnel cleanly balances reflection vs refraction across frames even at 1 SPP
+                float uFresnel = (transBounces == 0u)
+                    ? fract(shiftLobe + float(sampleIdx) * 0.61803398875)
+                    : ((transBounces == 1u)
+                        ? fract(shiftB1 + float(sampleIdx) * 0.7548776662466927)
+                        : rand01(rng));
                 if (uFresnel < fresnel) {
                     vec3 R = reflect(rayDir, H);
                     if (dot(R, NgFace) <= 0.0) R = reflect(rayDir, NgFace);
@@ -2589,6 +2705,8 @@ void main() {
                 if (roughness > 0.06) {
                     minBounceRoughness = max(minBounceRoughness, roughness);
                 }
+                transBounces += 1u;
+                if (transBounces >= 8u) break;
                 prevWasDelta = (roughness <= 0.04);
                 prevUsedRestir = false;
                 prevBrdfPdf = 0.0;
@@ -2702,7 +2820,12 @@ void main() {
                     savedReservoirValid = true;
                 }
             } else {
-                evalDirectLightingSplit(hitPos, Nface, NgFace, V, bsdf, rng, dirDiffIrrad, dirSpecRad);
+                vec2 qmcLightUv = (bounce == 0u)
+                    ? vec2(
+                        fract(shiftLightU + float(sampleIdx) * 0.7548776662466927),
+                        fract(shiftLightV + float(sampleIdx) * 0.5698402909980532))
+                    : vec2(0.0);
+                evalDirectLightingSplit(hitPos, Nface, NgFace, V, bsdf, (bounce == 0u), qmcLightUv, rng, dirDiffIrrad, dirSpecRad);
             }
 
             if (effRough >= 0.12) {
@@ -2737,11 +2860,11 @@ void main() {
                 vec3 rcTail = vec3(0.0);
                 bool rcEarlyTerminate = false;
                 bool rcWantEarly = radianceCacheActive && !sampleIsGlass && effRough >= 0.40 && metallic < 0.5 &&
-                    ((primaryLobe == 2 && bounce >= 1u) || (bounce >= 2u));
-                bool rcWantTail = radianceCacheActive && !sampleIsGlass && (bounce + 1u == maxBounces) && effRough >= 0.25;
+                    ((primaryLobe == 2 && bounce >= 1u) || (opaqueBounces >= 2u));
+                bool rcWantTail = radianceCacheActive && !sampleIsGlass && (opaqueBounces + 1u >= maxBounces) && effRough >= 0.25;
                 if (rcWantEarly || rcWantTail) {
                     bool rcValid = false;
-                    float minConf = rcWantEarly ? 6.0 : 2.0;
+                    float minConf = rcWantEarly ? ((primaryLobe == 2 && bounce >= 1u) ? 3.0 : 6.0) : 2.0;
                     vec3 cachedIndIrrad = rcQueryJittered(hitPos, Nface, camWorldPos, minConf, rand01(rng), rand01(rng), rcValid);
                     if (rcValid) {
                         vec3 rcKd = (vec3(1.0) - F_view) * (1.0 - metallic);
@@ -2780,6 +2903,11 @@ void main() {
                 if (rcEarlyTerminate) {
                     break;
                 }
+            }
+
+            opaqueBounces += 1u;
+            if (opaqueBounces >= maxBounces) {
+                break;
             }
 
             // ── Indirect Bounce Importance Sampling (Clearcoat / Aniso GGX / Diffuse+SSS) ─
@@ -2919,7 +3047,7 @@ void main() {
             rayOrig = nextOrig;
             rayDir = nextDir;
 
-            if (bounce >= 2u) {
+            if (opaqueBounces >= 2u) {
                 vec3 effThru = (primaryLobe == 1)
                     ? (throughput * primaryDiffAlbedo)
                     : ((primaryLobe == 2) ? (throughput * primarySpecAlbedo) : throughput);

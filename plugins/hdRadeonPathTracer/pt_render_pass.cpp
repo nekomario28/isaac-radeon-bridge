@@ -426,7 +426,7 @@ void PathTracerEngine::renderPass(
         const uint32_t maxRays = basePixels + (basePixels >> 1u);
         const uint32_t maxShadows = maxRays * 3u;
         const uint32_t wfSpp = std::max<uint32_t>(sppPerFrame, 1u);
-        const uint32_t wfBounces = std::clamp<uint32_t>(maxBounces, 1u, 10u);
+        const uint32_t wfBounces = std::clamp<uint32_t>(maxBounces + 6u, 1u, 12u);
         // Offsets inside WfCountersBuf: 4 uints + 3*16 uints = 52 uints = 208 bytes
         constexpr VkDeviceSize kOffIndirectIntersect = 52u * sizeof(uint32_t);
         constexpr VkDeviceSize kOffIndirectShade = 56u * sizeof(uint32_t);
@@ -586,13 +586,14 @@ void PathTracerEngine::renderPass(
         vkCmdDispatch(cmd_, gx, gy, 1u);
     }
 
-    // Pass 2: Hybrid Cascaded Split-NRD Pre-Filter (3 passes: step=1,2,4 -> denoisePing/SpecPing)
-    // followed by Vulkan GPU Real-Time WMMA/ALU Neural Reconstruction (-> denoisePong), OR classic 5-pass Split-NRD A-Trous.
+    // Pass 2: Hybrid Cascaded Split-NRD Pre-Filter (5 passes: step=1,2,4,8,16 -> denoisePing/SpecPing;
+    // specular self-caps at step<=4 so passes 4&5 ONLY expand diffuse GI radius to +/-65px, eliminating
+    // low-frequency ceiling/wall blotches!) followed by Vulkan GPU Real-Time WMMA/ALU Neural Reconstruction.
     const bool neuralPreFilter = useNeural && (denoisePipeline_ != VK_NULL_HANDLE);
     int atrousPasses = 0;
     if (useAtrous || neuralPreFilter) {
         atrousPasses = neuralPreFilter
-            ? 3
+            ? 5
             : ((nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3));
         const float blend = (nextAccumSamples < 64u)
             ? 1.0f
