@@ -238,7 +238,7 @@ def make_quad(p0, p1, p2, p3, n) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
     )
 
 
-def make_sphere(cx, cy, cz, r, segs=24, rings=16) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def make_sphere(cx, cy, cz, r, segs=64, rings=32) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """UV sphere with analytic normals, Y-up poles."""
     verts, norms, uvs, idx = [], [], [], []
     for j in range(rings + 1):

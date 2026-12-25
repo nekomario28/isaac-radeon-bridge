@@ -29,7 +29,8 @@ public:
     bool extMemFdSupported() const { return extMemFdSupported_; }
     uint64_t renderTargetGeneration() const { return renderTargetGen_; }
     bool willRunOidn(uint32_t sppPerFrame, bool enableDenoise, uint32_t targetMaxSamples) const {
-        if (!enableDenoise || !oidn_.available() || denoiserMode_ == "atrous" || denoiserMode_ == "off") {
+        if (!enableDenoise || !oidn_.available() || denoiserMode_ == "atrous" || denoiserMode_ == "off" ||
+            denoiserMode_ == "neural" || denoiserMode_ == "neural-wmma" || denoiserMode_ == "neural-alu") {
             return false;
         }
         const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);

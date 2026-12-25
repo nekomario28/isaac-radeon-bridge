@@ -216,27 +216,43 @@ def main() -> int:
         bounces=4, png_name="t2_taau_wmma.png",
     )
 
+    def _roi_lap(img: np.ndarray, fy0: float, fy1: float, fx0: float, fx1: float) -> tuple[float, float]:
+        h, w, _ = img.shape
+        sub = img[int(h * fy0) : int(h * fy1), int(w * fx0) : int(w * fx1)]
+        l_arr = np.abs(4.0 * sub[1:-1, 1:-1] - sub[:-2, 1:-1] - sub[2:, 1:-1] - sub[1:-1, :-2] - sub[1:-1, 2:])
+        return float(l_arr.mean()), float(np.percentile(l_arr, 95))
+
     rc_gain = float(rc_on_img.mean() - rc_off_img.mean())
     wmma_alu_rmse = float(np.sqrt(np.mean((wmma_img - alu_img) ** 2)))
     taau_speedup = atr_ms / max(taau_ms, 1e-3)
     taau_mean_diff = abs(float(taau_img.mean() - wmma_img.mean()))
     wmma_noise_ratio = raw_lap / max(wmma_lap, 1e-3)
     wf_speedup = atr_ms / max(wf_ms, 1e-3)
+    wf_mk_mse = float(np.mean((wf_img - atr_img) ** 2))
+    wf_mk_psnr = float(10.0 * np.log10((255.0 * 255.0) / max(wf_mk_mse, 1e-9)))
+    wmma_glass_lap, wmma_glass_p95 = _roi_lap(wmma_img, 0.46, 0.68, 0.59, 0.72)
+    wf_glass_lap, wf_glass_p95 = _roi_lap(wf_wmma_img, 0.46, 0.68, 0.59, 0.72)
+    post_glass_lap, post_glass_p95 = _roi_lap(post_img, 0.46, 0.68, 0.59, 0.72)
 
     print("\n--- v8.0 RTX-RT 2.0 Parity Summary ---")
     print(f"T1 Radiance Cache GI gain (2b): {rc_gain:+.2f} sRGB (RC_OFF={rc_off_img.mean():.2f}, RC_ON={rc_on_img.mean():.2f})")
-    print(f"T1 PostFX AutoExp mean        : {post_img.mean():.2f} (vs unexposed {wmma_img.mean():.2f})")
+    print(f"T1 PostFX AutoExp mean        : {post_img.mean():.2f} (vs unexposed {wmma_img.mean():.2f}; glass lap={post_glass_lap:.2f}, p95={post_glass_p95:.1f})")
     print(f"T2 TAAU 0.67x->1080p speedup  : {taau_speedup:.2f}x ({taau_ms:.2f} ms = {1000.0/taau_ms:.1f} FPS, |mean diff|={taau_mean_diff:.2f})")
-    print(f"T3 Wavefront SER speedup      : {wf_speedup:.2f}x ({wf_ms:.2f} ms vs MK {atr_ms:.2f} ms; WF+WMMA={wf_wmma_ms:.2f} ms = {1000.0/wf_wmma_ms:.1f} FPS)")
+    print(f"T3 Wavefront SER parity/speed : {wf_mk_psnr:.2f} dB vs MK ({wf_speedup:.2f}x, {wf_ms:.2f} ms vs MK {atr_ms:.2f} ms; WF+WMMA={wf_wmma_ms:.2f} ms, glass lap={wf_glass_lap:.2f})")
     print(f"T4 WMMA vs ALU RMSE           : {wmma_alu_rmse:.4f} / 255")
-    print(f"T4 Trained WMMA noise drop    : {wmma_noise_ratio:.2f}x (raw lap={raw_lap:.2f} -> WMMA lap={wmma_lap:.2f}; {wmma_ms:.2f} ms vs Atrous {atr_ms:.2f} ms)")
+    print(f"T4 Trained WMMA noise drop    : {wmma_noise_ratio:.2f}x (raw lap={raw_lap:.2f} -> WMMA lap={wmma_lap:.2f}, glass lap={wmma_glass_lap:.2f} p95={wmma_glass_p95:.1f}; {wmma_ms:.2f} ms vs Atrous {atr_ms:.2f} ms)")
 
     assert rc_gain >= 0.8, f"Expected positive Radiance Cache GI gain, got {rc_gain}"
     assert np.isfinite(post_img).all() and post_img.mean() > 20.0, "PostFX output invalid"
-    assert wmma_alu_rmse < 0.75, f"WMMA vs ALU parity exceeded 0.75 LSB: {wmma_alu_rmse}"
-    assert wmma_noise_ratio >= 2.0, f"Trained WMMA denoiser did not suppress noise enough: {wmma_noise_ratio}"
+    assert wmma_alu_rmse < 0.50, f"WMMA vs ALU parity exceeded 0.50 LSB: {wmma_alu_rmse}"
+    assert wmma_noise_ratio >= 8.0, f"Trained WMMA denoiser did not suppress noise enough: {wmma_noise_ratio}"
+    assert wmma_glass_lap < 2.5 and wmma_glass_p95 < 8.0, f"WMMA glass noisy: lap={wmma_glass_lap:.2f}, p95={wmma_glass_p95:.1f}"
+    assert post_glass_lap < 2.5 and post_glass_p95 < 8.0, f"PostFX WMMA glass noisy: lap={post_glass_lap:.2f}, p95={post_glass_p95:.1f}"
+    assert wf_glass_lap < 2.5 and wf_glass_p95 < 8.0, f"Wavefront glass noisy: lap={wf_glass_lap:.2f}, p95={wf_glass_p95:.1f}"
     assert taau_speedup >= 1.5 and taau_mean_diff < 5.0, f"TAAU failed speedup/parity: {taau_speedup}x, diff={taau_mean_diff}"
-    assert wf_img.mean() > 80.0 and wf_wmma_img.mean() > 80.0, "Wavefront output unexpectedly dark"
+    assert wf_mk_psnr >= 28.0 and wf_img.mean() > 140.0 and wf_wmma_img.mean() > 140.0, (
+        f"Wavefront physical parity regression: PSNR={wf_mk_psnr:.2f} dB, mean={wf_img.mean():.2f}"
+    )
     print("PATHTRACER_V8_RTXRT2=PASS")
     return 0
 

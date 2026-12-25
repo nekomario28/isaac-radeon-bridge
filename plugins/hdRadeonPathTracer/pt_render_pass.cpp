@@ -404,8 +404,9 @@ void PathTracerEngine::renderPass(
                     (forIndirect ? VkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) : VkPipelineStageFlags(0)),
                 0, 1, &wmb, 0, nullptr, 0, nullptr);
         };
-        const uint32_t maxRays = traceW * traceH;
-        const uint32_t maxShadows = maxRays * 2u;
+        const uint32_t basePixels = traceW * traceH;
+        const uint32_t maxRays = basePixels + (basePixels >> 1u);
+        const uint32_t maxShadows = maxRays * 3u;
         const uint32_t wfSpp = std::max<uint32_t>(sppPerFrame, 1u);
         const uint32_t wfBounces = std::clamp<uint32_t>(maxBounces, 1u, 10u);
         // Offsets inside WfCountersBuf: 4 uints + 3*16 uints = 52 uints = 208 bytes

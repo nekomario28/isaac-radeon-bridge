@@ -759,7 +759,8 @@ void PathTracerEngine::init(
             static_cast<double>(renderScale_));
         isaac_radeon_trace_event("PT_VK", "device_selected", extra);
     }
-    if (denoiserMode_ != "atrous" && denoiserMode_ != "off") {
+    if (denoiserMode_ != "atrous" && denoiserMode_ != "off" &&
+        denoiserMode_ != "neural" && denoiserMode_ != "neural-wmma" && denoiserMode_ != "neural-alu") {
         const bool preferHip = (denoiserMode_ != "oidn-cpu");
         oidn_.init(preferHip);
     }

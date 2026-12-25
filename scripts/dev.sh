@@ -8,6 +8,7 @@
 #   ./scripts/dev.sh test [args...] # Offline pytest + ruff (auto-cleans __pycache__)
 #   ./scripts/dev.sh audit          # Full offline suite: pytest + static-audit + ruff + ZLUDA verify
 #   ./scripts/dev.sh gpu            # Fast (~4s) live RX GPU v8.0 RTX-RT 2.0 probe (no Kit boot!)
+#   ./scripts/dev.sh quality        # 256-SPP unbiased MC Ground-Truth PSNR + 1:1 region quality gate
 #   ./scripts/dev.sh kit            # Live Kit/Hydra regression probes (v73 + restir-gi + v7)
 #   ./scripts/dev.sh docker         # Ubuntu 24.04 portable plugin build (uses cached image)
 #   ./scripts/dev.sh sync-6.2       # Check/sync app files & patches against installed Isaac Sim
@@ -43,7 +44,7 @@ case "$cmd" in
       pytest -q tests/
     fi
     if command -v ruff >/dev/null 2>&1; then
-      ruff check compat/ tests/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/train-radeon-neural-denoiser.py
+      ruff check compat/ tests/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py
     fi
     clean_pyc
     ;;
@@ -53,7 +54,7 @@ case "$cmd" in
     "$ROOT/scripts/static-audit.sh"
     "$ROOT/scripts/verify-zluda-upstream-patch-series.sh"
     if command -v ruff >/dev/null 2>&1; then
-      ruff check compat/ tests/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/train-radeon-neural-denoiser.py
+      ruff check compat/ tests/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py
     fi
     clean_pyc
     echo "DEV_AUDIT=PASS"
@@ -61,6 +62,10 @@ case "$cmd" in
   gpu)
     "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" >/dev/null
     python3 -B "$ROOT/scripts/probe-pathtracer-v8-rtxrt2.py" "$@"
+    ;;
+  quality)
+    "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" >/dev/null
+    python3 -B "$ROOT/scripts/verify-pathtracer-quality.py" "$@"
     ;;
   kit)
     "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" >/dev/null

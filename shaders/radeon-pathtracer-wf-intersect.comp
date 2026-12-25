@@ -80,12 +80,99 @@ layout(std430, binding = 9, set = 0) buffer WfPixAccumQBuf {
     uvec4 wfPixQ[];
 };
 
+layout(std430, binding = 10, set = 0) readonly buffer LightsBuf {
+    LightData lights[];
+};
+
 layout(push_constant) uniform WfPush {
     uint sampleIdx;
     uint bounce;
     uint curQueueParity; // 0 => read rayCount0, 1 => read rayCount1
     uint maxRays;
 } uWf;
+
+float misPowerHeuristic(float pdfA, float pdfB) {
+    float a2 = pdfA * pdfA;
+    float b2 = pdfB * pdfB;
+    return a2 / max(a2 + b2, 1e-12);
+}
+
+// Analytical Area Light Intersection (RectLight, SphereLight, DiskLight) with Veach MIS
+vec3 evalAreaLightIntersection(
+    vec3 ro, vec3 rd, float maxT, float prevBrdfPdf, bool prevWasDelta, out float hitLightT) {
+    hitLightT = maxT;
+    vec3 hitRad = vec3(0.0);
+    uint numLights = min(uCam.counts.x, 512u);
+    bool useCdf = ((uCam.counts.w & 32u) != 0u);
+    float cdfK = max(uCam.dofParams.w, 1.0);
+
+    for (uint i = 0u; i < numLights; ++i) {
+        LightData L = lights[i];
+        if (L.sizeParams.w < 0.5) continue;
+        int ltype = int(L.posDirType.w + 0.5);
+        if (ltype != 1 && ltype != 2 && ltype != 3) continue;
+
+        float t = -1.0;
+        float pdfLight = 0.0;
+        if (ltype == 1) {
+            float radius = max(L.sizeParams.x, 0.02);
+            vec3 oc = ro - L.posDirType.xyz;
+            float b = dot(oc, rd);
+            float c = dot(oc, oc) - radius * radius;
+            float disc = b * b - c;
+            if (disc > 0.0) {
+                float cand = -b - sqrt(disc);
+                if (cand > EPS * 4.0 && cand < hitLightT) {
+                    t = cand;
+                    pdfLight = (t * t) / max(PI * radius * radius, 1e-5);
+                }
+            }
+        } else if (ltype == 2) {
+            vec3 lightN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
+            float denom = dot(rd, lightN);
+            if (abs(denom) > 1e-5) {
+                float cand = dot(L.posDirType.xyz - ro, lightN) / denom;
+                if (cand > EPS * 4.0 && cand < hitLightT) {
+                    vec3 p = ro + rd * cand;
+                    vec3 d = p - L.posDirType.xyz;
+                    float hw = max(L.sizeParams.x, 0.05) * 0.5;
+                    float hh = max(L.sizeParams.y, 0.05) * 0.5;
+                    if (abs(dot(d, L.rightVec.xyz)) <= hw && abs(dot(d, L.upVec.xyz)) <= hh) {
+                        t = cand;
+                        float area = max(L.sizeParams.x, 0.05) * max(L.sizeParams.y, 0.05);
+                        pdfLight = (t * t) / max(area * abs(denom), 1e-5);
+                    }
+                }
+            }
+        } else if (ltype == 3) {
+            vec3 lightN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
+            float denom = dot(rd, lightN);
+            if (abs(denom) > 1e-5) {
+                float cand = dot(L.posDirType.xyz - ro, lightN) / denom;
+                if (cand > EPS * 4.0 && cand < hitLightT) {
+                    vec3 p = ro + rd * cand;
+                    vec3 d = p - L.posDirType.xyz;
+                    float rad = max(L.sizeParams.x, 0.05);
+                    if (dot(d, d) <= rad * rad) {
+                        t = cand;
+                        pdfLight = (t * t) / max(PI * rad * rad * abs(denom), 1e-5);
+                    }
+                }
+            }
+        }
+        if (t > 0.0) {
+            hitLightT = t;
+            float effLightPdf = (useCdf && numLights > 4u)
+                ? (pdfLight * min(cdfK, float(numLights)) / float(numLights))
+                : pdfLight;
+            float wMis = (prevWasDelta || prevBrdfPdf <= 1e-6)
+                ? 1.0
+                : misPowerHeuristic(prevBrdfPdf, effLightPdf);
+            hitRad = (L.colorIntensity.rgb * L.colorIntensity.a) * wMis;
+        }
+    }
+    return hitRad;
+}
 
 vec3 evalSky(vec3 dir) {
     int envTexId = uCam.hdriParams.x;
@@ -140,10 +227,13 @@ void main() {
     vec3 rayOrig = r0.xyz;
     float rayTMin = r0.w;
     vec3 rayDir = r1.xyz;
+    float prevBrdfPdf = r1.w;
     vec3 throughput = r2.xyz;
     uint pixelIdx = floatBitsToUint(r3.x);
     uint rFlags = floatBitsToUint(r3.z);
     uint primaryLobe = (rFlags >> 1u) & 3u;
+    bool prevWasDelta = ((rFlags & 1u) != 0u);
+    bool hitRough = ((rFlags & 8u) != 0u);
 
     float rayTMax = (uWf.bounce == 0u) ? clamp(uCam.clipRange.y, rayTMin + 1e-2, 1e5) : 1e5;
 
@@ -151,12 +241,31 @@ void main() {
     rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsOpaqueEXT, 0xFF, rayOrig, rayTMin, rayDir, rayTMax);
     while (rayQueryProceedEXT(rq)) {}
 
-    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+    bool hitGeom = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+    float geomT = hitGeom ? rayQueryGetIntersectionTEXT(rq, true) : 1e5;
+
+    // Analytical area-light intersection on bounce 1+ (matches Megakernel Veach MIS reflections!)
+    if (uWf.bounce > 0u) {
+        float hitLightT = geomT;
+        vec3 lightRad = evalAreaLightIntersection(rayOrig, rayDir, geomT, prevBrdfPdf, prevWasDelta, hitLightT);
+        if (hitLightT < geomT) {
+            if (uWf.bounce == 1u && primaryLobe == 2u) {
+                atomicMax(wfPixQ[pixelIdx * 3u + 1u].w, uint(clamp(hitLightT * 100.0, 1.0, 65000.0)));
+            }
+            float lLum = dot(lightRad, vec3(0.2126, 0.7152, 0.0722));
+            float maxL = hitRough ? 4.5 : 16.0;
+            if (lLum > maxL) lightRad *= (maxL / lLum);
+            uint qSlot = pixelIdx * 3u + ((primaryLobe == 1u) ? 0u : 1u);
+            atomicAddRgbQ12(qSlot, throughput * lightRad);
+            return;
+        }
+    }
+
+    if (!hitGeom) {
         // Sky / Environment miss: evaluate immediately & retire ray (never enters Shade!)
         vec3 skyRad = evalSky(rayDir);
         if (uWf.bounce > 0u) {
             float sLum = dot(skyRad, vec3(0.2126, 0.7152, 0.0722));
-            bool hitRough = ((rFlags & 8u) != 0u);
             float maxSky = hitRough ? 5.0 : 14.0;
             if (sLum > maxSky) skyRad *= (maxSky / sLum);
             vec3 contrib = throughput * skyRad;
@@ -168,7 +277,10 @@ void main() {
         return;
     }
 
-    float tHit = rayQueryGetIntersectionTEXT(rq, true);
+    float tHit = geomT;
+    if (uWf.bounce == 1u && primaryLobe == 2u) {
+        atomicMax(wfPixQ[pixelIdx * 3u + 1u].w, uint(clamp(tHit * 100.0, 1.0, 65000.0)));
+    }
     uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
     uint primId = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
     vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);

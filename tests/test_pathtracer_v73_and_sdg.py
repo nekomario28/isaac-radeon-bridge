@@ -906,6 +906,9 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertNotIn("bash -lc '", ros2_sh)
 
     def test_shader_nan_sanitization_upscale_tile_clamp_and_restir_gi_moments(self) -> None:
+        color_hdr = (REPO_ROOT / "shaders" / "include" / "color_math.glsl").read_text(encoding="utf-8")
+        self.assertIn("vec3 sanitizeHdr(vec3 x)", color_hdr)
+        self.assertIn("x = sanitizeHdr(x);", color_hdr)
         for shader_name in (
             "radeon-pathtracer.comp",
             "radeon-pathtracer-denoise.comp",
@@ -913,8 +916,12 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
             "radeon-pathtracer-restir-gi.comp",
         ):
             src = (REPO_ROOT / "shaders" / shader_name).read_text(encoding="utf-8")
-            self.assertIn("vec3 sanitizeRadiance(vec3 x)", src, f"missing NaN/Inf guard in {shader_name}")
-            self.assertIn("x = sanitizeRadiance(x);", src, f"acesToneMap not sanitized in {shader_name}")
+            uses_shared_color = '#include "include/color_math.glsl"' in src
+            has_inline_guard = ("vec3 sanitizeRadiance(vec3 x)" in src) and ("x = sanitizeRadiance(x);" in src)
+            self.assertTrue(
+                uses_shared_color or has_inline_guard,
+                f"missing NaN/Inf guard (inline or include/color_math.glsl) in {shader_name}",
+            )
 
         aa_src = (REPO_ROOT / "shaders/radeon-pathtracer-aa.comp").read_text(encoding="utf-8")
         self.assertIn("uint srcTw = (uPush.tileW > 0u) ? uPush.tileW : uPush.width;", aa_src)
@@ -1498,7 +1505,11 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
 
     def test_pathtracer_v0714_grain_and_upscale_aa_guards(self) -> None:
         pt_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
-        den_src = (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+        den_src = (
+            (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+            + "\n"
+            + (REPO_ROOT / "shaders/include/denoise_common.glsl").read_text(encoding="utf-8")
+        )
         aa_src = (REPO_ROOT / "shaders/radeon-pathtracer-aa.comp").read_text(encoding="utf-8")
         vk_src = read_vk_engine_sources()
 
@@ -1509,7 +1520,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("float minDielectricSpec = mix(0.32, 0.15, smoothstep(0.10, 0.55, effRough));", pt_src)
         # 3. SVGF sentinel specular hit-distance guard + mirror/clear-glass-preserving smoothstep blend
         self.assertIn("if (hitDist0 < 500.0 && sHitDist < 500.0)", den_src)
-        self.assertIn("smoothstep(0.022, 0.055, r0)", den_src)
+        self.assertIn("smoothstep(0.022, 0.065, rough)", den_src)
         self.assertIn("if (rough < 0.025) return 0.0;", den_src)
         # 4. Contrast- & noise-gated RCAS + full scaled-frame FXAA edge search
         self.assertIn("float edgeGate = smoothstep(0.035, 0.10, localContrast);", aa_src)
@@ -1530,7 +1541,11 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
     def test_pathtracer_v0715_degrain_and_convergence_fixes(self) -> None:
         """Regression contract for v0.7.15 SVGF/ReSTIR/RCAS/scene-sync/OIDN de-graining fixes."""
         pt_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
-        den_src = (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+        den_src = (
+            (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+            + "\n"
+            + (REPO_ROOT / "shaders/include/denoise_common.glsl").read_text(encoding="utf-8")
+        )
         gi_src = (REPO_ROOT / "shaders/radeon-pathtracer-restir-gi.comp").read_text(encoding="utf-8")
         aa_src = (REPO_ROOT / "shaders/radeon-pathtracer-aa.comp").read_text(encoding="utf-8")
         vk_src = read_vk_engine_sources()
@@ -1547,7 +1562,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("vec3 dCol = (isFirstPass && !isCenterTap && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;", den_src)
         self.assertIn("vec3 sCol = (isFirstPass && !isCenterTap && hasSpecNbClamp) ? min(sTap.rgb, hiSpecNb) : sTap.rgb;", den_src)
         self.assertIn("if (rough < 0.04) return 4.0;", den_src)
-        self.assertIn("float glassChroma = length(sCol - centerSpec) / max(sL0 + 0.18, 0.18);", den_src)
+        self.assertIn("glassChromaWeight(", den_src)
 
         # 2. Path tracer core fixes: camera-center Euclidean depth, metallic demod floor 0.28 + 48.0 clamp,
         #    full-avalanche hashU32 RNG, bounce-1 ReSTIR-DI emissive mesh dedup, unbiased ReSTIR-GI P_elig normalization.

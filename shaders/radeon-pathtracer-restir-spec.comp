@@ -169,12 +169,13 @@ void main() {
 
     float wSum = 0.0;
     float mSum = max(cM, 1.0);
-    float canonMisW = 1.0;
+    float canonMisW = 0.0;
+    int validPairs = 0;
     float winPhat = cPhat;
     bool pickedNeighbor = false;
 
-    // Roughness-adaptive spatial search radius: tight 3px near mirrors, wider 12px on brushed surfaces
-    float searchRad = mix(3.0, 12.0, smoothstep(0.04, 0.45, r0));
+    // Roughness-adaptive spatial search radius: tight 3px near polished metals, wider 10px on brushed surfaces
+    float searchRad = mix(3.0, 10.0, smoothstep(0.06, 0.45, r0));
     float baseAngle = rand01(rng) * 2.0 * PI;
     const int kNeighbors = 4;
 
@@ -212,10 +213,11 @@ void main() {
         float pHatAt0 = luma(nRadM.rgb) * D_GGX(max(dot(n0, Hs), 0.0), alpha0) * NdotL;
         if (pHatAt0 <= 1e-6) continue;
 
-        // Pairwise MIS balance heuristic weight
+        // Unbiased Pairwise MIS balance heuristic (weights across all valid pairs sum strictly to 1.0)
         float misQ = (nM * pHatAt0) / max(nM * pHatAt0 + max(cM, 1.0) * max(cPhat, 1e-6), 1e-6);
-        float wCand = misQ * pHatAt0 * nW * (1.0 / float(kNeighbors));
-        canonMisW += (1.0 - misQ) * (1.0 / float(kNeighbors));
+        float wCand = misQ * pHatAt0 * nW;
+        canonMisW += (1.0 - misQ);
+        validPairs += 1;
         mSum += nM * 0.25;
         wSum += wCand;
         if (rand01(rng) * (wSum + canonMisW * cPhat * cW) < wCand) {
@@ -226,27 +228,32 @@ void main() {
         }
     }
 
-    wSum += canonMisW * cPhat * cW;
+    float invPairs = (validPairs > 0) ? (1.0 / float(validPairs)) : 1.0;
+    float effCanonMisW = (validPairs > 0) ? (canonMisW * invPairs) : 1.0;
+    wSum = wSum * invPairs + effCanonMisW * cPhat * cW;
     float finalW = (winPhat > 1e-6) ? clamp(wSum / max(winPhat, 1e-6), 0.0, 16.0) : 0.0;
 
-    if (pickedNeighbor && finalW > 0.0) {
+    if (pickedNeighbor && finalW > 0.0 && cM > 0.5) {
         vec3 toW = winPos - P0;
         float wDist = length(toW);
         vec3 wDir = toW / max(wDist, 1e-5);
         if (!isVisibleOpaque(P0 + n0 * EPS * 3.0, wDir, max(wDist - max(wDist * 2e-3, EPS * 12.0), EPS))) {
             finalW = 0.0;
         } else {
-            // Energy-preserving gentle variance-reducing blend into specAccum (preserves sharp specular mean)
+            // Direct-preserving indirect delta update:
+            // specAccum holds (DirectSpec + IndirectSpec) while curSpecRes holds bounce-1 IndirectSpec only.
+            // Applying the bounded indirect residual preserves 100% of direct NEE specular reflections!
             vec4 prevSpec = specAccum[idx];
-            float blendS = clamp(0.32 / max(prevSpec.a, 1.0), 0.08, 0.35);
-            vec3 resampled = clamp(winRad * clamp(finalW, 0.25, 2.5), vec3(0.0), vec3(32.0));
-            // Guard against firefly spikes relative to local specular luminance
-            float prevL = max(luma(prevSpec.rgb), 0.05);
-            float resL = luma(resampled);
-            if (resL > prevL * 3.0 + 0.5) {
-                resampled *= (prevL * 3.0 + 0.5) / max(resL, 1e-5);
+            float blendS = clamp(0.28 / max(prevSpec.a, 1.0), 0.04, 0.28);
+            vec3 resampledInd = clamp(winRad * clamp(finalW, 0.5, 1.5), vec3(0.0), vec3(32.0));
+            vec3 canonInd = clamp(cRadM.rgb, vec3(0.0), vec3(32.0));
+            float refL = max(luma(canonInd), max(luma(prevSpec.rgb), 0.05));
+            float resL = luma(resampledInd);
+            if (resL > refL * 2.5 + 0.35) {
+                resampledInd *= (refL * 2.5 + 0.35) / max(resL, 1e-5);
             }
-            vec3 newSpec = mix(prevSpec.rgb, resampled, blendS);
+            vec3 deltaInd = resampledInd - canonInd;
+            vec3 newSpec = max(prevSpec.rgb + deltaInd * blendS, vec3(0.0));
             specAccum[idx] = vec4(newSpec, prevSpec.a);
             float newL = luma(newSpec);
             vec4 mom = moments[idx];

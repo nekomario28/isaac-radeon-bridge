@@ -155,6 +155,87 @@ def build_training_scenes():
     return scenes
 
 
+def atrous_prefilter_torch(
+    img_d: torch.Tensor,
+    img_s: torch.Tensor,
+    normals: torch.Tensor,
+    depth: torch.Tensor,
+    rough: torch.Tensor,
+    is_glass: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """3-pass Split-NRD A-Trous pre-filter (step=1,2,4) matching Hybrid Cascaded WMMA inputs."""
+    device = img_d.device
+    H, W, _ = img_d.shape
+    luma_w = torch.tensor([0.2126, 0.7152, 0.0722], device=device)
+    inv_z0 = 1.0 / depth.clamp(min=1e-3)
+    k3 = [0.375, 0.25, 0.0625]
+    ys = torch.arange(H, device=device)
+    xs = torch.arange(W, device=device)
+
+    cur_d, cur_s = img_d, img_s
+    t_spec = ((rough - 0.025) / 0.425).clamp(0.0, 1.0)
+    spec_norm_pow = torch.where(is_glass, torch.full_like(rough, 16.0), 96.0 + (20.0 - 96.0) * (t_spec * t_spec * (3.0 - 2.0 * t_spec)))
+    t_blend = ((rough - 0.022) / 0.043).clamp(0.0, 1.0)
+    spec_blend = torch.where(is_glass, torch.ones_like(rough), t_blend * t_blend * (3.0 - 2.0 * t_blend))
+
+    for step in (1, 2, 4):
+        d_sum = torch.zeros_like(cur_d)
+        s_sum = torch.zeros_like(cur_s)
+        d_w = torch.zeros((H, W), device=device)
+        s_w = torch.zeros((H, W), device=device)
+        c_dl = (cur_d * luma_w).sum(dim=-1)
+        c_sl = (cur_s * luma_w).sum(dim=-1)
+        sigma_iz = ((0.025 + 0.0012 * step) * inv_z0).clamp(min=1e-5)
+        sigma_ld = (0.35 + 0.22 * c_dl).clamp(min=0.18)
+        sigma_ls = (0.28 + 0.25 * c_sl).clamp(min=0.12)
+        run_spec = is_glass | (rough >= 0.085) | ((rough >= 0.025) & (step <= 2))
+        is_clear_glass = is_glass & (rough < 0.06)
+
+        for dy in range(-2, 3):
+            sy = (ys + dy * step).clamp(0, H - 1)
+            for dx in range(-2, 3):
+                sx = (xs + dx * step).clamp(0, W - 1)
+                kw = k3[abs(dx)] * k3[abs(dy)]
+                sz = depth[sy][:, sx]
+                sn = normals[sy][:, sx]
+                valid = sz <= 5e4
+                n_dot = (normals * sn).sum(dim=-1).clamp(min=0.0)
+                valid = valid & (n_dot >= 0.45)
+                d_iz = ((1.0 / sz.clamp(min=1e-3)) - inv_z0).abs() / sigma_iz
+                w_base = torch.where(valid, kw * torch.exp(-(d_iz * d_iz).clamp(max=40.0)), torch.zeros_like(d_iz))
+
+                sd = cur_d[sy][:, sx]
+                w_d = w_base * (n_dot.clamp(min=1e-5) ** 64.0) * torch.exp(-(((sd * luma_w).sum(dim=-1) - c_dl).abs() / sigma_ld).clamp(max=40.0))
+                d_sum = d_sum + sd * w_d.unsqueeze(-1)
+                d_w = d_w + w_d
+
+                if abs(dx) <= 2 and abs(dy) <= 2:
+                    sr = rough[sy][:, sx]
+                    sg = is_glass[sy][:, sx]
+                    ss = cur_s[sy][:, sx]
+                    s_valid = valid & run_spec & (sg == is_glass)
+                    dr = (rough - sr).abs()
+                    g_chroma = torch.linalg.norm(ss - cur_s, dim=-1) / (c_sl + 0.18).clamp(min=0.18)
+                    w_ls = torch.where(
+                        is_clear_glass,
+                        torch.exp(-(g_chroma * 2.4).clamp(max=40.0)),
+                        torch.exp(-(((ss * luma_w).sum(dim=-1) - c_sl).abs() / sigma_ls).clamp(max=40.0)),
+                    )
+                    w_s = torch.where(
+                        s_valid,
+                        w_base * (n_dot.clamp(min=1e-5) ** spec_norm_pow) * torch.exp(-(dr * dr * 22.0).clamp(max=40.0)) * w_ls,
+                        torch.zeros_like(w_base),
+                    )
+                    s_sum = s_sum + ss * w_s.unsqueeze(-1)
+                    s_w = s_w + w_s
+
+        cur_d = torch.where(d_w.unsqueeze(-1) > 1e-5, d_sum / d_w.clamp(min=1e-5).unsqueeze(-1), cur_d)
+        filt_s = torch.where(s_w.unsqueeze(-1) > 1e-5, s_sum / s_w.clamp(min=1e-5).unsqueeze(-1), cur_s)
+        cur_s = cur_s + (filt_s - cur_s) * spec_blend.unsqueeze(-1)
+
+    return cur_d, cur_s
+
+
 def bilateral_pyramid_torch(
     img_d: torch.Tensor,  # [H, W, 3]
     img_s: torch.Tensor,  # [H, W, 3]
@@ -163,14 +244,18 @@ def bilateral_pyramid_torch(
     rough: torch.Tensor,  # [H, W]
     is_glass: torch.Tensor,  # [H, W] bool
 ):
-    """Exact GPU PyTorch mirror of `computeBilateralDisk` in `neural-wmma.comp` / `neural-alu.comp`."""
+    """Exact GPU PyTorch mirror of `computeBilateralDisk` + `denoise_common.glsl`."""
     device = img_d.device
     H, W, _ = img_d.shape
     luma_w = torch.tensor([0.2126, 0.7152, 0.0722], device=device)
 
     inv_z0 = 1.0 / depth.clamp(min=1e-3)
     sigma_inv_z = (0.04 * inv_z0).clamp(min=1e-4)
-    spec_norm_pow = 96.0 + (20.0 - 96.0) * rough.clamp(0.0, 1.0)
+    t_np = ((rough - 0.025) / 0.425).clamp(0.0, 1.0)
+    spec_norm_pow = torch.where(is_glass, torch.full_like(rough, 16.0), 96.0 + (20.0 - 96.0) * (t_np * t_np * (3.0 - 2.0 * t_np)))
+    t_ns = ((rough - 0.035) / 0.245).clamp(0.0, 1.0)
+    neural_spec_s = torch.where(is_glass, torch.full_like(rough, 0.55), t_ns * t_ns * (3.0 - 2.0 * t_ns))
+    is_clear_glass = is_glass & (rough < 0.06)
     c_d_lum = (img_d * luma_w).sum(dim=-1)
     c_s_lum = (img_s * luma_w).sum(dim=-1)
 
@@ -188,7 +273,8 @@ def bilateral_pyramid_torch(
         s_sum = torch.zeros_like(img_s)
         d_w = torch.zeros((H, W), device=device)
         s_w = torch.zeros((H, W), device=device)
-        spec_scale = torch.ones_like(rough) if is_s0 else (0.25 + 0.75 * (rough * 2.5).clamp(0.0, 1.0))
+        spec_scale = torch.ones_like(rough) if is_s0 else neural_spec_s
+        allow_spec = is_glass | (rough >= 0.085) | torch.full_like(is_glass, is_s0)
 
         for ox, oy in offs:
             sy = (ys + oy).clamp(0, H - 1)
@@ -210,15 +296,17 @@ def bilateral_pyramid_torch(
 
             s_r = rough[sy][:, sx]
             s_g = is_glass[sy][:, sx]
-            s_valid = valid & (s_g == is_glass)
+            s_valid = valid & allow_spec & (s_g == is_glass)
             s_s = img_s[sy][:, sx]
             dr = (rough - s_r).abs()
+            g_chroma = torch.linalg.norm(s_s - img_s, dim=-1) / (c_s_lum + 0.18).clamp(min=0.18)
             s_lum_diff = ((s_s * luma_w).sum(dim=-1) - c_s_lum).abs() / (c_s_lum + 0.25).clamp(min=0.25)
-            w_s = torch.where(
-                s_valid,
+            w_s_raw = torch.where(
+                is_clear_glass,
+                w_sp * w_z * (n_dot.clamp(min=1e-5) ** spec_norm_pow) * torch.exp(-(g_chroma * 2.6).clamp(max=40.0)),
                 w_sp * w_z * (n_dot.clamp(min=1e-5) ** spec_norm_pow) * torch.exp(-(dr * dr * 40.0 + s_lum_diff * (1.2 / spec_scale.clamp(min=0.25))).clamp(max=40.0)),
-                torch.zeros_like(w_z),
             )
+            w_s = torch.where(s_valid, w_s_raw, torch.zeros_like(w_z))
             s_sum = s_sum + s_s * w_s.unsqueeze(-1)
             s_w = s_w + w_s
 
@@ -461,9 +549,10 @@ def main() -> int:
     feats_list, d_scales_list, s_scales_list, gt_d_list, gt_s_list, mirror_list = [], [], [], [], [], []
     with torch.no_grad():
         for s in raw_samples:
-            ds, ss = bilateral_pyramid_torch(s["nd"], s["ns"], s["norm"], s["depth"], s["rough"], s["glass"])
-            d0, d1, d3, d7 = s["nd"], ds[0], ds[1], ds[2]
-            s0, s1, s3, s7 = s["ns"], ss[0], ss[1], ss[2]
+            pref_d, pref_s = atrous_prefilter_torch(s["nd"], s["ns"], s["norm"], s["depth"], s["rough"], s["glass"])
+            ds, ss = bilateral_pyramid_torch(pref_d, pref_s, s["norm"], s["depth"], s["rough"], s["glass"])
+            d0, d1, d3, d7 = pref_d, ds[0], ds[1], ds[2]
+            s0, s1, s3, s7 = pref_s, ss[0], ss[1], ss[2]
             valid = s["depth"] <= 5e4
             ld0, ls0 = torch.log1p(d0), torch.log1p(s0)
             ld3, ls3 = torch.log1p(d3), torch.log1p(s3)
@@ -476,9 +565,9 @@ def main() -> int:
                 ((ld7 - ld0) * luma_w).sum(dim=-1, keepdim=True),
                 s["dstd"].clamp(0.0, 4.0).unsqueeze(-1),
                 torch.where(s["glass"], torch.full_like(s["rough"], -1.0), s["rough"]).unsqueeze(-1),
-                torch.full_like(s["rough"], s["hist_conf"]).unsqueeze(-1),
+                torch.full_like(s["rough"], 0.5).unsqueeze(-1),
             ], dim=-1)
-            is_mirror = ((~s["glass"]) & (s["rough"] < 0.025)) | (s["glass"] & (s["rough"] < 0.04))
+            is_mirror = (~s["glass"]) & (s["rough"] < 0.025)
             feats_list.append(feat[valid])
             d_scales_list.append(torch.stack([d0[valid], d1[valid], d3[valid], d7[valid]], dim=1))
             s_scales_list.append(torch.stack([s0[valid], s1[valid], s3[valid], s7[valid]], dim=1))

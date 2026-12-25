@@ -18,6 +18,10 @@
 //    written into outDiff (for FXAA / linear readback) and optional ACES Float16Vec4 outHalfRgba4.
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/color_math.glsl"
+#include "include/denoise_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -75,43 +79,9 @@ layout(push_constant) uniform DenoisePush {
 
 const float kKernel[3] = float[3](0.375, 0.25, 0.0625);
 
-float luma(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
-
-vec3 sanitizeRadiance(vec3 x) {
-    return vec3(
-        (isnan(x.r) || isinf(x.r)) ? 0.0 : clamp(x.r, 0.0, 65504.0),
-        (isnan(x.g) || isinf(x.g)) ? 0.0 : clamp(x.g, 0.0, 65504.0),
-        (isnan(x.b) || isinf(x.b)) ? 0.0 : clamp(x.b, 0.0, 65504.0)
-    );
-}
-
-vec3 acesToneMap(vec3 x) {
-    x = sanitizeRadiance(x);
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
 // Legacy helper retained for clean semantic readability of diffuse demodulation domain
 vec3 computeDemodFactor(vec4 ar) {
     return max(ar.rgb, vec3(0.0));
-}
-
-float maxSpecFilterStep(float rough, bool isGlass) {
-    if (isGlass) {
-        if (rough < 0.04) return 4.0;
-        return (rough < 0.14) ? 4.0 : 8.0;
-    }
-    if (rough < 0.025) return 0.0;
-    if (rough < 0.06) return 2.0;
-    if (rough < 0.14) return 4.0;
-    if (rough < 0.28) return 8.0;
-    return 16.0;
 }
 
 void main() {
@@ -138,7 +108,7 @@ void main() {
     vec4 cEmit = emitGbuf[idx];
 
     bool isSky = cND.w > 5e4;
-    bool isGlass = (cSA.a < -0.5);
+    bool isGlass = isGlassSurface(cSA.a);
     float r0 = clamp(cAR.a, 0.0, 1.0);
     float m0 = clamp(cSA.a, 0.0, 1.0);
     float hitDist0 = max(cEmit.a, 0.0);
@@ -345,7 +315,7 @@ void main() {
             ? 1.0
             : clamp(hitDist0 / max(0.18 * z0 + hitDist0, 1e-4), 0.25, 1.0);
         float specLobeScale = smoothstep(0.025, 0.18, r0) * mix(0.65, 1.0, hitDistFactor);
-        float specNormalPow = mix(96.0, 20.0, smoothstep(0.025, 0.45, r0));
+        float specNormalPow = specNormalPower(r0, isGlass);
         float roughSigmaScale = mix(2.2, 3.6, smoothstep(0.03, 0.35, r0));
         float specHistBoost = isFirstPass ? mix(1.65, 1.0, clamp((specHistLen - 1.0) / 12.0, 0.0, 1.0)) : 1.0;
         float sigmaLSpec = max((0.16 + roughSigmaScale * specStd + 0.20 * sL0) * mix(0.68, 1.30, specLobeScale) * specHistBoost, 0.12);
@@ -433,14 +403,13 @@ void main() {
                         float dHit = abs(hitDist0 - sHitDist) / max(0.55 * max(hitDist0, sHitDist), 0.25);
                         wHit = exp(-min(dHit * dHit, 8.0) * (1.0 - r0) * 0.35);
                     }
-                    float wNS = isGlass ? pow(nDot, 16.0) : pow(nDot, specNormalPow);
+                    float wNS = pow(nDot, specNormalPow);
                     float sL = abs(sL0 - luma(sCol)) / sigmaLSpec;
                     float wLS = exp(-sL);
                     if (isGlass && r0 < 0.06) {
                         // Preserve sharp specular highlights & color-refraction silhouettes inside optical glass
                         // while smoothly denoising noisy refracted diffuse GI interiors.
-                        float glassChroma = length(sCol - centerSpec) / max(sL0 + 0.18, 0.18);
-                        wLS = exp(-glassChroma * 2.4);
+                        wLS = glassChromaWeight(sCol, centerSpec, sL0, 2.4);
                     }
                     float ws = wBase * wNS * wR * wM * wHit * wLS;
                     sSum += sCol * ws;
@@ -457,9 +426,7 @@ void main() {
         }
         if (runSpecFilter && sWSum > 1e-5) {
             vec3 filtS = sSum / sWSum;
-            float specEffBlend = isGlass
-                ? clamp(uPush.blendFactor, 0.0, 1.0)
-                : clamp(uPush.blendFactor * smoothstep(0.022, 0.055, r0), 0.0, 1.0);
+            float specEffBlend = specEffectiveBlend(uPush.blendFactor, r0, isGlass);
             outSpecCol = mix(centerSpec, filtS, specEffBlend);
             outSpecVar = sVarW2Sum / (sWSum * sWSum);
         }

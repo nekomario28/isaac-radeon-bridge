@@ -133,9 +133,15 @@ def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
     from _pathtracer_src import read_vk_engine_sources
 
     vk_src = read_vk_engine_sources()
+    common = (REPO_ROOT / "shaders" / "include" / "denoise_common.glsl").read_text(encoding="utf-8")
     den = (REPO_ROOT / "shaders" / "radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
     wmma = (REPO_ROOT / "shaders" / "radeon-pathtracer-neural-wmma.comp").read_text(encoding="utf-8")
     alu = (REPO_ROOT / "shaders" / "radeon-pathtracer-neural-alu.comp").read_text(encoding="utf-8")
+    spec_res = (REPO_ROOT / "shaders" / "radeon-pathtracer-restir-spec.comp").read_text(encoding="utf-8")
+    wf_int = (REPO_ROOT / "shaders" / "radeon-pathtracer-wf-intersect.comp").read_text(encoding="utf-8")
+    wf_shd = (REPO_ROOT / "shaders" / "radeon-pathtracer-wf-shade.comp").read_text(encoding="utf-8")
+    wf_shw = (REPO_ROOT / "shaders" / "radeon-pathtracer-wf-shadow.comp").read_text(encoding="utf-8")
+    post = (REPO_ROOT / "shaders" / "radeon-pathtracer-post.comp").read_text(encoding="utf-8")
 
     # Hybrid Cascaded Split-NRD pre-filter (step=1,2,4) feeds Vulkan WMMA/ALU neural reconstruction
     assert "const bool neuralPreFilter = useNeural && (denoisePipeline_ != VK_NULL_HANDLE);" in vk_src
@@ -143,9 +149,26 @@ def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
     assert "bool prefiltered = ((uPush.flags & 2u) != 0u);" in wmma
     assert "bool prefiltered = ((uPush.flags & 2u) != 0u);" in alu
 
-    # Clear optical glass interior denoising with chroma edge-stop (preserves highlights & refracted boundaries)
-    assert "float glassChroma = length(sCol - centerSpec) / max(sL0 + 0.18, 0.18);" in den
-    assert "float specEffBlend = isGlass" in den
-    for src in (wmma, alu):
-        assert "bool isMirror = (!isGlass && r0 < 0.025);" in src
-        assert "float glassChroma = length(sS - cS0) / max(cSLum + 0.18, 0.18);" in src
+    # Single-source denoise_common.glsl prevents glass/mirror/chrome drift across denoise/wmma/alu
+    assert "float glassChromaWeight(" in common
+    assert "float specEffectiveBlend(" in common
+    assert "bool isMirrorSurface(" in common
+    for src in (den, wmma, alu):
+        assert '#include "include/denoise_common.glsl"' in src
+        assert "glassChromaWeight(" in src
+
+    # Specular ReSTIR uses normalized Pairwise MIS + direct-preserving indirect delta (zero direct reflection erasure)
+    assert "float canonMisW = 0.0;" in spec_res
+    assert "vec3 deltaInd = resampledInd - canonInd;" in spec_res
+
+    # Wavefront physical parity: emissive mesh lights (type 7), analytical area-light MIS, Split-Fresnel glass, glass shadow transmittance
+    assert "evalAreaLightIntersection(" in wf_int
+    assert "else if (ltype == 7)" in wf_shd
+    assert "Wavefront Split-Fresnel" in wf_shd
+    assert "traceShadowTransmittance(" in wf_shw
+
+    # Exposure-aware bloom prefilter
+    assert "vec3 exposedHdr = sanitizeHdr(" in post
+
+    # Neural denoiser modes never eagerly initialize or fall back to CPU OIDN
+    assert 'denoiserMode_ == "neural"' in vk_src

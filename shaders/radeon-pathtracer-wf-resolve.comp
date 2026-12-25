@@ -147,10 +147,11 @@ void main() {
     float specHistLen = 1.0;
     float specM1 = curSpecLum;
     float specM2 = curSpecLum * curSpecLum;
+    float frameSpecHitDist = (specQ.w > 0u) ? (float(specQ.w) * 0.01) : 500.0;
     vec4 outND = frameND;
     vec4 outAR = frameAR;
     vec4 outSA = frameSA;
-    vec4 outEmit = vec4(frameEmit, 100.0);
+    vec4 outEmit = vec4(frameEmit, frameSpecHitDist);
 
     if (frameIdx > 0u) {
         vec4 prevTot = accumPixels[pixelIdx];
@@ -179,7 +180,11 @@ void main() {
             if (onL > 1e-4) outND.xyz /= onL;
             outAR = mix(gbufAlbedo[pixelIdx], frameAR, alphaStatic);
             outSA = mix(gbufSpecAlbedo[pixelIdx], frameSA, alphaStatic);
-            outEmit = vec4(mix(emitGbuf[pixelIdx].rgb, frameEmit, alphaStatic), 100.0);
+            float prevHitD = emitGbuf[pixelIdx].a;
+            float mergedHitD = (frameSpecHitDist < 500.0 && prevHitD < 500.0)
+                ? mix(prevHitD, frameSpecHitDist, alphaStatic)
+                : min(prevHitD, frameSpecHitDist);
+            outEmit = vec4(mix(emitGbuf[pixelIdx].rgb, frameEmit, alphaStatic), mergedHitD);
         }
     } else if (temporalActive && primaryHitCount > 0u) {
         vec4 pClip = uCam.prevViewProj * vec4(primaryPrevWorldPos, 1.0);

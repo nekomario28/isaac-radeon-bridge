@@ -120,11 +120,13 @@ void PathTracerEngine::ensureRenderTargets(uint32_t w, uint32_t h, uint32_t outW
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             false, false);
-        wfRayBuf_[0] = makeDevSsbo(pixels * 4u * 4u * sizeof(float));
-        wfRayBuf_[1] = makeDevSsbo(pixels * 4u * 4u * sizeof(float));
-        wfHitBuf_ = makeDevSsbo(pixels * 2u * 4u * sizeof(float));
-        wfSortedHitBuf_ = makeDevSsbo(pixels * sizeof(uint32_t));
-        wfShadowBuf_ = makeDevSsbo(pixels * 2u * 3u * 4u * sizeof(float));
+        // 1.5x pixel capacity allows exact Split-Fresnel glass reflection+refraction without queue overflow
+        const VkDeviceSize maxWfRays = pixels + (pixels >> 1u);
+        wfRayBuf_[0] = makeDevSsbo(maxWfRays * 4u * 4u * sizeof(float));
+        wfRayBuf_[1] = makeDevSsbo(maxWfRays * 4u * 4u * sizeof(float));
+        wfHitBuf_ = makeDevSsbo(maxWfRays * 2u * 4u * sizeof(float));
+        wfSortedHitBuf_ = makeDevSsbo(maxWfRays * sizeof(uint32_t));
+        wfShadowBuf_ = makeDevSsbo(maxWfRays * 3u * 3u * 4u * sizeof(float));
         wfPixQBuf_ = makeDevSsbo(pixels * 3u * 4u * sizeof(uint32_t));
         wfPixGbufBuf_ = makeDevSsbo(pixels * 4u * 4u * sizeof(float));
         wfPixStateBuf_ = makeDevSsbo(pixels * 2u * 4u * sizeof(float));
@@ -514,9 +516,9 @@ void PathTracerEngine::updateDescriptors() {
             }
             vkUpdateDescriptorSets(device_, 6, ws.data(), 0, nullptr);
         }
-        // 2. wfIntersectSets_[0..1] (0=TLAS, 1=UBO, 2..4=SSBO, 5=textures, 6..9=SSBO)
+        // 2. wfIntersectSets_[0..1] (0=TLAS, 1=UBO, 2..4=SSBO, 5=textures, 6..10=SSBO)
         for (uint32_t q = 0; q < 2u; ++q) {
-            std::array<VkDescriptorBufferInfo, 10> bis{{
+            std::array<VkDescriptorBufferInfo, 11> bis{{
                 {VK_NULL_HANDLE, 0, 0},
                 {camUbo_.buffer, 0, camUbo_.size},
                 {instancesBuf_.buffer, 0, instancesBuf_.size},
@@ -527,15 +529,16 @@ void PathTracerEngine::updateDescriptors() {
                 {wfHitBuf_.buffer, 0, wfHitBuf_.size},
                 {wfCountersBuf_.buffer, 0, wfCountersBuf_.size},
                 {wfPixQBuf_.buffer, 0, wfPixQBuf_.size},
+                {lightsBuf_.buffer, 0, lightsBuf_.size},
             }};
-            std::array<VkWriteDescriptorSet, 10> ws{};
+            std::array<VkWriteDescriptorSet, 11> ws{};
             ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[0].pNext = &aw;
             ws[0].dstSet = wfIntersectSets_[q];
             ws[0].dstBinding = 0;
             ws[0].descriptorCount = 1;
             ws[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-            for (uint32_t b = 1u; b < 10u; ++b) {
+            for (uint32_t b = 1u; b < 11u; ++b) {
                 ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 ws[b].dstSet = wfIntersectSets_[q];
                 ws[b].dstBinding = b;
@@ -549,7 +552,7 @@ void PathTracerEngine::updateDescriptors() {
                     ws[b].pBufferInfo = &bis[b];
                 }
             }
-            vkUpdateDescriptorSets(device_, 10, ws.data(), 0, nullptr);
+            vkUpdateDescriptorSets(device_, 11, ws.data(), 0, nullptr);
         }
         // 3. wfSortSet_ (0..2=SSBO)
         {
@@ -619,21 +622,24 @@ void PathTracerEngine::updateDescriptors() {
             }
             vkUpdateDescriptorSets(device_, 29, ws.data(), 0, nullptr);
         }
-        // 5. wfShadowSet_ (0=TLAS, 1..3=SSBO)
+        // 5. wfShadowSet_ (0=TLAS, 1..6=SSBO: shadowQueue, counters, pixQ, instances, materials, triMaterials)
         {
-            std::array<VkDescriptorBufferInfo, 3> bis{{
+            std::array<VkDescriptorBufferInfo, 6> bis{{
                 {wfShadowBuf_.buffer, 0, wfShadowBuf_.size},
                 {wfCountersBuf_.buffer, 0, wfCountersBuf_.size},
                 {wfPixQBuf_.buffer, 0, wfPixQBuf_.size},
+                {instancesBuf_.buffer, 0, instancesBuf_.size},
+                {materialsBuf_.buffer, 0, materialsBuf_.size},
+                {triMaterialsBuf_.buffer, 0, triMaterialsBuf_.size},
             }};
-            std::array<VkWriteDescriptorSet, 4> ws{};
+            std::array<VkWriteDescriptorSet, 7> ws{};
             ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[0].pNext = &aw;
             ws[0].dstSet = wfShadowSet_;
             ws[0].dstBinding = 0;
             ws[0].descriptorCount = 1;
             ws[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-            for (uint32_t b = 0; b < 3u; ++b) {
+            for (uint32_t b = 0; b < 6u; ++b) {
                 ws[b + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 ws[b + 1].dstSet = wfShadowSet_;
                 ws[b + 1].dstBinding = b + 1u;
@@ -641,7 +647,7 @@ void PathTracerEngine::updateDescriptors() {
                 ws[b + 1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 ws[b + 1].pBufferInfo = &bis[b];
             }
-            vkUpdateDescriptorSets(device_, 4, ws.data(), 0, nullptr);
+            vkUpdateDescriptorSets(device_, 7, ws.data(), 0, nullptr);
         }
         // 6. wfResolveSets_[0..1] (0=UBO, 1..20=SSBO)
         for (uint32_t parity = 0; parity < 2u; ++parity) {
@@ -1210,13 +1216,13 @@ void PathTracerEngine::initWavefront(
         for (uint32_t i = 1; i < 6; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         buildSimple(b, {}, 1, sizeof(WfPushConstants), rayPath, wfRaygenLayout_, wfRaygenPool_, &wfRaygenSet_, wfRaygenPipelineLayout_, wfRaygenShader_, wfRaygenPipeline_, "wf-raygen");
     }
-    // 2. wf-intersect (0=TLAS, 1=UBO, 2..4=SSBO, 5=textures, 6..9=SSBO)
+    // 2. wf-intersect (0=TLAS, 1=UBO, 2..4=SSBO, 5=textures, 6..10=SSBO)
     {
-        std::vector<VkDescriptorSetLayoutBinding> b(10);
-        std::vector<VkDescriptorBindingFlags> fl(10, 0);
+        std::vector<VkDescriptorSetLayoutBinding> b(11);
+        std::vector<VkDescriptorBindingFlags> fl(11, 0);
         b[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         b[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 2; i < 10; ++i) {
+        for (uint32_t i = 2; i < 11; ++i) {
             if (i == 5) {
                 b[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
                 fl[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
@@ -1247,11 +1253,11 @@ void PathTracerEngine::initWavefront(
         }
         buildSimple(b, fl, 2, sizeof(WfPushConstants), shdPath, wfShadeLayout_, wfShadePool_, wfShadeSets_.data(), wfShadePipelineLayout_, wfShadeShader_, wfShadePipeline_, "wf-shade");
     }
-    // 5. wf-shadow (0=TLAS, 1..3=SSBO)
+    // 5. wf-shadow (0=TLAS, 1..6=SSBO)
     {
-        std::vector<VkDescriptorSetLayoutBinding> b(4);
+        std::vector<VkDescriptorSetLayoutBinding> b(7);
         b[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 1; i < 4; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 1; i < 7; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         buildSimple(b, {}, 1, 0u, shwPath, wfShadowLayout_, wfShadowPool_, &wfShadowSet_, wfShadowPipelineLayout_, wfShadowShader_, wfShadowPipeline_, "wf-shadow");
     }
     // 6. wf-resolve (0=UBO, 1..20=SSBO)

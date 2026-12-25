@@ -169,15 +169,26 @@ void runBloomDownsample() {
     int maxX = min(minX + int(tw), int(uPush.width)) - 1;
     int maxY = min(minY + int(th), int(uPush.height)) - 1;
 
+    // Threshold bloom in physically exposed HDR space when Auto-Exposure is active
+    float expScale = max(uPush.baseExposure, 0.01);
+    if ((uPush.flags & 1u) != 0u) {
+        float adapted = uintBitsToFloat(expData[64]);
+        if (!isnan(adapted) && !isinf(adapted) && adapted > 0.01) {
+            expScale = clamp(adapted, 0.15, 6.0);
+        }
+    }
+    float invExpScale = 1.0 / expScale;
+
     vec3 sum = vec3(0.0);
     float wSum = 0.0;
     for (int dy = 0; dy <= 1; ++dy) {
         int cy = clamp(sy + dy, minY, maxY);
         for (int dx = 0; dx <= 1; ++dx) {
             int cx = clamp(sx + dx, minX, maxX);
-            vec3 b = bloomPrefilter(inHdr[uint(cy) * uPush.width + uint(cx)].rgb, uPush.bloomThreshold);
+            vec3 exposedHdr = sanitizeHdr(inHdr[uint(cy) * uPush.width + uint(cx)].rgb) * expScale;
+            vec3 b = bloomPrefilter(exposedHdr, uPush.bloomThreshold) * invExpScale;
             // Karis weight 1/(1 + luma) eliminates subpixel firefly boiling
-            float kw = 1.0 / (1.0 + luma(b));
+            float kw = 1.0 / (1.0 + luma(b * expScale));
             sum += b * kw;
             wSum += kw;
         }

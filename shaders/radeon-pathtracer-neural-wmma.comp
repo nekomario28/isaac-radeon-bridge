@@ -13,6 +13,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "include/color_math.glsl"
+#include "include/denoise_common.glsl"
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -100,7 +101,7 @@ void computeBilateralDisk(
     float sW = 0.0;
     float invZ0 = 1.0 / max(z0, 1e-3);
     float sigmaInvZ = max(0.04 * invZ0, 1e-4);
-    float specNormPow = mix(96.0, 20.0, clamp(r0, 0.0, 1.0));
+    float specNormPow = specNormalPower(r0, isGlass);
     uint cIdx = uint(p.y) * uPush.width + uint(p.x);
     vec3 cD0 = sanitizeHdr(inDiff[cIdx].rgb);
     vec3 cS0 = sanitizeHdr(inSpec[cIdx].rgb);
@@ -121,7 +122,8 @@ void computeBilateralDisk(
         ivec2(-7,2), ivec2(7,-2), ivec2(2,7), ivec2(-2,-7));
 
     int count = (scaleMode == 0) ? 9 : ((scaleMode == 1) ? 13 : 17);
-    float specScale = (scaleMode == 0) ? 1.0 : mix(0.25, 1.0, clamp(r0 * 2.5, 0.0, 1.0));
+    float specScale = (scaleMode == 0) ? 1.0 : neuralSpecScale(r0, isGlass);
+    bool allowSpecAtScale = isGlass || (r0 >= 0.085) || (scaleMode == 0);
 
     for (int i = 0; i < count; ++i) {
         ivec2 off = (scaleMode == 0) ? kOff1[i] : ((scaleMode == 1) ? kOff3[i] : kOff7[i]);
@@ -146,14 +148,13 @@ void computeBilateralDisk(
         dW += wD;
 
         float sr = gbufAlbedo[sIdx].a;
-        bool sGlass = (gbufSpecAlbedo[sIdx].a < -0.5);
-        if (sGlass == isGlass) {
+        bool sGlass = isGlassSurface(gbufSpecAlbedo[sIdx].a);
+        if (allowSpecAtScale && (sGlass == isGlass)) {
             vec3 sS = sanitizeHdr(inSpec[sIdx].rgb);
             float dr = abs(r0 - sr);
             float wS;
             if (isGlass && r0 < 0.06) {
-                float glassChroma = length(sS - cS0) / max(cSLum + 0.18, 0.18);
-                wS = wSpatial * wZ * pow(nDot, 16.0) * exp(-glassChroma * 2.6);
+                wS = wSpatial * wZ * pow(nDot, specNormPow) * glassChromaWeight(sS, cS0, cSLum, 2.6);
             } else {
                 float sLumDiff = abs(luma(sS) - cSLum) / max(cSLum + 0.25, 0.25);
                 wS = wSpatial * wZ * pow(nDot, specNormPow) * exp(-dr * dr * 40.0 - sLumDiff * (1.2 / max(specScale, 0.25)));
@@ -220,7 +221,7 @@ void main() {
     vec4 cAR = gbufAlbedo[idx];
     vec4 cSA = gbufSpecAlbedo[idx];
     bool isSky = cND.w > 5e4;
-    bool isGlass = cSA.a < -0.5;
+    bool isGlass = isGlassSurface(cSA.a);
     float r0 = cAR.a;
     float nLen = length(cND.xyz);
     vec3 n0 = (nLen > 1e-4) ? (cND.xyz / nLen) : vec3(0.0, 0.0, 1.0);
@@ -229,7 +230,7 @@ void main() {
         vec4 cD = inDiff[idx];
         vec4 cS = inSpec[idx];
         vec4 cEm = emitGbuf[idx];
-        bool isMirror = (!isGlass && r0 < 0.025);
+        bool isMirror = isMirrorSurface(isGlass, r0);
         vec3 d0 = sanitizeHdr(cD.rgb);
         vec3 s0 = sanitizeHdr(cS.rgb);
         vec3 d1 = d0, s1 = s0, d3 = d0, s3 = s0;
