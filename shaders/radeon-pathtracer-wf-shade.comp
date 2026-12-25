@@ -321,7 +321,7 @@ void main() {
     if (uWf.bounce == 0u) {
         vec3 camWorldPos = uCam.invView[3].xyz;
         float primaryCamDist = isOrtho ? tHit : length(hitPos - camWorldPos);
-        primaryDiffAlb = isGlass ? vec3(0.0) : max(albedo, vec3(0.05));
+        primaryDiffAlb = (isGlass || metallic >= 0.99) ? vec3(0.0) : max(albedo, vec3(0.05));
         primarySpecAlb = isGlass ? vec3(1.0) : mix(vec3(1.0), max(albedo, vec3(0.28)), metallic);
 
         // Accumulate G-buffer across samples in wfPixGbuf

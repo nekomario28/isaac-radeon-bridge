@@ -149,11 +149,19 @@ void main() {
     float shiftX = rand01(shiftSeed);
     float shiftY = rand01(shiftSeed);
 
+    bool useCameraWideJitter = ((uCam.counts.w & 8192u) != 0u);
     uint qmcIdx = ((frameIdx > 0u) ? frameIdx : temporalSeq) * spp + uWf.sampleIdx + 1u;
-    float jx = fract(shiftX + float(qmcIdx) * 0.7548776662466927);
-    float jy = fract(shiftY + float(qmcIdx) * 0.5698402909980532);
-    float fx = 0.5 + tentFilter(jx) * 0.75;
-    float fy = 0.5 + tentFilter(jy) * 0.75;
+    float fx;
+    float fy;
+    if (useCameraWideJitter) {
+        fx = 0.5 + uCam.clipRange.z;
+        fy = 0.5 + uCam.clipRange.w;
+    } else {
+        float jx = fract(shiftX + float(qmcIdx) * 0.7548776662466927);
+        float jy = fract(shiftY + float(qmcIdx) * 0.5698402909980532);
+        fx = 0.5 + tentFilter(jx) * 0.75;
+        fy = 0.5 + tentFilter(jy) * 0.75;
+    }
     float u = (float(gid.x) + fx) / float(width);
     float v = (float(gid.y) + fy) / float(height);
     if (uCam.counts.z != 0u) v = 1.0 - v;

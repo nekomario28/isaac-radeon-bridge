@@ -122,10 +122,13 @@ void computeBilateralDisk(
         float sigmaR2 = (scaleMode == 0) ? 2.0 : ((scaleMode == 1) ? 12.0 : 48.0);
         float wSpatial = exp(-dist2 / sigmaR2);
         vec3 sD = sanitizeHdr(inDiff[sIdx].rgb);
-        float dLumDiff = abs(luma(sD) - cDLum) / max(cDLum + 0.35, 0.35);
-        float wD = wSpatial * wZ * pow(nDot, 28.0) * exp(-dLumDiff * 0.65);
-        dSum += sD * wD;
-        dW += wD;
+        vec3 sAlbRgb = gbufAlbedo[sIdx].rgb;
+        if (max(sAlbRgb.r, max(sAlbRgb.g, sAlbRgb.b)) > 1e-4) {
+            float dLumDiff = abs(luma(sD) - cDLum) / max(cDLum + 0.35, 0.35);
+            float wD = wSpatial * wZ * pow(nDot, 28.0) * exp(-dLumDiff * 0.65);
+            dSum += sD * wD;
+            dW += wD;
+        }
 
         float sr = gbufAlbedo[sIdx].a;
         bool sGlass = isGlassSurface(gbufSpecAlbedo[sIdx].a);

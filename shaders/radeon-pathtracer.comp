@@ -1871,6 +1871,7 @@ void main() {
     bool restirGiHasPrev = ((uCam.counts.w & 1024u) != 0u);
     bool sceneHasMeshLights = ((uCam.counts.w & 2048u) != 0u);
     bool radianceCacheActive = ((uCam.counts.w & 4096u) != 0u);
+    bool useCameraWideJitter = ((uCam.counts.w & 8192u) != 0u);
     vec3 camWorldPos = vInvView[3].xyz;
 
     // Full-avalanche per-pixel + temporalSeq hash eliminates the ~24.5% linear-XOR pixel collisions.
@@ -1880,6 +1881,8 @@ void main() {
     vec3 frameRadiance = vec3(0.0);
     vec3 frameDiffSum = vec3(0.0);
     vec3 frameSpecSum = vec3(0.0);
+    vec3 frameDiffRadSum = vec3(0.0);
+    vec3 frameSpecRadSum = vec3(0.0);
     vec3 frameEmitSum = vec3(0.0);
     vec3 frameDiffAlbSum = vec3(0.0);
     vec3 frameSpecAlbSum = vec3(0.0);
@@ -1889,6 +1892,13 @@ void main() {
     float minSpecHitDist = 1e4;
     uint specGeomDistCount = 0u;
     uint glassHitCount = 0u;
+    // Foreground-dominant silhouette G-buffer: never average foreground sphere & background wall depths/normals!
+    float fgBestDist = 1e9;
+    vec4 fgNormalDist = vec4(0.0, 0.0, 0.0, 1e5);
+    float fgRough = 1.0;
+    float fgMetal = 0.0;
+    bool fgIsGlass = false;
+    bool sampleStraddledSilhouette = false;
 
     float primaryDepth = 1.0;
     ivec2 primaryIds = ivec2(-1, -1);
@@ -1933,11 +1943,20 @@ void main() {
 
     for (uint s = 0u; s < spp; ++s) {
         uint sampleIdx = ((frameIdx > 0u) ? frameIdx : temporalSeq) * spp + s + 1u;
-        float jx = fract(shiftX + float(sampleIdx) * 0.7548776662466927);
-        float jy = fract(shiftY + float(sampleIdx) * 0.5698402909980532);
-        // 1.5px-wide Tent filter importance sampling eliminates stair-step jaggies while keeping fine CAD edges sharp
-        float fx = 0.5 + tentFilter(jx) * 0.75;
-        float fy = 0.5 + tentFilter(jy) * 0.75;
+        float fx;
+        float fy;
+        if (useCameraWideJitter) {
+            // Uniform camera-wide Halton(2,3) jitter for post-denoise DLAA/TAAU:
+            // keeps every primary G-buffer pixel 100% pure single-surface (zero mixed-object silhouette halo!).
+            fx = 0.5 + uCam.clipRange.z;
+            fy = 0.5 + uCam.clipRange.w;
+        } else {
+            float jx = fract(shiftX + float(sampleIdx) * 0.7548776662466927);
+            float jy = fract(shiftY + float(sampleIdx) * 0.5698402909980532);
+            // 1.5px-wide Tent filter importance sampling for unbiased raw MC / OIDN convergence
+            fx = 0.5 + tentFilter(jx) * 0.75;
+            fy = 0.5 + tentFilter(jy) * 0.75;
+        }
         float u = (float(localX) + fx) / float(tileW);
         float v = (float(localY) + fy) / float(tileH);
         if (uCam.counts.z != 0u) {
@@ -2415,13 +2434,32 @@ void main() {
                     primaryDiffAlbedo = vec3(0.0);
                     primarySpecAlbedo = vec3(1.0);
                 } else {
-                    primaryDiffAlbedo = (sheenWeight > 1e-4 || sssWeight > 0.01) ? max(albedo, vec3(0.05)) : albedo;
+                    // Pure metals (metallic >= 0.99, no sheen/SSS) have zero diffuse energy;
+                    // keeping primaryDiffAlbedo = 0 prevents dark/bright albedo corruption on metal silhouettes!
+                    bool pureMetalNoDiff = (metallic >= 0.99 && sheenWeight <= 1e-4 && sssWeight <= 0.01);
+                    primaryDiffAlbedo = pureMetalNoDiff
+                        ? vec3(0.0)
+                        : ((sheenWeight > 1e-4 || sssWeight > 0.01) ? max(albedo, vec3(0.05)) : albedo);
                     // Floor metallic specular demodulation at 0.28 (max 3.57x vs 12.5x at 0.08 -> 12x lower variance!).
                     primarySpecAlbedo = mix(vec3(1.0), max(albedo, vec3(0.28)), metallic);
                 }
                 vec3 gbufN = (mTexIds.y != -1 && bumpFactor > 1e-4)
                     ? normalize(mix(Nmacro, Nface, 0.28))
                     : Nface;
+                if (primaryHitCount > 0u) {
+                    if (abs(primaryCamDist - fgBestDist) > max(0.04 * min(primaryCamDist, fgBestDist), 0.03) ||
+                        dot(gbufN, fgNormalDist.xyz) < 0.75 ||
+                        (sampleIsGlass != fgIsGlass)) {
+                        sampleStraddledSilhouette = true;
+                    }
+                }
+                if (primaryCamDist < fgBestDist) {
+                    fgBestDist = primaryCamDist;
+                    fgNormalDist = vec4(gbufN, primaryCamDist);
+                    fgRough = roughness;
+                    fgMetal = metallic;
+                    fgIsGlass = sampleIsGlass;
+                }
                 frameNormalDist += vec4(gbufN, primaryCamDist);
                 frameDiffAlbSum += primaryDiffAlbedo;
                 frameSpecAlbSum += primarySpecAlbedo;
@@ -3060,6 +3098,8 @@ void main() {
         frameRadiance += sampleTotal;
         frameDiffSum += sampleDiffIrrad;
         frameSpecSum += sampleSpecDemod;
+        frameDiffRadSum += sampleDiffIrrad * primaryDiffAlbedo;
+        frameSpecRadSum += sampleSpecDemod * primarySpecAlbedo;
         frameEmitSum += sampleEmit;
         if (sampleHasSpecDist && sampleSpecHitDist < 500.0) {
             frameSpecDistSum += sampleSpecHitDist;
@@ -3072,11 +3112,15 @@ void main() {
     frameRadiance *= invSpp;
     vec3 frameEmit = frameEmitSum * invSpp;
 
-    // Average irradiance/specular ONLY over geometry-hit samples so buffers stay continuous up to
-    // silhouette edges (zero dark halo!), while albedo & specAlbedo are coverage-weighted (/ spp)
-    // so recombination preserves exact Tent-filter subpixel anti-aliasing!
+    // Exact coverage-weighted albedo demodulation:
+    //   frameDiff * frameDiffAlb == E[D_i * A_i]  (ZERO E[D]*E[A] dark silhouette halo!)
+    //   frameSpec * frameSpecAlb == E[S_i * SA_i]
+    // On silhouette pixels straddling foreground/background surfaces, keep the exact foreground
+    // normal/depth/roughness/glass tag instead of a Frankenstein mid-air average!
     vec3 frameDiff = vec3(0.0);
     vec3 frameSpec = vec3(0.0);
+    vec3 frameDiffRad = frameDiffRadSum * invSpp;
+    vec3 frameSpecRad = frameSpecRadSum * invSpp;
     vec4 frameAlbedoRough;
     vec4 frameSpecAlbedoMetal;
     float avgSpecHitDist = (specGeomDistCount > 0u) ? (frameSpecDistSum / float(specGeomDistCount)) : 1e4;
@@ -3084,14 +3128,29 @@ void main() {
 
     if (primaryHitCount > 0u) {
         float invHits = 1.0 / float(primaryHitCount);
-        frameDiff = frameDiffSum * invHits;
-        frameSpec = frameSpecSum * invHits;
-        frameNormalDist *= invHits;
-        float fnLen = length(frameNormalDist.xyz);
-        if (fnLen > 1e-4) frameNormalDist.xyz /= fnLen;
-        pixelIsGlass = (glassHitCount * 2u >= primaryHitCount);
-        frameAlbedoRough = vec4(frameDiffAlbSum * invSpp, frameRoughSum * invHits);
-        frameSpecAlbedoMetal = vec4(frameSpecAlbSum * invSpp, pixelIsGlass ? -1.0 : (frameMetalSum * invHits));
+        vec3 covDiffAlb = frameDiffAlbSum * invSpp;
+        vec3 covSpecAlb = frameSpecAlbSum * invSpp;
+        frameDiff = vec3(
+            (covDiffAlb.r > 1e-4) ? (frameDiffRad.r / covDiffAlb.r) : 0.0,
+            (covDiffAlb.g > 1e-4) ? (frameDiffRad.g / covDiffAlb.g) : 0.0,
+            (covDiffAlb.b > 1e-4) ? (frameDiffRad.b / covDiffAlb.b) : 0.0);
+        frameSpec = vec3(
+            (covSpecAlb.r > 1e-4) ? (frameSpecRad.r / covSpecAlb.r) : 0.0,
+            (covSpecAlb.g > 1e-4) ? (frameSpecRad.g / covSpecAlb.g) : 0.0,
+            (covSpecAlb.b > 1e-4) ? (frameSpecRad.b / covSpecAlb.b) : 0.0);
+        if (sampleStraddledSilhouette) {
+            frameNormalDist = fgNormalDist;
+            pixelIsGlass = fgIsGlass;
+            frameAlbedoRough = vec4(covDiffAlb, fgRough);
+            frameSpecAlbedoMetal = vec4(covSpecAlb, fgIsGlass ? -1.0 : fgMetal);
+        } else {
+            frameNormalDist *= invHits;
+            float fnLen = length(frameNormalDist.xyz);
+            if (fnLen > 1e-4) frameNormalDist.xyz /= fnLen;
+            pixelIsGlass = (glassHitCount * 2u >= primaryHitCount);
+            frameAlbedoRough = vec4(covDiffAlb, frameRoughSum * invHits);
+            frameSpecAlbedoMetal = vec4(covSpecAlb, pixelIsGlass ? -1.0 : (frameMetalSum * invHits));
+        }
     } else {
         frameNormalDist = vec4(0.0, 0.0, 0.0, 1e5);
         frameAlbedoRough = vec4(skyAlbedoAccum / max(float(primarySkyCount), 1.0), 1.0);
@@ -3141,30 +3200,75 @@ void main() {
         vec4 prevS = prevSpecAccum[pixelIdx];
         vec4 prevM = prevMoments[pixelIdx];
         if (!prevWasSky && !curIsSky) {
-            float baseDiffLen = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevD.a, 2.0) : prevD.a;
-            float baseSpecLen = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevS.a, 2.0) : prevS.a;
-            diffHistLen = baseDiffLen + 1.0;
-            specHistLen = baseSpecLen + 1.0;
-            float aD = 1.0 / diffHistLen;
-            float aS = 1.0 / specHistLen;
-            usedAlphaD = aD;
-            avgDiff = mix(prevD.rgb, frameDiff, aD);
-            avgSpec = mix(prevS.rgb, frameSpec, aS);
-            diffM1 = mix(prevM.x, curDiffLum, aD);
-            diffM2 = mix(prevM.y, curDiffLum * curDiffLum, aD);
-            specM1 = mix(prevM.z, curSpecLum, aS);
-            specM2 = mix(prevM.w, curSpecLum * curSpecLum, aS);
+            // Check whether current Halton-jittered sample hits the SAME continuous surface as history.
+            // When post-denoise DLAA/TAAU (useCameraWideJitter) steps across a silhouette edge between
+            // two objects (e.g. foreground glass vs background wall), NEVER mix them in the denoiser
+            // buffers -> keep each frame 100% pure single-surface and let DLAA/TAAU resolve crisp AA!
+            bool prevIsGlass = (prevSA.a < -0.5);
+            bool sameSurf = (abs(frameNormalDist.w - prevND.w) <= max(0.04 * min(prevND.w, frameNormalDist.w), 0.03))
+                && (dot(prevND.xyz, frameNormalDist.xyz) >= 0.75)
+                && (prevIsGlass == pixelIsGlass)
+                && (abs(prevAR.a - frameAlbedoRough.a) < 0.25);
 
-            outND = mix(prevND, frameNormalDist, alphaStatic);
-            float onLen = length(outND.xyz);
-            if (onLen > 1e-4) outND.xyz /= onLen;
-            outAR = mix(prevAR, frameAlbedoRough, alphaStatic);
-            outSA = vec4(mix(prevSA.rgb, frameSpecAlbedoMetal.rgb, alphaStatic),
-                         pixelIsGlass ? -1.0 : mix(max(prevSA.a, 0.0), max(frameSpecAlbedoMetal.a, 0.0), alphaStatic));
-            float blendedHitDist = (prevEm.a < 500.0 && avgSpecHitDist < 500.0)
-                ? mix(prevEm.a, avgSpecHitDist, alphaStatic)
-                : min(prevEm.a, avgSpecHitDist);
-            outEmit = vec4(mix(prevEm.rgb, frameEmit, alphaStatic), blendedHitDist);
+            if (useCameraWideJitter && !sameSurf) {
+                avgDiff = frameDiff;
+                avgSpec = frameSpec;
+                diffHistLen = 1.0;
+                specHistLen = 1.0;
+                usedAlphaD = 1.0;
+                diffM1 = curDiffLum;
+                diffM2 = curDiffLum * curDiffLum;
+                specM1 = curSpecLum;
+                specM2 = curSpecLum * curSpecLum;
+                outND = frameNormalDist;
+                outAR = frameAlbedoRough;
+                outSA = frameSpecAlbedoMetal;
+                outEmit = vec4(frameEmit, avgSpecHitDist);
+            } else {
+                float baseDiffLen = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevD.a, 2.0) : prevD.a;
+                float baseSpecLen = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevS.a, 2.0) : prevS.a;
+                diffHistLen = baseDiffLen + 1.0;
+                specHistLen = baseSpecLen + 1.0;
+                float aD = 1.0 / diffHistLen;
+                float aS = 1.0 / specHistLen;
+                usedAlphaD = aD;
+                vec3 outDiffAlb = mix(prevAR.rgb, frameAlbedoRough.rgb, alphaStatic);
+                vec3 outSpecAlb = mix(prevSA.rgb, frameSpecAlbedoMetal.rgb, alphaStatic);
+                vec3 avgDiffRad = mix(prevD.rgb * prevAR.rgb, frameDiffRad, aD);
+                vec3 avgSpecRad = mix(prevS.rgb * prevSA.rgb, frameSpecRad, aS);
+                avgDiff = vec3(
+                    (outDiffAlb.r > 1e-4) ? (avgDiffRad.r / outDiffAlb.r) : 0.0,
+                    (outDiffAlb.g > 1e-4) ? (avgDiffRad.g / outDiffAlb.g) : 0.0,
+                    (outDiffAlb.b > 1e-4) ? (avgDiffRad.b / outDiffAlb.b) : 0.0);
+                avgSpec = vec3(
+                    (outSpecAlb.r > 1e-4) ? (avgSpecRad.r / outSpecAlb.r) : 0.0,
+                    (outSpecAlb.g > 1e-4) ? (avgSpecRad.g / outSpecAlb.g) : 0.0,
+                    (outSpecAlb.b > 1e-4) ? (avgSpecRad.b / outSpecAlb.b) : 0.0);
+                diffM1 = mix(prevM.x, curDiffLum, aD);
+                diffM2 = mix(prevM.y, curDiffLum * curDiffLum, aD);
+                specM1 = mix(prevM.z, curSpecLum, aS);
+                specM2 = mix(prevM.w, curSpecLum * curSpecLum, aS);
+
+                if (sameSurf) {
+                    outND = mix(prevND, frameNormalDist, alphaStatic);
+                    float onLen = length(outND.xyz);
+                    if (onLen > 1e-4) outND.xyz /= onLen;
+                    outAR = vec4(outDiffAlb, mix(prevAR.a, frameAlbedoRough.a, alphaStatic));
+                    outSA = vec4(outSpecAlb, pixelIsGlass ? -1.0 : mix(max(prevSA.a, 0.0), max(frameSpecAlbedoMetal.a, 0.0), alphaStatic));
+                } else if (frameNormalDist.w < prevND.w) {
+                    outND = frameNormalDist;
+                    outAR = vec4(outDiffAlb, frameAlbedoRough.a);
+                    outSA = vec4(outSpecAlb, pixelIsGlass ? -1.0 : max(frameSpecAlbedoMetal.a, 0.0));
+                } else {
+                    outND = prevND;
+                    outAR = vec4(outDiffAlb, prevAR.a);
+                    outSA = vec4(outSpecAlb, prevIsGlass ? -1.0 : max(prevSA.a, 0.0));
+                }
+                float blendedHitDist = (prevEm.a < 500.0 && avgSpecHitDist < 500.0)
+                    ? mix(prevEm.a, avgSpecHitDist, alphaStatic)
+                    : min(prevEm.a, avgSpecHitDist);
+                outEmit = vec4(mix(prevEm.rgb, frameEmit, alphaStatic), blendedHitDist);
+            }
         } else if (!curIsSky) {
             // Transition from pure sky -> partial geometry coverage on silhouette pixel
             avgDiff = frameDiff;

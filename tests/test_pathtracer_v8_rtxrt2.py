@@ -180,5 +180,11 @@ def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
     assert "sampleGGX_Aniso_VNDF_U2(" in pt_src
     assert "bool rcWantEarly =" in wf_shd
 
+    # Post-denoise Halton(2,3) camera-wide jitter + 1:1 native DLAA + pure single-surface silhouette G-buffer
+    taau_src = (REPO_ROOT / "shaders" / "radeon-pathtracer-taau.comp").read_text(encoding="utf-8")
+    assert "const bool useCameraWideJitter = useTaau;" in vk_src
+    assert "if (useCameraWideJitter && !sameSurf)" in pt_src
+    assert "bool isNativeDlaa = (uPush.srcWidth == uPush.dstWidth) && (uPush.srcHeight == uPush.dstHeight);" in taau_src
+
     # Neural denoiser modes never eagerly initialize or fall back to CPU OIDN
     assert 'denoiserMode_ == "neural"' in vk_src

@@ -201,13 +201,16 @@ void main() {
     vec2 scaleToSrc = srcSize / dstSize;
     vec2 scaleToDst = dstSize / srcSize;
 
-    // Exact output pixel center mapped into trace-resolution space (compensated for R2 subpixel jitter)
+    // Exact output pixel center mapped into trace-resolution space (compensated for Halton subpixel jitter)
+    bool isNativeDlaa = (uPush.srcWidth == uPush.dstWidth) && (uPush.srcHeight == uPush.dstHeight);
     vec2 outCenter = vec2(float(gid.x) + 0.5, float(gid.y) + 0.5);
     vec2 srcCoord = outCenter * scaleToSrc;
     vec2 unjitteredCoord = srcCoord - vec2(uPush.jitterX, uPush.jitterY);
     ivec2 srcI = clamp(ivec2(floor(srcCoord)), ivec2(0), ivec2(int(uPush.srcWidth) - 1, int(uPush.srcHeight) - 1));
 
-    vec3 curPercep = sampleSrcCatmullRom(unjitteredCoord);
+    // At 1:1 native DLAA, fetch exact denoised pixel at Halton sample (zero spatial pre-blur -> exact 16x SSAA!);
+    // when upscaling (<1.0x), reconstruct subpixel grid with jitter-compensated Catmull-Rom.
+    vec3 curPercep = isNativeDlaa ? fetchSrcPercep(int(gid.x), int(gid.y)) : sampleSrcCatmullRom(unjitteredCoord);
 
     // 3x3 trace-res neighborhood: YCoCg variance stats + closest-depth velocity dilation + reactive mask
     vec3 m1 = vec3(0.0);
@@ -255,33 +258,41 @@ void main() {
         vec2 prevCoord = outCenter + outVel;
         if (prevCoord.x >= 0.5 && prevCoord.y >= 0.5 &&
             prevCoord.x <= dstSize.x - 0.5 && prevCoord.y <= dstSize.y - 0.5) {
-            vec4 h = samplePrevHistCatmullRom5(prevCoord);
+            bool isMoving = ((uPush.flags & 4u) != 0u) || (velSpeed > 0.25);
+            vec4 h = (!isMoving && isNativeDlaa)
+                ? fetchPrevHist(int(gid.x), int(gid.y))
+                : samplePrevHistCatmullRom5(prevCoord);
             if (h.a > 0.25) {
                 bool isReactive = hasGlass || (minRough < 0.08);
-                bool isMoving = ((uPush.flags & 4u) != 0u) || (velSpeed > 0.25);
 
-                // Tighter variance box on reactive mirrors/glass & fast motion prevents ghosting,
-                // wider box on static/diffuse lets R2 jitter reconstruct super-resolved detail!
-                float gamma = isReactive
-                    ? (isMoving ? 1.05 : 1.35)
-                    : (isMoving ? 1.25 : 1.75);
-                vec3 boxMin = max(yMin, m1 - gamma * sigma);
-                vec3 boxMax = min(yMax, m1 + gamma * sigma);
+                // Tighter variance box on reactive mirrors/glass & fast motion prevents ghosting;
+                // on static camera, full 3x3 min/max envelope allows exact 16x Halton subpixel AA
+                // across sharp object silhouettes while still tracking auto-exposure adaptation!
+                float gamma = isMoving
+                    ? (isReactive ? 1.05 : 1.25)
+                    : 2.25;
+                vec3 boxMin = isMoving ? max(yMin, m1 - gamma * sigma) : yMin;
+                vec3 boxMax = isMoving ? min(yMax, m1 + gamma * sigma) : yMax;
                 vec3 hY = rgbToYCoCg(h.rgb);
                 vec3 clippedY = clipToAabb(boxMin, boxMax, m1, hY);
                 vec3 clippedRgb = yCoCgToRgb(clippedY);
 
-                // Penalize history confidence when clipping strongly (disocclusion detector)
+                // Penalize history confidence when clipping strongly (disocclusion / exposure jump detector)
                 float clipDist = length(hY - clippedY);
                 float disocc = clamp(clipDist * 8.0, 0.0, 1.0);
-                float maxConf = isReactive ? (isMoving ? 4.0 : 12.0) : (isMoving ? 8.0 : 24.0);
+                float maxConf = isMoving ? (isReactive ? 4.0 : 8.0) : 24.0;
                 float effPrevConf = min(h.a * (1.0 - 0.75 * disocc), maxConf);
 
-                // Higher current-sample weight when this output pixel sits close to the jittered trace sample
-                vec2 sampleDelta = abs(fract(unjitteredCoord) - 0.5);
-                float subpixProximity = clamp(1.0 - max(sampleDelta.x, sampleDelta.y) * 1.4, 0.25, 1.0);
-                float baseAlpha = max(1.0 / (effPrevConf + 1.0), isReactive ? 0.16 : (isMoving ? 0.12 : 0.06));
-                float alpha = clamp(baseAlpha * mix(0.85, 1.25, subpixProximity) + 0.35 * disocc, 0.06, 0.92);
+                float alpha;
+                if (!isMoving && isNativeDlaa) {
+                    // Exact equal-weight Halton SSAA accumulation (1 / N) on static 1:1 native DLAA!
+                    alpha = clamp(1.0 / (effPrevConf + 1.0) + 0.35 * disocc, 0.04, 0.92);
+                } else {
+                    vec2 sampleDelta = abs(fract(unjitteredCoord) - 0.5);
+                    float subpixProximity = clamp(1.0 - max(sampleDelta.x, sampleDelta.y) * 1.4, 0.25, 1.0);
+                    float baseAlpha = max(1.0 / (effPrevConf + 1.0), isMoving ? (isReactive ? 0.16 : 0.12) : 0.04);
+                    alpha = clamp(baseAlpha * mix(0.85, 1.25, subpixProximity) + 0.35 * disocc, 0.04, 0.92);
+                }
 
                 outPercep = mix(clippedRgb, curPercep, alpha);
                 newConf = min(effPrevConf + 1.0, maxConf);
@@ -295,8 +306,8 @@ void main() {
 
     vec3 tmLin = acesToneMap(outHdr * max(uPush.exposure, 0.01));
 
-    // Contrast- & noise-gated RCAS sharpening on resolved TAAU output
-    if ((uPush.flags & 2u) != 0u) {
+    // Contrast- & noise-gated RCAS sharpening ONLY on upscaled TAAU (skip at 1:1 native DLAA for zero halo!)
+    if (!isNativeDlaa && (uPush.flags & 2u) != 0u) {
         vec3 cSrgb = linearToSrgb(tmLin);
         vec3 n = linearToSrgb(acesToneMap(perceptualToHdr(fetchSrcPercep(srcI.x, srcI.y - 1)) * max(uPush.exposure, 0.01)));
         vec3 s = linearToSrgb(acesToneMap(perceptualToHdr(fetchSrcPercep(srcI.x, srcI.y + 1)) * max(uPush.exposure, 0.01)));

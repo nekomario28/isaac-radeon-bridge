@@ -86,6 +86,7 @@ void main() {
     bool temporalActive = ((uCam.counts.w & 16u) != 0u);
     bool prevFrameWasTemporal = ((uCam.counts.w & 128u) != 0u);
     bool radianceCacheActive = ((uCam.counts.w & 4096u) != 0u);
+    bool useCameraWideJitter = ((uCam.counts.w & 8192u) != 0u);
 
     uint qBase = pixelIdx * 3u;
     uvec4 diffQ = wfPixQ[qBase + 0u];
@@ -163,28 +164,67 @@ void main() {
         vec4 prevS = prevSpecAccum[pixelIdx];
         vec4 prevM = prevMoments[pixelIdx];
         if (prevND.w <= 5e4 && frameND.w <= 5e4) {
-            float baseD = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevD.a, 2.0) : prevD.a;
-            float baseS = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevS.a, 2.0) : prevS.a;
-            diffHistLen = baseD + 1.0;
-            specHistLen = baseS + 1.0;
-            float aD = 1.0 / diffHistLen;
-            float aS = 1.0 / specHistLen;
-            avgDiff = mix(prevD.rgb, frameDiff, aD);
-            avgSpec = mix(prevS.rgb, frameSpec, aS);
-            diffM1 = mix(prevM.x, curDiffLum, aD);
-            diffM2 = mix(prevM.y, curDiffLum * curDiffLum, aD);
-            specM1 = mix(prevM.z, curSpecLum, aS);
-            specM2 = mix(prevM.w, curSpecLum * curSpecLum, aS);
-            outND = mix(prevND, frameND, alphaStatic);
-            float onL = length(outND.xyz);
-            if (onL > 1e-4) outND.xyz /= onL;
-            outAR = mix(gbufAlbedo[pixelIdx], frameAR, alphaStatic);
-            outSA = mix(gbufSpecAlbedo[pixelIdx], frameSA, alphaStatic);
-            float prevHitD = emitGbuf[pixelIdx].a;
-            float mergedHitD = (frameSpecHitDist < 500.0 && prevHitD < 500.0)
-                ? mix(prevHitD, frameSpecHitDist, alphaStatic)
-                : min(prevHitD, frameSpecHitDist);
-            outEmit = vec4(mix(emitGbuf[pixelIdx].rgb, frameEmit, alphaStatic), mergedHitD);
+            vec4 prevAR = gbufAlbedo[pixelIdx];
+            vec4 prevSA = gbufSpecAlbedo[pixelIdx];
+            bool prevIsGlass = (prevSA.a < -0.5);
+            bool sameSurf = (abs(frameND.w - prevND.w) <= max(0.04 * min(prevND.w, frameND.w), 0.03))
+                && (dot(prevND.xyz, frameND.xyz) >= 0.75)
+                && (prevIsGlass == pixelIsGlass)
+                && (abs(prevAR.a - frameAR.a) < 0.25);
+            if (useCameraWideJitter && !sameSurf) {
+                avgDiff = frameDiff;
+                avgSpec = frameSpec;
+                diffHistLen = 1.0;
+                specHistLen = 1.0;
+                outND = frameND;
+                outAR = frameAR;
+                outSA = frameSA;
+                outEmit = vec4(frameEmit, frameSpecHitDist);
+            } else {
+                float baseD = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevD.a, 2.0) : prevD.a;
+                float baseS = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevS.a, 2.0) : prevS.a;
+                diffHistLen = baseD + 1.0;
+                specHistLen = baseS + 1.0;
+                float aD = 1.0 / diffHistLen;
+                float aS = 1.0 / specHistLen;
+                vec3 outDiffAlb = mix(prevAR.rgb, frameAR.rgb, alphaStatic);
+                vec3 outSpecAlb = mix(prevSA.rgb, frameSA.rgb, alphaStatic);
+                vec3 avgDiffRad = mix(prevD.rgb * prevAR.rgb, frameDiff * frameAR.rgb, aD);
+                vec3 avgSpecRad = mix(prevS.rgb * prevSA.rgb, frameSpec * frameSA.rgb, aS);
+                avgDiff = vec3(
+                    (outDiffAlb.r > 1e-4) ? (avgDiffRad.r / outDiffAlb.r) : 0.0,
+                    (outDiffAlb.g > 1e-4) ? (avgDiffRad.g / outDiffAlb.g) : 0.0,
+                    (outDiffAlb.b > 1e-4) ? (avgDiffRad.b / outDiffAlb.b) : 0.0);
+                avgSpec = vec3(
+                    (outSpecAlb.r > 1e-4) ? (avgSpecRad.r / outSpecAlb.r) : 0.0,
+                    (outSpecAlb.g > 1e-4) ? (avgSpecRad.g / outSpecAlb.g) : 0.0,
+                    (outSpecAlb.b > 1e-4) ? (avgSpecRad.b / outSpecAlb.b) : 0.0);
+                diffM1 = mix(prevM.x, curDiffLum, aD);
+                diffM2 = mix(prevM.y, curDiffLum * curDiffLum, aD);
+                specM1 = mix(prevM.z, curSpecLum, aS);
+                specM2 = mix(prevM.w, curSpecLum * curSpecLum, aS);
+
+                if (sameSurf) {
+                    outND = mix(prevND, frameND, alphaStatic);
+                    float onL = length(outND.xyz);
+                    if (onL > 1e-4) outND.xyz /= onL;
+                    outAR = vec4(outDiffAlb, mix(prevAR.a, frameAR.a, alphaStatic));
+                    outSA = vec4(outSpecAlb, pixelIsGlass ? -1.0 : mix(max(prevSA.a, 0.0), max(frameSA.a, 0.0), alphaStatic));
+                } else if (frameND.w < prevND.w) {
+                    outND = frameND;
+                    outAR = vec4(outDiffAlb, frameAR.a);
+                    outSA = vec4(outSpecAlb, pixelIsGlass ? -1.0 : max(frameSA.a, 0.0));
+                } else {
+                    outND = prevND;
+                    outAR = vec4(outDiffAlb, prevAR.a);
+                    outSA = vec4(outSpecAlb, prevIsGlass ? -1.0 : max(prevSA.a, 0.0));
+                }
+                float prevHitD = emitGbuf[pixelIdx].a;
+                float mergedHitD = (frameSpecHitDist < 500.0 && prevHitD < 500.0)
+                    ? mix(prevHitD, frameSpecHitDist, alphaStatic)
+                    : min(prevHitD, frameSpecHitDist);
+                outEmit = vec4(mix(emitGbuf[pixelIdx].rgb, frameEmit, alphaStatic), mergedHitD);
+            }
         }
     } else if (temporalActive && primaryHitCount > 0u) {
         vec4 pClip = uCam.prevViewProj * vec4(primaryPrevWorldPos, 1.0);

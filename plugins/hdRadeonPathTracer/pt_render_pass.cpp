@@ -248,10 +248,27 @@ void PathTracerEngine::renderPass(
 
     ensureRenderTargets(traceW, traceH, width, height);
 
-    const bool useTaau = scalingActive && !useOidn && (upscalerMode_ == "taau") &&
-        (taauPipeline_ != VK_NULL_HANDLE) && (activeNumViews_ <= 1u);
+    const bool useTaau = !useOidn && (upscalerMode_ == "taau") &&
+        (taauPipeline_ != VK_NULL_HANDLE) && (activeNumViews_ <= 1u) && (outLinearRgba4 == nullptr) &&
+        (scalingActive || ((useAtrous || useNeural) && fxaaEnabled_));
     const bool useFxaa = (!useOidn && !useTaau && scalingActive) ||
         (fxaaEnabled_ && !useOidn && !useTaau && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u));
+    // Camera-wide Halton(2,3) subpixel jitter when post-denoise TAAU/DLAA resolves AA cleanly AFTER denoising:
+    // ensures every pixel entering SVGF/WMMA is 100% pure single-surface (zero foreground+background silhouette halo!).
+    const bool useCameraWideJitter = useTaau;
+    auto halton = [](uint32_t idx, uint32_t base) -> float {
+        float f = 1.0f;
+        float r = 0.0f;
+        while (idx > 0u) {
+            f /= float(base);
+            r += f * float(idx % base);
+            idx /= base;
+        }
+        return r;
+    };
+    const uint32_t jitterSeq = ((frameIndex_ > 0u) ? frameIndex_ : totalFrameCounter_) % 16u;
+    const float camJitterX = useCameraWideJitter ? (halton(jitterSeq + 1u, 2u) - 0.5f) : 0.0f;
+    const float camJitterY = useCameraWideJitter ? (halton(jitterSeq + 1u, 3u) - 0.5f) : 0.0f;
     const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ &&
         (apertureRadius <= 1e-6f) && (cameraDistortion_.model == 0);
     const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
@@ -299,7 +316,8 @@ void PathTracerEngine::renderPass(
         | (restirGiActive ? 512u : 0u)
         | (restirGiHasPrev ? 1024u : 0u)
         | (sceneHasMeshLights_ ? 2048u : 0u)
-        | (radianceCacheActive ? 4096u : 0u);
+        | (radianceCacheActive ? 4096u : 0u)
+        | (useCameraWideJitter ? 8192u : 0u);
     cam.envParams[0] = domeTint_[0];
     cam.envParams[1] = domeTint_[1];
     cam.envParams[2] = domeTint_[2];
@@ -341,8 +359,8 @@ void PathTracerEngine::renderPass(
     cam.lensMeta[3] = cameraDistortion_.maxFovRad;
     cam.clipRange[0] = cameraNearClip_;
     cam.clipRange[1] = cameraFarClip_;
-    cam.clipRange[2] = 0.0f;
-    cam.clipRange[3] = 0.0f;
+    cam.clipRange[2] = camJitterX;
+    cam.clipRange[3] = camJitterY;
 
     std::memcpy(camUbo_.mapped, &cam, sizeof(cam));
     flush(camUbo_);
@@ -740,8 +758,8 @@ void PathTracerEngine::renderPass(
         tpc.dstWidth = width;
         tpc.dstHeight = height;
         tpc.exposure = exposure;
-        tpc.jitterX = 0.0f;
-        tpc.jitterY = 0.0f;
+        tpc.jitterX = camJitterX;
+        tpc.jitterY = camJitterY;
         tpc.flags = (taauHasPrev_ ? 1u : 0u)
             | (fxaaEnabled_ ? 2u : 0u)
             | ((frameIndex_ == 0u && hasPrevFrame_) ? 4u : 0u);

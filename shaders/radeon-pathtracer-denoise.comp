@@ -242,7 +242,8 @@ void main() {
     float outDiffVar = diffVar0;
     float outSpecVar = specVar0;
 
-    bool hasDiffuseEnergy = (!isGlass && m0 < 0.995);
+    bool hasDiffuseEnergy = (max(cAR.r, max(cAR.g, cAR.b)) > 1e-4);
+    bool isBgDiffuseSilhouette = (isGlass || m0 >= 0.99) && hasDiffuseEnergy;
     float specCapStep = maxSpecFilterStep(r0, isGlass);
     // Smooth mirrors & optical glass get ZERO spatial A-Trous blur (only Pass-0 1px firefly clamp),
     // keeping reflected tile grids & glass refractions 100% razor-sharp!
@@ -345,6 +346,33 @@ void main() {
                 vec4 sND = gbufNormalDepth[sIdx];
                 if (sND.w > 5e4) continue;
 
+                float sMet = gbufSpecAlbedo[sIdx].a;
+                bool sIsGlass = (sMet < -0.5);
+                bool isCenterTap = (dx == 0 && dy == 0);
+                vec4 sMom = (isFirstPass && !isCenterTap) ? moments[sIdx] : vec4(0.0);
+
+                // Silhouette background-diffuse tap: when foreground is glass/pure-metal (z0) but
+                // subpixel coverage includes background diffuse wall/floor (cAR.rgb > 0), filter
+                // diffuse against background diffuse neighbors (sND.w >= z0) so silhouettes stay
+                // silky-smooth with zero dark ring!
+                if (isBgDiffuseSilhouette) {
+                    vec3 sAlbRgb = gbufAlbedo[sIdx].rgb;
+                    if (isCenterTap || (!sIsGlass && sND.w >= z0 * 0.95 && max(sAlbRgb.r, max(sAlbRgb.g, sAlbRgb.b)) > 1e-4)) {
+                        vec4 dTap = isCenterTap ? vec4(centerDiff, diffVar0) : inDiff[sIdx];
+                        vec3 dCol = (isFirstPass && !isCenterTap && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;
+                        float dTapVar = isCenterTap
+                            ? diffVar0
+                            : (isFirstPass
+                                ? (max(sMom.y - sMom.x * sMom.x, 0.0) / max(dTap.a, 1.0))
+                                : max(dTap.a, 0.0));
+                        float dL = abs(dL0 - luma(dCol)) / sigmaLDiff;
+                        float wd = (kx * ky) * exp(-dL);
+                        dSum += dCol * wd;
+                        dWSum += wd;
+                        dVarW2Sum += wd * wd * dTapVar;
+                    }
+                }
+
                 float snLen = length(sND.xyz);
                 vec3 sn = (snLen > 1e-4) ? (sND.xyz / snLen) : n0;
                 float nDot = max(dot(n0, sn), 0.0);
@@ -358,27 +386,25 @@ void main() {
                 float wBase = kx * ky * wZ;
                 if (wBase < 1e-6) continue;
 
-                float sMet = gbufSpecAlbedo[sIdx].a;
-                bool sIsGlass = (sMet < -0.5);
-                bool isCenterTap = (dx == 0 && dy == 0);
-                vec4 sMom = (isFirstPass && !isCenterTap) ? moments[sIdx] : vec4(0.0);
-
-                // 1. Diffuse irradiance tap (no albedo edge-stop -> razor-sharp textures!)
-                if (hasDiffuseEnergy && !sIsGlass && sMet < 0.995) {
-                    vec4 dTap = isCenterTap ? vec4(centerDiff, diffVar0) : inDiff[sIdx];
-                    vec3 dCol = (isFirstPass && !isCenterTap && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;
-                    float dTapVar = isCenterTap
-                        ? diffVar0
-                        : (isFirstPass
-                            ? (max(sMom.y - sMom.x * sMom.x, 0.0) / max(dTap.a, 1.0))
-                            : max(dTap.a, 0.0));
-                    float wND = pow(nDot, 64.0);
-                    float dL = abs(dL0 - luma(dCol)) / sigmaLDiff;
-                    float wLD = exp(-dL);
-                    float wd = wBase * wND * wLD;
-                    dSum += dCol * wd;
-                    dWSum += wd;
-                    dVarW2Sum += wd * wd * dTapVar;
+                // 1. Diffuse irradiance tap (no albedo edge-stop -> razor-sharp textures; skip zero-diffuse neighbors!)
+                if (hasDiffuseEnergy && !isBgDiffuseSilhouette && !sIsGlass && sMet < 0.995) {
+                    vec3 sAlbRgb = gbufAlbedo[sIdx].rgb;
+                    if (isCenterTap || max(sAlbRgb.r, max(sAlbRgb.g, sAlbRgb.b)) > 1e-4) {
+                        vec4 dTap = isCenterTap ? vec4(centerDiff, diffVar0) : inDiff[sIdx];
+                        vec3 dCol = (isFirstPass && !isCenterTap && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;
+                        float dTapVar = isCenterTap
+                            ? diffVar0
+                            : (isFirstPass
+                                ? (max(sMom.y - sMom.x * sMom.x, 0.0) / max(dTap.a, 1.0))
+                                : max(dTap.a, 0.0));
+                        float wND = pow(nDot, 64.0);
+                        float dL = abs(dL0 - luma(dCol)) / sigmaLDiff;
+                        float wLD = exp(-dL);
+                        float wd = wBase * wND * wLD;
+                        dSum += dCol * wd;
+                        dWSum += wd;
+                        dVarW2Sum += wd * wd * dTapVar;
+                    }
                 }
 
                 // 2. Specular lobe-aware tap
