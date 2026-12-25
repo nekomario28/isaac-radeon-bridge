@@ -38,4 +38,16 @@ void rcCellSlotTag(vec3 P, vec3 N, vec3 camPos, out uint outSlot, out uint outTa
     outTag = (tag == 0u) ? 1u : tag;
 }
 
+// Stochastic tangent-plane jittered cache addressing (NVIDIA SHaRC technique):
+// eliminates discrete voxel grid lines when queried from smooth mirrors / chrome / glass!
+void rcCellSlotTagJittered(vec3 P, vec3 N, vec3 camPos, float u1, float u2, out uint outSlot, out uint outTag) {
+    float camDist = length(P - camPos);
+    uint lod = uint(clamp(int(floor(log2(max(camDist * 0.35, 1.0)))), 0, 7));
+    float voxelSize = 0.12 * exp2(float(lod));
+    vec3 t, b;
+    buildBasis(N, t, b);
+    vec3 pJit = P + (t * (u1 - 0.5) + b * (u2 - 0.5)) * (0.85 * voxelSize);
+    rcCellSlotTag(pJit, N, camPos, outSlot, outTag);
+}
+
 #endif // ISAAC_RADEON_INCLUDE_RADIANCE_CACHE_GLSL

@@ -91,14 +91,15 @@ layout(push_constant) uniform WfPush {
     uint maxShadowRays;
 } uWf;
 
-vec3 rcQuery(vec3 P, vec3 N, vec3 camPos, out bool valid) {
+vec3 rcQuery(vec3 P, vec3 N, vec3 camPos, float minConf, inout uint rng, out bool valid) {
     valid = false;
     uint slot, tag;
-    rcCellSlotTag(P, N, camPos, slot, tag);
-    if (rcTags[slot].x != tag) return vec3(0.0);
-    vec4 entry = rcRead[slot];
-    if (entry.a < 2.0) return vec3(0.0);
-    vec3 rad = entry.rgb;
+    rcCellSlotTagJittered(P, N, camPos, rand01(rng), rand01(rng), slot, tag);
+    if (rcTags[slot].x != tag || rcRead[slot].a < minConf) {
+        rcCellSlotTag(P, N, camPos, slot, tag);
+        if (rcTags[slot].x != tag || rcRead[slot].a < minConf) return vec3(0.0);
+    }
+    vec3 rad = rcRead[slot].rgb;
     if (any(isnan(rad)) || any(isinf(rad))) return vec3(0.0);
     valid = true;
     return clamp(rad, vec3(0.0), kRcMaxRadiance);
@@ -615,15 +616,19 @@ void main() {
         wfPixState[pixelIdx * 2u + 0u].a = dot(directDiffApprox, vec3(0.2126, 0.7152, 0.0722));
     }
 
-    // World-Space Radiance Hash-Grid Cache infinite-bounce GI tail at terminal bounce!
-    if (uWf.bounce > 0u && radianceCacheActive && (uWf.bounce + 1u == maxBounces) && effRough >= 0.25) {
+    // World-Space Radiance Hash-Grid Cache (NVIDIA SHaRC early termination on S->D / bounce>=2 + terminal bounce!)
+    bool rcWantEarly = radianceCacheActive && !isGlass && effRough >= 0.40 && metallic < 0.5 &&
+        ((primaryLobe == 2u && uWf.bounce >= 1u) || (uWf.bounce >= 2u));
+    bool rcWantTail = radianceCacheActive && !isGlass && (uWf.bounce > 0u) && (uWf.bounce + 1u == maxBounces) && effRough >= 0.25;
+    if (rcWantEarly || rcWantTail) {
         bool rcValid = false;
-        vec3 cachedInd = rcQuery(hitPos, Nface, uCam.invView[3].xyz, rcValid);
+        vec3 cachedInd = rcQuery(hitPos, Nface, uCam.invView[3].xyz, rcWantEarly ? 6.0 : 2.0, rng, rcValid);
         if (rcValid) {
             vec3 rcKd = (vec3(1.0) - F_view) * (1.0 - metallic);
             vec3 rcTail = throughput * rcKd * albedo * cachedInd;
             uint qSlot = pixelIdx * 3u + ((primaryLobe == 1u) ? 0u : 1u);
             atomicAddRgbQ12(qSlot, rcTail);
+            if (rcWantEarly) return;
         }
     }
 

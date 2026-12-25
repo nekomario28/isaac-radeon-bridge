@@ -123,7 +123,7 @@ void computeBilateralDisk(
 
     int count = (scaleMode == 0) ? 9 : ((scaleMode == 1) ? 13 : 17);
     float specScale = (scaleMode == 0) ? 1.0 : neuralSpecScale(r0, isGlass);
-    bool allowSpecAtScale = isGlass || (r0 >= 0.085) || (scaleMode == 0);
+    bool allowSpecAtScale = isGlass || (r0 >= 0.14) || (scaleMode <= 1);
 
     for (int i = 0; i < count; ++i) {
         ivec2 off = (scaleMode == 0) ? kOff1[i] : ((scaleMode == 1) ? kOff3[i] : kOff7[i]);
@@ -155,6 +155,8 @@ void computeBilateralDisk(
             float wS;
             if (isGlass && r0 < 0.06) {
                 wS = wSpatial * wZ * pow(nDot, specNormPow) * glassChromaWeight(sS, cS0, cSLum, 2.6);
+            } else if (!isGlass && r0 < 0.14) {
+                wS = wSpatial * wZ * pow(nDot, specNormPow) * exp(-dr * dr * 40.0) * glassChromaWeight(sS, cS0, cSLum, 2.1);
             } else {
                 float sLumDiff = abs(luma(sS) - cSLum) / max(cSLum + 0.25, 0.25);
                 wS = wSpatial * wZ * pow(nDot, specNormPow) * exp(-dr * dr * 40.0 - sLumDiff * (1.2 / max(specScale, 0.25)));

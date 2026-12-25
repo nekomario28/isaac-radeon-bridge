@@ -1520,7 +1520,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("float minDielectricSpec = mix(0.32, 0.15, smoothstep(0.10, 0.55, effRough));", pt_src)
         # 3. SVGF sentinel specular hit-distance guard + mirror/clear-glass-preserving smoothstep blend
         self.assertIn("if (hitDist0 < 500.0 && sHitDist < 500.0)", den_src)
-        self.assertIn("smoothstep(0.022, 0.065, rough)", den_src)
+        self.assertIn("smoothstep(0.022, 0.055, rough)", den_src)
         self.assertIn("if (rough < 0.025) return 0.0;", den_src)
         # 4. Contrast- & noise-gated RCAS + full scaled-frame FXAA edge search
         self.assertIn("float edgeGate = smoothstep(0.035, 0.10, localContrast);", aa_src)

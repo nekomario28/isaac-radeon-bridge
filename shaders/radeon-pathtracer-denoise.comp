@@ -210,10 +210,10 @@ void main() {
                 vec3 varS = max(sM2 / sCnt - meanS * meanS, vec3(0.0));
                 vec3 sigS = sqrt(varS);
                 // Preserve crisp sky/studio mirror glints while sniping isolated 1px indirect fireflies
-                // inside near-field mirror reflections & glass refractions (ZERO spatial blur!).
-                bool isNearMirror = (isGlass || r0 < 0.06) && (hitDist0 < 500.0);
-                float kSpec = isNearMirror ? 1.85 : ((isGlass || r0 < 0.06) ? 3.2 : 2.3);
-                float padSpec = isNearMirror ? 0.06 : ((isGlass || r0 < 0.06) ? 0.35 : 0.14);
+                // inside near-field mirror/chrome reflections & glass refractions (ZERO spatial blur!).
+                bool isNearMirror = (isGlass || r0 <= 0.085) && (hitDist0 < 500.0);
+                float kSpec = isNearMirror ? 1.80 : ((isGlass || r0 <= 0.085) ? 3.0 : 2.3);
+                float padSpec = isNearMirror ? 0.05 : ((isGlass || r0 <= 0.085) ? 0.30 : 0.14);
                 vec3 loS = max(meanS - sigS * kSpec, vec3(0.0));
                 vec3 hiS = meanS + sigS * kSpec + vec3(padSpec);
                 centerSpec = clamp(centerSpec, loS, hiS);
@@ -410,6 +410,10 @@ void main() {
                         // Preserve sharp specular highlights & color-refraction silhouettes inside optical glass
                         // while smoothly denoising noisy refracted diffuse GI interiors.
                         wLS = glassChromaWeight(sCol, centerSpec, sL0, 2.4);
+                    } else if (!isGlass && r0 < 0.14) {
+                        // Polished metals (e.g. chrome/gold): chroma edge-stop locks sharp lamp & wall
+                        // reflection edges while eliminating mottled reflected-ceiling/floor grain!
+                        wLS = glassChromaWeight(sCol, centerSpec, sL0, 2.0);
                     }
                     float ws = wBase * wNS * wR * wM * wHit * wLS;
                     sSum += sCol * ws;

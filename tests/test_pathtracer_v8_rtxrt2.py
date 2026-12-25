@@ -170,5 +170,15 @@ def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
     # Exposure-aware bloom prefilter
     assert "vec3 exposedHdr = sanitizeHdr(" in post
 
+    # SHaRC early termination + bounce-1 off-screen seeding + stochastic tangent jitter + primary R2 QMC
+    pt_src = (REPO_ROOT / "shaders" / "radeon-pathtracer.comp").read_text(encoding="utf-8")
+    rc_hdr = (REPO_ROOT / "shaders" / "include" / "radiance_cache.glsl").read_text(encoding="utf-8")
+    assert "void rcCellSlotTagJittered(" in rc_hdr
+    assert "rcQueryJittered(" in pt_src
+    assert "bool rcEarlyTerminate = false;" in pt_src
+    assert "bool rcB1Valid = false;" in pt_src
+    assert "sampleGGX_Aniso_VNDF_U2(" in pt_src
+    assert "bool rcWantEarly =" in wf_shd
+
     # Neural denoiser modes never eagerly initialize or fall back to CPU OIDN
     assert 'denoiserMode_ == "neural"' in vk_src
