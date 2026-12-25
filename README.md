@@ -5,35 +5,35 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 ![Platform: Linux x86_64 · AMD Radeon](https://img.shields.io/badge/Platform-Linux%20x86__64%20%C2%B7%20AMD%20Radeon-ED1C24)
 
-Run **NVIDIA Isaac Sim 6.0.1** (GUI Editor, **Vulkan Hardware Path Tracing**, **GPU PhysX 5**, Newton, ROS 2) and **Isaac Lab v3.0.0** natively on **AMD Radeon Linux** using Mesa RADV Vulkan (`VK_KHR_ray_query`), ROCm/HIP, and patched ZLUDA — **no NVIDIA GPU required, and no spoofing of unsupported OptiX/RTX/DLSS/TensorRT APIs**.
+Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **GPU PhysX 5**, Newton, ROS 2) and **Isaac Lab v3.0.0** natively on **AMD Radeon Linux** using Mesa RADV Vulkan (`VK_KHR_ray_query` + `VK_KHR_cooperative_matrix`), ROCm/HIP, and patched ZLUDA — **no NVIDIA GPU required, and no spoofing of unsupported OptiX/RTX/DLSS/TensorRT APIs**.
 
 | Official Omniverse `full_warehouse.usd` (`52 FPS` @ `realtime`, RX 7800 XT) | Official Omniverse `small_warehouse_digital_twin.usd` (`42 FPS` @ `realtime`, RX 7800 XT) |
 |---|---|
 | ![Official Omniverse full_warehouse.usd path-traced with MDL textures on RX 7800 XT](docs/assets/radeon-pathtracer-full-warehouse-mdl-rx7800xt.png) | ![Official Omniverse small_warehouse_digital_twin.usd path-traced with MDL textures on RX 7800 XT](docs/assets/radeon-pathtracer-digital-twin-warehouse-rx7800xt.png) |
 
 **What works today (verified live on AMD Radeon RX 7800 XT, Linux):**
-- **Clean-room Vulkan Hardware Path Tracer (`HdRadeonPathTracer` + kitless C ABI v5):** real-time `VK_KHR_ray_query` path tracing with Omniverse MDL/UE4/MaterialX/`<UDIM>` textures, ReSTIR-DI/GI, 5-pass Split-NRD SVGF, OpenCV pinhole/fisheye lenses, and 5-AOV Vulkan→HIP zero-copy tensors.
+- **Clean-room Vulkan Hardware Path Tracer (`HdRadeonPathTracer v8.0` + kitless C ABI v5):** real-time `VK_KHR_ray_query` path tracing with Omniverse MDL/UE4/MaterialX/`<UDIM>` textures, World-Space Radiance Hash-Grid Cache (infinite-bounce GI), Motion-Vector TAAU (`80.6 FPS` @ 1080p 4-bounce), 6-stage Wavefront SER sorting, ReSTIR-DI/GI/Specular, **Vulkan `VK_KHR_cooperative_matrix` FP16 WMMA Neural Denoiser** (trained on RX 7800 XT ROCm PyTorch + RDNA2 ALU fallback), physical Post-FX (Bloom/Auto-Exposure/Motion Blur), OpenCV pinhole/fisheye lenses, and 5-AOV Vulkan→HIP zero-copy tensors.
 - **GPU PhysX 5 + Newton + Unmodified Isaac Lab v3.0.0:** `6/6` PhysX 5 GPU (ZLUDA) vs local CPU parity (`0.0` GPU determinism drift) & non-convex mesh collisions; unmodified Isaac Lab v3.0.0 RL with **hardware CUDA Graphs ON** (`302k steps/s` Cartpole @ 8,192 envs; Shadow Hand, Franka, Unitree Go2/G1, coupled soft/cloth).
 - **Drop-In Sensors, Replicator SDG, & ROS 2:** unmodified official `isaacsim.sensors.experimental.rtx`, `omni.replicator.core` SDG, `isaacsim.ros2.bridge` live Camera/LiDAR topics, `dma-buf` zero-copy IPC, and Nav2 closed-loop navigation — installed in ~10 s via `./install.sh` (reversible, never redistributes NVIDIA binaries).
 
 <details>
 <summary>More live RX 7800 XT renders (TurtleBot3 CAD USD, Advanced MDL BSDFs, MaterialX/UDIM, Kitless Isaac Lab Path Tracer, Multi-Cam RL, PhysX Mesh RL, Studio Optics & Storm Shadows)</summary>
 
-| Real CAD USD + HDRI (`HdRadeonRendererPlugin`) | Advanced MDL / MaterialX BSDFs (Aniso · SSS · Clearcoat · Sheen) |
+| Real CAD USD + HDRI (`HdRadeonRendererPlugin`) | Path Tracer v8.0 (`VK_KHR_cooperative_matrix` WMMA Neural + Post-FX + ReSTIR-Spec) |
 |---|---|
-| ![TurtleBot3 Lime CAD USD rendered live in Isaac Sim 6.0.1 on RX 7800 XT](docs/assets/radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png) | ![Anisotropic metal, backlit SSS, dual-lobe clearcoat, and Charlie sheen on RX 7800 XT](docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png) |
+| ![TurtleBot3 Lime CAD USD rendered live in Isaac Sim on RX 7800 XT](docs/assets/radeon-pathtracer-v3-turtlebot3-lime-rx7800xt.png) | ![Path Tracer v8.0 WMMA Neural Denoiser and Physical Post-FX on RX 7800 XT](docs/assets/radeon-pathtracer-v8-wmma-postfx-rx7800xt.png) |
 
-| MaterialX Node Graph · Multi-UV `st0`/`st1` · `<UDIM>` 4-Tile | Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (4-AOV Zero-Copy) |
+| Advanced MDL / MaterialX BSDFs (Aniso · SSS · Clearcoat · Sheen) | MaterialX Node Graph · Multi-UV `st0`/`st1` · `<UDIM>` 4-Tile |
 |---|---|
-| ![MaterialX multi-hop node graph, Multi-UV st0/st1 OpenPBR, and UDIM 4-tile lookup on RX 7800 XT](docs/assets/radeon-pathtracer-v72-materialx-udim-rx7800xt.png) | ![Kitless Isaac Lab v3.0.0 RadeonPathTracerRenderer 4-AOV showcase on RX 7800 XT](docs/assets/isaaclab-radeon-pathtracer-renderer-rx7800xt.png) |
+| ![Anisotropic metal, backlit SSS, dual-lobe clearcoat, and Charlie sheen on RX 7800 XT](docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png) | ![MaterialX multi-hop node graph, Multi-UV st0/st1 OpenPBR, and UDIM 4-tile lookup on RX 7800 XT](docs/assets/radeon-pathtracer-v72-materialx-udim-rx7800xt.png) |
 
-| Multi-Camera Zero-Copy Vision-RL (`4 cams × 5 AOVs`, ROCm CNN) | 16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`convexDecomposition` vs `triangleMesh`) |
+| Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (4-AOV Zero-Copy) | Multi-Camera Zero-Copy Vision-RL (`4 cams × 5 AOVs`, ROCm CNN) |
 |---|---|
-| ![4-camera zero-copy Vision-RL over HdRadeonPathTracer v7.1 on RX 7800 XT](docs/assets/multicam-zerocopy-vision-rl-rx7800xt.png) | ![16-env PhysX 5 GPU complex-mesh manipulation RL on RX 7800 XT](docs/assets/physx-mesh-manipulation-rl-rx7800xt.png) |
+| ![Kitless Isaac Lab v3.0.0 RadeonPathTracerRenderer 4-AOV showcase on RX 7800 XT](docs/assets/isaaclab-radeon-pathtracer-renderer-rx7800xt.png) | ![4-camera zero-copy Vision-RL over HdRadeonPathTracer v7.1 on RX 7800 XT](docs/assets/multicam-zerocopy-vision-rl-rx7800xt.png) |
 
-| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.94 s`) | Animated 2-SPP + Split NRD SVGF + Virtual MV + FXAA (`39.2 FPS` Kit) |
+| 16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`convexDecomposition` vs `triangleMesh`) | Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.94 s`) |
 |---|---|
-| ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![Animated 2-SPP Split NRD SVGF denoised frame on RX 7800 XT](docs/assets/radeon-pathtracer-v2-denoised-2spp.png) |
+| ![16-env PhysX 5 GPU complex-mesh manipulation RL on RX 7800 XT](docs/assets/physx-mesh-manipulation-rl-rx7800xt.png) | ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) |
 
 | 24-Light Animated Warehouse (`2 SPP` + ReSTIR-DI + Split SVGF) | Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) |
 |---|---|

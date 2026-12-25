@@ -251,6 +251,29 @@ layout(std430, binding = 36, set = 0) readonly buffer ViewCamerasBuf {
     ViewCameraData viewCameras[];
 };
 
+// World-Space Spatiotemporal Radiance Hash-Grid Cache (NRC-style infinite-bounce GI, 262,144 cells)
+layout(std430, binding = 37, set = 0) readonly buffer RadianceCacheReadBuf {
+    vec4 rcRead[]; // rgb = cached diffuse-equivalent indirect radiance, a = packed(conf, idleAge)
+};
+layout(std430, binding = 38, set = 0) buffer RadianceCacheAccumBuf {
+    uvec4 rcAccum[]; // x=rQ10, y=gQ10, z=bQ10, w=count
+};
+layout(std430, binding = 39, set = 0) buffer RadianceCacheTagsBuf {
+    uvec2 rcTags[]; // x=readTag, y=accumTag
+};
+
+// Exact per-pixel screen-space motion vectors (prevTracePx - curTracePx) for Motion Blur & TAAU
+layout(std430, binding = 40, set = 0) writeonly buffer MotionVecBuf {
+    vec2 motionVecs[];
+};
+
+// Specular ReSTIR glossy reflection reservoirs (2 vec4/px = 32 B/px): [idx*2+0]=(hitPos, W), [idx*2+1]=(rad, M)
+layout(std430, binding = 41, set = 0) writeonly buffer CurSpecResBuf {
+    vec4 curSpecRes[];
+};
+
+const uint kRcTableMask = 262143u; // 2^18 - 1
+
 const float PI = 3.14159265359;
 const float INV_PI = 0.31830988618;
 const float EPS = 1e-4;
@@ -263,6 +286,54 @@ uint hashU32(uint v) {
     v *= 0x846ca68bu;
     v ^= v >> 16u;
     return v;
+}
+
+// Multi-resolution camera-adaptive 3D spatial + 6-face normal hash for Radiance Cache
+void rcCellSlotTag(vec3 P, vec3 N, vec3 camPos, out uint outSlot, out uint outTag) {
+    float camDist = length(P - camPos);
+    uint lod = uint(clamp(int(floor(log2(max(camDist * 0.35, 1.0)))), 0, 7));
+    float voxelSize = 0.12 * exp2(float(lod));
+    // Shift slightly along surface normal + irrational phase so axis-aligned walls/floors
+    // (z=0, x=2.9, etc.) NEVER straddle a voxel boundary across primary vs secondary hits!
+    vec3 pShifted = P + N * (0.15 * voxelSize) + vec3(0.137, 0.271, 0.419) * voxelSize;
+    ivec3 cell = ivec3(floor(pShifted / voxelSize));
+    vec3 an = abs(N);
+    uint nFace = (an.x >= an.y && an.x >= an.z)
+        ? (N.x >= 0.0 ? 0u : 1u)
+        : ((an.y >= an.z) ? (N.y >= 0.0 ? 2u : 3u) : (N.z >= 0.0 ? 4u : 5u));
+    uint h1 = hashU32(uint(cell.x) * 73856093u ^ hashU32(uint(cell.y) * 19349663u ^ hashU32(uint(cell.z) * 83492791u)));
+    uint h2 = hashU32(h1 ^ ((lod << 3u) | nFace));
+    outSlot = h2 & kRcTableMask;
+    uint tag = hashU32(h1 ^ (uint(cell.x) + uint(cell.y) * 31u + uint(cell.z) * 997u) ^ ((lod + 1u) * 2654435761u) ^ (nFace * 1597334677u));
+    outTag = (tag == 0u) ? 1u : tag;
+}
+
+vec3 rcQuery(vec3 P, vec3 N, vec3 camPos, out bool valid) {
+    valid = false;
+    uint slot, tag;
+    rcCellSlotTag(P, N, camPos, slot, tag);
+    if (rcTags[slot].x != tag) return vec3(0.0);
+    vec4 entry = rcRead[slot];
+    if (entry.a < 2.0) return vec3(0.0);
+    vec3 rad = entry.rgb;
+    if (any(isnan(rad)) || any(isinf(rad))) return vec3(0.0);
+    valid = true;
+    return clamp(rad, vec3(0.0), vec3(32.0));
+}
+
+void rcDeposit(vec3 P, vec3 N, vec3 camPos, vec3 rad) {
+    if (any(isnan(rad)) || any(isinf(rad))) return;
+    rad = clamp(rad, vec3(0.0), vec3(32.0));
+    uint slot, tag;
+    rcCellSlotTag(P, N, camPos, slot, tag);
+    uint prev = atomicCompSwap(rcTags[slot].y, 0u, tag);
+    if (prev == 0u || prev == tag) {
+        uvec3 q = uvec3(clamp(rad * 1024.0, vec3(0.0), vec3(32768.0)));
+        atomicAdd(rcAccum[slot].x, q.r);
+        atomicAdd(rcAccum[slot].y, q.g);
+        atomicAdd(rcAccum[slot].z, q.b);
+        atomicAdd(rcAccum[slot].w, 1u);
+    }
 }
 
 uint pcgNext(inout uint state) {
@@ -1771,6 +1842,8 @@ void main() {
     bool restirGiActive = ((uCam.counts.w & 512u) != 0u);
     bool restirGiHasPrev = ((uCam.counts.w & 1024u) != 0u);
     bool sceneHasMeshLights = ((uCam.counts.w & 2048u) != 0u);
+    bool radianceCacheActive = ((uCam.counts.w & 4096u) != 0u);
+    vec3 camWorldPos = vInvView[3].xyz;
 
     // Full-avalanche per-pixel + temporalSeq hash eliminates the ~24.5% linear-XOR pixel collisions.
     uint rng = hashU32(gid.x ^ hashU32(gid.y ^ hashU32(temporalSeq + 1u))) | 1u;
@@ -1803,6 +1876,9 @@ void main() {
     vec4 savedGiRadM = vec4(0.0);
     vec3 savedGiVisPos = vec3(0.0);
     vec3 savedGiSampleN = vec3(0.0, 0.0, 1.0);
+    bool savedSpecValid = false;
+    vec3 savedSpecPos = vec3(0.0);
+    vec3 savedSpecRad = vec3(0.0);
     float savedGiWSum = 0.0;
     float savedGiMSum = 0.0;
     float savedGiWinPhat = 0.0;
@@ -1964,6 +2040,10 @@ void main() {
         float giCos0 = 1.0;
         vec3 giSamplePos = vec3(0.0);
         vec3 giSampleNormal = vec3(0.0, 0.0, 1.0);
+        bool rcPrimaryValid = false;
+        vec3 rcPrimaryPos = vec3(0.0);
+        vec3 rcPrimaryN = vec3(0.0, 0.0, 1.0);
+        vec3 rcPrimaryDirectDiff = vec3(0.0);
 
         uint rFlags = ((uCam.counts.w & 2u) != 0u) ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
         float primaryTMin = (lensModel > 0) ? max(EPS, uCam.clipRange.x) : EPS;
@@ -2555,7 +2635,14 @@ void main() {
                 hitRoughSurface = true;
             }
             if (bounce == 0u) {
-                sampleDiffIrrad += dirDiffIrrad * mix(1.0, surfAo, 0.45);
+                vec3 b0Diff = dirDiffIrrad * mix(1.0, surfAo, 0.45);
+                sampleDiffIrrad += b0Diff;
+                if (radianceCacheActive && effRough >= 0.25 && !sampleIsGlass) {
+                    rcPrimaryValid = true;
+                    rcPrimaryPos = hitPos;
+                    rcPrimaryN = Nface;
+                    rcPrimaryDirectDiff = b0Diff;
+                }
                 vec3 dirSpecDemod = dirSpecRad / primarySpecAlbedo;
                 float dsLum = dot(dirSpecDemod, vec3(0.2126, 0.7152, 0.0722));
                 if (dsLum > 48.0) dirSpecDemod *= (48.0 / dsLum);
@@ -2566,8 +2653,29 @@ void main() {
                 float dLum = dot(direct, vec3(0.2126, 0.7152, 0.0722));
                 float maxIndirectD = hitRoughSurface ? 5.0 : 10.0;
                 if (dLum > maxIndirectD) direct *= (maxIndirectD / dLum);
-                if (primaryLobe == 1) sampleDiffIrrad += throughput * direct;
-                else sampleSpecDemod += throughput * direct;
+
+                // World-Space Radiance Hash-Grid Cache (exact infinite-bounce GI tail at terminal bounce)
+                vec3 rcTail = vec3(0.0);
+                if (radianceCacheActive && (bounce + 1u == maxBounces) && effRough >= 0.25 && !sampleIsGlass) {
+                    bool rcValid = false;
+                    vec3 cachedIndIrrad = rcQuery(hitPos, Nface, camWorldPos, rcValid);
+                    if (rcValid) {
+                        vec3 rcKd = (vec3(1.0) - F_view) * (1.0 - metallic);
+                        rcTail = rcKd * bDiffAlb * surfAo * cachedIndIrrad;
+                        float tLum = dot(rcTail, vec3(0.2126, 0.7152, 0.0722));
+                        if (tLum > maxIndirectD) rcTail *= (maxIndirectD / tLum);
+                    }
+                }
+
+                if (primaryLobe == 1) sampleDiffIrrad += throughput * (direct + rcTail);
+                else {
+                    sampleSpecDemod += throughput * (direct + rcTail);
+                    if (bounce == 1u && !sampleIsGlass && !savedSpecValid) {
+                        savedSpecPos = hitPos;
+                        savedSpecRad = throughput * (direct + rcTail);
+                        savedSpecValid = true;
+                    }
+                }
             }
 
             // ── Indirect Bounce Importance Sampling (Clearcoat / Aniso GGX / Diffuse+SSS) ─
@@ -2852,6 +2960,12 @@ void main() {
         if (any(isnan(sampleDiffIrrad)) || any(isinf(sampleDiffIrrad))) sampleDiffIrrad = vec3(0.0);
         if (any(isnan(sampleSpecDemod)) || any(isinf(sampleSpecDemod))) sampleSpecDemod = vec3(0.0);
         if (any(isnan(sampleEmit)) || any(isinf(sampleEmit))) sampleEmit = vec3(0.0);
+
+        // Deposit total indirect diffuse irradiance (bounce 1..infinity) into World-Space Radiance Cache
+        if (radianceCacheActive && rcPrimaryValid) {
+            vec3 indirectIrrad = max(sampleDiffIrrad - rcPrimaryDirectDiff, vec3(0.0));
+            rcDeposit(rcPrimaryPos, rcPrimaryN, camWorldPos, indirectIrrad);
+        }
 
         vec3 sampleTotal = sampleEmit + sampleDiffIrrad * primaryDiffAlbedo + sampleSpecDemod * primarySpecAlbedo;
         float lum = dot(sampleTotal, vec3(0.2126, 0.7152, 0.0722));
@@ -3225,6 +3339,35 @@ void main() {
     outDepth[pixelIdx] = primaryDepth;
     outIds[pixelIdx] = primaryIds;
     curReservoirs[pixelIdx] = savedReservoir;
+
+    // Export exact screen-space motion vector (prevTracePx - curTracePx) for Motion Blur & TAAU
+    vec2 outMotionVec = vec2(0.0);
+    if (primaryHitValid && (temporalActive || frameIdx > 0u)) {
+        vec4 mvPrevClip = vPrevViewProj * vec4(primaryPrevWorldPos, 1.0);
+        bool mvValidW = isOrtho ? (abs(mvPrevClip.w) > 1e-6) : (mvPrevClip.w > 1e-6);
+        if (mvValidW) {
+            vec2 mvPrevNdc = mvPrevClip.xy / mvPrevClip.w;
+            float mpu = mvPrevNdc.x * 0.5 + 0.5;
+            float mpv = 0.5 - mvPrevNdc.y * 0.5;
+            if (uCam.counts.z != 0u) mpv = 1.0 - mpv;
+            vec2 prevTracePx = vec2(float(tileX0) + mpu * float(tileW), float(tileY0) + mpv * float(tileH));
+            vec2 curTracePx = vec2(float(gid.x) + 0.5, float(gid.y) + 0.5);
+            vec2 diff = prevTracePx - curTracePx;
+            if (!any(isnan(diff)) && !any(isinf(diff))) {
+                outMotionVec = clamp(diff, vec2(-512.0), vec2(512.0));
+            }
+        }
+    }
+    motionVecs[pixelIdx] = outMotionVec;
+
+    uint spBase = pixelIdx * 2u;
+    if (savedSpecValid && primaryHitCount > 0u && !pixelIsGlass && outAR.a >= 0.04 && outAR.a <= 0.48) {
+        curSpecRes[spBase + 0u] = vec4(savedSpecPos, 1.0);
+        curSpecRes[spBase + 1u] = vec4(clamp(savedSpecRad, vec3(0.0), vec3(32.0)), 1.0);
+    } else {
+        curSpecRes[spBase + 0u] = vec4(0.0);
+        curSpecRes[spBase + 1u] = vec4(0.0);
+    }
 
     uint giBase = pixelIdx * 4u;
     if (savedGiValid && primaryHitCount > 0u && frameGiEligibleCount > 0u && outND.w <= 5e4) {

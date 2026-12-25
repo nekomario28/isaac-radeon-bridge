@@ -23,6 +23,42 @@ endif()
 if(NOT DEFINED RADEON_PT_RESTIR_GI_SPV_PATH)
     set(RADEON_PT_RESTIR_GI_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-restir-gi.comp.spv")
 endif()
+if(NOT DEFINED RADEON_PT_RC_RESOLVE_SPV_PATH)
+    set(RADEON_PT_RC_RESOLVE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-rc-resolve.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_POST_SPV_PATH)
+    set(RADEON_PT_POST_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-post.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_TAAU_SPV_PATH)
+    set(RADEON_PT_TAAU_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-taau.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_RESTIR_SPEC_SPV_PATH)
+    set(RADEON_PT_RESTIR_SPEC_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-restir-spec.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_NEURAL_WMMA_SPV_PATH)
+    set(RADEON_PT_NEURAL_WMMA_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-neural-wmma.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_NEURAL_ALU_SPV_PATH)
+    set(RADEON_PT_NEURAL_ALU_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-neural-alu.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_WF_RAYGEN_SPV_PATH)
+    set(RADEON_PT_WF_RAYGEN_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-raygen.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_WF_INTERSECT_SPV_PATH)
+    set(RADEON_PT_WF_INTERSECT_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-intersect.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_WF_SORT_SPV_PATH)
+    set(RADEON_PT_WF_SORT_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-sort.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_WF_SHADE_SPV_PATH)
+    set(RADEON_PT_WF_SHADE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-shade.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_WF_SHADOW_SPV_PATH)
+    set(RADEON_PT_WF_SHADOW_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-shadow.comp.spv")
+endif()
+if(NOT DEFINED RADEON_PT_WF_RESOLVE_SPV_PATH)
+    set(RADEON_PT_WF_RESOLVE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-resolve.comp.spv")
+endif()
 
 add_library(
     hdRadeonPathTracer
@@ -130,6 +166,42 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy
         "${RADEON_PT_RESTIR_GI_SPV_PATH}"
         "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-restir-gi.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_RC_RESOLVE_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-rc-resolve.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_POST_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-post.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_TAAU_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-taau.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_RESTIR_SPEC_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-restir-spec.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_NEURAL_WMMA_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-neural-wmma.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_NEURAL_ALU_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-neural-alu.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_WF_RAYGEN_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-raygen.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_WF_INTERSECT_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-intersect.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_WF_SORT_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-sort.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_WF_SHADE_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-shade.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_WF_SHADOW_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-shadow.comp.spv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RADEON_PT_WF_RESOLVE_SPV_PATH}"
+        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-resolve.comp.spv"
 )
 
 # Standalone zero-USD / zero-Kit C ABI library for direct Isaac Lab v3.0.0 integration

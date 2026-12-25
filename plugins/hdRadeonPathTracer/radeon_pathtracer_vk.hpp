@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "neural_denoise_weights.hpp"
 #include "oidn_denoiser.hpp"
 #include "radeon_env.hpp"
 
@@ -197,6 +198,76 @@ struct RestirGiPushConstants {
 };
 static_assert(sizeof(RestirGiPushConstants) == 32);
 
+struct RcResolvePushConstants {
+    uint32_t numEntries = 0;
+    uint32_t resetAll = 0;
+    float emaAlpha = 0.25f;
+    uint32_t maxIdleFrames = 24;
+};
+static_assert(sizeof(RcResolvePushConstants) == 16);
+
+struct PostPushConstants {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t halfW = 0;
+    uint32_t halfH = 0;
+    uint32_t mode = 0;
+    uint32_t flags = 0;
+    float bloomStrength = 0.03f;
+    float bloomThreshold = 2.5f;
+    float motionBlurScale = 0.0f;
+    float baseExposure = 1.0f;
+    uint32_t tileW = 0;
+    uint32_t tileH = 0;
+};
+static_assert(sizeof(PostPushConstants) == 48);
+
+struct TaauPushConstants {
+    uint32_t srcWidth = 0;
+    uint32_t srcHeight = 0;
+    uint32_t dstWidth = 0;
+    uint32_t dstHeight = 0;
+    float exposure = 1.0f;
+    float jitterX = 0.0f;
+    float jitterY = 0.0f;
+    uint32_t flags = 0;
+    uint32_t tileW = 0;
+    uint32_t tileH = 0;
+};
+static_assert(sizeof(TaauPushConstants) == 40);
+
+constexpr uint32_t kRadianceCacheEntries = 262144u; // 2^18 world-space hash-grid cells
+
+struct RestirSpecPushConstants {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t frameIdx = 0;
+    uint32_t totalFrameCounter = 0;
+    uint32_t flags = 0;
+    uint32_t tileW = 0;
+    uint32_t tileH = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(RestirSpecPushConstants) == 32);
+
+struct NeuralDenoisePushConstants {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float exposure = 1.0f;
+    uint32_t flags = 0;
+    uint32_t tileW = 0;
+    uint32_t tileH = 0;
+};
+static_assert(sizeof(NeuralDenoisePushConstants) == 24);
+
+struct WfPushConstants {
+    uint32_t a = 0;
+    uint32_t b = 0;
+    uint32_t c = 0;
+    uint32_t d = 0;
+};
+static_assert(sizeof(WfPushConstants) == 16);
+
 struct TextureInput {
     uint32_t width = 1;
     uint32_t height = 1;
@@ -238,6 +309,13 @@ struct RenderStats {
     bool hasHdriEnv = false;
     std::string denoiserBackend = "None";
     std::string deviceName;
+    bool radianceCacheActive = false;
+    bool taauActive = false;
+    bool postFxActive = false;
+    bool wavefrontActive = false;
+    bool restirSpecActive = false;
+    bool neuralWmmaSupported = false;
+    bool neuralDenoiseActive = false;
 };
 
 class PathTracerEngine {
@@ -372,6 +450,32 @@ public:
     void setFxaaEnabled(bool enabled) {
         fxaaEnabled_ = enabled;
     }
+
+    void setRadianceCacheMode(const std::string& mode) {
+        if (mode == "auto" || mode == "on" || mode == "off") {
+            radianceCacheMode_ = mode;
+            if (mode == "off") rcNeedsReset_ = true;
+        }
+    }
+    void setUpscalerMode(const std::string& mode) {
+        if (mode == "taau" || mode == "spatial") {
+            upscalerMode_ = mode;
+            taauHasPrev_ = false;
+        }
+    }
+    void setBloomStrength(float s) { bloomStrength_ = std::clamp(s, 0.0f, 1.0f); }
+    void setAutoExposureEnabled(bool enabled) {
+        autoExposureEnabled_ = enabled;
+        if (enabled) exposureNeedsReset_ = true;
+    }
+    void setMotionBlurScale(float s) { motionBlurScale_ = std::clamp(s, 0.0f, 1.0f); }
+    void setWavefrontMode(const std::string& mode) {
+        if (mode == "0" || mode == "1" || mode == "off" || mode == "on" || mode == "auto") {
+            wavefrontMode_ = mode;
+        }
+    }
+    void setRestirSpecEnabled(bool enabled) { restirSpecEnabled_ = enabled; }
+    bool neuralWmmaSupported() const { return coopMatrixSupported_; }
 
     float renderScale() const { return renderScale_; }
     bool sceneReady() const { return sceneReady_; }
@@ -1140,6 +1244,9 @@ public:
         hasPrevReservoirs_ = false;
         hasPrevGiReservoirs_ = false;
         prevFrameWasTemporal_ = false;
+        rcNeedsReset_ = true;
+        taauHasPrev_ = false;
+        exposureNeedsReset_ = true;
 
         sceneReady_ = true;
         frameIndex_ = 0;
@@ -1160,6 +1267,9 @@ public:
             hasPrevReservoirs_ = false;
             hasPrevGiReservoirs_ = false;
             prevFrameWasTemporal_ = false;
+            rcNeedsReset_ = true;
+            taauHasPrev_ = false;
+            exposureNeedsReset_ = true;
             prevMultiViewProjs_.clear();
             prevMultiCamPos_.clear();
         }
@@ -1364,7 +1474,13 @@ public:
         }
 
         const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
-        const bool allowOidn = enableDenoise && oidn_.available() && denoiserMode_ != "atrous" && denoiserMode_ != "off";
+        const bool wantNeural = enableDenoise &&
+            (denoiserMode_ == "neural" || denoiserMode_ == "neural-wmma" || denoiserMode_ == "neural-alu") &&
+            (neuralWmmaPipeline_ != VK_NULL_HANDLE || neuralAluPipeline_ != VK_NULL_HANDLE);
+        const bool useNeuralWmma = wantNeural && (denoiserMode_ != "neural-alu") &&
+            coopMatrixSupported_ && (neuralWmmaPipeline_ != VK_NULL_HANDLE);
+        const bool useNeural = wantNeural && (useNeuralWmma || neuralAluPipeline_ != VK_NULL_HANDLE);
+        const bool allowOidn = enableDenoise && !useNeural && oidn_.available() && denoiserMode_ != "atrous" && denoiserMode_ != "off";
         // Run Intel OIDN AI Denoiser on converged final frames with >= 64 accumulated samples
         // (avoiding both 32-SPP realtime CPU stalls/blotches and mid-convergence 64-SPP popping).
         const bool isConvergedFrame = (targetMaxSamples > 0u && nextAccumSamples >= targetMaxSamples);
@@ -1373,7 +1489,7 @@ public:
         const bool hasCpuColorDst = (outHalfRgba4 != nullptr) || (outRgba8 != nullptr) || (outLinearRgba4 != nullptr);
         const bool useOidn = allowOidn && hasCpuColorDst &&
             (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
-        const bool useAtrous = enableDenoise && !useOidn && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
+        const bool useAtrous = enableDenoise && !useOidn && !useNeural && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
 
         // Catmull-Rom + RCAS upscaler outputs full-res FP16 color into halfOutBuf_.
         // Keep trace resolution stable across OIDN checkpoints (run OIDN at traceW x traceH
@@ -1390,8 +1506,10 @@ public:
 
         ensureRenderTargets(traceW, traceH, width, height);
 
-        const bool useFxaa = (!useOidn && scalingActive) ||
-            (fxaaEnabled_ && !useOidn && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u));
+        const bool useTaau = scalingActive && !useOidn && (upscalerMode_ == "taau") &&
+            (taauPipeline_ != VK_NULL_HANDLE) && (activeNumViews_ <= 1u);
+        const bool useFxaa = (!useOidn && !useTaau && scalingActive) ||
+            (fxaaEnabled_ && !useOidn && !useTaau && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u));
         const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ &&
             (apertureRadius <= 1e-6f) && (cameraDistortion_.model == 0);
         const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
@@ -1399,6 +1517,20 @@ public:
         const bool restirHasPrev = restirActive && hasPrevReservoirs_ && hasPrevFrame_;
         const bool restirGiActive = restirGiEnabled_ && (maxBounces >= 2u);
         const bool restirGiHasPrev = restirGiActive && hasPrevGiReservoirs_ && hasPrevFrame_;
+        const bool radianceCacheActive = (rcResolvePipeline_ != VK_NULL_HANDLE) && (activeNumViews_ <= 1u) &&
+            (maxBounces >= 2u) &&
+            ((radianceCacheMode_ == "on") || (radianceCacheMode_ == "auto" && enableDenoise));
+        const float effBloom = (enableDenoise || bloomExplicit_) ? bloomStrength_ : 0.0f;
+        const bool wantBloom = (effBloom > 1e-4f);
+        const bool wantAutoExp = autoExposureEnabled_;
+        const bool wantMotionBlur = (motionBlurScale_ > 1e-4f) && (hasPrevFrame_ || temporalActive);
+        const bool useWavefront = wavefrontReady_ && (activeNumViews_ <= 1u) && !sceneHasCutout_ &&
+            ((wavefrontMode_ == "1" || wavefrontMode_ == "on") ||
+             (wavefrontMode_ == "auto" && (traceW * traceH >= 921600u) && (sppPerFrame <= 4u)));
+        const bool restirSpecActive = restirSpecEnabled_ && !useWavefront && (activeNumViews_ <= 1u) &&
+            (maxBounces >= 2u) && (specResPipeline_ != VK_NULL_HANDLE);
+        const bool usePostFx = (postPipeline_ != VK_NULL_HANDLE) && !useOidn &&
+            (wantBloom || wantAutoExp || wantMotionBlur);
 
         GpuCameraParams cam{};
         std::memcpy(cam.invView, invView16, sizeof(cam.invView));
@@ -1424,14 +1556,15 @@ public:
             | (restirHasPrev ? 256u : 0u)
             | (restirGiActive ? 512u : 0u)
             | (restirGiHasPrev ? 1024u : 0u)
-            | (sceneHasMeshLights_ ? 2048u : 0u);
+            | (sceneHasMeshLights_ ? 2048u : 0u)
+            | (radianceCacheActive ? 4096u : 0u);
         cam.envParams[0] = domeTint_[0];
         cam.envParams[1] = domeTint_[1];
         cam.envParams[2] = domeTint_[2];
         cam.envParams[3] = exposure;
         cam.hdriParams[0] = envTexId_;
         cam.hdriParams[1] = textureCount_;
-        cam.hdriParams[2] = useAtrous ? 1 : (useOidn ? 2 : (useFxaa ? 3 : 0));
+        cam.hdriParams[2] = (useAtrous || useNeural) ? 1 : (useOidn ? 2 : ((useFxaa || useTaau || usePostFx) ? 3 : 0));
         cam.hdriParams[3] = envHasCdf_ ? 1 : 0;
         std::memcpy(cam.domeEnvX, domeEnvToWorld_.data() + 0, sizeof(float) * 4);
         std::memcpy(cam.domeEnvY, domeEnvToWorld_.data() + 4, sizeof(float) * 4);
@@ -1489,14 +1622,153 @@ public:
         const uint32_t outGx = (width + 7u) / 8u;
         const uint32_t outGy = (height + 7u) / 8u;
 
+        // Clear world-space radiance hash-grid cache before Pass 1 when scene/history invalidated
+        if (rcNeedsReset_ && rcResolvePipeline_ != VK_NULL_HANDLE) {
+            RcResolvePushConstants rcpc{};
+            rcpc.numEntries = kRadianceCacheEntries;
+            rcpc.resetAll = 1u;
+            rcpc.emaAlpha = 0.25f;
+            rcpc.maxIdleFrames = 24u;
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rcResolvePipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rcResolvePipelineLayout_, 0, 1, &rcResolveSet_, 0, nullptr);
+            vkCmdPushConstants(cmd_, rcResolvePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rcpc), &rcpc);
+            vkCmdDispatch(cmd_, (kRadianceCacheEntries + 255u) / 256u, 1u, 1u);
+
+            VkMemoryBarrier rmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            rmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            rmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &rmb, 0, nullptr, 0, nullptr);
+            rcNeedsReset_ = false;
+        }
+
         // Pass 1: Hardware Vulkan VK_KHR_ray_query Monte Carlo Path Tracing
+        // Either Wavefront Path Tracing (Raygen -> Intersect -> 16-bucket Sort -> Shade -> Shadow -> Resolve)
+        // OR classic single-pass Megakernel!
         const uint32_t parity = temporalParity_ & 1u;
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[parity], 0, nullptr);
-        vkCmdDispatch(cmd_, gx, gy, 1u);
+        if (useWavefront) {
+            auto wfBarrier = [&](bool forIndirect) {
+                VkMemoryBarrier wmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                wmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                wmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                    (forIndirect ? VkAccessFlags(VK_ACCESS_INDIRECT_COMMAND_READ_BIT) : VkAccessFlags(0));
+                vkCmdPipelineBarrier(
+                    cmd_,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        (forIndirect ? VkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) : VkPipelineStageFlags(0)),
+                    0, 1, &wmb, 0, nullptr, 0, nullptr);
+            };
+            const uint32_t maxRays = traceW * traceH;
+            const uint32_t maxShadows = maxRays * 2u;
+            const uint32_t wfSpp = std::max<uint32_t>(sppPerFrame, 1u);
+            const uint32_t wfBounces = std::clamp<uint32_t>(maxBounces, 1u, 10u);
+            // Offsets inside WfCountersBuf: 4 uints + 3*16 uints = 52 uints = 208 bytes
+            constexpr VkDeviceSize kOffIndirectIntersect = 52u * sizeof(uint32_t);
+            constexpr VkDeviceSize kOffIndirectShade = 56u * sizeof(uint32_t);
+            constexpr VkDeviceSize kOffIndirectShadow = 60u * sizeof(uint32_t);
+
+            for (uint32_t s = 0u; s < wfSpp; ++s) {
+                if (s > 0u) wfBarrier(false);
+                // Stage 1: Raygen (produces RayQueue[0], initializes counters & indirectIntersect)
+                WfPushConstants wpc{s, 0u, 0u, maxRays};
+                vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfRaygenPipeline_);
+                vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfRaygenPipelineLayout_, 0, 1, &wfRaygenSet_, 0, nullptr);
+                vkCmdPushConstants(cmd_, wfRaygenPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(wpc), &wpc);
+                vkCmdDispatch(cmd_, gx, gy, 1u);
+
+                for (uint32_t b = 0u; b < wfBounces; ++b) {
+                    const uint32_t curQ = b & 1u;
+                    const uint32_t nextQ = curQ ^ 1u;
+                    wfBarrier(true);
+
+                    // Stage 2: Pure BVH Intersect + 16-Bucket Material/Direction Classification
+                    WfPushConstants ipc{s, b, curQ, maxRays};
+                    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfIntersectPipeline_);
+                    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfIntersectPipelineLayout_, 0, 1, &wfIntersectSets_[curQ], 0, nullptr);
+                    vkCmdPushConstants(cmd_, wfIntersectPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
+                    vkCmdDispatchIndirect(cmd_, wfCountersBuf_.buffer, kOffIndirectIntersect);
+
+                    wfBarrier(false);
+                    // Stage 3a: 16-Bucket Prefix Sum + indirectShade setup
+                    WfPushConstants spc0{s, b, 0u, nextQ};
+                    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfSortPipeline_);
+                    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfSortPipelineLayout_, 0, 1, &wfSortSet_, 0, nullptr);
+                    vkCmdPushConstants(cmd_, wfSortPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc0), &spc0);
+                    vkCmdDispatch(cmd_, 1u, 1u, 1u);
+
+                    if (b > 0u) {
+                        wfBarrier(true);
+                        // Stage 3b: Parallel Scatter into Material/Direction-coherent sortedHitIdx[] (AMD SER on bounce 1+!)
+                        WfPushConstants spc1{s, b, 1u, nextQ};
+                        vkCmdPushConstants(cmd_, wfSortPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc1), &spc1);
+                        vkCmdDispatchIndirect(cmd_, wfCountersBuf_.buffer, kOffIndirectShade);
+                        wfBarrier(false);
+                    } else {
+                        wfBarrier(true);
+                    }
+
+                    // Stage 4: Material/Direction-Sorted Shading (ZERO rayQueryEXT -> Peak RDNA3 Occupancy!)
+                    WfPushConstants shpc{s, b, nextQ, maxShadows};
+                    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfShadePipeline_);
+                    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfShadePipelineLayout_, 0, 1, &wfShadeSets_[curQ], 0, nullptr);
+                    vkCmdPushConstants(cmd_, wfShadePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shpc), &shpc);
+                    vkCmdDispatchIndirect(cmd_, wfCountersBuf_.buffer, kOffIndirectShade);
+
+                    wfBarrier(false);
+                    // Stage 3c: Setup indirectShadow & next-bounce indirectIntersect
+                    WfPushConstants spc2{s, b, 2u, nextQ};
+                    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfSortPipeline_);
+                    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfSortPipelineLayout_, 0, 1, &wfSortSet_, 0, nullptr);
+                    vkCmdPushConstants(cmd_, wfSortPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc2), &spc2);
+                    vkCmdDispatch(cmd_, 1u, 1u, 1u);
+
+                    wfBarrier(true);
+                    // Stage 5: Pure Hardware Terminate-On-First-Hit Shadow Queue
+                    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfShadowPipeline_);
+                    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfShadowPipelineLayout_, 0, 1, &wfShadowSet_, 0, nullptr);
+                    vkCmdDispatchIndirect(cmd_, wfCountersBuf_.buffer, kOffIndirectShadow);
+                }
+            }
+
+            wfBarrier(false);
+            // Stage 6: Per-Pixel Split-NRD Resolve, Temporal Reprojection & Radiance Cache Deposit
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfResolvePipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfResolvePipelineLayout_, 0, 1, &wfResolveSets_[parity], 0, nullptr);
+            vkCmdDispatch(cmd_, gx, gy, 1u);
+        } else {
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[parity], 0, nullptr);
+            vkCmdDispatch(cmd_, gx, gy, 1u);
+        }
+
+        // Pass 1.2: Resolve World-Space Spatiotemporal Radiance Hash-Grid Cache (EMA + eviction)
+        if (radianceCacheActive) {
+            VkMemoryBarrier rmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            rmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            rmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &rmb, 0, nullptr, 0, nullptr);
+
+            RcResolvePushConstants rcpc{};
+            rcpc.numEntries = kRadianceCacheEntries;
+            rcpc.resetAll = 0u;
+            rcpc.emaAlpha = 0.25f;
+            rcpc.maxIdleFrames = 24u;
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rcResolvePipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rcResolvePipelineLayout_, 0, 1, &rcResolveSet_, 0, nullptr);
+            vkCmdPushConstants(cmd_, rcResolvePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rcpc), &rcpc);
+            vkCmdDispatch(cmd_, (kRadianceCacheEntries + 255u) / 256u, 1u, 1u);
+        }
 
         // Pass 1.5: Spatiotemporal ReSTIR-GI Spatial Reuse (Jacobian + Visibility-Aware Pairwise MIS)
-        const bool runRestirGiSpatial = restirGiActive && restirGiSpatialEnabled_ && (giSpatialPipeline_ != VK_NULL_HANDLE);
+        const bool runRestirGiSpatial = restirGiActive && !useWavefront && restirGiSpatialEnabled_ && (giSpatialPipeline_ != VK_NULL_HANDLE);
         if (runRestirGiSpatial) {
             VkMemoryBarrier gmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             gmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1527,6 +1799,63 @@ public:
             vkCmdDispatch(cmd_, gx, gy, 1u);
         }
 
+        // Pass 1.6: Spatiotemporal Specular ReSTIR (Roughness-Adaptive GGX Glossy Reflection Reuse)
+        if (restirSpecActive) {
+            VkMemoryBarrier smb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            smb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            smb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &smb, 0, nullptr, 0, nullptr);
+
+            RestirSpecPushConstants spc{};
+            spc.width = traceW;
+            spc.height = traceH;
+            spc.frameIdx = frameIndex_;
+            spc.totalFrameCounter = totalFrameCounter_;
+            spc.flags = 1u;
+            spc.tileW = activeTileW_;
+            spc.tileH = activeTileH_;
+
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, specResPipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, specResPipelineLayout_, 0, 1, &specResSets_[parity], 0, nullptr);
+            vkCmdPushConstants(cmd_, specResPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
+            vkCmdDispatch(cmd_, gx, gy, 1u);
+        }
+
+        // Pass 2b: Vulkan GPU Real-Time Neural Denoiser (RDNA3/4 VK_KHR_cooperative_matrix WMMA or RDNA2 ALU)
+        if (useNeural) {
+            VkMemoryBarrier nmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            nmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            nmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &nmb, 0, nullptr, 0, nullptr);
+
+            NeuralDenoisePushConstants npc{};
+            npc.width = traceW;
+            npc.height = traceH;
+            npc.exposure = exposure;
+            npc.flags = (useFxaa || useTaau || usePostFx) ? 0u : 1u; // writeOutHalf if final stage
+            npc.tileW = activeTileW_;
+            npc.tileH = activeTileH_;
+
+            VkPipeline np = useNeuralWmma ? neuralWmmaPipeline_ : neuralAluPipeline_;
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, np);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, neuralPipelineLayout_, 0, 1, &neuralSets_[parity], 0, nullptr);
+            vkCmdPushConstants(cmd_, neuralPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npc), &npc);
+            if (useNeuralWmma) {
+                // 4x4 pixel tiles per Wave32 cooperative-matrix workgroup
+                vkCmdDispatch(cmd_, (traceW + 3u) / 4u, (traceH + 3u) / 4u, 1u);
+            } else {
+                vkCmdDispatch(cmd_, gx, gy, 1u);
+            }
+        }
+
         int atrousPasses = 0;
         if (useAtrous) {
             atrousPasses = (nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3);
@@ -1552,8 +1881,8 @@ public:
                 pc.stepSize = steps[p];
                 // bit0 = last pass (remodulate albedo + ACES tonemap + write outHalfRgba4)
                 // bit1 = first pass (demodulate albedo + 3x3 firefly suppression)
-                // bit2 = skipOutHalf (FXAA pass will write outHalfRgba4 from remodulated outRadiance)
-                pc.writeRgba = ((p == atrousPasses - 1) ? (1u | (useFxaa ? 4u : 0u)) : 0u) | ((p == 0) ? 2u : 0u);
+                // bit2 = skipOutHalf (downstream PostFX/TAAU/FXAA pass writes outHalfRgba4)
+                pc.writeRgba = ((p == atrousPasses - 1) ? (1u | ((useFxaa || useTaau || usePostFx) ? 4u : 0u)) : 0u) | ((p == 0) ? 2u : 0u);
                 pc.exposure = exposure;
                 pc.blendFactor = blend;
                 pc.tileW = activeTileW_;
@@ -1569,8 +1898,115 @@ public:
             }
         }
 
-        // Post-Tonemap FXAA 3.11 Edge AA OR Catmull-Rom + RCAS Bicubic Upscale
-        if (useFxaa) {
+        int hdrSrcIdx = useNeural ? 1 : (!useAtrous ? 0 : (((atrousPasses & 1) == 0) ? 2 : 1));
+
+        // Pass 2.5: Unified GPU Post-Processing Stack (Auto-Exposure Histogram, Physical HDR Bloom, Motion Blur)
+        if (usePostFx) {
+            auto postBarrier = [&]() {
+                VkMemoryBarrier pmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                pmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                pmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(
+                    cmd_,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, 1, &pmb, 0, nullptr, 0, nullptr);
+            };
+            const uint32_t halfW = (traceW + 1u) / 2u;
+            const uint32_t halfH = (traceH + 1u) / 2u;
+            const uint32_t hGx = (halfW + 7u) / 8u;
+            const uint32_t hGy = (halfH + 7u) / 8u;
+
+            PostPushConstants ppc{};
+            ppc.width = traceW;
+            ppc.height = traceH;
+            ppc.halfW = halfW;
+            ppc.halfH = halfH;
+            ppc.flags = (wantAutoExp ? 1u : 0u)
+                | (wantBloom ? 2u : 0u)
+                | (wantMotionBlur ? 4u : 0u)
+                | (exposureNeedsReset_ ? 8u : 0u);
+            ppc.bloomStrength = effBloom;
+            ppc.bloomThreshold = bloomThreshold_;
+            ppc.motionBlurScale = motionBlurScale_;
+            ppc.baseExposure = exposure;
+            ppc.tileW = activeTileW_;
+            ppc.tileH = activeTileH_;
+
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, postPipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, postPipelineLayout_, 0, 1, &postSets_[hdrSrcIdx], 0, nullptr);
+
+            if (wantAutoExp) {
+                postBarrier();
+                ppc.mode = 0u;
+                vkCmdPushConstants(cmd_, postPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
+                vkCmdDispatch(cmd_, gx, gy, 1u);
+
+                postBarrier();
+                ppc.mode = 1u;
+                vkCmdPushConstants(cmd_, postPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
+                vkCmdDispatch(cmd_, 1u, 1u, 1u);
+                exposureNeedsReset_ = false;
+            }
+            if (wantBloom) {
+                postBarrier();
+                ppc.mode = 2u;
+                vkCmdPushConstants(cmd_, postPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
+                vkCmdDispatch(cmd_, hGx, hGy, 1u);
+
+                postBarrier();
+                ppc.mode = 3u;
+                vkCmdPushConstants(cmd_, postPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
+                vkCmdDispatch(cmd_, hGx, hGy, 1u);
+
+                postBarrier();
+                ppc.mode = 4u;
+                vkCmdPushConstants(cmd_, postPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
+                vkCmdDispatch(cmd_, hGx, hGy, 1u);
+            }
+            postBarrier();
+            ppc.mode = 5u;
+            vkCmdPushConstants(cmd_, postPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
+            vkCmdDispatch(cmd_, gx, gy, 1u);
+
+            hdrSrcIdx = 3; // downstream TAAU / FXAA / readback consumes postOutBuf_
+        }
+
+        // Pass 3: Motion-Vector Temporal Upscaling (TAAU) OR Post-Tonemap FXAA 3.11 / Spatial Upscale
+        if (useTaau) {
+            VkMemoryBarrier tmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            tmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            tmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &tmb, 0, nullptr, 0, nullptr);
+
+            const uint32_t taauSetIdx = uint32_t(hdrSrcIdx) * 2u + (taauParity_ & 1u);
+            TaauPushConstants tpc{};
+            tpc.srcWidth = traceW;
+            tpc.srcHeight = traceH;
+            tpc.dstWidth = width;
+            tpc.dstHeight = height;
+            tpc.exposure = exposure;
+            tpc.jitterX = 0.0f;
+            tpc.jitterY = 0.0f;
+            tpc.flags = (taauHasPrev_ ? 1u : 0u)
+                | (fxaaEnabled_ ? 2u : 0u)
+                | ((frameIndex_ == 0u && hasPrevFrame_) ? 4u : 0u);
+            tpc.tileW = activeTileW_;
+            tpc.tileH = activeTileH_;
+
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, taauPipeline_);
+            vkCmdBindDescriptorSets(
+                cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, taauPipelineLayout_, 0, 1, &taauSets_[taauSetIdx], 0, nullptr);
+            vkCmdPushConstants(
+                cmd_, taauPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tpc), &tpc);
+            vkCmdDispatch(cmd_, outGx, outGy, 1u);
+            taauHasPrev_ = true;
+            taauParity_ ^= 1u;
+        } else if (useFxaa || usePostFx) {
             VkMemoryBarrier amb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             amb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             amb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -1580,12 +2016,11 @@ public:
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0, 1, &amb, 0, nullptr, 0, nullptr);
 
-            const int aaSetIdx = !useAtrous ? 0 : (((atrousPasses & 1) == 0) ? 2 : 1);
             FxaaPushConstants fpc{};
             fpc.width = traceW;
             fpc.height = traceH;
             fpc.exposure = exposure;
-            fpc.enableAa = 1u;
+            fpc.enableAa = useFxaa ? 1u : 0u;
             fpc.tileW = activeTileW_;
             fpc.tileH = activeTileH_;
             fpc.dstWidth = width;
@@ -1593,7 +2028,7 @@ public:
 
             vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipeline_);
             vkCmdBindDescriptorSets(
-                cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipelineLayout_, 0, 1, &aaSets_[aaSetIdx], 0, nullptr);
+                cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipelineLayout_, 0, 1, &aaSets_[hdrSrcIdx], 0, nullptr);
             vkCmdPushConstants(
                 cmd_, aaPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
             vkCmdDispatch(cmd_, outGx, outGy, 1u);
@@ -1646,7 +2081,11 @@ public:
             if (needLinearCopy) {
                 VkBufferCopy copyReg{0, 0, vec4Bytes};
                 VkBuffer srcColor = accumBuf_.buffer;
-                if (useAtrous) {
+                if (usePostFx) {
+                    srcColor = postOutBuf_.buffer;
+                } else if (useNeural) {
+                    srcColor = denoisePingBuf_.buffer;
+                } else if (useAtrous) {
                     srcColor = ((atrousPasses & 1) == 0) ? denoisePongBuf_.buffer : denoisePingBuf_.buffer;
                 }
                 vkCmdCopyBuffer(cmd_, srcColor, stageColorBuf_.buffer, 1, &copyReg);
@@ -1988,7 +2427,16 @@ public:
         stats_.lastRenderMs = ms;
         stats_.denoiserBackend = oidnRan
             ? ("OIDN " + oidn_.backendName())
-            : (useAtrous ? (temporalEnabled_ ? "Vulkan Split-NRD SVGF" : "Vulkan Split-NRD A-Trous") : "None");
+            : (useNeural
+                ? (useNeuralWmma ? "Vulkan WMMA Cooperative-Matrix Neural" : "Vulkan ALU Neural")
+                : (useAtrous ? (temporalEnabled_ ? "Vulkan Split-NRD SVGF" : "Vulkan Split-NRD A-Trous") : "None"));
+        stats_.radianceCacheActive = radianceCacheActive;
+        stats_.taauActive = useTaau;
+        stats_.postFxActive = usePostFx;
+        stats_.wavefrontActive = useWavefront;
+        stats_.restirSpecActive = restirSpecActive;
+        stats_.neuralWmmaSupported = coopMatrixSupported_;
+        stats_.neuralDenoiseActive = useNeural;
         const double estRays = double(width) * double(height) * double(std::max<uint32_t>(sppPerFrame, 1u)) * 3.5;
         stats_.mraysPerSec = (ms > 1e-4) ? (estRays / (ms * 1000.0)) : 0.0;
     }
@@ -2079,10 +2527,10 @@ private:
     VkShaderModule denoiseShader_ = VK_NULL_HANDLE;
     VkPipeline denoisePipeline_ = VK_NULL_HANDLE;
 
-    // Optional Post-Tonemap FXAA 3.11 Edge Anti-Aliasing pipeline
+    // Optional Post-Tonemap FXAA 3.11 Edge Anti-Aliasing pipeline (0=accum, 1=ping, 2=pong, 3=postOut)
     VkDescriptorSetLayout aaLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool aaPool_ = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, 3> aaSets_{};
+    std::array<VkDescriptorSet, 4> aaSets_{};
     VkPipelineLayout aaPipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule aaShader_ = VK_NULL_HANDLE;
     VkPipeline aaPipeline_ = VK_NULL_HANDLE;
@@ -2094,6 +2542,94 @@ private:
     VkPipelineLayout giSpatialPipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule giSpatialShader_ = VK_NULL_HANDLE;
     VkPipeline giSpatialPipeline_ = VK_NULL_HANDLE;
+
+    // World-Space Spatiotemporal Radiance Hash-Grid Cache Resolve pipeline (Pass 1.2)
+    VkDescriptorSetLayout rcResolveLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool rcResolvePool_ = VK_NULL_HANDLE;
+    VkDescriptorSet rcResolveSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout rcResolvePipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule rcResolveShader_ = VK_NULL_HANDLE;
+    VkPipeline rcResolvePipeline_ = VK_NULL_HANDLE;
+
+    // Unified Post-Processing Stack pipeline (Pass 2.5: Histogram Auto-Exposure, HDR Bloom, Motion Blur)
+    VkDescriptorSetLayout postLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool postPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 3> postSets_{};
+    VkPipelineLayout postPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule postShader_ = VK_NULL_HANDLE;
+    VkPipeline postPipeline_ = VK_NULL_HANDLE;
+
+    // Motion-Vector Temporal Upscaling (TAAU / FSR2-style) pipeline (Pass 3: 4 src x 2 parity)
+    VkDescriptorSetLayout taauLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool taauPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 8> taauSets_{};
+    VkPipelineLayout taauPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule taauShader_ = VK_NULL_HANDLE;
+    VkPipeline taauPipeline_ = VK_NULL_HANDLE;
+
+    // Pass 1.6: Specular ReSTIR Glossy Reflection Reuse pipeline (double-buffered parity)
+    VkDescriptorSetLayout specResLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool specResPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> specResSets_{};
+    VkPipelineLayout specResPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule specResShader_ = VK_NULL_HANDLE;
+    VkPipeline specResPipeline_ = VK_NULL_HANDLE;
+
+    // Pass 2b: Vulkan GPU Real-Time Neural Denoiser (RDNA3/4 WMMA Cooperative Matrix + RDNA2 ALU)
+    bool coopMatrixSupported_ = false;
+    VkDescriptorSetLayout neuralLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool neuralPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> neuralSets_{};
+    VkPipelineLayout neuralPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule neuralWmmaShader_ = VK_NULL_HANDLE;
+    VkPipeline neuralWmmaPipeline_ = VK_NULL_HANDLE;
+    VkShaderModule neuralAluShader_ = VK_NULL_HANDLE;
+    VkPipeline neuralAluPipeline_ = VK_NULL_HANDLE;
+    Buffer neuralWeightsBuf_;
+
+    // Wavefront Path Tracing (6 lean compute stages with 16-bucket Material/Direction sorting = AMD SER!)
+    bool wavefrontReady_ = false;
+    VkDescriptorSetLayout wfRaygenLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool wfRaygenPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet wfRaygenSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout wfRaygenPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule wfRaygenShader_ = VK_NULL_HANDLE;
+    VkPipeline wfRaygenPipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout wfIntersectLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool wfIntersectPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> wfIntersectSets_{};
+    VkPipelineLayout wfIntersectPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule wfIntersectShader_ = VK_NULL_HANDLE;
+    VkPipeline wfIntersectPipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout wfSortLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool wfSortPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet wfSortSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout wfSortPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule wfSortShader_ = VK_NULL_HANDLE;
+    VkPipeline wfSortPipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout wfShadeLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool wfShadePool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> wfShadeSets_{};
+    VkPipelineLayout wfShadePipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule wfShadeShader_ = VK_NULL_HANDLE;
+    VkPipeline wfShadePipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout wfShadowLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool wfShadowPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet wfShadowSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout wfShadowPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule wfShadowShader_ = VK_NULL_HANDLE;
+    VkPipeline wfShadowPipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout wfResolveLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool wfResolvePool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> wfResolveSets_{};
+    VkPipelineLayout wfResolvePipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule wfResolveShader_ = VK_NULL_HANDLE;
+    VkPipeline wfResolvePipeline_ = VK_NULL_HANDLE;
 
     std::vector<BlasEntry> blases_;
     std::vector<CachedInstLayout> cachedInstLayout_;
@@ -2168,6 +2704,25 @@ private:
     Buffer outDepthBuf_;
     Buffer outIdsBuf_;
     Buffer prevIdsBuf_;
+    Buffer motionVecBuf_;
+    Buffer postOutBuf_;
+    Buffer bloomPingBuf_;
+    Buffer bloomPongBuf_;
+    Buffer exposureBuf_;
+    std::array<Buffer, 2> taauHistBuf_{};
+    Buffer rcReadBuf_;
+    Buffer rcAccumBuf_;
+    Buffer rcTagsBuf_;
+    Buffer curSpecResBuf_;
+    Buffer spatialSpecResBuf_;
+    Buffer wfCountersBuf_;
+    std::array<Buffer, 2> wfRayBuf_{};
+    Buffer wfHitBuf_;
+    Buffer wfSortedHitBuf_;
+    Buffer wfShadowBuf_;
+    Buffer wfPixQBuf_;
+    Buffer wfPixGbufBuf_;
+    Buffer wfPixStateBuf_;
 
     OidnDenoiser oidn_;
     std::string denoiserMode_ = "auto";
@@ -2210,6 +2765,19 @@ private:
     bool restirGiEnabled_ = true;
     bool restirGiSpatialEnabled_ = true;
     bool fxaaEnabled_ = true;
+    std::string radianceCacheMode_ = "auto";
+    std::string upscalerMode_ = "taau";
+    float bloomStrength_ = 0.03f;
+    float bloomThreshold_ = 2.5f;
+    bool bloomExplicit_ = false;
+    bool autoExposureEnabled_ = false;
+    float motionBlurScale_ = 0.0f;
+    bool rcNeedsReset_ = true;
+    bool taauHasPrev_ = false;
+    uint32_t taauParity_ = 0u;
+    bool exposureNeedsReset_ = true;
+    bool restirSpecEnabled_ = true;
+    std::string wavefrontMode_ = "0";
     CameraDistortion cameraDistortion_{};
     float cameraNearClip_ = 0.001f;
     float cameraFarClip_ = 1e5f;
@@ -3340,6 +3908,23 @@ private:
         freeBuffer(outDepthBuf_);
         freeBuffer(outIdsBuf_);
         freeBuffer(prevIdsBuf_);
+        freeBuffer(motionVecBuf_);
+        freeBuffer(postOutBuf_);
+        freeBuffer(bloomPingBuf_);
+        freeBuffer(bloomPongBuf_);
+        freeBuffer(taauHistBuf_[0]);
+        freeBuffer(taauHistBuf_[1]);
+        freeBuffer(curSpecResBuf_);
+        freeBuffer(spatialSpecResBuf_);
+        freeBuffer(wfCountersBuf_);
+        freeBuffer(wfRayBuf_[0]);
+        freeBuffer(wfRayBuf_[1]);
+        freeBuffer(wfHitBuf_);
+        freeBuffer(wfSortedHitBuf_);
+        freeBuffer(wfShadowBuf_);
+        freeBuffer(wfPixQBuf_);
+        freeBuffer(wfPixGbufBuf_);
+        freeBuffer(wfPixStateBuf_);
         outColorAllocSize_ = 0;
         outDepthAllocSize_ = 0;
         outNormalDepthAllocSize_ = 0;
@@ -3384,6 +3969,33 @@ private:
         outDepthBuf_ = makeExportableDevSsbo(pixels * sizeof(float), outDepthAllocSize_);
         outIdsBuf_ = makeExportableDevSsbo(idsBytes, outIdsAllocSize_);
         prevIdsBuf_ = makeDevSsbo(idsBytes);
+        motionVecBuf_ = makeDevSsbo(pixels * 2u * sizeof(float));
+        postOutBuf_ = makeDevSsbo(vec4Bytes);
+        const VkDeviceSize halfPixels = VkDeviceSize((w + 1u) / 2u) * VkDeviceSize((h + 1u) / 2u);
+        bloomPingBuf_ = makeDevSsbo(halfPixels * 4u * sizeof(float));
+        bloomPongBuf_ = makeDevSsbo(halfPixels * 4u * sizeof(float));
+        const VkDeviceSize outVec4Bytes = outPixels * 4u * sizeof(float);
+        taauHistBuf_[0] = makeDevSsbo(outVec4Bytes);
+        taauHistBuf_[1] = makeDevSsbo(outVec4Bytes);
+        curSpecResBuf_ = makeDevSsbo(vec4Bytes * 2u);
+        spatialSpecResBuf_ = makeDevSsbo(vec4Bytes * 2u);
+        if (wavefrontReady_) {
+            // Allocate compact Wavefront SoA ray/hit/shadow queues + indirect dispatch counter buffer
+            wfCountersBuf_ = makeBuffer(
+                256u,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false, false);
+            wfRayBuf_[0] = makeDevSsbo(pixels * 4u * 4u * sizeof(float));
+            wfRayBuf_[1] = makeDevSsbo(pixels * 4u * 4u * sizeof(float));
+            wfHitBuf_ = makeDevSsbo(pixels * 2u * 4u * sizeof(float));
+            wfSortedHitBuf_ = makeDevSsbo(pixels * sizeof(uint32_t));
+            wfShadowBuf_ = makeDevSsbo(pixels * 2u * 3u * 4u * sizeof(float));
+            wfPixQBuf_ = makeDevSsbo(pixels * 3u * 4u * sizeof(uint32_t));
+            wfPixGbufBuf_ = makeDevSsbo(pixels * 4u * 4u * sizeof(float));
+            wfPixStateBuf_ = makeDevSsbo(pixels * 2u * 4u * sizeof(float));
+        }
 
         width_ = w;
         height_ = h;
@@ -3395,6 +4007,10 @@ private:
         hasPrevReservoirs_ = false;
         hasPrevGiReservoirs_ = false;
         prevFrameWasTemporal_ = false;
+        taauHasPrev_ = false;
+        taauParity_ = 0u;
+        exposureNeedsReset_ = true;
+        rcNeedsReset_ = true;
         renderTargetGen_ += 1u;
         stats_.accumulatedSamples = 0;
         if (sceneReady_) updateDescriptors();
@@ -3676,7 +4292,7 @@ private:
             const Buffer& prevRes = (parity == 0u) ? prevReservoirsBuf_ : curReservoirsBuf_;
             const Buffer& prevGi = (parity == 0u) ? prevGiReservoirsBuf_ : spatialGiReservoirsBuf_;
 
-            std::array<VkDescriptorBufferInfo, 36> bis{{
+            std::array<VkDescriptorBufferInfo, 41> bis{{
                 {verticesBuf_.buffer, 0, verticesBuf_.size},                      // 1
                 {normalsBuf_.buffer, 0, normalsBuf_.size},                        // 2
                 {indicesBuf_.buffer, 0, indicesBuf_.size},                        // 3
@@ -3713,9 +4329,14 @@ private:
                 {uv1Buf_.buffer, 0, uv1Buf_.size},                                // 34 (secondary UV set)
                 {udimTableBuf_.buffer, 0, udimTableBuf_.size},                    // 35 (UDIM tile LUT)
                 {viewCamerasBuf_.buffer, 0, viewCamerasBuf_.size},                // 36 (multi-view cameras)
+                {rcReadBuf_.buffer, 0, rcReadBuf_.size},                          // 37 (Radiance Cache read)
+                {rcAccumBuf_.buffer, 0, rcAccumBuf_.size},                        // 38 (Radiance Cache accum)
+                {rcTagsBuf_.buffer, 0, rcTagsBuf_.size},                          // 39 (Radiance Cache tags)
+                {motionVecBuf_.buffer, 0, motionVecBuf_.size},                    // 40 (screen-space motion vectors)
+                {curSpecResBuf_.buffer, 0, curSpecResBuf_.size},                  // 41 (Specular ReSTIR cur)
             }};
 
-            std::array<VkWriteDescriptorSet, 37> w{};
+            std::array<VkWriteDescriptorSet, 42> w{};
             w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[0].pNext = &aw;
             w[0].dstSet = descriptorSets_[parity];
@@ -3723,7 +4344,7 @@ private:
             w[0].descriptorCount = 1;
             w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 
-            for (uint32_t i = 0; i < 36; ++i) {
+            for (uint32_t i = 0; i < 41; ++i) {
                 w[i + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 w[i + 1].dstSet = descriptorSets_[parity];
                 w[i + 1].dstBinding = i + 1;
@@ -3787,10 +4408,10 @@ private:
             }
         }
 
-        // Update 3 input-source descriptor sets for FXAA 3.11 edge AA (0=accum, 1=ping, 2=pong -> outColor)
+        // Update 4 input-source descriptor sets for FXAA 3.11 edge AA (0=accum, 1=ping, 2=pong, 3=postOut -> outColor)
         if (aaPipeline_ != VK_NULL_HANDLE) {
-            const std::array<const Buffer*, 3> srcs{{&accumBuf_, &denoisePingBuf_, &denoisePongBuf_}};
-            for (int s = 0; s < 3; ++s) {
+            const std::array<const Buffer*, 4> srcs{{&accumBuf_, &denoisePingBuf_, &denoisePongBuf_, &postOutBuf_}};
+            for (int s = 0; s < 4; ++s) {
                 std::array<VkDescriptorBufferInfo, 2> abis{{
                     {srcs[s]->buffer, 0, srcs[s]->size},
                     {outColorBuf_.buffer, 0, outColorBuf_.size},
@@ -3805,6 +4426,63 @@ private:
                     aw2[b].pBufferInfo = &abis[b];
                 }
                 vkUpdateDescriptorSets(device_, 2, aw2.data(), 0, nullptr);
+            }
+        }
+
+        // Update 3 input-source descriptor sets for Post-FX stack (0=accum, 1=ping, 2=pong -> postOut)
+        if (postPipeline_ != VK_NULL_HANDLE) {
+            const std::array<const Buffer*, 3> pSrcs{{&accumBuf_, &denoisePingBuf_, &denoisePongBuf_}};
+            for (int s = 0; s < 3; ++s) {
+                std::array<VkDescriptorBufferInfo, 7> pbis{{
+                    {pSrcs[s]->buffer, 0, pSrcs[s]->size},                         // 0: inHdr
+                    {postOutBuf_.buffer, 0, postOutBuf_.size},                     // 1: outHdr
+                    {bloomPingBuf_.buffer, 0, bloomPingBuf_.size},                 // 2: bloomPing
+                    {bloomPongBuf_.buffer, 0, bloomPongBuf_.size},                 // 3: bloomPong
+                    {motionVecBuf_.buffer, 0, motionVecBuf_.size},                 // 4: motionVecs
+                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},     // 5: gbufNormalDepth
+                    {exposureBuf_.buffer, 0, exposureBuf_.size},                   // 6: exposureBuf
+                }};
+                std::array<VkWriteDescriptorSet, 7> pw{};
+                for (uint32_t b = 0; b < 7; ++b) {
+                    pw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    pw[b].dstSet = postSets_[s];
+                    pw[b].dstBinding = b;
+                    pw[b].descriptorCount = 1;
+                    pw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    pw[b].pBufferInfo = &pbis[b];
+                }
+                vkUpdateDescriptorSets(device_, 7, pw.data(), 0, nullptr);
+            }
+        }
+
+        // Update 8 descriptor sets for Motion-Vector TAAU (4 src x 2 history ping-pong parity)
+        if (taauPipeline_ != VK_NULL_HANDLE) {
+            const std::array<const Buffer*, 4> tSrcs{{&accumBuf_, &denoisePingBuf_, &denoisePongBuf_, &postOutBuf_}};
+            for (uint32_t s = 0; s < 4u; ++s) {
+                for (uint32_t p = 0; p < 2u; ++p) {
+                    const Buffer& prevH = taauHistBuf_[p ^ 1u];
+                    const Buffer& curH = taauHistBuf_[p];
+                    std::array<VkDescriptorBufferInfo, 8> tbis{{
+                        {tSrcs[s]->buffer, 0, tSrcs[s]->size},                     // 0: inHdr
+                        {motionVecBuf_.buffer, 0, motionVecBuf_.size},             // 1: motionVecs
+                        {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size}, // 2: gbufNormalDepth
+                        {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},           // 3: gbufAlbedo
+                        {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size},   // 4: gbufSpecAlbedo
+                        {prevH.buffer, 0, prevH.size},                             // 5: prevTaauHist
+                        {curH.buffer, 0, curH.size},                               // 6: curTaauHist
+                        {outColorBuf_.buffer, 0, outColorBuf_.size},               // 7: outColor
+                    }};
+                    std::array<VkWriteDescriptorSet, 8> tw{};
+                    for (uint32_t b = 0; b < 8; ++b) {
+                        tw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        tw[b].dstSet = taauSets_[s * 2u + p];
+                        tw[b].dstBinding = b;
+                        tw[b].descriptorCount = 1;
+                        tw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        tw[b].pBufferInfo = &tbis[b];
+                    }
+                    vkUpdateDescriptorSets(device_, 8, tw.data(), 0, nullptr);
+                }
             }
         }
 
@@ -3848,6 +4526,274 @@ private:
                 vkUpdateDescriptorSets(device_, static_cast<uint32_t>(gw.size()), gw.data(), 0, nullptr);
             }
         }
+
+        // Update Pass 1.6 Specular ReSTIR descriptor sets (0=TLAS, 1..8=SSBO, 9=UBO)
+        if (specResPipeline_ != VK_NULL_HANDLE) {
+            VkWriteDescriptorSetAccelerationStructureKHR saw{
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+            saw.accelerationStructureCount = 1;
+            saw.pAccelerationStructures = &tlas_.handle;
+            for (uint32_t parity = 0; parity < 2u; ++parity) {
+                const Buffer& curSpec = (parity == 0u) ? specAccumBuf_ : prevSpecAccumBuf_;
+                const Buffer& curMom = (parity == 0u) ? momentsBuf_ : prevMomentsBuf_;
+                std::array<VkDescriptorBufferInfo, 9> sbis{{
+                    {curSpecResBuf_.buffer, 0, curSpecResBuf_.size},               // 1
+                    {spatialSpecResBuf_.buffer, 0, spatialSpecResBuf_.size},       // 2
+                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},     // 3
+                    {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},               // 4
+                    {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size},       // 5
+                    {outIdsBuf_.buffer, 0, outIdsBuf_.size},                       // 6
+                    {curSpec.buffer, 0, curSpec.size},                             // 7
+                    {curMom.buffer, 0, curMom.size},                               // 8
+                    {camUbo_.buffer, 0, camUbo_.size},                             // 9 (UBO)
+                }};
+                std::array<VkWriteDescriptorSet, 10> sw{};
+                sw[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                sw[0].pNext = &saw;
+                sw[0].dstSet = specResSets_[parity];
+                sw[0].dstBinding = 0;
+                sw[0].descriptorCount = 1;
+                sw[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+                for (uint32_t b = 0; b < 9u; ++b) {
+                    sw[b + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    sw[b + 1].dstSet = specResSets_[parity];
+                    sw[b + 1].dstBinding = b + 1u;
+                    sw[b + 1].descriptorCount = 1;
+                    sw[b + 1].descriptorType = (b == 8u)
+                        ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                        : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    sw[b + 1].pBufferInfo = &sbis[b];
+                }
+                vkUpdateDescriptorSets(device_, static_cast<uint32_t>(sw.size()), sw.data(), 0, nullptr);
+            }
+        }
+
+        // Update Pass 2b Neural WMMA/ALU Denoiser descriptor sets (0..9=SSBO, outputs into denoisePingBuf_)
+        if (neuralWmmaPipeline_ != VK_NULL_HANDLE || neuralAluPipeline_ != VK_NULL_HANDLE) {
+            for (uint32_t parity = 0; parity < 2u; ++parity) {
+                const Buffer& curDiff = (parity == 0u) ? diffAccumBuf_ : prevDiffAccumBuf_;
+                const Buffer& curSpec = (parity == 0u) ? specAccumBuf_ : prevSpecAccumBuf_;
+                const Buffer& curMom = (parity == 0u) ? momentsBuf_ : prevMomentsBuf_;
+                std::array<VkDescriptorBufferInfo, 10> nbis{{
+                    {curDiff.buffer, 0, curDiff.size},                             // 0
+                    {curSpec.buffer, 0, curSpec.size},                             // 1
+                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},     // 2
+                    {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},               // 3
+                    {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size},       // 4
+                    {emitGbufBuf_.buffer, 0, emitGbufBuf_.size},                   // 5
+                    {curMom.buffer, 0, curMom.size},                               // 6
+                    {neuralWeightsBuf_.buffer, 0, neuralWeightsBuf_.size},         // 7
+                    {denoisePingBuf_.buffer, 0, denoisePingBuf_.size},             // 8
+                    {outColorBuf_.buffer, 0, outColorBuf_.size},                   // 9
+                }};
+                std::array<VkWriteDescriptorSet, 10> nw{};
+                for (uint32_t b = 0; b < 10u; ++b) {
+                    nw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    nw[b].dstSet = neuralSets_[parity];
+                    nw[b].dstBinding = b;
+                    nw[b].descriptorCount = 1;
+                    nw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    nw[b].pBufferInfo = &nbis[b];
+                }
+                vkUpdateDescriptorSets(device_, 10, nw.data(), 0, nullptr);
+            }
+        }
+
+        // Update all 6 Wavefront Path Tracing descriptor sets when allocated
+        if (wavefrontReady_ && wfCountersBuf_.buffer != VK_NULL_HANDLE) {
+            // 1. wfRaygenSet_ (0=UBO, 1..5=SSBO)
+            {
+                std::array<VkDescriptorBufferInfo, 6> bis{{
+                    {camUbo_.buffer, 0, camUbo_.size},
+                    {wfRayBuf_[0].buffer, 0, wfRayBuf_[0].size},
+                    {wfCountersBuf_.buffer, 0, wfCountersBuf_.size},
+                    {wfPixQBuf_.buffer, 0, wfPixQBuf_.size},
+                    {wfPixGbufBuf_.buffer, 0, wfPixGbufBuf_.size},
+                    {wfPixStateBuf_.buffer, 0, wfPixStateBuf_.size},
+                }};
+                std::array<VkWriteDescriptorSet, 6> ws{};
+                for (uint32_t b = 0; b < 6u; ++b) {
+                    ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[b].dstSet = wfRaygenSet_;
+                    ws[b].dstBinding = b;
+                    ws[b].descriptorCount = 1;
+                    ws[b].descriptorType = (b == 0u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    ws[b].pBufferInfo = &bis[b];
+                }
+                vkUpdateDescriptorSets(device_, 6, ws.data(), 0, nullptr);
+            }
+            // 2. wfIntersectSets_[0..1] (0=TLAS, 1=UBO, 2..4=SSBO, 5=textures, 6..9=SSBO)
+            for (uint32_t q = 0; q < 2u; ++q) {
+                std::array<VkDescriptorBufferInfo, 10> bis{{
+                    {VK_NULL_HANDLE, 0, 0},
+                    {camUbo_.buffer, 0, camUbo_.size},
+                    {instancesBuf_.buffer, 0, instancesBuf_.size},
+                    {materialsBuf_.buffer, 0, materialsBuf_.size},
+                    {triMaterialsBuf_.buffer, 0, triMaterialsBuf_.size},
+                    {VK_NULL_HANDLE, 0, 0},
+                    {wfRayBuf_[q].buffer, 0, wfRayBuf_[q].size},
+                    {wfHitBuf_.buffer, 0, wfHitBuf_.size},
+                    {wfCountersBuf_.buffer, 0, wfCountersBuf_.size},
+                    {wfPixQBuf_.buffer, 0, wfPixQBuf_.size},
+                }};
+                std::array<VkWriteDescriptorSet, 10> ws{};
+                ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                ws[0].pNext = &aw;
+                ws[0].dstSet = wfIntersectSets_[q];
+                ws[0].dstBinding = 0;
+                ws[0].descriptorCount = 1;
+                ws[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+                for (uint32_t b = 1u; b < 10u; ++b) {
+                    ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[b].dstSet = wfIntersectSets_[q];
+                    ws[b].dstBinding = b;
+                    if (b == 5u) {
+                        ws[b].descriptorCount = kMaxTextures;
+                        ws[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        ws[b].pImageInfo = imgInfos.data();
+                    } else {
+                        ws[b].descriptorCount = 1;
+                        ws[b].descriptorType = (b == 1u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        ws[b].pBufferInfo = &bis[b];
+                    }
+                }
+                vkUpdateDescriptorSets(device_, 10, ws.data(), 0, nullptr);
+            }
+            // 3. wfSortSet_ (0..2=SSBO)
+            {
+                std::array<VkDescriptorBufferInfo, 3> bis{{
+                    {wfHitBuf_.buffer, 0, wfHitBuf_.size},
+                    {wfSortedHitBuf_.buffer, 0, wfSortedHitBuf_.size},
+                    {wfCountersBuf_.buffer, 0, wfCountersBuf_.size},
+                }};
+                std::array<VkWriteDescriptorSet, 3> ws{};
+                for (uint32_t b = 0; b < 3u; ++b) {
+                    ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[b].dstSet = wfSortSet_;
+                    ws[b].dstBinding = b;
+                    ws[b].descriptorCount = 1;
+                    ws[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    ws[b].pBufferInfo = &bis[b];
+                }
+                vkUpdateDescriptorSets(device_, 3, ws.data(), 0, nullptr);
+            }
+            // 4. wfShadeSets_[0..1] (0=UBO, 1..10=SSBO, 11=textures, 12..28=SSBO)
+            for (uint32_t q = 0; q < 2u; ++q) {
+                std::array<VkDescriptorBufferInfo, 29> bis{{
+                    {camUbo_.buffer, 0, camUbo_.size},                       // 0
+                    {verticesBuf_.buffer, 0, verticesBuf_.size},             // 1
+                    {normalsBuf_.buffer, 0, normalsBuf_.size},               // 2
+                    {indicesBuf_.buffer, 0, indicesBuf_.size},               // 3
+                    {instancesBuf_.buffer, 0, instancesBuf_.size},           // 4
+                    {materialsBuf_.buffer, 0, materialsBuf_.size},           // 5
+                    {lightsBuf_.buffer, 0, lightsBuf_.size},                 // 6
+                    {lightCdfBuf_.buffer, 0, lightCdfBuf_.size},             // 7
+                    {triMaterialsBuf_.buffer, 0, triMaterialsBuf_.size},     // 8
+                    {displayColorsBuf_.buffer, 0, displayColorsBuf_.size},   // 9
+                    {texMetaBuf_.buffer, 0, texMetaBuf_.size},               // 10
+                    {VK_NULL_HANDLE, 0, 0},                                  // 11 (textures)
+                    {envCdfBuf_.buffer, 0, envCdfBuf_.size},                 // 12
+                    {uv1Buf_.buffer, 0, uv1Buf_.size},                       // 13
+                    {udimTableBuf_.buffer, 0, udimTableBuf_.size},           // 14
+                    {wfRayBuf_[q].buffer, 0, wfRayBuf_[q].size},             // 15 (inRays)
+                    {wfRayBuf_[q ^ 1u].buffer, 0, wfRayBuf_[q ^ 1u].size},   // 16 (outRays)
+                    {wfHitBuf_.buffer, 0, wfHitBuf_.size},                   // 17
+                    {wfSortedHitBuf_.buffer, 0, wfSortedHitBuf_.size},       // 18
+                    {wfShadowBuf_.buffer, 0, wfShadowBuf_.size},             // 19
+                    {wfCountersBuf_.buffer, 0, wfCountersBuf_.size},         // 20
+                    {wfPixQBuf_.buffer, 0, wfPixQBuf_.size},                 // 21
+                    {wfPixGbufBuf_.buffer, 0, wfPixGbufBuf_.size},           // 22
+                    {wfPixStateBuf_.buffer, 0, wfPixStateBuf_.size},         // 23
+                    {outDepthBuf_.buffer, 0, outDepthBuf_.size},             // 24
+                    {outIdsBuf_.buffer, 0, outIdsBuf_.size},                 // 25
+                    {motionVecBuf_.buffer, 0, motionVecBuf_.size},           // 26
+                    {rcReadBuf_.buffer, 0, rcReadBuf_.size},                 // 27
+                    {rcTagsBuf_.buffer, 0, rcTagsBuf_.size},                 // 28
+                }};
+                std::array<VkWriteDescriptorSet, 29> ws{};
+                for (uint32_t b = 0; b < 29u; ++b) {
+                    ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[b].dstSet = wfShadeSets_[q];
+                    ws[b].dstBinding = b;
+                    if (b == 11u) {
+                        ws[b].descriptorCount = kMaxTextures;
+                        ws[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        ws[b].pImageInfo = imgInfos.data();
+                    } else {
+                        ws[b].descriptorCount = 1;
+                        ws[b].descriptorType = (b == 0u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        ws[b].pBufferInfo = &bis[b];
+                    }
+                }
+                vkUpdateDescriptorSets(device_, 29, ws.data(), 0, nullptr);
+            }
+            // 5. wfShadowSet_ (0=TLAS, 1..3=SSBO)
+            {
+                std::array<VkDescriptorBufferInfo, 3> bis{{
+                    {wfShadowBuf_.buffer, 0, wfShadowBuf_.size},
+                    {wfCountersBuf_.buffer, 0, wfCountersBuf_.size},
+                    {wfPixQBuf_.buffer, 0, wfPixQBuf_.size},
+                }};
+                std::array<VkWriteDescriptorSet, 4> ws{};
+                ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                ws[0].pNext = &aw;
+                ws[0].dstSet = wfShadowSet_;
+                ws[0].dstBinding = 0;
+                ws[0].descriptorCount = 1;
+                ws[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+                for (uint32_t b = 0; b < 3u; ++b) {
+                    ws[b + 1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[b + 1].dstSet = wfShadowSet_;
+                    ws[b + 1].dstBinding = b + 1u;
+                    ws[b + 1].descriptorCount = 1;
+                    ws[b + 1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    ws[b + 1].pBufferInfo = &bis[b];
+                }
+                vkUpdateDescriptorSets(device_, 4, ws.data(), 0, nullptr);
+            }
+            // 6. wfResolveSets_[0..1] (0=UBO, 1..20=SSBO)
+            for (uint32_t parity = 0; parity < 2u; ++parity) {
+                const Buffer& curDiff = (parity == 0u) ? diffAccumBuf_ : prevDiffAccumBuf_;
+                const Buffer& prevDiff = (parity == 0u) ? prevDiffAccumBuf_ : diffAccumBuf_;
+                const Buffer& curSpec = (parity == 0u) ? specAccumBuf_ : prevSpecAccumBuf_;
+                const Buffer& prevSpec = (parity == 0u) ? prevSpecAccumBuf_ : specAccumBuf_;
+                const Buffer& curMom = (parity == 0u) ? momentsBuf_ : prevMomentsBuf_;
+                const Buffer& prevMom = (parity == 0u) ? prevMomentsBuf_ : momentsBuf_;
+                std::array<VkDescriptorBufferInfo, 21> bis{{
+                    {camUbo_.buffer, 0, camUbo_.size},                       // 0
+                    {wfPixQBuf_.buffer, 0, wfPixQBuf_.size},                 // 1
+                    {wfPixGbufBuf_.buffer, 0, wfPixGbufBuf_.size},           // 2
+                    {wfPixStateBuf_.buffer, 0, wfPixStateBuf_.size},         // 3
+                    {accumBuf_.buffer, 0, accumBuf_.size},                   // 4
+                    {curDiff.buffer, 0, curDiff.size},                       // 5
+                    {curSpec.buffer, 0, curSpec.size},                       // 6
+                    {prevDiff.buffer, 0, prevDiff.size},                     // 7
+                    {prevSpec.buffer, 0, prevSpec.size},                     // 8
+                    {curMom.buffer, 0, curMom.size},                         // 9
+                    {prevMom.buffer, 0, prevMom.size},                       // 10
+                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size}, // 11
+                    {prevGbufNormalDepthBuf_.buffer, 0, prevGbufNormalDepthBuf_.size}, // 12
+                    {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},         // 13
+                    {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size}, // 14
+                    {emitGbufBuf_.buffer, 0, emitGbufBuf_.size},             // 15
+                    {outIdsBuf_.buffer, 0, outIdsBuf_.size},                 // 16
+                    {prevIdsBuf_.buffer, 0, prevIdsBuf_.size},               // 17
+                    {outColorBuf_.buffer, 0, outColorBuf_.size},             // 18
+                    {rcAccumBuf_.buffer, 0, rcAccumBuf_.size},               // 19
+                    {rcTagsBuf_.buffer, 0, rcTagsBuf_.size},                 // 20
+                }};
+                std::array<VkWriteDescriptorSet, 21> ws{};
+                for (uint32_t b = 0; b < 21u; ++b) {
+                    ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[b].dstSet = wfResolveSets_[parity];
+                    ws[b].dstBinding = b;
+                    ws[b].descriptorCount = 1;
+                    ws[b].descriptorType = (b == 0u) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    ws[b].pBufferInfo = &bis[b];
+                }
+                vkUpdateDescriptorSets(device_, 21, ws.data(), 0, nullptr);
+            }
+        }
     }
 
     void clearScene() {
@@ -3876,6 +4822,9 @@ private:
         hasPrevReservoirs_ = false;
         hasPrevGiReservoirs_ = false;
         prevFrameWasTemporal_ = false;
+        rcNeedsReset_ = true;
+        taauHasPrev_ = false;
+        exposureNeedsReset_ = true;
     }
 
     void init(
@@ -3898,6 +4847,7 @@ private:
         int bestScore = -1;
         bool bestHasExtMemFd = false;
         bool bestHasPciBusInfo = false;
+        bool bestHasCoopMatrix = false;
         for (auto p : ps) {
             VkPhysicalDeviceProperties pr{};
             vkGetPhysicalDeviceProperties(p, &pr);
@@ -3906,12 +4856,17 @@ private:
             std::vector<VkExtensionProperties> eps(ec);
             vkEnumerateDeviceExtensionProperties(p, nullptr, &ec, eps.data());
             bool hasAS = false, hasRQ = false, hasDHO = false, hasExtMemFd = false, hasPciBusInfo = false;
+            bool hasCoopExt = false, hasFp16Ext = false, has16BitExt = false, hasVmmExt = false;
             for (const auto& e : eps) {
                 if (std::strcmp(e.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) hasAS = true;
                 if (std::strcmp(e.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) hasRQ = true;
                 if (std::strcmp(e.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) hasDHO = true;
                 if (std::strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) hasExtMemFd = true;
                 if (std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) hasPciBusInfo = true;
+                if (std::strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) hasCoopExt = true;
+                if (std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) == 0) hasFp16Ext = true;
+                if (std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME) == 0) has16BitExt = true;
+                if (std::strcmp(e.extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) == 0) hasVmmExt = true;
             }
             if (!hasAS || !hasRQ || !hasDHO) continue;
 
@@ -3925,6 +4880,44 @@ private:
             vkGetPhysicalDeviceFeatures2(p, &f2);
             if (!bq.bufferDeviceAddress || !aq.accelerationStructure || !rq.rayQuery) continue;
 
+            bool coopOk = false;
+            if (hasCoopExt && hasFp16Ext && has16BitExt && hasVmmExt) {
+                VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+                VkPhysicalDeviceShaderFloat16Int8Features f16f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+                VkPhysicalDevice16BitStorageFeatures s16f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+                VkPhysicalDeviceVulkanMemoryModelFeatures vmmf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+                cmf.pNext = &f16f;
+                f16f.pNext = &s16f;
+                s16f.pNext = &vmmf;
+                VkPhysicalDeviceFeatures2 cf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                cf2.pNext = &cmf;
+                vkGetPhysicalDeviceFeatures2(p, &cf2);
+                if (cmf.cooperativeMatrix && f16f.shaderFloat16 && s16f.storageBuffer16BitAccess &&
+                    vmmf.vulkanMemoryModel && vmmf.vulkanMemoryModelDeviceScope) {
+                    auto pfnGetCoop = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                        vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+                    if (pfnGetCoop) {
+                        uint32_t propCount = 0;
+                        pfnGetCoop(p, &propCount, nullptr);
+                        std::vector<VkCooperativeMatrixPropertiesKHR> props(
+                            propCount, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+                        if (propCount > 0 && pfnGetCoop(p, &propCount, props.data()) == VK_SUCCESS) {
+                            for (const auto& mp : props) {
+                                if (mp.MSize == 16u && mp.NSize == 16u && mp.KSize == 16u &&
+                                    mp.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                    mp.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                    mp.CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                    mp.ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                    mp.scope == VK_SCOPE_SUBGROUP_KHR) {
+                                    coopOk = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             int score = 1;
             if (pr.vendorID == 0x1002) score += 100;
             if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 50;
@@ -3935,8 +4928,11 @@ private:
                 isIntegratedApu_ = (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
                 bestHasExtMemFd = hasExtMemFd;
                 bestHasPciBusInfo = hasPciBusInfo;
+                bestHasCoopMatrix = coopOk;
             }
         }
+        coopMatrixSupported_ = bestHasCoopMatrix;
+        stats_.neuralWmmaSupported = coopMatrixSupported_;
         if (!physical_) {
             throw std::runtime_error("no Vulkan physical device with VK_KHR_ray_query found");
         }
@@ -3981,10 +4977,20 @@ private:
         if (bestHasExtMemFd) {
             requiredExts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
         }
+        if (coopMatrixSupported_) {
+            requiredExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            requiredExts.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+            requiredExts.push_back(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
+            requiredExts.push_back(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
+        }
         VkPhysicalDeviceBufferDeviceAddressFeatures be{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
         VkPhysicalDeviceAccelerationStructureFeaturesKHR ae{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
         VkPhysicalDeviceRayQueryFeaturesKHR re{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
         VkPhysicalDeviceDescriptorIndexingFeatures di{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cme{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceShaderFloat16Int8Features f16e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        VkPhysicalDevice16BitStorageFeatures s16e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        VkPhysicalDeviceVulkanMemoryModelFeatures vmme{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
         be.bufferDeviceAddress = VK_TRUE;
         ae.accelerationStructure = VK_TRUE;
         re.rayQuery = VK_TRUE;
@@ -3993,6 +4999,17 @@ private:
         be.pNext = &ae;
         ae.pNext = &re;
         re.pNext = &di;
+        if (coopMatrixSupported_) {
+            cme.cooperativeMatrix = VK_TRUE;
+            f16e.shaderFloat16 = VK_TRUE;
+            s16e.storageBuffer16BitAccess = VK_TRUE;
+            vmme.vulkanMemoryModel = VK_TRUE;
+            vmme.vulkanMemoryModelDeviceScope = VK_TRUE;
+            di.pNext = &cme;
+            cme.pNext = &f16e;
+            f16e.pNext = &s16e;
+            s16e.pNext = &vmme;
+        }
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -4038,10 +5055,10 @@ private:
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         check(vkCreateFence(device_, &fi, nullptr, &fence_), "vkCreateFence");
 
-        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[512], 13..36=SSBO
-        std::array<VkDescriptorSetLayoutBinding, 37> bindings{};
+        // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[1024], 13..41=SSBO
+        std::array<VkDescriptorSetLayoutBinding, 42> bindings{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 1; i <= 36; ++i) {
+        for (uint32_t i = 1; i <= 41; ++i) {
             if (i == 12) {
                 bindings[i] = {
                     i,
@@ -4061,7 +5078,7 @@ private:
             }
         }
 
-        std::array<VkDescriptorBindingFlags, 37> bindingFlags{};
+        std::array<VkDescriptorBindingFlags, 42> bindingFlags{};
         bindingFlags[12] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
         VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
@@ -4076,7 +5093,7 @@ private:
 
         std::array<VkDescriptorPoolSize, 4> psizes{{
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 68},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 78},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures * 2},
         }};
@@ -4160,6 +5177,40 @@ private:
         std::memcpy(viewCamerasBuf_.mapped, &dummyViewCam, sizeof(dummyViewCam));
         flush(viewCamerasBuf_);
 
+        // Persistent World-Space Radiance Hash-Grid Cache (262,144 cells = 10 MB VRAM) & Auto-Exposure state
+        auto makeInitDevSsbo = [&](VkDeviceSize bytes) {
+            return makeBuffer(
+                bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                false, false);
+        };
+        rcReadBuf_ = makeInitDevSsbo(VkDeviceSize(kRadianceCacheEntries) * 4u * sizeof(float));
+        rcAccumBuf_ = makeInitDevSsbo(VkDeviceSize(kRadianceCacheEntries) * 4u * sizeof(uint32_t));
+        rcTagsBuf_ = makeInitDevSsbo(VkDeviceSize(kRadianceCacheEntries) * 2u * sizeof(uint32_t));
+        {
+            std::array<uint32_t, 66> initExp{};
+            float one = 1.0f;
+            std::memcpy(&initExp[64], &one, sizeof(one));
+            exposureBuf_ = makeUploadSsbo(initExp.data(), sizeof(initExp));
+        }
+        {
+            const auto weightsF32 = buildDefaultNeuralDenoiseWeights();
+            std::array<uint16_t, 816> weightsF16{};
+            for (size_t i = 0; i < weightsF32.size(); ++i) {
+                weightsF16[i] = encodeHalfBits(weightsF32[i]);
+            }
+            neuralWeightsBuf_ = makeUploadSsbo(weightsF16.data(), weightsF16.size() * sizeof(uint16_t));
+        }
+
+        // Helper to discover sibling v8.0 SPIR-V shaders alongside spirvPath without breaking C ABI signatures
+        auto siblingSpv = [&](const char* filename) -> std::string {
+            const size_t slash = spirvPath.find_last_of("/\\");
+            const std::string dir = (slash == std::string::npos) ? std::string(".") : spirvPath.substr(0, slash);
+            return dir + "/" + filename;
+        };
+
         // Optional A-Trous Vulkan GPU denoiser pipeline
         if (!denoiseSpvPath.empty()) {
             std::ifstream checkFile(denoiseSpvPath, std::ios::binary);
@@ -4184,18 +5235,86 @@ private:
             }
         }
 
+        // Optional v8.0 sibling pipelines: Radiance Cache Resolve, Post-FX, TAAU, Specular ReSTIR, Neural WMMA/ALU, Wavefront
+        {
+            const std::string rcPath = siblingSpv("radeon-pathtracer-rc-resolve.comp.spv");
+            if (std::ifstream(rcPath, std::ios::binary).good()) {
+                initRcResolve(rcPath);
+            }
+            const std::string postPath = siblingSpv("radeon-pathtracer-post.comp.spv");
+            if (std::ifstream(postPath, std::ios::binary).good()) {
+                initPost(postPath);
+            }
+            const std::string taauPath = siblingSpv("radeon-pathtracer-taau.comp.spv");
+            if (std::ifstream(taauPath, std::ios::binary).good()) {
+                initTaau(taauPath);
+            }
+            const std::string specPath = siblingSpv("radeon-pathtracer-restir-spec.comp.spv");
+            if (std::ifstream(specPath, std::ios::binary).good()) {
+                initRestirSpec(specPath);
+            }
+            const std::string nWmmaPath = siblingSpv("radeon-pathtracer-neural-wmma.comp.spv");
+            const std::string nAluPath = siblingSpv("radeon-pathtracer-neural-alu.comp.spv");
+            if ((coopMatrixSupported_ && std::ifstream(nWmmaPath, std::ios::binary).good()) ||
+                std::ifstream(nAluPath, std::ios::binary).good()) {
+                initNeuralDenoiser(coopMatrixSupported_ ? nWmmaPath : std::string(), nAluPath);
+            }
+            const std::string wfRay = siblingSpv("radeon-pathtracer-wf-raygen.comp.spv");
+            const std::string wfInt = siblingSpv("radeon-pathtracer-wf-intersect.comp.spv");
+            const std::string wfSrt = siblingSpv("radeon-pathtracer-wf-sort.comp.spv");
+            const std::string wfShd = siblingSpv("radeon-pathtracer-wf-shade.comp.spv");
+            const std::string wfShw = siblingSpv("radeon-pathtracer-wf-shadow.comp.spv");
+            const std::string wfRes = siblingSpv("radeon-pathtracer-wf-resolve.comp.spv");
+            if (std::ifstream(wfRay, std::ios::binary).good() &&
+                std::ifstream(wfInt, std::ios::binary).good() &&
+                std::ifstream(wfSrt, std::ios::binary).good() &&
+                std::ifstream(wfShd, std::ios::binary).good() &&
+                std::ifstream(wfShw, std::ios::binary).good() &&
+                std::ifstream(wfRes, std::ios::binary).good()) {
+                initWavefront(wfRay, wfInt, wfSrt, wfShd, wfShw, wfRes);
+            }
+        }
+
         // Optional Intel OIDN 2.x AI Denoiser (dlopen -> native AMD HIP GPU or CPU)
         denoiserMode_ = isaac_radeon::envChoice(
             "ISAAC_RADEON_PT_DENOISER",
             denoiserMode_.c_str(),
-            {"auto", "atrous", "oidn", "oidn-always", "off"},
+            {"auto", "atrous", "neural", "neural-wmma", "neural-alu", "oidn", "oidn-always", "off"},
             "PT_VK");
         temporalEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_TEMPORAL", temporalEnabled_, "PT_VK");
         restirEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR", restirEnabled_, "PT_VK");
         restirGiEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR_GI", restirGiEnabled_, "PT_VK");
         restirGiSpatialEnabled_ =
             isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR_GI_SPATIAL", restirGiSpatialEnabled_, "PT_VK");
+        restirSpecEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR_SPEC", restirSpecEnabled_, "PT_VK");
+        wavefrontMode_ = isaac_radeon::envChoice(
+            "ISAAC_RADEON_PT_WAVEFRONT",
+            wavefrontMode_.c_str(),
+            {"0", "1", "off", "on", "auto", "true", "false"},
+            "PT_VK");
+        if (wavefrontMode_ == "true") wavefrontMode_ = "1";
+        else if (wavefrontMode_ == "false") wavefrontMode_ = "0";
         fxaaEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_FXAA", fxaaEnabled_, "PT_VK");
+        radianceCacheMode_ = isaac_radeon::envChoice(
+            "ISAAC_RADEON_PT_RADIANCE_CACHE",
+            radianceCacheMode_.c_str(),
+            {"auto", "on", "off", "1", "0", "true", "false"},
+            "PT_VK");
+        if (radianceCacheMode_ == "1" || radianceCacheMode_ == "true") radianceCacheMode_ = "on";
+        else if (radianceCacheMode_ == "0" || radianceCacheMode_ == "false") radianceCacheMode_ = "off";
+        upscalerMode_ = isaac_radeon::envChoice(
+            "ISAAC_RADEON_PT_UPSCALER",
+            upscalerMode_.c_str(),
+            {"taau", "spatial"},
+            "PT_VK");
+        const float parsedBloom = isaac_radeon::envFloat("ISAAC_RADEON_PT_BLOOM", -1.0f, 0.0f, 1.0f, "PT_VK");
+        if (parsedBloom >= 0.0f) {
+            bloomExplicit_ = true;
+            bloomStrength_ = parsedBloom;
+        }
+        bloomThreshold_ = isaac_radeon::envFloat("ISAAC_RADEON_PT_BLOOM_THRESHOLD", bloomThreshold_, 0.5f, 20.0f, "PT_VK");
+        autoExposureEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_AUTO_EXPOSURE", autoExposureEnabled_, "PT_VK");
+        motionBlurScale_ = isaac_radeon::envFloat("ISAAC_RADEON_PT_MOTION_BLUR", motionBlurScale_, 0.0f, 1.0f, "PT_VK");
         renderScale_ = isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE", renderScale_, 0.5f, 1.0f, "PT_VK");
         stats_.renderScale = renderScale_;
         blasCompactionEnabled_ =
@@ -4284,17 +5403,17 @@ private:
         dl.pBindings = bindings.data();
         check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &aaLayout_), "aa layout");
 
-        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6};
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dp.maxSets = 3;
+        dp.maxSets = 4;
         dp.poolSizeCount = 1;
         dp.pPoolSizes = &dps;
         check(vkCreateDescriptorPool(device_, &dp, nullptr, &aaPool_), "aa pool");
 
-        std::array<VkDescriptorSetLayout, 3> layouts{aaLayout_, aaLayout_, aaLayout_};
+        std::array<VkDescriptorSetLayout, 4> layouts{aaLayout_, aaLayout_, aaLayout_, aaLayout_};
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         da.descriptorPool = aaPool_;
-        da.descriptorSetCount = 3;
+        da.descriptorSetCount = 4;
         da.pSetLayouts = layouts.data();
         check(vkAllocateDescriptorSets(device_, &da, aaSets_.data()), "aa sets");
 
@@ -4388,6 +5507,415 @@ private:
             "restir-gi spatial pipeline");
     }
 
+    void initRcResolve(const std::string& rcSpvPath) {
+        std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 3;
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &rcResolveLayout_), "rc resolve layout");
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 1;
+        dp.poolSizeCount = 1;
+        dp.pPoolSizes = &dps;
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &rcResolvePool_), "rc resolve pool");
+
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = rcResolvePool_;
+        da.descriptorSetCount = 1;
+        da.pSetLayouts = &rcResolveLayout_;
+        check(vkAllocateDescriptorSets(device_, &da, &rcResolveSet_), "rc resolve set");
+
+        std::array<VkDescriptorBufferInfo, 3> rbis{{
+            {rcReadBuf_.buffer, 0, rcReadBuf_.size},
+            {rcAccumBuf_.buffer, 0, rcAccumBuf_.size},
+            {rcTagsBuf_.buffer, 0, rcTagsBuf_.size},
+        }};
+        std::array<VkWriteDescriptorSet, 3> rw{};
+        for (uint32_t b = 0; b < 3; ++b) {
+            rw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            rw[b].dstSet = rcResolveSet_;
+            rw[b].dstBinding = b;
+            rw[b].descriptorCount = 1;
+            rw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            rw[b].pBufferInfo = &rbis[b];
+        }
+        vkUpdateDescriptorSets(device_, 3, rw.data(), 0, nullptr);
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RcResolvePushConstants)};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &rcResolveLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &rcResolvePipelineLayout_), "rc resolve pipeline layout");
+
+        auto words = readSpv(rcSpvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &rcResolveShader_), "rc resolve shader");
+
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = rcResolveShader_;
+        st.pName = "main";
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = rcResolvePipelineLayout_;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &rcResolvePipeline_), "rc resolve pipeline");
+    }
+
+    void initPost(const std::string& postSpvPath) {
+        std::array<VkDescriptorSetLayoutBinding, 7> bindings{};
+        for (uint32_t i = 0; i < 7; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 7;
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &postLayout_), "post layout");
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 21};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 3;
+        dp.poolSizeCount = 1;
+        dp.pPoolSizes = &dps;
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &postPool_), "post pool");
+
+        std::array<VkDescriptorSetLayout, 3> layouts{postLayout_, postLayout_, postLayout_};
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = postPool_;
+        da.descriptorSetCount = 3;
+        da.pSetLayouts = layouts.data();
+        check(vkAllocateDescriptorSets(device_, &da, postSets_.data()), "post sets");
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PostPushConstants)};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &postLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &postPipelineLayout_), "post pipeline layout");
+
+        auto words = readSpv(postSpvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &postShader_), "post shader");
+
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = postShader_;
+        st.pName = "main";
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = postPipelineLayout_;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &postPipeline_), "post pipeline");
+    }
+
+    void initTaau(const std::string& taauSpvPath) {
+        std::array<VkDescriptorSetLayoutBinding, 8> bindings{};
+        for (uint32_t i = 0; i < 8; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 8;
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &taauLayout_), "taau layout");
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 8;
+        dp.poolSizeCount = 1;
+        dp.pPoolSizes = &dps;
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &taauPool_), "taau pool");
+
+        std::array<VkDescriptorSetLayout, 8> layouts{
+            taauLayout_, taauLayout_, taauLayout_, taauLayout_,
+            taauLayout_, taauLayout_, taauLayout_, taauLayout_};
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = taauPool_;
+        da.descriptorSetCount = 8;
+        da.pSetLayouts = layouts.data();
+        check(vkAllocateDescriptorSets(device_, &da, taauSets_.data()), "taau sets");
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(TaauPushConstants)};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &taauLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &taauPipelineLayout_), "taau pipeline layout");
+
+        auto words = readSpv(taauSpvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &taauShader_), "taau shader");
+
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = taauShader_;
+        st.pName = "main";
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = taauPipelineLayout_;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &taauPipeline_), "taau pipeline");
+    }
+
+    void initRestirSpec(const std::string& specSpvPath) {
+        std::array<VkDescriptorSetLayoutBinding, 10> bindings{};
+        bindings[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 1; i <= 8; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        bindings[9] = {9, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 10;
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &specResLayout_), "restir-spec layout");
+
+        std::array<VkDescriptorPoolSize, 3> dps{{
+            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+        }};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 2;
+        dp.poolSizeCount = static_cast<uint32_t>(dps.size());
+        dp.pPoolSizes = dps.data();
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &specResPool_), "restir-spec pool");
+
+        std::array<VkDescriptorSetLayout, 2> layouts{specResLayout_, specResLayout_};
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = specResPool_;
+        da.descriptorSetCount = 2;
+        da.pSetLayouts = layouts.data();
+        check(vkAllocateDescriptorSets(device_, &da, specResSets_.data()), "restir-spec sets");
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RestirSpecPushConstants)};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &specResLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &specResPipelineLayout_), "restir-spec pipeline layout");
+
+        auto words = readSpv(specSpvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &specResShader_), "restir-spec shader");
+
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = specResShader_;
+        st.pName = "main";
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = specResPipelineLayout_;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &specResPipeline_), "restir-spec pipeline");
+    }
+
+    void initNeuralDenoiser(const std::string& wmmaSpvPath, const std::string& aluSpvPath) {
+        std::array<VkDescriptorSetLayoutBinding, 10> bindings{};
+        for (uint32_t i = 0; i < 10; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 10;
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &neuralLayout_), "neural layout");
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 20};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 2;
+        dp.poolSizeCount = 1;
+        dp.pPoolSizes = &dps;
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &neuralPool_), "neural pool");
+
+        std::array<VkDescriptorSetLayout, 2> layouts{neuralLayout_, neuralLayout_};
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = neuralPool_;
+        da.descriptorSetCount = 2;
+        da.pSetLayouts = layouts.data();
+        check(vkAllocateDescriptorSets(device_, &da, neuralSets_.data()), "neural sets");
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(NeuralDenoisePushConstants)};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &neuralLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &neuralPipelineLayout_), "neural pipeline layout");
+
+        auto buildPipe = [&](const std::string& path, VkShaderModule& mod, VkPipeline& pipe, const char* tag) {
+            if (path.empty() || !std::ifstream(path, std::ios::binary).good()) return;
+            auto words = readSpv(path);
+            VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            sm.codeSize = words.size() * 4;
+            sm.pCode = words.data();
+            check(vkCreateShaderModule(device_, &sm, nullptr, &mod), tag);
+            VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            st.module = mod;
+            st.pName = "main";
+            VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pi.stage = st;
+            pi.layout = neuralPipelineLayout_;
+            check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe), tag);
+        };
+        buildPipe(wmmaSpvPath, neuralWmmaShader_, neuralWmmaPipeline_, "neural-wmma");
+        buildPipe(aluSpvPath, neuralAluShader_, neuralAluPipeline_, "neural-alu");
+    }
+
+    void initWavefront(
+        const std::string& rayPath,
+        const std::string& intPath,
+        const std::string& srtPath,
+        const std::string& shdPath,
+        const std::string& shwPath,
+        const std::string& resPath) {
+        auto buildSimple = [&](
+            const std::vector<VkDescriptorSetLayoutBinding>& bds,
+            const std::vector<VkDescriptorBindingFlags>& bflags,
+            uint32_t numSets,
+            uint32_t pushBytes,
+            const std::string& spvFile,
+            VkDescriptorSetLayout& outLayout,
+            VkDescriptorPool& outPool,
+            VkDescriptorSet* outSets,
+            VkPipelineLayout& outPipeLayout,
+            VkShaderModule& outMod,
+            VkPipeline& outPipe,
+            const char* tag) {
+            VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+            bfci.bindingCount = static_cast<uint32_t>(bflags.size());
+            bfci.pBindingFlags = bflags.data();
+            VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            if (!bflags.empty()) dl.pNext = &bfci;
+            dl.bindingCount = static_cast<uint32_t>(bds.size());
+            dl.pBindings = bds.data();
+            check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &outLayout), tag);
+
+            uint32_t nSsbo = 0, nUbo = 0, nAs = 0, nImg = 0;
+            for (const auto& b : bds) {
+                if (b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) nSsbo += b.descriptorCount;
+                else if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) nUbo += b.descriptorCount;
+                else if (b.descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) nAs += b.descriptorCount;
+                else if (b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) nImg += b.descriptorCount;
+            }
+            std::vector<VkDescriptorPoolSize> pss;
+            if (nSsbo) pss.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nSsbo * numSets});
+            if (nUbo) pss.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nUbo * numSets});
+            if (nAs) pss.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nAs * numSets});
+            if (nImg) pss.push_back({VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nImg * numSets});
+            VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            dp.maxSets = numSets;
+            dp.poolSizeCount = static_cast<uint32_t>(pss.size());
+            dp.pPoolSizes = pss.data();
+            check(vkCreateDescriptorPool(device_, &dp, nullptr, &outPool), tag);
+
+            std::vector<VkDescriptorSetLayout> lays(numSets, outLayout);
+            VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            da.descriptorPool = outPool;
+            da.descriptorSetCount = numSets;
+            da.pSetLayouts = lays.data();
+            check(vkAllocateDescriptorSets(device_, &da, outSets), tag);
+
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes};
+            VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pl.setLayoutCount = 1;
+            pl.pSetLayouts = &outLayout;
+            if (pushBytes > 0u) {
+                pl.pushConstantRangeCount = 1;
+                pl.pPushConstantRanges = &pcr;
+            }
+            check(vkCreatePipelineLayout(device_, &pl, nullptr, &outPipeLayout), tag);
+
+            auto words = readSpv(spvFile);
+            VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            sm.codeSize = words.size() * 4;
+            sm.pCode = words.data();
+            check(vkCreateShaderModule(device_, &sm, nullptr, &outMod), tag);
+
+            VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            st.module = outMod;
+            st.pName = "main";
+            VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pi.stage = st;
+            pi.layout = outPipeLayout;
+            check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &outPipe), tag);
+        };
+
+        // 1. wf-raygen (0=UBO, 1..5=SSBO)
+        {
+            std::vector<VkDescriptorSetLayoutBinding> b(6);
+            b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            for (uint32_t i = 1; i < 6; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            buildSimple(b, {}, 1, sizeof(WfPushConstants), rayPath, wfRaygenLayout_, wfRaygenPool_, &wfRaygenSet_, wfRaygenPipelineLayout_, wfRaygenShader_, wfRaygenPipeline_, "wf-raygen");
+        }
+        // 2. wf-intersect (0=TLAS, 1=UBO, 2..4=SSBO, 5=textures, 6..9=SSBO)
+        {
+            std::vector<VkDescriptorSetLayoutBinding> b(10);
+            std::vector<VkDescriptorBindingFlags> fl(10, 0);
+            b[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            b[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            for (uint32_t i = 2; i < 10; ++i) {
+                if (i == 5) {
+                    b[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                    fl[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+                } else {
+                    b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                }
+            }
+            buildSimple(b, fl, 2, sizeof(WfPushConstants), intPath, wfIntersectLayout_, wfIntersectPool_, wfIntersectSets_.data(), wfIntersectPipelineLayout_, wfIntersectShader_, wfIntersectPipeline_, "wf-intersect");
+        }
+        // 3. wf-sort (0..2=SSBO)
+        {
+            std::vector<VkDescriptorSetLayoutBinding> b(3);
+            for (uint32_t i = 0; i < 3; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            buildSimple(b, {}, 1, sizeof(WfPushConstants), srtPath, wfSortLayout_, wfSortPool_, &wfSortSet_, wfSortPipelineLayout_, wfSortShader_, wfSortPipeline_, "wf-sort");
+        }
+        // 4. wf-shade (0=UBO, 1..10=SSBO, 11=textures, 12..28=SSBO)
+        {
+            std::vector<VkDescriptorSetLayoutBinding> b(29);
+            std::vector<VkDescriptorBindingFlags> fl(29, 0);
+            b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            for (uint32_t i = 1; i < 29; ++i) {
+                if (i == 11) {
+                    b[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                    fl[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+                } else {
+                    b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                }
+            }
+            buildSimple(b, fl, 2, sizeof(WfPushConstants), shdPath, wfShadeLayout_, wfShadePool_, wfShadeSets_.data(), wfShadePipelineLayout_, wfShadeShader_, wfShadePipeline_, "wf-shade");
+        }
+        // 5. wf-shadow (0=TLAS, 1..3=SSBO)
+        {
+            std::vector<VkDescriptorSetLayoutBinding> b(4);
+            b[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            for (uint32_t i = 1; i < 4; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            buildSimple(b, {}, 1, 0u, shwPath, wfShadowLayout_, wfShadowPool_, &wfShadowSet_, wfShadowPipelineLayout_, wfShadowShader_, wfShadowPipeline_, "wf-shadow");
+        }
+        // 6. wf-resolve (0=UBO, 1..20=SSBO)
+        {
+            std::vector<VkDescriptorSetLayoutBinding> b(21);
+            b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            for (uint32_t i = 1; i < 21; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            buildSimple(b, {}, 2, 0u, resPath, wfResolveLayout_, wfResolvePool_, wfResolveSets_.data(), wfResolvePipelineLayout_, wfResolveShader_, wfResolvePipeline_, "wf-resolve");
+        }
+        wavefrontReady_ = true;
+    }
+
     void cleanup() {
         if (!device_) {
             if (instance_) vkDestroyInstance(instance_, nullptr);
@@ -4405,6 +5933,28 @@ private:
         freeBuffer(envCdfBuf_);
         freeBuffer(texMetaBuf_);
         freeBuffer(camUbo_);
+        freeBuffer(wfPixStateBuf_);
+        freeBuffer(wfPixGbufBuf_);
+        freeBuffer(wfPixQBuf_);
+        freeBuffer(wfShadowBuf_);
+        freeBuffer(wfSortedHitBuf_);
+        freeBuffer(wfHitBuf_);
+        freeBuffer(wfRayBuf_[1]);
+        freeBuffer(wfRayBuf_[0]);
+        freeBuffer(wfCountersBuf_);
+        freeBuffer(spatialSpecResBuf_);
+        freeBuffer(curSpecResBuf_);
+        freeBuffer(neuralWeightsBuf_);
+        freeBuffer(rcTagsBuf_);
+        freeBuffer(rcAccumBuf_);
+        freeBuffer(rcReadBuf_);
+        freeBuffer(taauHistBuf_[1]);
+        freeBuffer(taauHistBuf_[0]);
+        freeBuffer(exposureBuf_);
+        freeBuffer(bloomPongBuf_);
+        freeBuffer(bloomPingBuf_);
+        freeBuffer(postOutBuf_);
+        freeBuffer(motionVecBuf_);
         freeBuffer(prevIdsBuf_);
         freeBuffer(outIdsBuf_);
         freeBuffer(outDepthBuf_);
@@ -4436,6 +5986,42 @@ private:
         freeBuffer(prevDiffAccumBuf_);
         freeBuffer(diffAccumBuf_);
         freeBuffer(accumBuf_);
+        auto destroyPipe = [&](VkPipeline& p, VkShaderModule& s, VkPipelineLayout& pl, VkDescriptorPool& dp, VkDescriptorSetLayout& dl) {
+            if (p) vkDestroyPipeline(device_, p, nullptr);
+            if (s) vkDestroyShaderModule(device_, s, nullptr);
+            if (pl) vkDestroyPipelineLayout(device_, pl, nullptr);
+            if (dp) vkDestroyDescriptorPool(device_, dp, nullptr);
+            if (dl) vkDestroyDescriptorSetLayout(device_, dl, nullptr);
+        };
+        destroyPipe(wfResolvePipeline_, wfResolveShader_, wfResolvePipelineLayout_, wfResolvePool_, wfResolveLayout_);
+        destroyPipe(wfShadowPipeline_, wfShadowShader_, wfShadowPipelineLayout_, wfShadowPool_, wfShadowLayout_);
+        destroyPipe(wfShadePipeline_, wfShadeShader_, wfShadePipelineLayout_, wfShadePool_, wfShadeLayout_);
+        destroyPipe(wfSortPipeline_, wfSortShader_, wfSortPipelineLayout_, wfSortPool_, wfSortLayout_);
+        destroyPipe(wfIntersectPipeline_, wfIntersectShader_, wfIntersectPipelineLayout_, wfIntersectPool_, wfIntersectLayout_);
+        destroyPipe(wfRaygenPipeline_, wfRaygenShader_, wfRaygenPipelineLayout_, wfRaygenPool_, wfRaygenLayout_);
+        if (neuralWmmaPipeline_) vkDestroyPipeline(device_, neuralWmmaPipeline_, nullptr);
+        if (neuralWmmaShader_) vkDestroyShaderModule(device_, neuralWmmaShader_, nullptr);
+        if (neuralAluPipeline_) vkDestroyPipeline(device_, neuralAluPipeline_, nullptr);
+        if (neuralAluShader_) vkDestroyShaderModule(device_, neuralAluShader_, nullptr);
+        if (neuralPipelineLayout_) vkDestroyPipelineLayout(device_, neuralPipelineLayout_, nullptr);
+        if (neuralPool_) vkDestroyDescriptorPool(device_, neuralPool_, nullptr);
+        if (neuralLayout_) vkDestroyDescriptorSetLayout(device_, neuralLayout_, nullptr);
+        destroyPipe(specResPipeline_, specResShader_, specResPipelineLayout_, specResPool_, specResLayout_);
+        if (taauPipeline_) vkDestroyPipeline(device_, taauPipeline_, nullptr);
+        if (taauShader_) vkDestroyShaderModule(device_, taauShader_, nullptr);
+        if (taauPipelineLayout_) vkDestroyPipelineLayout(device_, taauPipelineLayout_, nullptr);
+        if (taauPool_) vkDestroyDescriptorPool(device_, taauPool_, nullptr);
+        if (taauLayout_) vkDestroyDescriptorSetLayout(device_, taauLayout_, nullptr);
+        if (postPipeline_) vkDestroyPipeline(device_, postPipeline_, nullptr);
+        if (postShader_) vkDestroyShaderModule(device_, postShader_, nullptr);
+        if (postPipelineLayout_) vkDestroyPipelineLayout(device_, postPipelineLayout_, nullptr);
+        if (postPool_) vkDestroyDescriptorPool(device_, postPool_, nullptr);
+        if (postLayout_) vkDestroyDescriptorSetLayout(device_, postLayout_, nullptr);
+        if (rcResolvePipeline_) vkDestroyPipeline(device_, rcResolvePipeline_, nullptr);
+        if (rcResolveShader_) vkDestroyShaderModule(device_, rcResolveShader_, nullptr);
+        if (rcResolvePipelineLayout_) vkDestroyPipelineLayout(device_, rcResolvePipelineLayout_, nullptr);
+        if (rcResolvePool_) vkDestroyDescriptorPool(device_, rcResolvePool_, nullptr);
+        if (rcResolveLayout_) vkDestroyDescriptorSetLayout(device_, rcResolveLayout_, nullptr);
         if (giSpatialPipeline_) vkDestroyPipeline(device_, giSpatialPipeline_, nullptr);
         if (giSpatialShader_) vkDestroyShaderModule(device_, giSpatialShader_, nullptr);
         if (giSpatialPipelineLayout_) vkDestroyPipelineLayout(device_, giSpatialPipelineLayout_, nullptr);

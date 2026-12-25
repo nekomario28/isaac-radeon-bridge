@@ -17,10 +17,34 @@ SHADER_SRC="$ROOT/shaders/radeon-pathtracer.comp"
 DENOISE_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-denoise.comp"
 AA_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-aa.comp"
 RESTIR_GI_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-restir-gi.comp"
+RESTIR_SPEC_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-restir-spec.comp"
+RC_RESOLVE_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-rc-resolve.comp"
+POST_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-post.comp"
+TAAU_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-taau.comp"
+NEURAL_WMMA_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-neural-wmma.comp"
+NEURAL_ALU_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-neural-alu.comp"
+WF_RAYGEN_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-wf-raygen.comp"
+WF_INTERSECT_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-wf-intersect.comp"
+WF_SORT_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-wf-sort.comp"
+WF_SHADE_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-wf-shade.comp"
+WF_SHADOW_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-wf-shadow.comp"
+WF_RESOLVE_SHADER_SRC="$ROOT/shaders/radeon-pathtracer-wf-resolve.comp"
 SPV_OUT="$BUILD_DIR/radeon-pathtracer.comp.spv"
 DENOISE_SPV_OUT="$BUILD_DIR/radeon-pathtracer-denoise.comp.spv"
 AA_SPV_OUT="$BUILD_DIR/radeon-pathtracer-aa.comp.spv"
 RESTIR_GI_SPV_OUT="$BUILD_DIR/radeon-pathtracer-restir-gi.comp.spv"
+RESTIR_SPEC_SPV_OUT="$BUILD_DIR/radeon-pathtracer-restir-spec.comp.spv"
+RC_RESOLVE_SPV_OUT="$BUILD_DIR/radeon-pathtracer-rc-resolve.comp.spv"
+POST_SPV_OUT="$BUILD_DIR/radeon-pathtracer-post.comp.spv"
+TAAU_SPV_OUT="$BUILD_DIR/radeon-pathtracer-taau.comp.spv"
+NEURAL_WMMA_SPV_OUT="$BUILD_DIR/radeon-pathtracer-neural-wmma.comp.spv"
+NEURAL_ALU_SPV_OUT="$BUILD_DIR/radeon-pathtracer-neural-alu.comp.spv"
+WF_RAYGEN_SPV_OUT="$BUILD_DIR/radeon-pathtracer-wf-raygen.comp.spv"
+WF_INTERSECT_SPV_OUT="$BUILD_DIR/radeon-pathtracer-wf-intersect.comp.spv"
+WF_SORT_SPV_OUT="$BUILD_DIR/radeon-pathtracer-wf-sort.comp.spv"
+WF_SHADE_SPV_OUT="$BUILD_DIR/radeon-pathtracer-wf-shade.comp.spv"
+WF_SHADOW_SPV_OUT="$BUILD_DIR/radeon-pathtracer-wf-shadow.comp.spv"
+WF_RESOLVE_SPV_OUT="$BUILD_DIR/radeon-pathtracer-wf-resolve.comp.spv"
 USD_DEV_ROOT="${USD_DEV_ROOT:-$ROOT/_deps/usd-release}"
 
 if [[ -z "$ISAAC_ROOT" && -r "$ROOT/scripts/radeon-compat-env.sh" ]]; then
@@ -72,6 +96,18 @@ ensure_shader_spv "$SHADER_SRC" "$SPV_OUT"
 ensure_shader_spv "$DENOISE_SHADER_SRC" "$DENOISE_SPV_OUT"
 ensure_shader_spv "$AA_SHADER_SRC" "$AA_SPV_OUT"
 ensure_shader_spv "$RESTIR_GI_SHADER_SRC" "$RESTIR_GI_SPV_OUT"
+ensure_shader_spv "$RESTIR_SPEC_SHADER_SRC" "$RESTIR_SPEC_SPV_OUT"
+ensure_shader_spv "$RC_RESOLVE_SHADER_SRC" "$RC_RESOLVE_SPV_OUT"
+ensure_shader_spv "$POST_SHADER_SRC" "$POST_SPV_OUT"
+ensure_shader_spv "$TAAU_SHADER_SRC" "$TAAU_SPV_OUT"
+ensure_shader_spv "$NEURAL_WMMA_SHADER_SRC" "$NEURAL_WMMA_SPV_OUT"
+ensure_shader_spv "$NEURAL_ALU_SHADER_SRC" "$NEURAL_ALU_SPV_OUT"
+ensure_shader_spv "$WF_RAYGEN_SHADER_SRC" "$WF_RAYGEN_SPV_OUT"
+ensure_shader_spv "$WF_INTERSECT_SHADER_SRC" "$WF_INTERSECT_SPV_OUT"
+ensure_shader_spv "$WF_SORT_SHADER_SRC" "$WF_SORT_SPV_OUT"
+ensure_shader_spv "$WF_SHADE_SHADER_SRC" "$WF_SHADE_SPV_OUT"
+ensure_shader_spv "$WF_SHADOW_SHADER_SRC" "$WF_SHADOW_SPV_OUT"
+ensure_shader_spv "$WF_RESOLVE_SHADER_SRC" "$WF_RESOLVE_SPV_OUT"
 
 need_cpp_build=0
 if [[ ! -f "$PLUGIN_SO" \
@@ -85,6 +121,8 @@ if [[ ! -f "$PLUGIN_SO" \
    || "$ROOT/compat/radeon_env.hpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp" -nt "$ENGINE_SO" \
+   || "$ROOT/plugins/hdRadeonPathTracer/neural_denoise_weights.hpp" -nt "$PLUGIN_SO" \
+   || "$ROOT/plugins/hdRadeonPathTracer/neural_denoise_weights.hpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/oidn_denoiser.hpp" -nt "$PLUGIN_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/oidn_denoiser.hpp" -nt "$ENGINE_SO" \
    || "$ROOT/plugins/hdRadeonPathTracer/CMakeLists.txt" -nt "$PLUGIN_SO" ]]; then
@@ -123,7 +161,19 @@ for _spv_pair in \
   "$SPV_OUT:$PLUGIN_DIR/radeon-pathtracer.comp.spv" \
   "$DENOISE_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" \
   "$AA_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-aa.comp.spv" \
-  "$RESTIR_GI_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv"; do
+  "$RESTIR_GI_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv" \
+  "$RESTIR_SPEC_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-restir-spec.comp.spv" \
+  "$RC_RESOLVE_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-rc-resolve.comp.spv" \
+  "$POST_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-post.comp.spv" \
+  "$TAAU_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-taau.comp.spv" \
+  "$NEURAL_WMMA_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-neural-wmma.comp.spv" \
+  "$NEURAL_ALU_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-neural-alu.comp.spv" \
+  "$WF_RAYGEN_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-wf-raygen.comp.spv" \
+  "$WF_INTERSECT_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-wf-intersect.comp.spv" \
+  "$WF_SORT_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-wf-sort.comp.spv" \
+  "$WF_SHADE_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-wf-shade.comp.spv" \
+  "$WF_SHADOW_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-wf-shadow.comp.spv" \
+  "$WF_RESOLVE_SPV_OUT:$PLUGIN_DIR/radeon-pathtracer-wf-resolve.comp.spv"; do
   _src_spv="${_spv_pair%%:*}"
   _dst_spv="${_spv_pair#*:}"
   if [[ ! -f "$_dst_spv" || "$_src_spv" -nt "$_dst_spv" ]]; then
@@ -131,7 +181,23 @@ for _spv_pair in \
   fi
 done
 
-[[ -f "$PLUGIN_SO" && -f "$PLUGIN_DIR/plugInfo.json" && -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" && -f "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" && -f "$PLUGIN_DIR/radeon-pathtracer-aa.comp.spv" && -f "$PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv" ]] || {
+[[ -f "$PLUGIN_SO" && -f "$PLUGIN_DIR/plugInfo.json" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-aa.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-restir-spec.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-rc-resolve.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-post.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-taau.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-neural-wmma.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-neural-alu.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-wf-raygen.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-wf-intersect.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-wf-sort.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-wf-shade.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-wf-shadow.comp.spv" \
+  && -f "$PLUGIN_DIR/radeon-pathtracer-wf-resolve.comp.spv" ]] || {
   echo "HdRadeonPathTracer build artifacts incomplete under $PLUGIN_DIR" >&2
   exit 4
 }

@@ -75,10 +75,10 @@ docker run --rm \
   -v "$VULKAN_INC:/deps/vk-include:ro" \
   -v "$OUT_REAL:/out:rw" \
   "$IMAGE" bash -euo pipefail -c '
-    glslangValidator -V --target-env vulkan1.2 /src/shaders/radeon-pathtracer.comp -o /out/radeon-pathtracer.comp.spv
-    glslangValidator -V --target-env vulkan1.2 /src/shaders/radeon-pathtracer-denoise.comp -o /out/radeon-pathtracer-denoise.comp.spv
-    glslangValidator -V --target-env vulkan1.2 /src/shaders/radeon-pathtracer-aa.comp -o /out/radeon-pathtracer-aa.comp.spv
-    glslangValidator -V --target-env vulkan1.2 /src/shaders/radeon-pathtracer-restir-gi.comp -o /out/radeon-pathtracer-restir-gi.comp.spv
+    for _shader in /src/shaders/radeon-pathtracer*.comp; do
+      _base="$(basename "$_shader")"
+      glslangValidator -V --target-env vulkan1.2 "$_shader" -o "/out/${_base}.spv"
+    done
     cp -f /src/plugin/plugInfo.json /out/plugInfo.json
     g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared \
       -Wall -Wextra -Wno-missing-field-initializers \

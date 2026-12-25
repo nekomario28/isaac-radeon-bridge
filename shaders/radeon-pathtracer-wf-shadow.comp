@@ -1,0 +1,94 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Wavefront Path Tracing Stage 5: Pure Hardware Terminate-On-First-Hit Shadow Ray Queue.
+// Ultra-low VGPR footprint -> peak RDNA3/4 Ray Accelerator throughput for NEE + HDRI shadows!
+
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT uTlas;
+
+// 3 vec4 per shadow ray (48 B/ray):
+// [s*3+0] = vec4(orig.xyz, maxDist)
+// [s*3+1] = vec4(dir.xyz, uintBitsToFloat(pixelIdx))
+// [s*3+2] = vec4(radiance.rgb, uintBitsToFloat(channel)) // channel: 0=diffQ, 1=specQ
+layout(std430, binding = 1, set = 0) readonly buffer ShadowQueueBuf {
+    vec4 shadowQueue[];
+};
+
+layout(std430, binding = 2, set = 0) readonly buffer WfCountersBuf {
+    uint rayCount0;
+    uint rayCount1;
+    uint hitCount;
+    uint shadowCount;
+    uint bucketCounts[16];
+    uint bucketOffsets[16];
+    uint bucketCursor[16];
+    uvec4 indirectIntersect;
+    uvec4 indirectShade;
+    uvec4 indirectShadow;
+} wfCnt;
+
+layout(std430, binding = 3, set = 0) buffer WfPixAccumQBuf {
+    uvec4 wfPixQ[];
+};
+
+const float EPS = 1e-4;
+
+void main() {
+    uint sIdx = gl_GlobalInvocationID.x;
+    if (sIdx >= wfCnt.shadowCount) return;
+
+    uint base = sIdx * 3u;
+    vec4 q0 = shadowQueue[base + 0u];
+    vec4 q1 = shadowQueue[base + 1u];
+    vec4 q2 = shadowQueue[base + 2u];
+
+    float maxDist = max(q0.w - EPS * 4.0, EPS);
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, uTlas,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0xFF, q0.xyz, EPS * 2.0, q1.xyz, maxDist);
+    while (rayQueryProceedEXT(rq)) {}
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        uint pixelIdx = floatBitsToUint(q1.w);
+        uint mode = floatBitsToUint(q2.w);
+        if (mode == 2u) {
+            // Dual-channel packed FP16 (diffuse + specular in ONE shadow ray!)
+            vec2 p0 = unpackHalf2x16(floatBitsToUint(q2.x));
+            vec2 p1 = unpackHalf2x16(floatBitsToUint(q2.y));
+            vec2 p2 = unpackHalf2x16(floatBitsToUint(q2.z));
+            vec3 dC = clamp(vec3(p0.x, p0.y, p1.x), vec3(0.0), vec3(64.0));
+            vec3 sC = clamp(vec3(p1.y, p2.x, p2.y), vec3(0.0), vec3(64.0));
+            if (!any(isnan(dC)) && !any(isinf(dC))) {
+                uvec3 qd = uvec3(dC * 4096.0);
+                uint slotD = pixelIdx * 3u + 0u;
+                if (qd.r > 0u) atomicAdd(wfPixQ[slotD].x, qd.r);
+                if (qd.g > 0u) atomicAdd(wfPixQ[slotD].y, qd.g);
+                if (qd.b > 0u) atomicAdd(wfPixQ[slotD].z, qd.b);
+            }
+            if (!any(isnan(sC)) && !any(isinf(sC))) {
+                uvec3 qs = uvec3(sC * 4096.0);
+                uint slotS = pixelIdx * 3u + 1u;
+                if (qs.r > 0u) atomicAdd(wfPixQ[slotS].x, qs.r);
+                if (qs.g > 0u) atomicAdd(wfPixQ[slotS].y, qs.g);
+                if (qs.b > 0u) atomicAdd(wfPixQ[slotS].z, qs.b);
+            }
+        } else {
+            uint ch = mode & 1u;
+            vec3 c = clamp(q2.rgb, vec3(0.0), vec3(64.0));
+            if (!any(isnan(c)) && !any(isinf(c))) {
+                uvec3 q = uvec3(c * 4096.0);
+                uint qSlot = pixelIdx * 3u + ch;
+                if (q.r > 0u) atomicAdd(wfPixQ[qSlot].x, q.r);
+                if (q.g > 0u) atomicAdd(wfPixQ[qSlot].y, q.g);
+                if (q.b > 0u) atomicAdd(wfPixQ[qSlot].z, q.b);
+            }
+        }
+    }
+}

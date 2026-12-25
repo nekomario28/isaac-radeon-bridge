@@ -5497,7 +5497,7 @@ public:
         std::lock_guard<std::mutex> lock(_renderParam->mutex);
         if (_renderParam->engine) {
             const auto& st = _renderParam->engine->stats();
-            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v7.3 (Vulkan VK_KHR_ray_query)"));
+            stats["renderer"] = VtValue(std::string("Radeon Path Tracer v8.0 (Vulkan VK_KHR_ray_query)"));
             stats["qualityPreset"] = VtValue(_renderParam->qualityPreset);
             stats["device"] = VtValue(st.deviceName);
             stats["accumulatedSamples"] = VtValue(static_cast<int>(st.accumulatedSamples));
@@ -5516,6 +5516,13 @@ public:
             stats["mdlFilesParsed"] = VtValue(static_cast<int>(_renderParam->mdlFilesParsed.load()));
             stats["hasHdriEnv"] = VtValue(st.hasHdriEnv);
             stats["denoiser"] = VtValue(st.denoiserBackend);
+            stats["radianceCacheActive"] = VtValue(st.radianceCacheActive);
+            stats["taauActive"] = VtValue(st.taauActive);
+            stats["postFxActive"] = VtValue(st.postFxActive);
+            stats["wavefrontActive"] = VtValue(st.wavefrontActive);
+            stats["restirSpecActive"] = VtValue(st.restirSpecActive);
+            stats["neuralWmmaSupported"] = VtValue(st.neuralWmmaSupported);
+            stats["neuralDenoiseActive"] = VtValue(st.neuralDenoiseActive);
             stats["zeroCopyInterop"] = VtValue(
                 _renderParam->hgi != nullptr && _renderParam->zeroCopyEnabled.load() &&
                 _renderParam->engine->extMemFdSupported());

@@ -1,0 +1,244 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Wavefront Path Tracing Stage 2: Hardware VK_KHR_ray_query Intersect + 16-Bucket Material/Direction Classification.
+// Ultra-low VGPR footprint (ZERO BRDF / NEE / normal-map code -> peak RDNA3/4 BVH occupancy!).
+// Sky/miss rays evaluate HDRI/procedural sky immediately and retire; active hits enter 16-bucket sorting.
+
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct InstanceData {
+    uint indexOffset;
+    uint vertexOffset;
+    uint materialId;
+    uint flags;
+    vec4 normalRow0;
+    vec4 normalRow1;
+    vec4 normalRow2;
+    vec4 modelRow0;
+    vec4 modelRow1;
+    vec4 modelRow2;
+    vec4 prevModelRow0;
+    vec4 prevModelRow1;
+    vec4 prevModelRow2;
+};
+
+struct MaterialData {
+    vec4 albedoMetallic;
+    vec4 roughnessIorTrans;
+    vec4 emissiveStrength;
+    vec4 glassTintPad;
+    ivec4 texIds;
+    int opacityTexId;
+    float opacityConst;
+    float opacityThreshold;
+    uint opacityFlags;
+    vec4 uvXform[10];
+    vec4 coatParams;
+    vec4 anisoParams;
+    vec4 sssColorWeight;
+    vec4 sheenColorRough;
+    ivec4 extraTexIds;
+    vec4 extraParams;
+};
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT uTlas;
+
+layout(std140, binding = 1, set = 0) uniform CameraParams {
+    mat4 invView;
+    mat4 invProj;
+    mat4 viewProj;
+    uvec4 dims;
+    uvec4 counts;
+    vec4 envParams;
+    ivec4 hdriParams;
+    vec4 domeEnvX;
+    vec4 domeEnvY;
+    vec4 domeEnvZ;
+    mat4 prevViewProj;
+    vec4 dofParams;
+    uvec4 tileParams;
+    vec4 lensIntrinsics;
+    vec4 lensDist0;
+    vec4 lensDist1;
+    vec4 lensMeta;
+    vec4 clipRange;
+} uCam;
+
+layout(std430, binding = 2, set = 0) readonly buffer InstancesBuf {
+    InstanceData instances[];
+};
+
+layout(std430, binding = 3, set = 0) readonly buffer MaterialsBuf {
+    MaterialData materials[];
+};
+
+layout(std430, binding = 4, set = 0) readonly buffer TriMaterialsBuf {
+    uint triMaterialIds[];
+};
+
+layout(binding = 5, set = 0) uniform sampler2D uTextures[1024];
+
+layout(std430, binding = 6, set = 0) readonly buffer InRayQueueBuf {
+    vec4 inRays[];
+};
+
+// 2 vec4 per hit (32 B/hit):
+// [h*2+0] = vec4(tHit, bary.x, bary.y, uintBitsToFloat(rayIdx))
+// [h*2+1] = vec4(uintBitsToFloat(instIdx), uintBitsToFloat(primId), uintBitsToFloat(bucketId), uintBitsToFloat(frontFace))
+layout(std430, binding = 7, set = 0) writeonly buffer HitQueueBuf {
+    vec4 hitQueue[];
+};
+
+layout(std430, binding = 8, set = 0) buffer WfCountersBuf {
+    uint rayCount0;
+    uint rayCount1;
+    uint hitCount;
+    uint shadowCount;
+    uint bucketCounts[16];
+    uint bucketOffsets[16];
+    uint bucketCursor[16];
+    uvec4 indirectIntersect;
+    uvec4 indirectShade;
+    uvec4 indirectShadow;
+} wfCnt;
+
+layout(std430, binding = 9, set = 0) buffer WfPixAccumQBuf {
+    uvec4 wfPixQ[];
+};
+
+layout(push_constant) uniform WfPush {
+    uint sampleIdx;
+    uint bounce;
+    uint curQueueParity; // 0 => read rayCount0, 1 => read rayCount1
+    uint maxRays;
+} uWf;
+
+const float PI = 3.14159265359;
+const float EPS = 1e-4;
+
+vec3 evalSky(vec3 dir) {
+    int envTexId = uCam.hdriParams.x;
+    if (envTexId >= 0 && envTexId < uCam.hdriParams.y) {
+        vec3 dLocal = vec3(
+            dot(dir, uCam.domeEnvX.xyz),
+            dot(dir, uCam.domeEnvY.xyz),
+            dot(dir, uCam.domeEnvZ.xyz));
+        bool localZUp = ((uCam.counts.w & 4u) != 0u);
+        float u, v;
+        if (localZUp) {
+            u = fract(atan(dLocal.y, dLocal.x) / (2.0 * PI) + 0.5);
+            v = acos(clamp(dLocal.z, -1.0, 1.0)) / PI;
+        } else {
+            u = fract(atan(dLocal.z, dLocal.x) / (2.0 * PI) + 0.5);
+            v = acos(clamp(dLocal.y, -1.0, 1.0)) / PI;
+        }
+        vec3 tex = textureLod(uTextures[nonuniformEXT(envTexId)], vec2(u, v), 0.0).rgb;
+        return max(tex, vec3(0.0)) * uCam.envParams.rgb;
+    }
+    bool zUp = ((uCam.counts.w & 1u) != 0u);
+    float up = zUp ? dir.z : dir.y;
+    vec3 skyZenith = vec3(0.16, 0.28, 0.52);
+    vec3 skyHorizon = vec3(0.75, 0.80, 0.88);
+    vec3 groundCol = vec3(0.14, 0.14, 0.15);
+    vec3 col = (up >= 0.0)
+        ? mix(skyHorizon, skyZenith, pow(clamp(up, 0.0, 1.0), 0.55))
+        : mix(skyHorizon * 0.45, groundCol, clamp(-up * 3.0, 0.0, 1.0));
+    return col * uCam.envParams.rgb;
+}
+
+void atomicAddRgbQ12(uint qSlot, vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(64.0));
+    if (any(isnan(c)) || any(isinf(c))) return;
+    uvec3 q = uvec3(c * 4096.0);
+    if (q.r > 0u) atomicAdd(wfPixQ[qSlot].x, q.r);
+    if (q.g > 0u) atomicAdd(wfPixQ[qSlot].y, q.g);
+    if (q.b > 0u) atomicAdd(wfPixQ[qSlot].z, q.b);
+}
+
+void main() {
+    uint rayIdx = gl_GlobalInvocationID.x;
+    uint activeCount = (uWf.curQueueParity == 0u) ? wfCnt.rayCount0 : wfCnt.rayCount1;
+    if (rayIdx >= activeCount) return;
+
+    uint rBase = rayIdx * 4u;
+    vec4 r0 = inRays[rBase + 0u];
+    vec4 r1 = inRays[rBase + 1u];
+    vec4 r2 = inRays[rBase + 2u];
+    vec4 r3 = inRays[rBase + 3u];
+
+    vec3 rayOrig = r0.xyz;
+    float rayTMin = r0.w;
+    vec3 rayDir = r1.xyz;
+    vec3 throughput = r2.xyz;
+    uint pixelIdx = floatBitsToUint(r3.x);
+    uint rFlags = floatBitsToUint(r3.z);
+    uint primaryLobe = (rFlags >> 1u) & 3u;
+
+    float rayTMax = (uWf.bounce == 0u) ? clamp(uCam.clipRange.y, rayTMin + 1e-2, 1e5) : 1e5;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsOpaqueEXT, 0xFF, rayOrig, rayTMin, rayDir, rayTMax);
+    while (rayQueryProceedEXT(rq)) {}
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        // Sky / Environment miss: evaluate immediately & retire ray (never enters Shade!)
+        vec3 skyRad = evalSky(rayDir);
+        if (uWf.bounce > 0u) {
+            float sLum = dot(skyRad, vec3(0.2126, 0.7152, 0.0722));
+            bool hitRough = ((rFlags & 8u) != 0u);
+            float maxSky = hitRough ? 5.0 : 14.0;
+            if (sLum > maxSky) skyRad *= (maxSky / sLum);
+            vec3 contrib = throughput * skyRad;
+            uint qSlot = pixelIdx * 3u + ((primaryLobe == 1u) ? 0u : 1u);
+            atomicAddRgbQ12(qSlot, contrib);
+        } else {
+            atomicAddRgbQ12(pixelIdx * 3u + 2u, skyRad);
+        }
+        return;
+    }
+
+    float tHit = rayQueryGetIntersectionTEXT(rq, true);
+    uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    uint primId = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    uint frontFace = rayQueryGetIntersectionFrontFaceEXT(rq, true) ? 1u : 0u;
+
+    // Classify hit into 16 coherent Material x Direction sorting buckets (AMD SER equivalent!)
+    InstanceData inst = instances[instIdx];
+    uint matId = inst.materialId;
+    if ((inst.flags & 8u) == 0u) {
+        uint triMat = triMaterialIds[inst.indexOffset / 3u + primId];
+        if (triMat != 0xFFFFFFFFu) matId = triMat;
+    }
+    MaterialData mat = materials[matId];
+    float metal = mat.albedoMetallic.a;
+    float rough = mat.roughnessIorTrans.x;
+    float trans = mat.roughnessIorTrans.z;
+    float emStr = mat.emissiveStrength.a;
+
+    uint matClass = 0u; // 0=matte diffuse
+    if (trans >= 0.08 || emStr > 1e-3 || (mat.opacityFlags & 1u) != 0u) {
+        matClass = 3u;  // 3=glass / emissive / cutout
+    } else if (metal >= 0.5 || rough < 0.08) {
+        matClass = 2u;  // 2=metallic / mirror
+    } else if (rough < 0.45) {
+        matClass = 1u;  // 1=glossy dielectric / polished floor
+    }
+
+    // Quantize ray direction into 4 quadrants for coherent BVH/texture cache access
+    uint dirQuad = ((rayDir.x >= 0.0) ? 1u : 0u) | ((rayDir.y >= 0.0) ? 2u : 0u);
+    uint bucket = (matClass << 2u) | dirQuad;
+
+    uint hIdx = atomicAdd(wfCnt.hitCount, 1u);
+    if (hIdx < uWf.maxRays) {
+        atomicAdd(wfCnt.bucketCounts[bucket], 1u);
+        uint hBase = hIdx * 2u;
+        hitQueue[hBase + 0u] = vec4(tHit, bary.x, bary.y, uintBitsToFloat(rayIdx));
+        hitQueue[hBase + 1u] = vec4(uintBitsToFloat(instIdx), uintBitsToFloat(primId), uintBitsToFloat(bucket), uintBitsToFloat(frontFace));
+    }
+}

@@ -84,15 +84,8 @@ if [[ -n "$FROM_DOCKER" ]]; then
     mkdir -p "$STAGE/build/hd-radeon-pathtracer/plugin"
     cp -a "$PT_PLUGIN_DIR/libhdRadeonPathTracer.so" \
           "$PT_PLUGIN_DIR/plugInfo.json" \
-          "$PT_PLUGIN_DIR/radeon-pathtracer.comp.spv" \
-          "$PT_PLUGIN_DIR/radeon-pathtracer-denoise.comp.spv" \
+          "$PT_PLUGIN_DIR"/*.spv \
           "$STAGE/build/hd-radeon-pathtracer/plugin/"
-    if [[ -f "$PT_PLUGIN_DIR/radeon-pathtracer-aa.comp.spv" ]]; then
-      cp -a "$PT_PLUGIN_DIR/radeon-pathtracer-aa.comp.spv" "$STAGE/build/hd-radeon-pathtracer/plugin/"
-    fi
-    if [[ -f "$PT_PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv" ]]; then
-      cp -a "$PT_PLUGIN_DIR/radeon-pathtracer-restir-gi.comp.spv" "$STAGE/build/hd-radeon-pathtracer/plugin/"
-    fi
     if [[ -f "$PT_PLUGIN_DIR/libradeon_pathtracer_engine.so" ]]; then
       cp -a "$PT_PLUGIN_DIR/libradeon_pathtracer_engine.so" "$STAGE/build/hd-radeon-pathtracer/plugin/"
     fi
@@ -118,15 +111,8 @@ else
     mkdir -p "$STAGE/build/hd-radeon-pathtracer/plugin"
     cp -a "$ROOT/build/hd-radeon-pathtracer/plugin/libhdRadeonPathTracer.so" \
           "$ROOT/build/hd-radeon-pathtracer/plugin/plugInfo.json" \
-          "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer.comp.spv" \
-          "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-denoise.comp.spv" \
+          "$ROOT/build/hd-radeon-pathtracer/plugin"/*.spv \
           "$STAGE/build/hd-radeon-pathtracer/plugin/"
-    if [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-aa.comp.spv" ]]; then
-      cp -a "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-aa.comp.spv" "$STAGE/build/hd-radeon-pathtracer/plugin/"
-    fi
-    if [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-restir-gi.comp.spv" ]]; then
-      cp -a "$ROOT/build/hd-radeon-pathtracer/plugin/radeon-pathtracer-restir-gi.comp.spv" "$STAGE/build/hd-radeon-pathtracer/plugin/"
-    fi
     if [[ -f "$ROOT/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" ]]; then
       cp -a "$ROOT/build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so" "$STAGE/build/hd-radeon-pathtracer/plugin/"
     fi

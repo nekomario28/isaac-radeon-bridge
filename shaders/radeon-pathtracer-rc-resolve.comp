@@ -1,0 +1,81 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// World-Space Spatiotemporal Radiance Hash-Grid Cache Resolver (RTX-RT 2.0 / NRC-style GI).
+// Resolves per-frame atomic fixed-point (Q10) radiance deposits into an EMA-filtered
+// multi-bounce diffuse radiance cache with tag verification and idle-cell eviction.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// rgb = cached linear diffuse-equivalent radiance, a = packed (confidence [0..63], idleAge [0..255])
+layout(std430, binding = 0, set = 0) buffer RadianceCacheReadBuf {
+    vec4 rcRead[];
+};
+
+// x = r_q10, y = g_q10, z = b_q10, w = sampleCount (atomicAdd during path tracing)
+layout(std430, binding = 1, set = 0) buffer RadianceCacheAccumBuf {
+    uvec4 rcAccum[];
+};
+
+// x = verified readTag (non-zero when populated), y = current-frame claimed accumTag
+layout(std430, binding = 2, set = 0) buffer RadianceCacheTagsBuf {
+    uvec2 rcTags[];
+};
+
+layout(push_constant) uniform RcResolvePush {
+    uint numEntries;
+    uint resetAll;
+    float emaAlpha;
+    uint maxIdleFrames;
+} uPush;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uPush.numEntries) return;
+
+    if (uPush.resetAll != 0u) {
+        rcRead[idx] = vec4(0.0);
+        rcAccum[idx] = uvec4(0u);
+        rcTags[idx] = uvec2(0u);
+        return;
+    }
+
+    uvec4 acc = rcAccum[idx];
+    uvec2 tags = rcTags[idx];
+    uint readTag = tags.x;
+    uint accumTag = tags.y;
+
+    // Clear per-frame accumulation slots immediately for next frame
+    rcAccum[idx] = uvec4(0u);
+    rcTags[idx].y = 0u;
+
+    vec4 prev = rcRead[idx];
+    float prevConf = prev.a;
+
+    if (acc.w > 0u && accumTag != 0u) {
+        float invScale = 1.0 / (1024.0 * float(acc.w));
+        vec3 newRad = clamp(vec3(acc.xyz) * invScale, vec3(0.0), vec3(64.0));
+        vec3 resolved;
+        float newConf;
+        if (readTag == accumTag && prevConf >= 1.0) {
+            float effAlpha = max(uPush.emaAlpha, 1.0 / (prevConf + float(acc.w)));
+            resolved = mix(prev.rgb, newRad, clamp(effAlpha, 0.08, 1.0));
+            newConf = min(prevConf + float(acc.w), 64.0);
+        } else {
+            resolved = newRad;
+            newConf = min(float(acc.w), 64.0);
+        }
+        rcRead[idx] = vec4(resolved, newConf);
+        rcTags[idx].x = accumTag;
+    } else if (readTag != 0u) {
+        float nextConf = prevConf - (64.0 / max(float(uPush.maxIdleFrames), 4.0));
+        if (nextConf <= 0.5) {
+            rcRead[idx] = vec4(0.0);
+            rcTags[idx].x = 0u;
+        } else {
+            rcRead[idx] = vec4(prev.rgb * 0.985, nextConf);
+        }
+    }
+}

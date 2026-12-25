@@ -34,11 +34,11 @@ git am /path/to/isaac-radeon-bridge/compat/zluda-upstream-patches/000*.patch
 
 See [`compat/zluda-upstream-patches/README.md`](../compat/zluda-upstream-patches/README.md) for per-patch file lists.
 
-## Upstream `vosen/ZLUDA` `master` Triage & PR Roadmap (Checked against `e9959ef`, 2026-12-20)
+## Upstream `vosen/ZLUDA` `master` Triage & PR Roadmap (Checked against `e9959ef`, 2026-12-25)
 
-Every change in the 12-patch `v7-preview.3` backport series is triaged below against live `vosen/ZLUDA` `master` (`e9959ef`) into four buckets: **Merged**, **Open PRs (10/10 PR-eligible patches submitted)**, **Coordinate / Issue First**, and **Bridge-Local Only**.
+Every change in the 13-patch `v7-preview.3` backport series is triaged below against live `vosen/ZLUDA` `master` (`e9959ef`) into four buckets: **Merged / Already Fixed Upstream**, **Open PRs (10/10 PR-eligible patches submitted)**, **Coordinate / Issue First**, and **Bridge-Local Only**.
 
-### 1. Already Merged Upstream (`master`)
+### 1. Already Merged / Fixed Upstream (`master`)
 
 | Local Backport | Upstream PR / Commit | Notes |
 |---|---|---|
@@ -46,6 +46,7 @@ Every change in the 12-patch `v7-preview.3` backport series is triaged below aga
 | **02** (`cuMemcpy`, `cuMemHostRegister*`, `cuMemHostUnregister`) | **Merged: [`vosen/ZLUDA#707`](https://github.com/vosen/ZLUDA/pull/707)** (`f483e62` / `v7-preview.23`) | Includes `add_allocation` tracking and `#[test_cuda]` tests |
 | **05** part 2 (`red.global.add.f32`) | **Merged: [`vosen/ZLUDA#713`](https://github.com/vosen/ZLUDA/pull/713)** (`ddfd719` / `v7-preview.24`) | Re-implemented properly in `ptx_parser` + AST + LLVM `atomicrmw` (`test_ptx!`) |
 | **08** base (`cuStreamQuery`) | Already in `master` | `_ptsz` variant folded into open PR `#716` |
+| **13** (Cargo `1.100+` `OUT_DIR` layout) | Already fixed in `master` (`llvm_zluda/build.rs:125-130`) | Kept in `v7-preview.3` local backport series only; no duplicate upstream PR needed |
 
 ### 2. Open Upstream PRs (All 8 Open & `MERGEABLE` on `e9959ef`, 0 Conflicts)
 

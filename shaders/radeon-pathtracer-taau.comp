@@ -1,0 +1,354 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Motion-Vector Temporal Anti-Aliasing & Upscaling (TAAU / FSR2-style) for HdRadeonPathTracer v8.0:
+//  - Subpixel R2 jitter-aware Catmull-Rom current-frame reconstruction
+//  - 3x3 closest-depth velocity dilation (prevents foreground silhouette tearing on moving arms)
+//  - 5-tap sharpened Catmull-Rom full-resolution history reprojection (zero progressive blur)
+//  - YCoCg 3x3 neighborhood variance clipping + mirror/glass/motion reactive mask (zero ghosting)
+//  - Contrast- & noise-gated RCAS sharpening + ACES filmic tone mapping -> Float16Vec4 output
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0, set = 0) readonly buffer InHdrBuf {
+    vec4 inHdr[];
+};
+
+layout(std430, binding = 1, set = 0) readonly buffer MotionVecBuf {
+    vec2 motionVecs[]; // (prevTracePx - curTracePx)
+};
+
+layout(std430, binding = 2, set = 0) readonly buffer GbufNormalDepthBuf {
+    vec4 gbufNormalDepth[];
+};
+
+layout(std430, binding = 3, set = 0) readonly buffer GbufAlbedoBuf {
+    vec4 gbufAlbedo[];
+};
+
+layout(std430, binding = 4, set = 0) readonly buffer GbufSpecAlbedoBuf {
+    vec4 gbufSpecAlbedo[];
+};
+
+layout(std430, binding = 5, set = 0) readonly buffer PrevTaauHistBuf {
+    vec4 prevTaauHist[]; // rgb = linear HDR history, a = confidence
+};
+
+layout(std430, binding = 6, set = 0) writeonly buffer CurTaauHistBuf {
+    vec4 curTaauHist[];
+};
+
+layout(std430, binding = 7, set = 0) writeonly buffer OutColorBuf {
+    uvec2 outHalfRgba4[];
+};
+
+layout(push_constant) uniform TaauPush {
+    uint srcWidth;
+    uint srcHeight;
+    uint dstWidth;
+    uint dstHeight;
+    float exposure;
+    float jitterX;
+    float jitterY;
+    uint flags; // bit0=hasPrevHistory, bit1=enableRcas, bit2=isMoving
+    uint tileW;
+    uint tileH;
+} uPush;
+
+vec3 sanitizeHdr(vec3 x) {
+    return vec3(
+        (isnan(x.r) || isinf(x.r)) ? 0.0 : clamp(x.r, 0.0, 65504.0),
+        (isnan(x.g) || isinf(x.g)) ? 0.0 : clamp(x.g, 0.0, 65504.0),
+        (isnan(x.b) || isinf(x.b)) ? 0.0 : clamp(x.b, 0.0, 65504.0));
+}
+
+// Reversible Karis/Reinhard tonemapper for stable HDR YCoCg variance clipping & history blending
+float lumaHdr(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 hdrToPerceptual(vec3 c) {
+    return c / (1.0 + lumaHdr(c));
+}
+
+vec3 perceptualToHdr(vec3 c) {
+    return c / max(1.0 - lumaHdr(c), 1e-4);
+}
+
+vec3 rgbToYCoCg(vec3 c) {
+    float y = 0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
+    float co = 0.5 * c.r - 0.5 * c.b;
+    float cg = -0.25 * c.r + 0.5 * c.g - 0.25 * c.b;
+    return vec3(y, co, cg);
+}
+
+vec3 yCoCgToRgb(vec3 c) {
+    float r = c.x + c.y - c.z;
+    float g = c.x + c.z;
+    float b = c.x - c.y - c.z;
+    return max(vec3(r, g, b), vec3(0.0));
+}
+
+vec3 acesToneMap(vec3 x) {
+    x = sanitizeHdr(x);
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
+}
+
+vec3 srgbToLinear(vec3 s) {
+    vec3 lo = s * (1.0 / 12.92);
+    vec3 hi = pow(max((s + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+    return mix(lo, hi, greaterThan(s, vec3(0.04045)));
+}
+
+float srgbLuma(vec3 s) {
+    return dot(s, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 fetchSrcPercep(int x, int y) {
+    int cx = clamp(x, 0, int(uPush.srcWidth) - 1);
+    int cy = clamp(y, 0, int(uPush.srcHeight) - 1);
+    return hdrToPerceptual(sanitizeHdr(inHdr[uint(cy) * uPush.srcWidth + uint(cx)].rgb));
+}
+
+vec4 fetchPrevHist(int x, int y) {
+    int cx = clamp(x, 0, int(uPush.dstWidth) - 1);
+    int cy = clamp(y, 0, int(uPush.dstHeight) - 1);
+    vec4 h = prevTaauHist[uint(cy) * uPush.dstWidth + uint(cx)];
+    return vec4(hdrToPerceptual(sanitizeHdr(h.rgb)), h.a);
+}
+
+vec4 samplePrevHistBilinear(vec2 coord) {
+    vec2 p = clamp(coord - 0.5, vec2(0.0), vec2(float(uPush.dstWidth) - 1.001, float(uPush.dstHeight) - 1.001));
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    vec4 c00 = fetchPrevHist(i0.x,     i0.y);
+    vec4 c10 = fetchPrevHist(i0.x + 1, i0.y);
+    vec4 c01 = fetchPrevHist(i0.x,     i0.y + 1);
+    vec4 c11 = fetchPrevHist(i0.x + 1, i0.y + 1);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// 5-tap sharpened Catmull-Rom history lookup (Jorge Jimenez / UE5 / FSR2 technique)
+vec4 samplePrevHistCatmullRom5(vec2 coord) {
+    vec2 texPos1 = floor(coord - 0.5) + 0.5;
+    vec2 f = coord - texPos1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-5));
+
+    vec2 tc0 = texPos1 - 1.0;
+    vec2 tc3 = texPos1 + 2.0;
+    vec2 tc12 = texPos1 + offset12;
+
+    vec4 s0 = samplePrevHistBilinear(vec2(tc12.x, tc0.y));
+    vec4 s1 = samplePrevHistBilinear(vec2(tc0.x,  tc12.y));
+    vec4 s2 = samplePrevHistBilinear(vec2(tc12.x, tc12.y));
+    vec4 s3 = samplePrevHistBilinear(vec2(tc3.x,  tc12.y));
+    vec4 s4 = samplePrevHistBilinear(vec2(tc12.x, tc3.y));
+
+    float cw0 = w12.x * w0.y;
+    float cw1 = w0.x  * w12.y;
+    float cw2 = w12.x * w12.y;
+    float cw3 = w3.x  * w12.y;
+    float cw4 = w12.x * w3.y;
+
+    vec4 res = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(cw0 + cw1 + cw2 + cw3 + cw4, 1e-5);
+    res.rgb = max(res.rgb, vec3(0.0));
+    res.a = max(res.a, 0.0);
+    return res;
+}
+
+vec3 sampleSrcCatmullRom(vec2 srcCoord) {
+    vec2 p = srcCoord - 0.5;
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec4 wx = vec4(
+        -0.5 * f3.x + f2.x - 0.5 * f.x,
+         1.5 * f3.x - 2.5 * f2.x + 1.0,
+        -1.5 * f3.x + 2.0 * f2.x + 0.5 * f.x,
+         0.5 * f3.x - 0.5 * f2.x);
+    vec4 wy = vec4(
+        -0.5 * f3.y + f2.y - 0.5 * f.y,
+         1.5 * f3.y - 2.5 * f2.y + 1.0,
+        -1.5 * f3.y + 2.0 * f2.y + 0.5 * f.y,
+         0.5 * f3.y - 0.5 * f2.y);
+
+    vec3 sum = vec3(0.0);
+    vec3 mn = vec3(1e9);
+    vec3 mx = vec3(-1e9);
+    for (int dy = -1; dy <= 2; ++dy) {
+        vec3 row = vec3(0.0);
+        for (int dx = -1; dx <= 2; ++dx) {
+            vec3 c = fetchSrcPercep(i0.x + dx, i0.y + dy);
+            if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) {
+                mn = min(mn, c);
+                mx = max(mx, c);
+            }
+            row += c * wx[dx + 1];
+        }
+        sum += row * wy[dy + 1];
+    }
+    return clamp(sum, mn, mx);
+}
+
+// Clip history point toward neighborhood AABB center along segment (reduces clamping banding)
+vec3 clipToAabb(vec3 aabbMin, vec3 aabbMax, vec3 center, vec3 hist) {
+    vec3 d = hist - center;
+    vec3 extents = max(0.5 * (aabbMax - aabbMin), vec3(1e-5));
+    vec3 vClip = d / extents;
+    float maxUnit = max(abs(vClip.x), max(abs(vClip.y), abs(vClip.z)));
+    if (maxUnit > 1.0) {
+        return center + d / maxUnit;
+    }
+    return hist;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uPush.dstWidth || gid.y >= uPush.dstHeight) return;
+
+    vec2 dstSize = vec2(float(uPush.dstWidth), float(uPush.dstHeight));
+    vec2 srcSize = vec2(float(uPush.srcWidth), float(uPush.srcHeight));
+    vec2 scaleToSrc = srcSize / dstSize;
+    vec2 scaleToDst = dstSize / srcSize;
+
+    // Exact output pixel center mapped into trace-resolution space (compensated for R2 subpixel jitter)
+    vec2 outCenter = vec2(float(gid.x) + 0.5, float(gid.y) + 0.5);
+    vec2 srcCoord = outCenter * scaleToSrc;
+    vec2 unjitteredCoord = srcCoord - vec2(uPush.jitterX, uPush.jitterY);
+    ivec2 srcI = clamp(ivec2(floor(srcCoord)), ivec2(0), ivec2(int(uPush.srcWidth) - 1, int(uPush.srcHeight) - 1));
+
+    vec3 curPercep = sampleSrcCatmullRom(unjitteredCoord);
+
+    // 3x3 trace-res neighborhood: YCoCg variance stats + closest-depth velocity dilation + reactive mask
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 yMin = vec3(1e9);
+    vec3 yMax = vec3(-1e9);
+    float bestDepth = 1e9;
+    ivec2 bestVelCoord = srcI;
+    float minRough = 1.0;
+    bool hasGlass = false;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        int sy = clamp(srcI.y + dy, 0, int(uPush.srcHeight) - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            int sx = clamp(srcI.x + dx, 0, int(uPush.srcWidth) - 1);
+            uint sIdx = uint(sy) * uPush.srcWidth + uint(sx);
+            vec3 c = hdrToPerceptual(sanitizeHdr(inHdr[sIdx].rgb));
+            vec3 yc = rgbToYCoCg(c);
+            m1 += yc;
+            m2 += yc * yc;
+            yMin = min(yMin, yc);
+            yMax = max(yMax, yc);
+
+            float d = gbufNormalDepth[sIdx].w;
+            if (d < bestDepth) {
+                bestDepth = d;
+                bestVelCoord = ivec2(sx, sy);
+            }
+            minRough = min(minRough, gbufAlbedo[sIdx].a);
+            if (gbufSpecAlbedo[sIdx].a < -0.5) hasGlass = true;
+        }
+    }
+    m1 *= (1.0 / 9.0);
+    vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - m1 * m1, vec3(0.0)));
+
+    vec2 traceVel = motionVecs[uint(bestVelCoord.y) * uPush.srcWidth + uint(bestVelCoord.x)];
+    vec2 outVel = traceVel * scaleToDst;
+    float velSpeed = length(outVel);
+
+    vec3 outPercep = curPercep;
+    float newConf = 1.0;
+
+    bool hasPrev = ((uPush.flags & 1u) != 0u);
+    if (hasPrev) {
+        vec2 prevCoord = outCenter + outVel;
+        if (prevCoord.x >= 0.5 && prevCoord.y >= 0.5 &&
+            prevCoord.x <= dstSize.x - 0.5 && prevCoord.y <= dstSize.y - 0.5) {
+            vec4 h = samplePrevHistCatmullRom5(prevCoord);
+            if (h.a > 0.25) {
+                bool isReactive = hasGlass || (minRough < 0.08);
+                bool isMoving = ((uPush.flags & 4u) != 0u) || (velSpeed > 0.25);
+
+                // Tighter variance box on reactive mirrors/glass & fast motion prevents ghosting,
+                // wider box on static/diffuse lets R2 jitter reconstruct super-resolved detail!
+                float gamma = isReactive
+                    ? (isMoving ? 1.05 : 1.35)
+                    : (isMoving ? 1.25 : 1.75);
+                vec3 boxMin = max(yMin, m1 - gamma * sigma);
+                vec3 boxMax = min(yMax, m1 + gamma * sigma);
+                vec3 hY = rgbToYCoCg(h.rgb);
+                vec3 clippedY = clipToAabb(boxMin, boxMax, m1, hY);
+                vec3 clippedRgb = yCoCgToRgb(clippedY);
+
+                // Penalize history confidence when clipping strongly (disocclusion detector)
+                float clipDist = length(hY - clippedY);
+                float disocc = clamp(clipDist * 8.0, 0.0, 1.0);
+                float maxConf = isReactive ? (isMoving ? 4.0 : 12.0) : (isMoving ? 8.0 : 24.0);
+                float effPrevConf = min(h.a * (1.0 - 0.75 * disocc), maxConf);
+
+                // Higher current-sample weight when this output pixel sits close to the jittered trace sample
+                vec2 sampleDelta = abs(fract(unjitteredCoord) - 0.5);
+                float subpixProximity = clamp(1.0 - max(sampleDelta.x, sampleDelta.y) * 1.4, 0.25, 1.0);
+                float baseAlpha = max(1.0 / (effPrevConf + 1.0), isReactive ? 0.16 : (isMoving ? 0.12 : 0.06));
+                float alpha = clamp(baseAlpha * mix(0.85, 1.25, subpixProximity) + 0.35 * disocc, 0.06, 0.92);
+
+                outPercep = mix(clippedRgb, curPercep, alpha);
+                newConf = min(effPrevConf + 1.0, maxConf);
+            }
+        }
+    }
+
+    vec3 outHdr = perceptualToHdr(outPercep);
+    uint dstIdx = gid.y * uPush.dstWidth + gid.x;
+    curTaauHist[dstIdx] = vec4(outHdr, newConf);
+
+    vec3 tmLin = acesToneMap(outHdr * max(uPush.exposure, 0.01));
+
+    // Contrast- & noise-gated RCAS sharpening on resolved TAAU output
+    if ((uPush.flags & 2u) != 0u) {
+        vec3 cSrgb = linearToSrgb(tmLin);
+        vec3 n = linearToSrgb(acesToneMap(perceptualToHdr(fetchSrcPercep(srcI.x, srcI.y - 1)) * max(uPush.exposure, 0.01)));
+        vec3 s = linearToSrgb(acesToneMap(perceptualToHdr(fetchSrcPercep(srcI.x, srcI.y + 1)) * max(uPush.exposure, 0.01)));
+        vec3 w = linearToSrgb(acesToneMap(perceptualToHdr(fetchSrcPercep(srcI.x - 1, srcI.y)) * max(uPush.exposure, 0.01)));
+        vec3 e = linearToSrgb(acesToneMap(perceptualToHdr(fetchSrcPercep(srcI.x + 1, srcI.y)) * max(uPush.exposure, 0.01)));
+        vec3 mn4 = min(min(n, s), min(w, e));
+        vec3 mx4 = max(max(n, s), max(w, e));
+        float localContrast = srgbLuma(mx4 - mn4);
+        float edgeGate = smoothstep(0.035, 0.11, localContrast);
+        float spikeAmt = max(0.0, max(srgbLuma(cSrgb - mx4), srgbLuma(mn4 - cSrgb)));
+        float cleanGate = edgeGate * (1.0 - smoothstep(0.015, 0.055, spikeAmt));
+        vec3 mn5 = min(cSrgb, mn4);
+        vec3 mx5 = max(cSrgb, mx4);
+        vec3 amp = sqrt(clamp(min(mn5, 1.0 - mx5) / max(mx5, vec3(1e-4)), 0.0, 1.0));
+        vec3 sharpW = (-0.065 * cleanGate) * amp;
+        vec3 rcasSrgb = (cSrgb + sharpW * (n + s + w + e)) / max(vec3(1.0) + 4.0 * sharpW, vec3(0.25));
+        tmLin = srgbToLinear(clamp(rcasSrgb, vec3(0.0), vec3(1.0)));
+    }
+
+    outHalfRgba4[dstIdx] = uvec2(packHalf2x16(tmLin.rg), packHalf2x16(vec2(tmLin.b, 1.0)));
+}

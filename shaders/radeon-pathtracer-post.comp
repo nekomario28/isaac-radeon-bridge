@@ -1,0 +1,316 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Unified GPU Post-Processing Stack for HdRadeonPathTracer v8.0:
+//  - mode 0: 64-bin log2 luminance histogram (shared-memory atomics)
+//  - mode 1: Trimmed-mean histogram Auto-Exposure temporal adaptation
+//  - mode 2: Half-res Karis-weighted HDR Bloom bright-pass downsample
+//  - mode 3: Half-res 9-tap separable Gaussian Bloom H-blur
+//  - mode 4: Half-res 9-tap separable Gaussian Bloom V-blur
+//  - mode 5: Full trace-res Velocity Motion Blur + Additive Bloom + Auto-Exposure composite
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0, set = 0) readonly buffer InHdrBuf {
+    vec4 inHdr[];
+};
+
+layout(std430, binding = 1, set = 0) buffer OutHdrBuf {
+    vec4 outHdr[];
+};
+
+layout(std430, binding = 2, set = 0) buffer BloomPingBuf {
+    vec4 bloomPing[];
+};
+
+layout(std430, binding = 3, set = 0) buffer BloomPongBuf {
+    vec4 bloomPong[];
+};
+
+layout(std430, binding = 4, set = 0) readonly buffer MotionVecBuf {
+    vec2 motionVecs[];
+};
+
+layout(std430, binding = 5, set = 0) readonly buffer GbufNormalDepthBuf {
+    vec4 gbufNormalDepth[];
+};
+
+// [0..63] = uint histogram bins, [64] = floatBitsToUint(adaptedExposure), [65] = floatBitsToUint(avgLogLum)
+layout(std430, binding = 6, set = 0) buffer ExposureBuf {
+    uint expData[];
+};
+
+layout(push_constant) uniform PostPush {
+    uint width;
+    uint height;
+    uint halfW;
+    uint halfH;
+    uint mode;            // 0=hist, 1=adapt, 2=bloomDown, 3=bloomH, 4=bloomV, 5=composite
+    uint flags;           // bit0=autoExposure, bit1=bloom, bit2=motionBlur, bit3=resetExposure
+    float bloomStrength;  // e.g. 0.035
+    float bloomThreshold; // e.g. 2.0 (linear HDR luminance)
+    float motionBlurScale;// shutter fraction [0..1]
+    float baseExposure;
+    uint tileW;
+    uint tileH;
+} uPush;
+
+shared uint sHist[64];
+
+const float kMinLogLum = -8.0;
+const float kMaxLogLum = 8.0;
+const float kInvLogRange = 1.0 / (kMaxLogLum - kMinLogLum);
+
+vec3 sanitizeHdr(vec3 c) {
+    return vec3(
+        (isnan(c.r) || isinf(c.r)) ? 0.0 : clamp(c.r, 0.0, 65504.0),
+        (isnan(c.g) || isinf(c.g)) ? 0.0 : clamp(c.g, 0.0, 65504.0),
+        (isnan(c.b) || isinf(c.b)) ? 0.0 : clamp(c.b, 0.0, 65504.0));
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Karis-weighted soft-knee HDR bright-pass suppresses 1-pixel specular firefly flicker
+vec3 bloomPrefilter(vec3 c, float thresh) {
+    c = min(sanitizeHdr(c), vec3(48.0));
+    float l = luma(c);
+    float knee = max(thresh * 0.45, 0.25);
+    float soft = clamp(l - thresh + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / max(4.0 * knee, 1e-4);
+    float contrib = max(soft, l - thresh) / max(l, 1e-4);
+    return c * max(contrib, 0.0);
+}
+
+void runHistogram() {
+    uint localIdx = gl_LocalInvocationIndex;
+    if (localIdx < 64u) {
+        sHist[localIdx] = 0u;
+    }
+    barrier();
+
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x < uPush.width && gid.y < uPush.height) {
+        uint idx = gid.y * uPush.width + gid.x;
+        vec3 c = sanitizeHdr(inHdr[idx].rgb);
+        float l = luma(c);
+        bool isSky = gbufNormalDepth[idx].w > 5e4;
+        // Weight geometry 4x higher than background sky so indoor robotics scenes meter properly
+        uint weight = isSky ? 1u : 4u;
+        uint bin = 0u;
+        if (l > 1e-4) {
+            float logL = clamp((log2(l) - kMinLogLum) * kInvLogRange, 0.0, 1.0);
+            bin = min(uint(logL * 62.0 + 1.0), 63u);
+        }
+        atomicAdd(sHist[bin], weight);
+    }
+    barrier();
+
+    if (localIdx < 64u && sHist[localIdx] > 0u) {
+        atomicAdd(expData[localIdx], sHist[localIdx]);
+    }
+}
+
+void runAdapt() {
+    uint localIdx = gl_LocalInvocationIndex;
+    if (localIdx < 64u) {
+        sHist[localIdx] = expData[localIdx];
+        expData[localIdx] = 0u; // Clear bins for next frame
+    }
+    barrier();
+
+    if (localIdx == 0u) {
+        uint totalW = 0u;
+        for (uint i = 0u; i < 64u; ++i) totalW += sHist[i];
+        float prevExp = uintBitsToFloat(expData[64]);
+        if (isnan(prevExp) || isinf(prevExp) || prevExp <= 0.01 || ((uPush.flags & 8u) != 0u)) {
+            prevExp = uPush.baseExposure;
+        }
+        if (totalW > 0u) {
+            // Trimmed mean (drop bottom 10% black pixels & top 5% bright lamps)
+            uint loCut = totalW / 10u;
+            uint hiCut = totalW - (totalW / 20u);
+            uint acc = 0u;
+            float logSum = 0.0;
+            float wSum = 0.0;
+            for (uint i = 1u; i < 64u; ++i) {
+                uint c = sHist[i];
+                uint a0 = acc;
+                uint a1 = acc + c;
+                acc = a1;
+                uint lo = max(a0, loCut);
+                uint hi = min(a1, hiCut);
+                if (hi > lo) {
+                    float w = float(hi - lo);
+                    float binLogL = kMinLogLum + ((float(i) - 0.5) / 63.0) * (kMaxLogLum - kMinLogLum);
+                    logSum += binLogL * w;
+                    wSum += w;
+                }
+            }
+            float avgLogL = (wSum > 1.0) ? (logSum / wSum) : -2.0;
+            float avgLum = exp2(avgLogL);
+            // Middle-grey key = 0.18 -> target linear exposure multiplier
+            float targetExp = clamp(0.18 / max(avgLum, 0.02), 0.18, 5.0);
+            float adaptRate = (targetExp < prevExp) ? 0.22 : 0.12;
+            float nextExp = ((uPush.flags & 8u) != 0u) ? targetExp : mix(prevExp, targetExp, adaptRate);
+            expData[64] = floatBitsToUint(nextExp);
+            expData[65] = floatBitsToUint(avgLogL);
+        } else {
+            expData[64] = floatBitsToUint(prevExp);
+        }
+    }
+}
+
+void runBloomDownsample() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uPush.halfW || gid.y >= uPush.halfH) return;
+
+    uint tw = (uPush.tileW > 0u) ? uPush.tileW : uPush.width;
+    uint th = (uPush.tileH > 0u) ? uPush.tileH : uPush.height;
+    int sx = int(gid.x * 2u);
+    int sy = int(gid.y * 2u);
+    int minX = int((uint(sx) / tw) * tw);
+    int minY = int((uint(sy) / th) * th);
+    int maxX = min(minX + int(tw), int(uPush.width)) - 1;
+    int maxY = min(minY + int(th), int(uPush.height)) - 1;
+
+    vec3 sum = vec3(0.0);
+    float wSum = 0.0;
+    for (int dy = 0; dy <= 1; ++dy) {
+        int cy = clamp(sy + dy, minY, maxY);
+        for (int dx = 0; dx <= 1; ++dx) {
+            int cx = clamp(sx + dx, minX, maxX);
+            vec3 b = bloomPrefilter(inHdr[uint(cy) * uPush.width + uint(cx)].rgb, uPush.bloomThreshold);
+            // Karis weight 1/(1 + luma) eliminates subpixel firefly boiling
+            float kw = 1.0 / (1.0 + luma(b));
+            sum += b * kw;
+            wSum += kw;
+        }
+    }
+    bloomPing[gid.y * uPush.halfW + gid.x] = vec4((wSum > 1e-5) ? (sum / wSum) : vec3(0.0), 1.0);
+}
+
+void runBloomBlur(bool horizontal) {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uPush.halfW || gid.y >= uPush.halfH) return;
+
+    // Wide 9-tap separable Gaussian kernel (sigma ~ 2.4 half-res px = ~4.8 full-res px)
+    const float kW[5] = float[5](0.1964825, 0.1746663, 0.1209854, 0.0655906, 0.0278347);
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+    int maxX = int(uPush.halfW) - 1;
+    int maxY = int(uPush.halfH) - 1;
+
+    vec3 acc = vec3(0.0);
+    float wTot = 0.0;
+    for (int r = -4; r <= 4; ++r) {
+        float w = kW[abs(r)];
+        int sx = horizontal ? clamp(ix + r * 2, 0, maxX) : ix;
+        int sy = horizontal ? iy : clamp(iy + r * 2, 0, maxY);
+        uint sIdx = uint(sy) * uPush.halfW + uint(sx);
+        vec3 tap = horizontal ? bloomPing[sIdx].rgb : bloomPong[sIdx].rgb;
+        acc += tap * w;
+        wTot += w;
+    }
+    vec4 res = vec4(acc / max(wTot, 1e-5), 1.0);
+    uint dstIdx = gid.y * uPush.halfW + gid.x;
+    if (horizontal) {
+        bloomPong[dstIdx] = res;
+    } else {
+        bloomPing[dstIdx] = res;
+    }
+}
+
+vec3 sampleBloomBilinear(vec2 fullPos) {
+    vec2 hp = clamp(fullPos * 0.5 - 0.25, vec2(0.0), vec2(float(uPush.halfW) - 1.001, float(uPush.halfH) - 1.001));
+    ivec2 i0 = ivec2(floor(hp));
+    vec2 f = hp - vec2(i0);
+    uint x0 = uint(i0.x);
+    uint y0 = uint(i0.y);
+    uint x1 = min(x0 + 1u, uPush.halfW - 1u);
+    uint y1 = min(y0 + 1u, uPush.halfH - 1u);
+    vec3 c00 = bloomPing[y0 * uPush.halfW + x0].rgb;
+    vec3 c10 = bloomPing[y0 * uPush.halfW + x1].rgb;
+    vec3 c01 = bloomPing[y1 * uPush.halfW + x0].rgb;
+    vec3 c11 = bloomPing[y1 * uPush.halfW + x1].rgb;
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+void runComposite() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uPush.width || gid.y >= uPush.height) return;
+
+    uint tw = (uPush.tileW > 0u) ? uPush.tileW : uPush.width;
+    uint th = (uPush.tileH > 0u) ? uPush.tileH : uPush.height;
+    int minX = int((gid.x / tw) * tw);
+    int minY = int((gid.y / th) * th);
+    int maxX = min(minX + int(tw), int(uPush.width)) - 1;
+    int maxY = min(minY + int(th), int(uPush.height)) - 1;
+
+    uint idx = gid.y * uPush.width + gid.x;
+    vec4 centerRaw = inHdr[idx];
+    vec3 hdr = sanitizeHdr(centerRaw.rgb);
+
+    // 1. Velocity-guided depth-aware Camera & Per-Object Motion Blur
+    if ((uPush.flags & 4u) != 0u && uPush.motionBlurScale > 1e-4) {
+        vec2 vel = motionVecs[idx] * uPush.motionBlurScale;
+        float speed = length(vel);
+        if (speed > 0.35) {
+            // Clamp maximum blur span to 20 pixels to avoid extreme artifacts on cuts
+            vec2 span = (speed > 20.0) ? (vel * (20.0 / speed)) : vel;
+            float z0 = gbufNormalDepth[idx].w;
+            vec3 mbSum = hdr;
+            float mbW = 1.0;
+            const int kSamples = 6; // symmetric 7-tap centered shutter
+            for (int k = 1; k <= kSamples; ++k) {
+                float t = (float(k) / float(kSamples) - 0.5) * 1.0;
+                vec2 p = vec2(float(gid.x), float(gid.y)) + span * t;
+                int sx = clamp(int(round(p.x)), minX, maxX);
+                int sy = clamp(int(round(p.y)), minY, maxY);
+                uint sIdx = uint(sy) * uPush.width + uint(sx);
+                float zs = gbufNormalDepth[sIdx].w;
+                // Depth-aware weight prevents distant static background from bleeding over moving foreground
+                float depthW = (zs <= z0 * 1.15 + 0.15) ? 1.0 : 0.25;
+                mbSum += sanitizeHdr(inHdr[sIdx].rgb) * depthW;
+                mbW += depthW;
+            }
+            hdr = mbSum / max(mbW, 1e-5);
+        }
+    }
+
+    // 2. Additive Physical HDR Bloom
+    if ((uPush.flags & 2u) != 0u && uPush.bloomStrength > 1e-4) {
+        vec3 bloom = sampleBloomBilinear(vec2(float(gid.x), float(gid.y)));
+        hdr += bloom * uPush.bloomStrength;
+    }
+
+    // 3. Auto-Exposure linear multiplier (relative to baseExposure so downstream tonemap applies exact adapted exposure)
+    if ((uPush.flags & 1u) != 0u) {
+        float adapted = uintBitsToFloat(expData[64]);
+        if (!isnan(adapted) && !isinf(adapted) && adapted > 0.01) {
+            float relScale = clamp(adapted / max(uPush.baseExposure, 0.01), 0.15, 6.0);
+            hdr *= relScale;
+        }
+    }
+
+    outHdr[idx] = vec4(hdr, centerRaw.a);
+}
+
+void main() {
+    if (uPush.mode == 0u) {
+        runHistogram();
+    } else if (uPush.mode == 1u) {
+        runAdapt();
+    } else if (uPush.mode == 2u) {
+        runBloomDownsample();
+    } else if (uPush.mode == 3u) {
+        runBloomBlur(true);
+    } else if (uPush.mode == 4u) {
+        runBloomBlur(false);
+    } else {
+        runComposite();
+    }
+}

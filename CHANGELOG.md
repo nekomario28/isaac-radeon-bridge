@@ -12,19 +12,34 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 
 ## [Unreleased]
 
-**Isaac Sim 6.2.0** is the supported release from here on (Kit 110.4, PhysX 110.4.4, Warp 1.17.0); 6.0.1 no longer starts with these app files.
+## [0.8.0] - 2026-12-25
+
+Architectural milestone release combining the **Isaac Sim 6.2.0 base transition** (`Kit 110.4`, `PhysX 110.4.4`, `Warp 1.17.0`), **Strix Halo (`gfx1151`) & ROCm 10.x PyTorch support**, and **`HdRadeonPathTracer v8.0`** delivering clean-room **RTX Real-Time 2.0 architectural parity** natively on Vulkan 1.2 + AMD Radeon hardware (World-Space Radiance Hash-Grid Cache, GPU Post-FX Stack, Motion-Vector TAAU, 6-stage Wavefront Path Tracing with 16-bucket Material/Direction SER sorting, Specular ReSTIR, and Vulkan `VK_KHR_cooperative_matrix` 16×16×16 FP16 WMMA Neural Denoiser trained on RX 7800 XT ROCm PyTorch with portable RDNA2 ALU fallback).
+
+### Added
+- **Track 1 — World-Space Spatiotemporal Radiance Hash-Grid Cache & GPU Post-FX Stack (`shaders/radeon-pathtracer-rc-resolve.comp`, `shaders/radeon-pathtracer-post.comp`, `shaders/radeon-pathtracer.comp`)**:
+  - 262,144-entry camera-adaptive LOD + 6-face normal-shifted hash-grid radiance cache (NRC-equivalent infinite-bounce GI tail + EMA resolve & idle eviction), delivering **`+2.51` sRGB** 2-bounce GI gain on RX 7800 XT at `~0.3 ms` overhead (`ISAAC_RADEON_PT_RADIANCE_CACHE`).
+  - 6-mode GPU Post-FX pipeline: 64-bin log-luminance histogram eye-adaptation Auto-Exposure (`ISAAC_RADEON_PT_AUTO_EXPOSURE`), Karis half-res Physical HDR Bloom (`ISAAC_RADEON_PT_BLOOM`, `ISAAC_RADEON_PT_BLOOM_THRESHOLD`), and depth-aware velocity Motion Blur (`ISAAC_RADEON_PT_MOTION_BLUR`).
+- **Track 2 — Motion-Vector Temporal Upscaling (`shaders/radeon-pathtracer-taau.comp`, `ISAAC_RADEON_PT_UPSCALER=taau|spatial`)**:
+  - Jitter-aware 3×3 closest-depth velocity dilation, 5-tap sharpened Catmull-Rom history reprojection, YCoCg variance clipping with glass/mirror reactive mask, and contrast-gated RCAS.
+  - Verified live on RX 7800 XT (`0.67× → 1080p`): **`12.41 ms` (`80.6 FPS`, `2.67×` over native 1080p À-Trous)** paired with trained Neural WMMA (`|mean diff|=0.29`, `lap=1.86` cleaner than native 5-pass À-Trous `2.08`).
+- **Track 3 — 6-Stage Wavefront Path Tracing with 16-Bucket Material/Direction Sorting (`shaders/radeon-pathtracer-wf-{raygen,intersect,sort,shade,shadow,resolve}.comp`, `ISAAC_RADEON_PT_WAVEFRONT=1`)**:
+  - Separates primary raygen, pure `rayQueryEXT` BVH intersect, 16-bucket Material×Direction radix scatter (AMD SER equivalent, skipped on bounce-0 coherent primary rays), sorted coherent shading (including clearcoat & dual-channel FP16 shadow rays cutting bounce-0 shadow traffic by 50%), pure terminate-on-first-hit shadow rays, and Split-NRD temporal resolve via `vkCmdDispatchIndirect`.
+  - Verified live on RX 7800 XT (1080p 4-bounce multi-material gold/chrome/glass Cornell box): **`25.90 ms` (`38.6 FPS`, `1.28×` speedup over Megakernel `33.11 ms`)**; **`20.23 ms` (`49.4 FPS`)** paired with Neural WMMA.
+- **Track 4 — Specular ReSTIR & Vulkan `VK_KHR_cooperative_matrix` FP16 WMMA Neural Denoiser (`shaders/radeon-pathtracer-restir-spec.comp`, `shaders/radeon-pathtracer-neural-{wmma,alu}.comp`, `plugins/hdRadeonPathTracer/neural_denoise_weights.hpp`, `scripts/train-radeon-neural-denoiser.py`)**:
+  - Pass 1.6 roughness-adaptive GGX glossy reflection reservoir reuse (`ISAAC_RADEON_PT_RESTIR_SPEC`, `0.51 ms` at native 1080p).
+  - Parallel Wave32 4-scale `17×17` bilateral pyramid + 3-layer 16×16×16 FP16 WMMA cooperative-matrix neural denoiser (`ISAAC_RADEON_PT_DENOISER=neural|neural-wmma|neural-alu`), trained on **3.26M real RX 7800 XT path-traced pixels** in ROCm PyTorch (`3.02×` FP16 log-L1 reduction), achieving **`3.31×`** live HF noise reduction (`26.58 ms` vs `33.11 ms` 5-pass À-Trous) and **`0.107 / 255` RMSE** bit-parity with the portable RDNA2 ALU shader.
+- **Verification, Stats, & Config Catalog (`scripts/probe-pathtracer-v8-rtxrt2.py`, `tests/test_pathtracer_v8_rtxrt2.py`, `compat/python/radeon_config.py`, `plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp`)**:
+  - Exposed all 7 v8.0 telemetry flags in `HdRadeonPathTracer::GetRenderStats()`, registered all v8.0 env controls in `ENV_CATALOG`, updated Docker/CMake/prebuilt packaging for all 16 SPIR-V shaders, and consolidated upstream ZLUDA patch triage (`docs/ZLUDA_UPSTREAM_PATCHES.md`: Patch `0013` Cargo 1.100 confirmed fixed in `vosen/ZLUDA` `master`).
 
 ### Changed
+- **Isaac Sim 6.2.0 base (`Kit 110.4`, `PhysX 110.4.4`, `Warp 1.17.0`)**: app files, extension registry, and Warp version now follow the installed Isaac Sim 6.2.0 release (`compat/apps/*.kit`, `apps/*.kit`, `scripts/common-env.sh`, `scripts/port/`, `tests/test_port_tools.py`); 6.0.1 no longer starts with these app files.
 - **App files, extension registry and Warp follow the installed release** (`compat/apps/*.kit`, `scripts/common-env.sh`): the registry line comes from the tree's `VERSION`, and the Warp default is the tree's own `omni.warp.core` outside 6.0.x. An explicit `ISAAC_RADEON_WARP_VERSION` is kept.
 - **`apps/*.kit` exact pins and the `static-audit.sh` lock table** are 6.2.0's.
 - A defaulted `ISAAC_RADEON_WARP_VERSION` is no longer exported to child processes; only an explicit one is.
 
-### Added
+### Added (Strix Halo, ROCm 10.x, & Porting Tools)
 - **`scripts/port/`**: GPU-free checks for porting to a new Isaac Sim release (ABI and kernel inventories, app-file sync, a start without a GPU, plugin and patch checks), with `tests/test_port_tools.py`.
-
-Strix Halo (`gfx1151`, Radeon 8060S) bring-up, ROCm 10.x PyTorch, and Isaac Lab on Kit + GPU PhysX with path-traced cameras.
-
-### Added
 - **ROCm 10.x PyTorch overlay** (`scripts/rocm-version.sh`, `scripts/setup-radeon-env.sh`, `scripts/run-isaaclab-radeon.sh`, `scripts/install-prebuilt-bundle.sh`): the wheel index follows the host ROCm (`torch==2.16.0+rocm10.2` on ROCm 10.2; rocm7.2 instead of rocm7.1 on `gfx115x`, where the 7.1 wheel crashes in hsa-runtime).
 - **TorchScript decorator shim** (`compat/python/isaac_radeon_torch_compat.py`): identity `torch.jit.script` / `export` / `unused` / `ignore` on torch builds without TorchScript, so Isaac Lab `v3.0.0` imports.
 - **Body-mounted camera poses without Fabric GPU interop** (`compat/python/isaac_radeon_lab_frames.py`).

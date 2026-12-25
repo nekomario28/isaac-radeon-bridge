@@ -1,0 +1,81 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Wavefront Path Tracing Stage 3: 16-Bucket Material/Direction Radix Counting Sort & Indirect Setup.
+//  - mode 0 (1 workgroup): exclusive prefix sum over 16 buckets + setup indirectShade
+//  - mode 1 (indirectShade): scatter hit indices into Material/Direction-coherent sortedHitIdx[]
+//  - mode 2 (1 workgroup): setup indirectShadow + next-bounce indirectIntersect & clear hit counters
+
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0, set = 0) readonly buffer HitQueueBuf {
+    vec4 hitQueue[];
+};
+
+layout(std430, binding = 1, set = 0) writeonly buffer SortedHitIdxBuf {
+    uint sortedHitIdx[];
+};
+
+layout(std430, binding = 2, set = 0) buffer WfCountersBuf {
+    uint rayCount0;
+    uint rayCount1;
+    uint hitCount;
+    uint shadowCount;
+    uint bucketCounts[16];
+    uint bucketOffsets[16];
+    uint bucketCursor[16];
+    uvec4 indirectIntersect;
+    uvec4 indirectShade;
+    uvec4 indirectShadow;
+} wfCnt;
+
+layout(push_constant) uniform WfPush {
+    uint sampleIdx;
+    uint bounce;
+    uint mode; // 0=prefixSum, 1=scatter, 2=postShadeSetup
+    uint nextQueueParity; // for mode 2: which rayCount holds next-bounce rays
+} uWf;
+
+void main() {
+    if (uWf.mode == 0u) {
+        if (gl_GlobalInvocationID.x == 0u) {
+            uint sum = 0u;
+            for (uint b = 0u; b < 16u; ++b) {
+                wfCnt.bucketOffsets[b] = sum;
+                wfCnt.bucketCursor[b] = sum;
+                sum += wfCnt.bucketCounts[b];
+            }
+            uint totalHits = min(sum, wfCnt.hitCount);
+            wfCnt.hitCount = totalHits;
+            wfCnt.indirectShade = uvec4((totalHits + 63u) / 64u, 1u, 1u, 0u);
+            // Reset next-bounce ray queue and shadow queue before Shade runs
+            if (uWf.nextQueueParity == 0u) wfCnt.rayCount0 = 0u;
+            else wfCnt.rayCount1 = 0u;
+            wfCnt.shadowCount = 0u;
+        }
+        return;
+    }
+
+    if (uWf.mode == 1u) {
+        uint hIdx = gl_GlobalInvocationID.x;
+        if (hIdx >= wfCnt.hitCount) return;
+        uint bucket = floatBitsToUint(hitQueue[hIdx * 2u + 1u].z) & 15u;
+        uint dst = atomicAdd(wfCnt.bucketCursor[bucket], 1u);
+        sortedHitIdx[dst] = hIdx;
+        return;
+    }
+
+    // mode 2: prepare indirectShadow and next-bounce indirectIntersect
+    if (gl_GlobalInvocationID.x == 0u) {
+        uint sCnt = wfCnt.shadowCount;
+        uint nextRays = (uWf.nextQueueParity == 0u) ? wfCnt.rayCount0 : wfCnt.rayCount1;
+        wfCnt.indirectShadow = uvec4((sCnt + 63u) / 64u, 1u, 1u, 0u);
+        wfCnt.indirectIntersect = uvec4((nextRays + 63u) / 64u, 1u, 1u, 0u);
+        wfCnt.hitCount = 0u;
+        for (uint b = 0u; b < 16u; ++b) {
+            wfCnt.bucketCounts[b] = 0u;
+        }
+    }
+}

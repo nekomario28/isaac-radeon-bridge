@@ -1,0 +1,287 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Wavefront Path Tracing Stage 6: Per-Pixel Resolve, Temporal Reprojection & Radiance Cache Deposit.
+// Converts race-free Q12 wavefront accumulators into exact Split Diffuse/Specular SVGF buffers,
+// runs surface + virtual-motion-vector temporal reprojection, deposits into Radiance Hash-Grid Cache,
+// and hands off seamlessly to the existing Split-NRD SVGF / WMMA Neural Denoiser / Post-FX / TAAU pipeline.
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, binding = 0, set = 0) uniform CameraParams {
+    mat4 invView;
+    mat4 invProj;
+    mat4 viewProj;
+    uvec4 dims;
+    uvec4 counts;
+    vec4 envParams;
+    ivec4 hdriParams;
+    vec4 domeEnvX;
+    vec4 domeEnvY;
+    vec4 domeEnvZ;
+    mat4 prevViewProj;
+    vec4 dofParams;
+    uvec4 tileParams;
+    vec4 lensIntrinsics;
+    vec4 lensDist0;
+    vec4 lensDist1;
+    vec4 lensMeta;
+    vec4 clipRange;
+} uCam;
+
+layout(std430, binding = 1, set = 0) readonly buffer WfPixAccumQBuf { uvec4 wfPixQ[]; };
+layout(std430, binding = 2, set = 0) readonly buffer WfPixGbufBuf { vec4 wfPixGbuf[]; };
+layout(std430, binding = 3, set = 0) readonly buffer WfPixStateBuf { vec4 wfPixState[]; };
+
+layout(std430, binding = 4, set = 0) buffer AccumBuf { vec4 accumPixels[]; };
+layout(std430, binding = 5, set = 0) buffer DiffAccumBuf { vec4 diffAccum[]; };
+layout(std430, binding = 6, set = 0) buffer SpecAccumBuf { vec4 specAccum[]; };
+layout(std430, binding = 7, set = 0) readonly buffer PrevDiffAccumBuf { vec4 prevDiffAccum[]; };
+layout(std430, binding = 8, set = 0) readonly buffer PrevSpecAccumBuf { vec4 prevSpecAccum[]; };
+layout(std430, binding = 9, set = 0) buffer MomentsBuf { vec4 moments[]; };
+layout(std430, binding = 10, set = 0) readonly buffer PrevMomentsBuf { vec4 prevMoments[]; };
+layout(std430, binding = 11, set = 0) buffer GbufNormalDepthBuf { vec4 gbufNormalDepth[]; };
+layout(std430, binding = 12, set = 0) readonly buffer PrevGbufNormalDepthBuf { vec4 prevGbufNormalDepth[]; };
+layout(std430, binding = 13, set = 0) buffer GbufAlbedoBuf { vec4 gbufAlbedo[]; };
+layout(std430, binding = 14, set = 0) buffer GbufSpecAlbedoBuf { vec4 gbufSpecAlbedo[]; };
+layout(std430, binding = 15, set = 0) buffer EmitGbufBuf { vec4 emitGbuf[]; };
+layout(std430, binding = 16, set = 0) readonly buffer OutIdsBuf { ivec2 outIds[]; };
+layout(std430, binding = 17, set = 0) readonly buffer PrevIdsBuf { ivec2 prevIds[]; };
+layout(std430, binding = 18, set = 0) writeonly buffer OutColorBuf { uvec2 outHalfRgba4[]; };
+layout(std430, binding = 19, set = 0) buffer RadianceCacheAccumBuf { uvec4 rcAccum[]; };
+layout(std430, binding = 20, set = 0) buffer RadianceCacheTagsBuf { uvec2 rcTags[]; };
+
+const uint kRcTableMask = 262143u;
+
+uint hashU32(uint v) {
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    v ^= v >> 16u;
+    return v;
+}
+
+void rcDeposit(vec3 P, vec3 N, vec3 camPos, vec3 rad) {
+    if (any(isnan(rad)) || any(isinf(rad))) return;
+    rad = clamp(rad, vec3(0.0), vec3(32.0));
+    float camDist = length(P - camPos);
+    uint lod = uint(clamp(int(floor(log2(max(camDist * 0.35, 1.0)))), 0, 7));
+    float voxelSize = 0.12 * exp2(float(lod));
+    vec3 pShifted = P + N * (0.15 * voxelSize) + vec3(0.137, 0.271, 0.419) * voxelSize;
+    ivec3 cell = ivec3(floor(pShifted / voxelSize));
+    vec3 an = abs(N);
+    uint nFace = (an.x >= an.y && an.x >= an.z)
+        ? (N.x >= 0.0 ? 0u : 1u)
+        : ((an.y >= an.z) ? (N.y >= 0.0 ? 2u : 3u) : (N.z >= 0.0 ? 4u : 5u));
+    uint h1 = hashU32(uint(cell.x) * 73856093u ^ hashU32(uint(cell.y) * 19349663u ^ hashU32(uint(cell.z) * 83492791u)));
+    uint h2 = hashU32(h1 ^ ((lod << 3u) | nFace));
+    uint slot = h2 & kRcTableMask;
+    uint tag = hashU32(h1 ^ (uint(cell.x) + uint(cell.y) * 31u + uint(cell.z) * 997u) ^ ((lod + 1u) * 2654435761u) ^ (nFace * 1597334677u));
+    tag = (tag == 0u) ? 1u : tag;
+    uint prev = atomicCompSwap(rcTags[slot].y, 0u, tag);
+    if (prev == 0u || prev == tag) {
+        uvec3 q = uvec3(clamp(rad * 1024.0, vec3(0.0), vec3(32768.0)));
+        atomicAdd(rcAccum[slot].x, q.r);
+        atomicAdd(rcAccum[slot].y, q.g);
+        atomicAdd(rcAccum[slot].z, q.b);
+        atomicAdd(rcAccum[slot].w, 1u);
+    }
+}
+
+vec3 acesToneMap(vec3 x) {
+    x = clamp(x, vec3(0.0), vec3(65504.0));
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uint width = uCam.dims.x;
+    uint height = uCam.dims.y;
+    if (gid.x >= width || gid.y >= height) return;
+
+    uint pixelIdx = gid.y * width + gid.x;
+    uint spp = max(uCam.dims.w, 1u);
+    float invSpp = 1.0 / float(spp);
+    uint frameIdx = uCam.dims.z & 0xFFFFu;
+    bool isOrtho = ((uCam.counts.w & 8u) != 0u);
+    bool temporalActive = ((uCam.counts.w & 16u) != 0u);
+    bool prevFrameWasTemporal = ((uCam.counts.w & 128u) != 0u);
+    bool radianceCacheActive = ((uCam.counts.w & 4096u) != 0u);
+
+    uint qBase = pixelIdx * 3u;
+    uvec4 diffQ = wfPixQ[qBase + 0u];
+    uvec4 specQ = wfPixQ[qBase + 1u];
+    uvec4 emitQ = wfPixQ[qBase + 2u];
+    uint primaryHitCount = diffQ.w;
+    uint glassHitCount = emitQ.w;
+
+    const float kInvQ12 = 1.0 / 4096.0;
+    vec3 frameEmit = vec3(emitQ.xyz) * kInvQ12 * invSpp;
+    vec3 frameDiff = vec3(0.0);
+    vec3 frameSpec = vec3(0.0);
+    vec4 frameND = vec4(0.0, 0.0, 0.0, 1e5);
+    vec4 frameAR = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 frameSA = vec4(0.0);
+    bool pixelIsGlass = false;
+
+    uint gBase = pixelIdx * 4u;
+    vec4 gPosMoved = wfPixGbuf[gBase + 3u];
+    vec3 primaryHitPos = gPosMoved.xyz;
+    bool primaryMoved = (gPosMoved.w > 0.5);
+    vec3 primaryPrevWorldPos = wfPixState[pixelIdx * 2u + 1u].xyz;
+
+    if (primaryHitCount > 0u) {
+        float invHits = 1.0 / float(primaryHitCount);
+        frameDiff = vec3(diffQ.xyz) * kInvQ12 * invHits;
+        frameSpec = vec3(specQ.xyz) * kInvQ12 * invHits;
+        frameND = wfPixGbuf[gBase + 0u] * invHits;
+        float nLen = length(frameND.xyz);
+        if (nLen > 1e-4) frameND.xyz /= nLen;
+        vec4 arSum = wfPixGbuf[gBase + 1u];
+        vec4 saSum = wfPixGbuf[gBase + 2u];
+        pixelIsGlass = (glassHitCount * 2u >= primaryHitCount);
+        frameAR = vec4(arSum.rgb * invSpp, arSum.a * invHits);
+        frameSA = vec4(saSum.rgb * invSpp, pixelIsGlass ? -1.0 : (saSum.a * invHits));
+
+        // Deposit indirect diffuse irradiance into World-Space Radiance Hash-Grid Cache
+        if (radianceCacheActive && !pixelIsGlass && frameAR.a >= 0.25) {
+            float approxDirLum = wfPixState[pixelIdx * 2u + 0u].a;
+            float totDiffLum = dot(frameDiff, vec3(0.2126, 0.7152, 0.0722));
+            if (totDiffLum > approxDirLum + 1e-4) {
+                float indFrac = clamp((totDiffLum - approxDirLum) / max(totDiffLum, 1e-4), 0.0, 1.0);
+                rcDeposit(primaryHitPos, frameND.xyz, uCam.invView[3].xyz, frameDiff * indFrac);
+            }
+        }
+    }
+
+    vec3 frameRadiance = frameEmit + frameDiff * frameAR.rgb + frameSpec * frameSA.rgb;
+    float curDiffLum = dot(frameDiff, vec3(0.2126, 0.7152, 0.0722));
+    float curSpecLum = dot(frameSpec, vec3(0.2126, 0.7152, 0.0722));
+
+    vec3 avgLin = frameRadiance;
+    float staticFrames = 1.0;
+    vec3 avgDiff = frameDiff;
+    float diffHistLen = 1.0;
+    float diffM1 = curDiffLum;
+    float diffM2 = curDiffLum * curDiffLum;
+    vec3 avgSpec = frameSpec;
+    float specHistLen = 1.0;
+    float specM1 = curSpecLum;
+    float specM2 = curSpecLum * curSpecLum;
+    vec4 outND = frameND;
+    vec4 outAR = frameAR;
+    vec4 outSA = frameSA;
+    vec4 outEmit = vec4(frameEmit, 100.0);
+
+    if (frameIdx > 0u) {
+        vec4 prevTot = accumPixels[pixelIdx];
+        staticFrames = float(frameIdx + 1u);
+        float alphaStatic = 1.0 / staticFrames;
+        avgLin = mix(prevTot.rgb, frameRadiance, alphaStatic);
+        vec4 prevND = prevGbufNormalDepth[pixelIdx];
+        vec4 prevD = prevDiffAccum[pixelIdx];
+        vec4 prevS = prevSpecAccum[pixelIdx];
+        vec4 prevM = prevMoments[pixelIdx];
+        if (prevND.w <= 5e4 && frameND.w <= 5e4) {
+            float baseD = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevD.a, 2.0) : prevD.a;
+            float baseS = (frameIdx == 1u && prevFrameWasTemporal) ? min(prevS.a, 2.0) : prevS.a;
+            diffHistLen = baseD + 1.0;
+            specHistLen = baseS + 1.0;
+            float aD = 1.0 / diffHistLen;
+            float aS = 1.0 / specHistLen;
+            avgDiff = mix(prevD.rgb, frameDiff, aD);
+            avgSpec = mix(prevS.rgb, frameSpec, aS);
+            diffM1 = mix(prevM.x, curDiffLum, aD);
+            diffM2 = mix(prevM.y, curDiffLum * curDiffLum, aD);
+            specM1 = mix(prevM.z, curSpecLum, aS);
+            specM2 = mix(prevM.w, curSpecLum * curSpecLum, aS);
+            outND = mix(prevND, frameND, alphaStatic);
+            float onL = length(outND.xyz);
+            if (onL > 1e-4) outND.xyz /= onL;
+            outAR = mix(gbufAlbedo[pixelIdx], frameAR, alphaStatic);
+            outSA = mix(gbufSpecAlbedo[pixelIdx], frameSA, alphaStatic);
+            outEmit = vec4(mix(emitGbuf[pixelIdx].rgb, frameEmit, alphaStatic), 100.0);
+        }
+    } else if (temporalActive && primaryHitCount > 0u) {
+        vec4 pClip = uCam.prevViewProj * vec4(primaryPrevWorldPos, 1.0);
+        if (isOrtho ? (abs(pClip.w) > 1e-6) : (pClip.w > 1e-6)) {
+            vec2 pNdc = pClip.xy / pClip.w;
+            float pu = pNdc.x * 0.5 + 0.5;
+            float pv = 0.5 - pNdc.y * 0.5;
+            if (uCam.counts.z != 0u) pv = 1.0 - pv;
+            float px = pu * float(width) - 0.5;
+            float py = pv * float(height) - 0.5;
+            if (px >= -0.5 && py >= -0.5 && px <= float(width) - 0.5 && py <= float(height) - 0.5) {
+                int x0 = int(floor(px));
+                int y0 = int(floor(py));
+                float fx = clamp(px - floor(px), 0.0, 1.0);
+                float fy = clamp(py - floor(py), 0.0, 1.0);
+                vec3 prevCamPos = vec3(uCam.domeEnvX.w, uCam.domeEnvY.w, uCam.domeEnvZ.w);
+                float expectedPrevZ = length(primaryPrevWorldPos - prevCamPos);
+                ivec2 curIds = outIds[pixelIdx];
+                vec3 curN = frameND.xyz;
+                vec3 hD = vec3(0.0), hS = vec3(0.0);
+                float hDLen = 0.0, hSLen = 0.0, wTot = 0.0;
+                vec4 hMom = vec4(0.0);
+
+                for (int dy = 0; dy <= 1; ++dy) {
+                    int sy = y0 + dy;
+                    if (sy < 0 || sy >= int(height)) continue;
+                    float wy = (dy == 0) ? (1.0 - fy) : fy;
+                    for (int dx = 0; dx <= 1; ++dx) {
+                        int sx = x0 + dx;
+                        if (sx < 0 || sx >= int(width)) continue;
+                        float wx = (dx == 0) ? (1.0 - fx) : fx;
+                        uint sIdx = uint(sy) * width + uint(sx);
+                        if (prevIds[sIdx] != curIds) continue;
+                        vec4 pND = prevGbufNormalDepth[sIdx];
+                        if (pND.w > 5e4) continue;
+                        if (abs(pND.w - expectedPrevZ) > max(0.035 * expectedPrevZ, 0.025)) continue;
+                        if (dot(normalize(pND.xyz + vec3(1e-6)), curN) < (primaryMoved ? 0.88 : 0.96)) continue;
+                        vec4 pD = prevDiffAccum[sIdx];
+                        vec4 pS = prevSpecAccum[sIdx];
+                        if (pD.a <= 0.0) continue;
+                        float w = wx * wy;
+                        hD += pD.rgb * w; hDLen += pD.a * w;
+                        hS += pS.rgb * w; hSLen += pS.a * w;
+                        hMom += prevMoments[sIdx] * w;
+                        wTot += w;
+                    }
+                }
+                if (wTot > 1e-3) {
+                    hD /= wTot; hDLen /= wTot;
+                    hS /= wTot; hSLen /= wTot;
+                    hMom /= wTot;
+                    diffHistLen = min(hDLen + 1.0, 16.0);
+                    float aD = max(1.0 / diffHistLen, 0.08);
+                    avgDiff = mix(hD, frameDiff, aD);
+                    diffM1 = mix(hMom.x, curDiffLum, aD);
+                    diffM2 = mix(hMom.y, curDiffLum * curDiffLum, aD);
+                    specHistLen = min(hSLen + 1.0, 12.0);
+                    float aS = max(1.0 / specHistLen, 0.10);
+                    avgSpec = mix(hS, frameSpec, aS);
+                    specM1 = mix(hMom.z, curSpecLum, aS);
+                    specM2 = mix(hMom.w, curSpecLum * curSpecLum, aS);
+                }
+            }
+        }
+    }
+
+    accumPixels[pixelIdx] = vec4(avgLin, staticFrames);
+    diffAccum[pixelIdx] = vec4(avgDiff, diffHistLen);
+    specAccum[pixelIdx] = vec4(avgSpec, specHistLen);
+    moments[pixelIdx] = vec4(diffM1, diffM2, specM1, specM2);
+    gbufNormalDepth[pixelIdx] = outND;
+    gbufAlbedo[pixelIdx] = outAR;
+    gbufSpecAlbedo[pixelIdx] = outSA;
+    emitGbuf[pixelIdx] = outEmit;
+
+    if (uCam.hdriParams.z == 0) {
+        vec3 tm = acesToneMap(avgLin * max(uCam.envParams.a, 0.01));
+        outHalfRgba4[pixelIdx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
+    }
+}

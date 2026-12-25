@@ -1,0 +1,675 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Wavefront Path Tracing Stage 4: Material/Direction-Sorted Shading (ZERO rayQueryEXT -> Peak RDNA3 Occupancy!).
+// Processes hits in 16-bucket sorted order (AMD SER equivalent):
+//  - Evaluates PBR Cook-Torrance GGX VNDF, bindless textures + mip LOD + UDIM + normal maps + displayColor
+//  - Writes Bounce-0 G-Buffer, Depth, Instance IDs, and Screen-Space Motion Vectors
+//  - Evaluates Multi-Light NEE (Power-CDF) + HDRI MIS and queues shadow rays into ShadowQueue
+//  - Queries World-Space Radiance Hash-Grid Cache on terminal bounce (infinite-bounce GI)
+//  - Spawns next-bounce Diffuse / Glossy GGX / Fresnel Glass rays into ping-pong OutRayQueue
+
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct InstanceData {
+    uint indexOffset;
+    uint vertexOffset;
+    uint materialId;
+    uint flags;
+    vec4 normalRow0;
+    vec4 normalRow1;
+    vec4 normalRow2;
+    vec4 modelRow0;
+    vec4 modelRow1;
+    vec4 modelRow2;
+    vec4 prevModelRow0;
+    vec4 prevModelRow1;
+    vec4 prevModelRow2;
+};
+
+struct MaterialData {
+    vec4 albedoMetallic;
+    vec4 roughnessIorTrans;
+    vec4 emissiveStrength;
+    vec4 glassTintPad;
+    ivec4 texIds;
+    int opacityTexId;
+    float opacityConst;
+    float opacityThreshold;
+    uint opacityFlags;
+    vec4 uvXform[10];
+    vec4 coatParams;
+    vec4 anisoParams;
+    vec4 sssColorWeight;
+    vec4 sheenColorRough;
+    ivec4 extraTexIds;
+    vec4 extraParams;
+};
+
+struct LightData {
+    vec4 posDirType;
+    vec4 colorIntensity;
+    vec4 sizeParams;
+    vec4 rightVec;
+    vec4 upVec;
+};
+
+layout(std140, binding = 0, set = 0) uniform CameraParams {
+    mat4 invView;
+    mat4 invProj;
+    mat4 viewProj;
+    uvec4 dims;
+    uvec4 counts;
+    vec4 envParams;
+    ivec4 hdriParams;
+    vec4 domeEnvX;
+    vec4 domeEnvY;
+    vec4 domeEnvZ;
+    mat4 prevViewProj;
+    vec4 dofParams;
+    uvec4 tileParams;
+    vec4 lensIntrinsics;
+    vec4 lensDist0;
+    vec4 lensDist1;
+    vec4 lensMeta;
+    vec4 clipRange;
+} uCam;
+
+layout(std430, binding = 1, set = 0) readonly buffer VerticesBuf { vec4 vertices[]; };
+layout(std430, binding = 2, set = 0) readonly buffer NormalsBuf { vec4 normals[]; };
+layout(std430, binding = 3, set = 0) readonly buffer IndicesBuf { uint indices[]; };
+layout(std430, binding = 4, set = 0) readonly buffer InstancesBuf { InstanceData instances[]; };
+layout(std430, binding = 5, set = 0) readonly buffer MaterialsBuf { MaterialData materials[]; };
+layout(std430, binding = 6, set = 0) readonly buffer LightsBuf { LightData lights[]; };
+layout(std430, binding = 7, set = 0) readonly buffer LightCdfBuf { vec2 lightCdf[]; };
+layout(std430, binding = 8, set = 0) readonly buffer TriMaterialsBuf { uint triMaterialIds[]; };
+layout(std430, binding = 9, set = 0) readonly buffer DisplayColorsBuf { vec4 displayColors[]; };
+layout(std430, binding = 10, set = 0) readonly buffer TexMetaBuf { uvec4 texMeta[]; };
+layout(binding = 11, set = 0) uniform sampler2D uTextures[1024];
+layout(std430, binding = 12, set = 0) readonly buffer EnvCdfBuf { float envCdf[]; };
+layout(std430, binding = 13, set = 0) readonly buffer Uv1Buf { vec2 uvs1[]; };
+layout(std430, binding = 14, set = 0) readonly buffer UdimTableBuf { int udimTiles[]; };
+
+layout(std430, binding = 15, set = 0) readonly buffer InRayQueueBuf { vec4 inRays[]; };
+layout(std430, binding = 16, set = 0) writeonly buffer OutRayQueueBuf { vec4 outRays[]; };
+layout(std430, binding = 17, set = 0) readonly buffer HitQueueBuf { vec4 hitQueue[]; };
+layout(std430, binding = 18, set = 0) readonly buffer SortedHitIdxBuf { uint sortedHitIdx[]; };
+layout(std430, binding = 19, set = 0) writeonly buffer ShadowQueueBuf { vec4 shadowQueue[]; };
+
+layout(std430, binding = 20, set = 0) buffer WfCountersBuf {
+    uint rayCount0;
+    uint rayCount1;
+    uint hitCount;
+    uint shadowCount;
+    uint bucketCounts[16];
+    uint bucketOffsets[16];
+    uint bucketCursor[16];
+    uvec4 indirectIntersect;
+    uvec4 indirectShade;
+    uvec4 indirectShadow;
+} wfCnt;
+
+layout(std430, binding = 21, set = 0) buffer WfPixAccumQBuf { uvec4 wfPixQ[]; };
+layout(std430, binding = 22, set = 0) buffer WfPixGbufBuf { vec4 wfPixGbuf[]; };
+layout(std430, binding = 23, set = 0) buffer WfPixStateBuf { vec4 wfPixState[]; };
+
+layout(std430, binding = 24, set = 0) writeonly buffer OutDepthBuf { float outDepth[]; };
+layout(std430, binding = 25, set = 0) writeonly buffer OutIdsBuf { ivec2 outIds[]; };
+layout(std430, binding = 26, set = 0) writeonly buffer MotionVecBuf { vec2 motionVecs[]; };
+layout(std430, binding = 27, set = 0) readonly buffer RadianceCacheReadBuf { vec4 rcRead[]; };
+layout(std430, binding = 28, set = 0) readonly buffer RadianceCacheTagsBuf { uvec2 rcTags[]; };
+
+layout(push_constant) uniform WfPush {
+    uint sampleIdx;
+    uint bounce;
+    uint nextQueueParity; // 0 => increment rayCount0, 1 => increment rayCount1
+    uint maxShadowRays;
+} uWf;
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+const float EPS = 1e-4;
+const uint kRcTableMask = 262143u;
+
+uint hashU32(uint v) {
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    v ^= v >> 16u;
+    return v;
+}
+
+uint pcgNext(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint rng) {
+    return float(pcgNext(rng)) * (1.0 / 4294967296.0);
+}
+
+void buildBasis(vec3 n, out vec3 t, out vec3 b) {
+    float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float c = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+    b = vec3(c, s + n.y * n.y * a, -n.y);
+}
+
+vec3 F_Schlick(float cosTheta, vec3 F0) {
+    return F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+float D_GGX(float NdotH, float alpha) {
+    float a2 = alpha * alpha;
+    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-7);
+}
+
+float G1_GGX(float NdotX, float alpha) {
+    float a2 = alpha * alpha;
+    float denom = NdotX + sqrt(a2 + (1.0 - a2) * NdotX * NdotX);
+    return (2.0 * NdotX) / max(denom, 1e-7);
+}
+
+vec3 sampleCosineHemisphere(vec3 N, inout uint rng) {
+    float u1 = rand01(rng);
+    float u2 = rand01(rng);
+    float r = sqrt(u1);
+    float phi = 2.0 * PI * u2;
+    vec3 t, b;
+    buildBasis(N, t, b);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + N * sqrt(max(1.0 - u1, 0.0)));
+}
+
+vec3 sampleGGX_VNDF(vec3 N, vec3 V, float alpha, inout uint rng) {
+    vec3 t, b;
+    buildBasis(N, t, b);
+    vec3 Ve = vec3(dot(V, t), dot(V, b), max(dot(V, N), 1e-4));
+    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = (lensq > 1e-7) ? (vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq)) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+    float r = sqrt(rand01(rng));
+    float phi = 2.0 * PI * rand01(rng);
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(1.0 - t1 * t1, 0.0)) + s * t2;
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    vec3 Ne = normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+    return normalize(t * Ne.x + b * Ne.y + N * Ne.z);
+}
+
+vec3 rcQuery(vec3 P, vec3 N, vec3 camPos, out bool valid) {
+    valid = false;
+    float camDist = length(P - camPos);
+    uint lod = uint(clamp(int(floor(log2(max(camDist * 0.35, 1.0)))), 0, 7));
+    float voxelSize = 0.12 * exp2(float(lod));
+    vec3 pShifted = P + N * (0.15 * voxelSize) + vec3(0.137, 0.271, 0.419) * voxelSize;
+    ivec3 cell = ivec3(floor(pShifted / voxelSize));
+    vec3 an = abs(N);
+    uint nFace = (an.x >= an.y && an.x >= an.z)
+        ? (N.x >= 0.0 ? 0u : 1u)
+        : ((an.y >= an.z) ? (N.y >= 0.0 ? 2u : 3u) : (N.z >= 0.0 ? 4u : 5u));
+    uint h1 = hashU32(uint(cell.x) * 73856093u ^ hashU32(uint(cell.y) * 19349663u ^ hashU32(uint(cell.z) * 83492791u)));
+    uint h2 = hashU32(h1 ^ ((lod << 3u) | nFace));
+    uint slot = h2 & kRcTableMask;
+    uint tag = hashU32(h1 ^ (uint(cell.x) + uint(cell.y) * 31u + uint(cell.z) * 997u) ^ ((lod + 1u) * 2654435761u) ^ (nFace * 1597334677u));
+    tag = (tag == 0u) ? 1u : tag;
+    if (rcTags[slot].x != tag) return vec3(0.0);
+    vec4 entry = rcRead[slot];
+    if (entry.a < 2.0) return vec3(0.0);
+    vec3 rad = entry.rgb;
+    if (any(isnan(rad)) || any(isinf(rad))) return vec3(0.0);
+    valid = true;
+    return clamp(rad, vec3(0.0), vec3(32.0));
+}
+
+void atomicAddRgbQ12(uint qSlot, vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(64.0));
+    if (any(isnan(c)) || any(isinf(c))) return;
+    uvec3 q = uvec3(c * 4096.0);
+    if (q.r > 0u) atomicAdd(wfPixQ[qSlot].x, q.r);
+    if (q.g > 0u) atomicAdd(wfPixQ[qSlot].y, q.g);
+    if (q.b > 0u) atomicAdd(wfPixQ[qSlot].z, q.b);
+}
+
+void enqueueShadow(vec3 orig, vec3 dir, float maxDist, uint pixelIdx, vec3 rad, uint channel) {
+    if (max(rad.r, max(rad.g, rad.b)) <= 1e-5) return;
+    if (any(isnan(rad)) || any(isinf(rad))) return;
+    uint sIdx = atomicAdd(wfCnt.shadowCount, 1u);
+    if (sIdx >= uWf.maxShadowRays) return;
+    uint base = sIdx * 3u;
+    shadowQueue[base + 0u] = vec4(orig, maxDist);
+    shadowQueue[base + 1u] = vec4(dir, uintBitsToFloat(pixelIdx));
+    shadowQueue[base + 2u] = vec4(rad, uintBitsToFloat(channel));
+}
+
+void enqueueShadowDual(vec3 orig, vec3 dir, float maxDist, uint pixelIdx, vec3 diffRad, vec3 specRad) {
+    float md = max(diffRad.r, max(diffRad.g, diffRad.b));
+    float ms = max(specRad.r, max(specRad.g, specRad.b));
+    if (md <= 1e-5 && ms <= 1e-5) return;
+    if (any(isnan(diffRad)) || any(isinf(diffRad))) diffRad = vec3(0.0);
+    if (any(isnan(specRad)) || any(isinf(specRad))) specRad = vec3(0.0);
+    uint sIdx = atomicAdd(wfCnt.shadowCount, 1u);
+    if (sIdx >= uWf.maxShadowRays) return;
+    uint base = sIdx * 3u;
+    vec3 dc = clamp(diffRad, vec3(0.0), vec3(65504.0));
+    vec3 sc = clamp(specRad, vec3(0.0), vec3(65504.0));
+    shadowQueue[base + 0u] = vec4(orig, maxDist);
+    shadowQueue[base + 1u] = vec4(dir, uintBitsToFloat(pixelIdx));
+    shadowQueue[base + 2u] = vec4(
+        uintBitsToFloat(packHalf2x16(dc.rg)),
+        uintBitsToFloat(packHalf2x16(vec2(dc.b, sc.r))),
+        uintBitsToFloat(packHalf2x16(sc.gb)),
+        uintBitsToFloat(2u));
+}
+
+void enqueueNextRay(vec3 orig, vec3 dir, vec3 throughput, float minRough, uint pixelIdx, uint rng, uint flags, float totalDist, float brdfPdf) {
+    uint rIdx = (uWf.nextQueueParity == 0u) ? atomicAdd(wfCnt.rayCount0, 1u) : atomicAdd(wfCnt.rayCount1, 1u);
+    uint maxOut = uCam.dims.x * uCam.dims.y;
+    if (rIdx >= maxOut) return;
+    uint base = rIdx * 4u;
+    outRays[base + 0u] = vec4(orig, EPS);
+    outRays[base + 1u] = vec4(dir, brdfPdf);
+    outRays[base + 2u] = vec4(throughput, minRough);
+    outRays[base + 3u] = vec4(uintBitsToFloat(pixelIdx), uintBitsToFloat(rng), uintBitsToFloat(flags), totalDist);
+}
+
+vec4 sampleMatTex(int texId, vec2 uv, float lod) {
+    if (texId < 0 || texId >= uCam.hdriParams.y) return vec4(1.0);
+    return textureLod(uTextures[nonuniformEXT(texId)], uv, clamp(lod, 0.0, 10.0));
+}
+
+uint sampleLightCdf(uint numLights, float u, out float pmf) {
+    uint lo = 0u;
+    uint hi = numLights - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (lightCdf[mid].x < u) lo = mid + 1u;
+        else hi = mid;
+    }
+    pmf = max(lightCdf[lo].y, 1e-5);
+    return lo;
+}
+
+void main() {
+    uint sortedIdx = gl_GlobalInvocationID.x;
+    if (sortedIdx >= wfCnt.hitCount) return;
+
+    // Fetch hit: bounce 0 primary rays are already 8x8 tile-coherent; bounce 1+ use 16-bucket SER sorted order!
+    uint hIdx = (uWf.bounce == 0u) ? sortedIdx : sortedHitIdx[sortedIdx];
+    vec4 h0 = hitQueue[hIdx * 2u + 0u];
+    vec4 h1 = hitQueue[hIdx * 2u + 1u];
+
+    float tHit = h0.x;
+    vec2 bary = h0.yz;
+    uint rayIdx = floatBitsToUint(h0.w);
+    uint instIdx = floatBitsToUint(h1.x);
+    uint primId = floatBitsToUint(h1.y);
+    bool frontFace = (floatBitsToUint(h1.w) != 0u);
+
+    uint rBase = rayIdx * 4u;
+    vec4 r0 = inRays[rBase + 0u];
+    vec4 r1 = inRays[rBase + 1u];
+    vec4 r2 = inRays[rBase + 2u];
+    vec4 r3 = inRays[rBase + 3u];
+
+    vec3 rayOrig = r0.xyz;
+    vec3 rayDir = r1.xyz;
+    vec3 throughput = r2.xyz;
+    float minBounceRough = r2.w;
+    uint pixelIdx = floatBitsToUint(r3.x);
+    uint rng = floatBitsToUint(r3.y);
+    uint rFlags = floatBitsToUint(r3.z);
+    float totalRayDist = r3.w + tHit;
+    uint primaryLobe = (rFlags >> 1u) & 3u;
+    bool hitRoughSurface = ((rFlags & 8u) != 0u);
+
+    uint width = uCam.dims.x;
+    uint height = uCam.dims.y;
+    uint maxBounces = clamp(uCam.counts.y, 1u, 10u);
+    bool isOrtho = ((uCam.counts.w & 8u) != 0u);
+    bool temporalActive = ((uCam.counts.w & 16u) != 0u);
+    bool useLightCdf = ((uCam.counts.w & 32u) != 0u);
+    bool radianceCacheActive = ((uCam.counts.w & 4096u) != 0u);
+    uint frameIdx = uCam.dims.z & 0xFFFFu;
+
+    InstanceData inst = instances[instIdx];
+    uint i0 = inst.vertexOffset + indices[inst.indexOffset + primId * 3u + 0u];
+    uint i1 = inst.vertexOffset + indices[inst.indexOffset + primId * 3u + 1u];
+    uint i2 = inst.vertexOffset + indices[inst.indexOffset + primId * 3u + 2u];
+
+    vec4 v0 = vertices[i0]; vec4 v1 = vertices[i1]; vec4 v2 = vertices[i2];
+    vec4 n0 = normals[i0];  vec4 n1 = normals[i1];  vec4 n2 = normals[i2];
+    float w0 = 1.0 - bary.x - bary.y;
+
+    vec3 localPos = v0.xyz * w0 + v1.xyz * bary.x + v2.xyz * bary.y;
+    mat3 modelMat = mat3(inst.modelRow0.xyz, inst.modelRow1.xyz, inst.modelRow2.xyz);
+    vec3 hitPos = rayOrig + rayDir * tHit;
+    vec3 prevWorldPos = vec3(
+        dot(inst.prevModelRow0, vec4(localPos, 1.0)),
+        dot(inst.prevModelRow1, vec4(localPos, 1.0)),
+        dot(inst.prevModelRow2, vec4(localPos, 1.0)));
+
+    vec3 e1 = (v1.xyz - v0.xyz) * modelMat;
+    vec3 e2 = (v2.xyz - v0.xyz) * modelMat;
+    vec3 NgRaw = cross(e1, e2);
+    float ngLen = length(NgRaw);
+    vec3 Ng = (ngLen > 1e-8) ? (NgRaw / ngLen) : vec3(0.0, 0.0, 1.0);
+    vec3 nLocal = n0.xyz * w0 + n1.xyz * bary.x + n2.xyz * bary.y;
+    vec3 Nworld = normalize(vec3(
+        dot(inst.normalRow0.xyz, nLocal),
+        dot(inst.normalRow1.xyz, nLocal),
+        dot(inst.normalRow2.xyz, nLocal)));
+    if (dot(Nworld, Ng) < 0.0) Ng = -Ng;
+    vec3 V = -rayDir;
+    vec3 NgFace = (dot(Ng, V) >= 0.0) ? Ng : -Ng;
+    vec3 Nface = (dot(Nworld, V) >= 0.0) ? Nworld : -Nworld;
+    if (dot(Nface, NgFace) < 0.0) Nface = NgFace;
+
+    vec2 uv0 = vec2(v0.w, n0.w);
+    vec2 uv1 = vec2(v1.w, n1.w);
+    vec2 uv2 = vec2(v2.w, n2.w);
+    vec2 uv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
+
+    uint matId = inst.materialId;
+    if ((inst.flags & 8u) == 0u) {
+        uint triMat = triMaterialIds[inst.indexOffset / 3u + primId];
+        if (triMat != 0xFFFFFFFFu) matId = triMat;
+    }
+    MaterialData mat = materials[matId];
+    vec2 uvAl = vec2(dot(mat.uvXform[0].xy, uv) + mat.uvXform[0].z, dot(mat.uvXform[1].xy, uv) + mat.uvXform[1].z);
+    if ((mat.opacityFlags & 16u) != 0u) uvAl.x = 1.0 - uvAl.x;
+    if ((mat.opacityFlags & 32u) != 0u) uvAl.y = 1.0 - uvAl.y;
+
+    float lod = clamp(log2(max(totalRayDist * 0.65, 1.0)) + float(uWf.bounce) * 0.75, 0.0, 8.0);
+    vec3 albedo = mat.albedoMetallic.rgb;
+    float metallic = clamp(mat.albedoMetallic.a, 0.0, 1.0);
+    float rough = clamp(mat.roughnessIorTrans.x, 0.02, 1.0);
+    float ior = max(mat.roughnessIorTrans.y, 1.01);
+    float trans = clamp(mat.roughnessIorTrans.z, 0.0, 1.0);
+    float coat = clamp(mat.roughnessIorTrans.w, 0.0, 1.0);
+    float coatRough = clamp(mat.coatParams.a, 0.02, 1.0);
+    vec3 emissive = mat.emissiveStrength.rgb * mat.emissiveStrength.a;
+
+    if (mat.texIds.x >= 0) {
+        albedo *= sampleMatTex(mat.texIds.x, uvAl, lod).rgb;
+    }
+    if (mat.texIds.z >= 0) {
+        rough = clamp(rough * sampleMatTex(mat.texIds.z, uvAl, lod).g, 0.02, 1.0);
+    }
+    if (mat.texIds.w >= 0) {
+        metallic = clamp(sampleMatTex(mat.texIds.w, uvAl, lod).b, 0.0, 1.0);
+    }
+    if ((inst.flags & 1u) != 0u && (mat.opacityFlags & 8u) == 0u) {
+        vec3 dc = displayColors[i0].rgb * w0 + displayColors[i1].rgb * bary.x + displayColors[i2].rgb * bary.y;
+        if ((inst.flags & 2u) != 0u && matId == inst.materialId) albedo = dc;
+    }
+
+    float effRough = max(rough, minBounceRough);
+    bool isGlass = (trans > 0.08 && metallic < 0.5);
+    float NdotV = max(dot(Nface, V), 1e-4);
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F_view = F_Schlick(NdotV, F0);
+
+    vec3 primaryDiffAlb = vec3(1.0);
+    vec3 primarySpecAlb = vec3(1.0);
+    if (uWf.bounce == 0u) {
+        vec3 camWorldPos = uCam.invView[3].xyz;
+        float primaryCamDist = isOrtho ? tHit : length(hitPos - camWorldPos);
+        primaryDiffAlb = isGlass ? vec3(0.0) : max(albedo, vec3(0.05));
+        primarySpecAlb = isGlass ? vec3(1.0) : max(mix(vec3(0.28), max(albedo, vec3(0.28)), metallic), vec3(0.28));
+
+        // Accumulate G-buffer across samples in wfPixGbuf
+        uint gBase = pixelIdx * 4u;
+        wfPixGbuf[gBase + 0u] += vec4(Nface, primaryCamDist);
+        wfPixGbuf[gBase + 1u] += vec4(primaryDiffAlb, effRough);
+        wfPixGbuf[gBase + 2u] += vec4(primarySpecAlb, isGlass ? -1.0 : metallic);
+        bool moved = length(hitPos - prevWorldPos) > 1e-4;
+        wfPixGbuf[gBase + 3u] = vec4(hitPos, moved ? 1.0 : 0.0);
+        atomicAdd(wfPixQ[pixelIdx * 3u + 0u].w, 1u); // primaryHitCount
+        if (isGlass) atomicAdd(wfPixQ[pixelIdx * 3u + 2u].w, 1u);
+
+        // Save primary state for bounce 1+ demodulation & Radiance Cache deposit
+        uint sBase = pixelIdx * 2u;
+        wfPixState[sBase + 0u] = vec4(primaryDiffAlb, 0.0);
+        wfPixState[sBase + 1u] = vec4(prevWorldPos, 0.0);
+
+        if (uWf.sampleIdx == 0u) {
+            vec4 clip = uCam.viewProj * vec4(hitPos, 1.0);
+            outDepth[pixelIdx] = clamp((clip.z / max(abs(clip.w), 1e-6)) * 0.5 + 0.5, 0.0, 1.0);
+            outIds[pixelIdx] = ivec2(int(round(inst.normalRow0.w)), int(round(inst.normalRow1.w)));
+
+            vec2 mv = vec2(0.0);
+            if (temporalActive || frameIdx > 0u) {
+                vec4 pClip = uCam.prevViewProj * vec4(prevWorldPos, 1.0);
+                if (isOrtho ? (abs(pClip.w) > 1e-6) : (pClip.w > 1e-6)) {
+                    vec2 pNdc = pClip.xy / pClip.w;
+                    float mpu = pNdc.x * 0.5 + 0.5;
+                    float mpv = 0.5 - pNdc.y * 0.5;
+                    if (uCam.counts.z != 0u) mpv = 1.0 - mpv;
+                    vec2 prevPx = vec2(mpu * float(width), mpv * float(height));
+                    vec2 curPx = vec2(float(pixelIdx % width) + 0.5, float(pixelIdx / width) + 0.5);
+                    vec2 d = prevPx - curPx;
+                    if (!any(isnan(d)) && !any(isinf(d))) mv = clamp(d, vec2(-512.0), vec2(512.0));
+                }
+            }
+            motionVecs[pixelIdx] = mv;
+        }
+    } else {
+        uint sBase = pixelIdx * 2u;
+        primaryDiffAlb = max(wfPixState[sBase + 0u].rgb, vec3(0.05));
+    }
+
+    // Emissive contribution
+    if (max(emissive.r, max(emissive.g, emissive.b)) > 1e-5) {
+        if (uWf.bounce == 0u) {
+            atomicAddRgbQ12(pixelIdx * 3u + 2u, emissive);
+        } else {
+            vec3 emC = throughput * emissive;
+            uint qSlot = pixelIdx * 3u + ((primaryLobe == 1u) ? 0u : 1u);
+            atomicAddRgbQ12(qSlot, emC);
+        }
+    }
+
+    // Dielectric Glass Refraction / Reflection
+    if (isGlass) {
+        float etaI = frontFace ? 1.0 : ior;
+        float etaT = frontFace ? ior : 1.0;
+        float eta = etaI / etaT;
+        float r0g = (etaI - etaT) / (etaI + etaT);
+        r0g *= r0g;
+        float fresnel = r0g + (1.0 - r0g) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
+        vec3 nextDir;
+        vec3 nextOrig;
+        vec3 refr = refract(-V, Nface, eta);
+        if (length(refr) < 1e-5 || rand01(rng) < fresnel) {
+            nextDir = normalize(reflect(-V, Nface));
+            nextOrig = hitPos + NgFace * EPS * 3.0;
+        } else {
+            nextDir = normalize(refr);
+            nextOrig = hitPos - NgFace * EPS * 3.0;
+            throughput *= mix(vec3(1.0), mat.glassTintPad.rgb, 0.35);
+        }
+        if (uWf.bounce + 1u < maxBounces) {
+            uint nextFlags = (rFlags & ~6u) | (2u << 1u) | 1u;
+            enqueueNextRay(nextOrig, nextDir, throughput, minBounceRough, pixelIdx, rng, nextFlags, totalRayDist, 0.0);
+        }
+        return;
+    }
+
+    // Direct Lighting (NEE) -> enqueues shadow rays into ShadowQueue (ZERO rayQueryEXT here!)
+    float alpha = max(effRough * effRough, 0.0016);
+    uint numLights = min(uCam.counts.x, 512u);
+    uint sampleCount = (useLightCdf && numLights > 4u) ? 2u : min(numLights, 4u);
+    float invK = (useLightCdf && numLights > 4u) ? (1.0 / float(sampleCount)) : 1.0;
+    vec3 directDiffApprox = vec3(0.0);
+
+    for (uint s = 0u; s < sampleCount; ++s) {
+        uint liIdx = s;
+        float pmf = 1.0;
+        if (useLightCdf && numLights > 4u) {
+            liIdx = sampleLightCdf(numLights, (float(s) + rand01(rng)) * invK, pmf);
+        }
+        float wScale = (useLightCdf && numLights > 4u) ? (invK / pmf) : 1.0;
+        LightData L = lights[liIdx];
+        if (L.sizeParams.w < 0.5) continue;
+        int ltype = int(L.posDirType.w + 0.5);
+        if (ltype == 4) continue;
+
+        vec3 lDir = vec3(0.0, 0.0, 1.0);
+        float lDist = 1e5;
+        vec3 li = vec3(0.0);
+
+        if (ltype == 0) {
+            vec3 sunDir = normalize(L.posDirType.xyz);
+            float sinH = max(L.sizeParams.x, 0.005);
+            vec3 t, b; buildBasis(sunDir, t, b);
+            float r = sqrt(rand01(rng)) * sinH;
+            float phi = 2.0 * PI * rand01(rng);
+            lDir = normalize(sunDir + t * (r * cos(phi)) + b * (r * sin(phi)));
+            li = L.colorIntensity.rgb * L.colorIntensity.a;
+        } else if (ltype == 1) {
+            vec3 toC = L.posDirType.xyz - hitPos;
+            float d2 = dot(toC, toC);
+            float d = sqrt(max(d2, 1e-6));
+            float rad = max(L.sizeParams.x, 0.02);
+            vec3 t, b; buildBasis(toC / d, t, b);
+            float r = sqrt(rand01(rng)) * rad;
+            float phi = 2.0 * PI * rand01(rng);
+            vec3 sp = L.posDirType.xyz + t * (r * cos(phi)) + b * (r * sin(phi));
+            vec3 toS = sp - hitPos;
+            float sd2 = dot(toS, toS);
+            lDist = sqrt(max(sd2, 1e-6));
+            lDir = toS / lDist;
+            li = (L.colorIntensity.rgb * L.colorIntensity.a) * (PI * rad * rad / max(sd2, 0.04));
+        } else if (ltype == 2) {
+            float rw = max(L.sizeParams.x, 0.05);
+            float rh = max(L.sizeParams.y, 0.05);
+            vec3 sp = L.posDirType.xyz + L.rightVec.xyz * ((rand01(rng) - 0.5) * rw) + L.upVec.xyz * ((rand01(rng) - 0.5) * rh);
+            vec3 lN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
+            vec3 toS = sp - hitPos;
+            float sd2 = dot(toS, toS);
+            lDist = sqrt(max(sd2, 1e-6));
+            lDir = toS / lDist;
+            float cosL = abs(dot(lN, -lDir));
+            if (cosL < 1e-4) continue;
+            li = (L.colorIntensity.rgb * L.colorIntensity.a) * ((rw * rh * cosL) / max(sd2, 0.04));
+        } else {
+            continue;
+        }
+
+        float NdotL = dot(Nface, lDir);
+        if (NdotL <= 0.0) continue;
+
+        vec3 H = normalize(V + lDir);
+        float NdotH = max(dot(Nface, H), 0.0);
+        float VdotH = max(dot(V, H), 0.0);
+        vec3 F = F_Schlick(VdotH, F0);
+        float D = D_GGX(NdotH, alpha);
+        float G = G1_GGX(NdotV, alpha) * G1_GGX(NdotL, alpha);
+        vec3 specBrdf = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-5);
+        if (coat > 0.01) {
+            float cAlpha = max(coatRough * coatRough, 0.0016);
+            float Fc = (0.04 + 0.96 * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0)) * coat;
+            float Dc = D_GGX(NdotH, cAlpha);
+            float Gc = G1_GGX(NdotV, cAlpha) * G1_GGX(NdotL, cAlpha);
+            specBrdf = specBrdf * (1.0 - Fc) + vec3((Dc * Gc * Fc) / max(4.0 * NdotV * NdotL, 1e-5));
+        }
+        vec3 kd = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - 0.25 * coat);
+
+        vec3 dDiffIrrad = kd * INV_PI * li * NdotL * wScale;
+        vec3 dSpecRad = specBrdf * li * NdotL * wScale;
+
+        if (uWf.bounce == 0u) {
+            directDiffApprox += dDiffIrrad;
+            vec3 dSpecDemod = dSpecRad / primarySpecAlb;
+            enqueueShadowDual(hitPos + NgFace * EPS * 2.0, lDir, lDist, pixelIdx, dDiffIrrad, dSpecDemod);
+        } else {
+            vec3 direct = dDiffIrrad * albedo + dSpecRad;
+            float dLum = dot(direct, vec3(0.2126, 0.7152, 0.0722));
+            float maxD = hitRoughSurface ? 5.0 : 10.0;
+            if (dLum > maxD) direct *= (maxD / dLum);
+            enqueueShadow(hitPos + NgFace * EPS * 2.0, lDir, lDist, pixelIdx, throughput * direct, (primaryLobe == 1u) ? 0u : 1u);
+        }
+    }
+
+    if (uWf.bounce == 0u) {
+        wfPixState[pixelIdx * 2u + 0u].a = dot(directDiffApprox, vec3(0.2126, 0.7152, 0.0722));
+    }
+
+    // World-Space Radiance Hash-Grid Cache infinite-bounce GI tail at terminal bounce!
+    if (uWf.bounce > 0u && radianceCacheActive && (uWf.bounce + 1u == maxBounces) && effRough >= 0.25) {
+        bool rcValid = false;
+        vec3 cachedInd = rcQuery(hitPos, Nface, uCam.invView[3].xyz, rcValid);
+        if (rcValid) {
+            vec3 rcKd = (vec3(1.0) - F_view) * (1.0 - metallic);
+            vec3 rcTail = throughput * rcKd * albedo * cachedInd;
+            uint qSlot = pixelIdx * 3u + ((primaryLobe == 1u) ? 0u : 1u);
+            atomicAddRgbQ12(qSlot, rcTail);
+        }
+    }
+
+    // Terminate at maxBounces
+    if (uWf.bounce + 1u >= maxBounces) return;
+
+    // Next-bounce importance sampling (GGX VNDF specular vs Cosine-weighted diffuse)
+    float fMax = max(max(F_view.r, max(F_view.g, F_view.b)), 0.25 * coat);
+    float specProb = clamp(mix(max(fMax, 0.06), 1.0, metallic), 0.06, 1.0);
+    vec3 nextDir;
+    vec3 nextThru = throughput;
+    uint nextLobe = primaryLobe;
+    bool nextDelta = false;
+    float nextMinRough = minBounceRough;
+
+    if (rand01(rng) < specProb) {
+        vec3 H = sampleGGX_VNDF(Nface, V, alpha, rng);
+        vec3 L = reflect(-V, H);
+        if (dot(NgFace, L) <= 0.0) L = normalize(reflect(-V, Nface));
+        float NdotL = dot(Nface, L);
+        if (NdotL <= 0.0) return;
+        vec3 F = F_Schlick(max(dot(V, H), 0.0), F0);
+        float G1L = G1_GGX(NdotL, alpha);
+        vec3 wSpec = (F * G1L) / max(specProb, 1e-4);
+        if (uWf.bounce == 0u) {
+            nextLobe = 2u;
+            nextThru = wSpec / primarySpecAlb;
+        } else {
+            nextThru *= wSpec;
+        }
+        nextDir = normalize(L);
+        nextDelta = (effRough < 0.035);
+        if (effRough >= 0.08) nextMinRough = max(nextMinRough, min(effRough * 1.15, 0.30));
+    } else {
+        float diffProb = max(1.0 - specProb, 1e-4);
+        vec3 kd = (vec3(1.0) - F_view) * (1.0 - metallic);
+        vec3 L = sampleCosineHemisphere(Nface, rng);
+        if (dot(NgFace, L) <= 0.0) L = sampleCosineHemisphere(NgFace, rng);
+        if (uWf.bounce == 0u) {
+            nextLobe = 1u;
+            nextThru = kd / diffProb;
+        } else {
+            nextThru *= (kd * albedo) / diffProb;
+        }
+        nextDir = L;
+        nextMinRough = max(nextMinRough, 0.30);
+    }
+
+    if (uWf.bounce >= 2u) {
+        float p = clamp(max(nextThru.r, max(nextThru.g, nextThru.b)), 0.05, 0.95);
+        if (rand01(rng) > p) return;
+        nextThru /= p;
+    }
+
+    uint nextFlags = (nextDelta ? 1u : 0u)
+        | ((nextLobe & 3u) << 1u)
+        | ((hitRoughSurface || effRough >= 0.12) ? 8u : 0u);
+    enqueueNextRay(hitPos + NgFace * EPS * 2.0, nextDir, nextThru, nextMinRough, pixelIdx, rng, nextFlags, totalRayDist, 0.0);
+}
