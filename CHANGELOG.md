@@ -12,6 +12,32 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-25
+
+Patch release completing a **fundamental path-tracer image quality, physical parity, and repository modularization overhaul** on top of `v0.8.0`: eliminates optical-glass Total Internal Reflection (TIR) black rim dots, shattered internal Fresnel highlights, low-frequency ceiling/wall cloud blotches, SVGF wide-step corner ringing, Specular ReSTIR double-counting/erasure, and Wavefront energy loss (`20.14 → 30.57 dB` PSNR), adds native 1:1 Halton(2,3) DLAA + SHaRC early termination + 256-SPP unbiased Ground Truth quality gating, and cuts incremental shader/C++ rebuild times by `4–16×`.
+
+### Added
+- **256-SPP Unbiased Monte Carlo Ground Truth Quality Gate (`scripts/verify-pathtracer-quality.py`, `./scripts/dev.sh quality`)**:
+  - Evaluates whole-frame PSNR vs 256-SPP unbiased MC Ground Truth, per-region 1:1 Laplacian noise (`lap_mean`, `lap_p95`), **8× downsampled low-frequency blotch detection (`lap8`)** on ceiling & walls, **glass TIR black-pixel detection (`dark_pct`)**, floor reflection bias, Specular ReSTIR non-regression, WMMA↔ALU RMSE (`0.055 / 255`), and Wavefront↔Megakernel PSNR (`33.02 dB`).
+- **Modular Architecture & Fast Dev Runner (`scripts/dev.sh`, `shaders/include/*.glsl`, `plugins/hdRadeonPathTracer/pt_*.cpp`, `plugins/hdRadeonPathTracer/hydra_*.cpp`, `compat/python/rpt_primitives.py`, `compat/python/radeon_replicator_writers.py`, `compat/radeon_renderer/`)**:
+  - Split monolithic C++ engine/Hydra files, extracted 5 shared GLSL headers (`pbr_ggx.glsl`, `color_math.glsl`, `common_structs.glsl`, `radiance_cache.glsl`, `denoise_common.glsl`) as a single source of truth across Megakernel, Wavefront, SVGF, and WMMA/ALU denoisers, deduplicated Python ctypes/mesh builders & USD/Replicator helpers, and added `./scripts/dev.sh` (`build` `~0.2–1.5 s`, `quality`, `gpu`, `audit`, `docker`, `clean-pyc`).
+- **SHaRC Early Termination, Off-Screen Seeding & Primary QMC (`shaders/radeon-pathtracer.comp`, `shaders/radeon-pathtracer-wf-shade.comp`)**:
+  - Adds stochastic tangent-plane jittered `rcQueryJittered()` with SHaRC early termination on specular→diffuse (`bounce >= 1`) and diffuse (`bounce >= 2`) paths, bounce-1 off-screen cache seeding (`rcB1Valid`) for walls/ceilings reflected inside chrome & glass, and per-pixel Cranley-Patterson R2/Golden-Ratio QMC stratification across primary BRDF, lobe selection, Fresnel, and area-light NEE (active even at `1 SPP/frame`).
+
+### Fixed
+- **Glass TIR Black Dots & Shattered Internal Highlights (`shaders/radeon-pathtracer.comp`, `shaders/radeon-pathtracer-wf-shade.comp`, `plugins/hdRadeonPathTracer/pt_render_pass.cpp`)**:
+  - Separated glass/transmission bounce budgets (`+8` Megakernel / `+6` Wavefront) from opaque `maxBounces` so grazing glass Total Internal Reflection rays always exit instead of terminating black.
+  - Extended deterministic Split-Fresnel to cover **emissive geometry meshes** on front surfaces AND **internal back-surface exit reflections** (eliminating 1-SPP Fresnel coin-flip confetti on glass and glass-in-chrome highlights), with Golden-Ratio QMC fallback.
+- **Hybrid Cascaded Split-NRD → WMMA Denoiser & Low-Frequency Blotch/Ringing Elimination (`plugins/hdRadeonPathTracer/pt_render_pass.cpp`, `shaders/radeon-pathtracer-denoise.comp`, `shaders/radeon-pathtracer-neural-{wmma,alu}.comp`, `shaders/include/denoise_common.glsl`, `plugins/hdRadeonPathTracer/neural_denoise_weights.hpp`)**:
+  - Cascades 5-pass Split-NRD À-Trous (`step=1,2,4,8,16`, ±65 px diffuse GI footprint while specular self-caps at `step<=4`) into the retrained 816-weight FP16 WMMA neural reconstruction network (`ceil_flat lap8: 2.39 → 0.96`, `-60%`, 1080p lossless PNG `2.7 MB → 668 KB`, `20.97×` noise drop, `glass lap=0.56 p95=2.0`).
+  - Adds deterministic 4×4 Bayer sub-step jitter + wide-step luma tightening on `step >= 8` to eliminate SVGF straight-line corner crease echo, curvature-friendly chrome normal power (`mix(28, 14)`) with chroma edge-stopping (`glassChromaWeight`), and disables eager CPU OIDN initialization when `denoiserMode_` is `neural*`.
+- **Post-Denoise Halton(2,3) Native 1:1 DLAA / TAAU & Pure Silhouette G-Buffers (`plugins/hdRadeonPathTracer/pt_render_pass.cpp`, `shaders/radeon-pathtracer.comp`, `shaders/radeon-pathtracer-taau.comp`)**:
+  - Wires real Halton(2,3) camera-wide jitter into `cam.clipRange.zw` and `tpc.jitter{X,Y}`, runs native `1.0×` DLAA with zero RCAS halo & exact static `1/N` SSAA convergence, and prevents foreground/background surface mixing before denoising.
+- **Specular ReSTIR & Wavefront Physical Parity (`shaders/radeon-pathtracer-restir-spec.comp`, `shaders/radeon-pathtracer-wf-{intersect,shade,shadow,resolve}.comp`, `shaders/radeon-pathtracer-post.comp`, `compat/python/rpt_primitives.py`)**:
+  - Normalized Specular ReSTIR Pairwise MIS (`canonMisW`) and switched to direct-preserving indirect delta updates (stopped erasing direct specular reflections on floors/metals).
+  - Added Wavefront `ltype == 3/5/7` (Disk/Cylinder/EmissiveTri), analytical area-light Veach MIS, rayQuery-free Split-Fresnel glass (`1.5×` queue), glass-transmissive shadow rays, real `specHitDist`, and clearcoat bounce sampling — raising Wavefront PSNR from **`20.14 → 29.39+ dB`** (`33.02 dB` vs Megakernel) at **`1.41×`** speedup.
+  - Fixed HDR bloom threshold exposure domain in `radeon-pathtracer-post.comp` and upgraded `make_sphere` default tessellation to `64×32`.
+
 ## [0.8.0] - 2026-12-25
 
 Architectural milestone release combining the **Isaac Sim 6.2.0 base transition** (`Kit 110.4`, `PhysX 110.4.4`, `Warp 1.17.0`), **Strix Halo (`gfx1151`) & ROCm 10.x PyTorch support**, and **`HdRadeonPathTracer v8.0`** delivering clean-room **RTX Real-Time 2.0 architectural parity** natively on Vulkan 1.2 + AMD Radeon hardware (World-Space Radiance Hash-Grid Cache, GPU Post-FX Stack, Motion-Vector TAAU, 6-stage Wavefront Path Tracing with 16-bucket Material/Direction SER sorting, Specular ReSTIR, and Vulkan `VK_KHR_cooperative_matrix` 16×16×16 FP16 WMMA Neural Denoiser trained on RX 7800 XT ROCm PyTorch with portable RDNA2 ALU fallback).

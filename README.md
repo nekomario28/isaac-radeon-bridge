@@ -53,10 +53,10 @@ Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 
 ## Quick Start
 
-### 1. Prerequisite: NVIDIA Isaac Sim 6.0.1
-`isaac-radeon-bridge` does not redistribute NVIDIA binaries. Install Isaac Sim 6.0.1 via any official method:
+### 1. Prerequisite: NVIDIA Isaac Sim 6.2.0
+`isaac-radeon-bridge` does not redistribute NVIDIA binaries. Install Isaac Sim 6.2.0 via any official method:
 - **Standalone archive (recommended):** extract NVIDIA's Linux archive to `~/isaacsim` (or pass `--isaac-root /path/to/isaacsim`),
-- **Python pip (Python 3.12 venv):** `pip install "isaacsim[all,extscache]==6.0.1.*" --extra-index-url https://pypi.nvidia.com`, or
+- **Python pip (Python 3.12 venv):** `pip install "isaacsim[all,extscache]==6.2.0.*" --extra-index-url https://pypi.nvidia.com`, or
 - **[Docker](#docker)** (no host ROCm or Vulkan user-space libraries needed).
 
 ### 2. One-Command Setup (~10 s with Prebuilt Bundles)
@@ -105,7 +105,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 
 ```mermaid
 flowchart LR
-  App["Isaac Sim 6.0.1 / Isaac Lab v3.0.0<br/>(unmodified scripts & GUI)"]
+  App["Isaac Sim 6.2.0 / Isaac Lab v3.0.0<br/>(unmodified scripts & GUI)"]
   App --> Render["Rendering<br/>HdRadeonPathTracer (VK_KHR_ray_query + OIDN)<br/>or Hydra Storm + Shadow Shim"]
   App --> Physics["GPU Physics & RL<br/>Patched ZLUDA (13 patches) → ROCm HIP<br/>PhysX 5 · Newton CUDA Graph · PyTorch ROCm"]
   App --> Sensors["Sensors & ROS 2<br/>Vulkan Ray-Query P17 (Camera / LiDAR / AOVs)<br/>isaacsim.ros2.bridge + DMA-BUF Zero-Copy"]
