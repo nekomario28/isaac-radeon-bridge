@@ -127,3 +127,25 @@ def test_engine_wires_coop_matrix_wavefront_restir_spec_and_stats():
         'stats["neuralDenoiseActive"]',
     ):
         assert stat_key in hydra_cpp, f"{stat_key} missing in hdRadeonPathTracer.cpp"
+
+
+def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
+    from _pathtracer_src import read_vk_engine_sources
+
+    vk_src = read_vk_engine_sources()
+    den = (REPO_ROOT / "shaders" / "radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
+    wmma = (REPO_ROOT / "shaders" / "radeon-pathtracer-neural-wmma.comp").read_text(encoding="utf-8")
+    alu = (REPO_ROOT / "shaders" / "radeon-pathtracer-neural-alu.comp").read_text(encoding="utf-8")
+
+    # Hybrid Cascaded Split-NRD pre-filter (step=1,2,4) feeds Vulkan WMMA/ALU neural reconstruction
+    assert "const bool neuralPreFilter = useNeural && (denoisePipeline_ != VK_NULL_HANDLE);" in vk_src
+    assert "(neuralPreFilter ? 2u : 0u)" in vk_src
+    assert "bool prefiltered = ((uPush.flags & 2u) != 0u);" in wmma
+    assert "bool prefiltered = ((uPush.flags & 2u) != 0u);" in alu
+
+    # Clear optical glass interior denoising with chroma edge-stop (preserves highlights & refracted boundaries)
+    assert "float glassChroma = length(sCol - centerSpec) / max(sL0 + 0.18, 0.18);" in den
+    assert "float specEffBlend = isGlass" in den
+    for src in (wmma, alu):
+        assert "bool isMirror = (!isGlass && r0 < 0.025);" in src
+        assert "float glassChroma = length(sS - cS0) / max(cSLum + 0.18, 0.18);" in src

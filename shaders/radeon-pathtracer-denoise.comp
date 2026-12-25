@@ -104,8 +104,8 @@ vec3 computeDemodFactor(vec4 ar) {
 
 float maxSpecFilterStep(float rough, bool isGlass) {
     if (isGlass) {
-        if (rough < 0.04) return 0.0;
-        return (rough < 0.14) ? 2.0 : 4.0;
+        if (rough < 0.04) return 4.0;
+        return (rough < 0.14) ? 4.0 : 8.0;
     }
     if (rough < 0.025) return 0.0;
     if (rough < 0.06) return 2.0;
@@ -359,7 +359,7 @@ void main() {
         float sVarW2Sum = 0.0;
 
         int stepI = int(uPush.stepSize);
-        int specRad = (r0 < 0.05) ? 1 : 2;
+        int specRad = (!isGlass && r0 < 0.05) ? 1 : 2;
         int loopRad = hasDiffuseEnergy ? 2 : specRad;
 
         for (int dy = -loopRad; dy <= loopRad; ++dy) {
@@ -433,9 +433,15 @@ void main() {
                         float dHit = abs(hitDist0 - sHitDist) / max(0.55 * max(hitDist0, sHitDist), 0.25);
                         wHit = exp(-min(dHit * dHit, 8.0) * (1.0 - r0) * 0.35);
                     }
-                    float wNS = pow(nDot, specNormalPow);
+                    float wNS = isGlass ? pow(nDot, 16.0) : pow(nDot, specNormalPow);
                     float sL = abs(sL0 - luma(sCol)) / sigmaLSpec;
                     float wLS = exp(-sL);
+                    if (isGlass && r0 < 0.06) {
+                        // Preserve sharp specular highlights & color-refraction silhouettes inside optical glass
+                        // while smoothly denoising noisy refracted diffuse GI interiors.
+                        float glassChroma = length(sCol - centerSpec) / max(sL0 + 0.18, 0.18);
+                        wLS = exp(-glassChroma * 2.4);
+                    }
                     float ws = wBase * wNS * wR * wM * wHit * wLS;
                     sSum += sCol * ws;
                     sWSum += ws;
@@ -451,7 +457,9 @@ void main() {
         }
         if (runSpecFilter && sWSum > 1e-5) {
             vec3 filtS = sSum / sWSum;
-            float specEffBlend = clamp(uPush.blendFactor * smoothstep(0.022, 0.055, r0), 0.0, 1.0);
+            float specEffBlend = isGlass
+                ? clamp(uPush.blendFactor, 0.0, 1.0)
+                : clamp(uPush.blendFactor * smoothstep(0.022, 0.055, r0), 0.0, 1.0);
             outSpecCol = mix(centerSpec, filtS, specEffBlend);
             outSpecVar = sVarW2Sum / (sWSum * sWSum);
         }

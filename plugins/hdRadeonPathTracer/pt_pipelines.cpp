@@ -456,12 +456,16 @@ void PathTracerEngine::updateDescriptors() {
         }
     }
 
-    // Update Pass 2b Neural WMMA/ALU Denoiser descriptor sets (0..9=SSBO, outputs into denoisePingBuf_)
+    // Update Pass 2b Hybrid Neural WMMA/ALU Denoiser descriptor sets:
+    // Reads cascaded 3-pass Split-NRD pre-filtered denoisePingBuf_/denoiseSpecPingBuf_ (when available)
+    // and writes final reconstructed HDR into denoisePongBuf_ (hdrSrcIdx = 2)!
     if (neuralWmmaPipeline_ != VK_NULL_HANDLE || neuralAluPipeline_ != VK_NULL_HANDLE) {
+        const bool hasPreFilter = (denoisePipeline_ != VK_NULL_HANDLE);
         for (uint32_t parity = 0; parity < 2u; ++parity) {
-            const Buffer& curDiff = (parity == 0u) ? diffAccumBuf_ : prevDiffAccumBuf_;
-            const Buffer& curSpec = (parity == 0u) ? specAccumBuf_ : prevSpecAccumBuf_;
+            const Buffer& curDiff = hasPreFilter ? denoisePingBuf_ : ((parity == 0u) ? diffAccumBuf_ : prevDiffAccumBuf_);
+            const Buffer& curSpec = hasPreFilter ? denoiseSpecPingBuf_ : ((parity == 0u) ? specAccumBuf_ : prevSpecAccumBuf_);
             const Buffer& curMom = (parity == 0u) ? momentsBuf_ : prevMomentsBuf_;
+            const Buffer& outHdr = hasPreFilter ? denoisePongBuf_ : denoisePingBuf_;
             std::array<VkDescriptorBufferInfo, 10> nbis{{
                 {curDiff.buffer, 0, curDiff.size},                             // 0
                 {curSpec.buffer, 0, curSpec.size},                             // 1
@@ -471,7 +475,7 @@ void PathTracerEngine::updateDescriptors() {
                 {emitGbufBuf_.buffer, 0, emitGbufBuf_.size},                   // 5
                 {curMom.buffer, 0, curMom.size},                               // 6
                 {neuralWeightsBuf_.buffer, 0, neuralWeightsBuf_.size},         // 7
-                {denoisePingBuf_.buffer, 0, denoisePingBuf_.size},             // 8
+                {outHdr.buffer, 0, outHdr.size},                               // 8
                 {outColorBuf_.buffer, 0, outColorBuf_.size},                   // 9
             }};
             std::array<VkWriteDescriptorSet, 10> nw{};

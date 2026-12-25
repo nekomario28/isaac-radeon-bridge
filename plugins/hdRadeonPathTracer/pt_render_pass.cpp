@@ -567,40 +567,14 @@ void PathTracerEngine::renderPass(
         vkCmdDispatch(cmd_, gx, gy, 1u);
     }
 
-    // Pass 2b: Vulkan GPU Real-Time Neural Denoiser (RDNA3/4 VK_KHR_cooperative_matrix WMMA or RDNA2 ALU)
-    if (useNeural) {
-        VkMemoryBarrier nmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        nmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        nmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(
-            cmd_,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0, 1, &nmb, 0, nullptr, 0, nullptr);
-
-        NeuralDenoisePushConstants npc{};
-        npc.width = traceW;
-        npc.height = traceH;
-        npc.exposure = exposure;
-        npc.flags = (useFxaa || useTaau || usePostFx) ? 0u : 1u; // writeOutHalf if final stage
-        npc.tileW = activeTileW_;
-        npc.tileH = activeTileH_;
-
-        VkPipeline np = useNeuralWmma ? neuralWmmaPipeline_ : neuralAluPipeline_;
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, np);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, neuralPipelineLayout_, 0, 1, &neuralSets_[parity], 0, nullptr);
-        vkCmdPushConstants(cmd_, neuralPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npc), &npc);
-        if (useNeuralWmma) {
-            // 4x4 pixel tiles per Wave32 cooperative-matrix workgroup
-            vkCmdDispatch(cmd_, (traceW + 3u) / 4u, (traceH + 3u) / 4u, 1u);
-        } else {
-            vkCmdDispatch(cmd_, gx, gy, 1u);
-        }
-    }
-
+    // Pass 2: Hybrid Cascaded Split-NRD Pre-Filter (3 passes: step=1,2,4 -> denoisePing/SpecPing)
+    // followed by Vulkan GPU Real-Time WMMA/ALU Neural Reconstruction (-> denoisePong), OR classic 5-pass Split-NRD A-Trous.
+    const bool neuralPreFilter = useNeural && (denoisePipeline_ != VK_NULL_HANDLE);
     int atrousPasses = 0;
-    if (useAtrous) {
-        atrousPasses = (nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3);
+    if (useAtrous || neuralPreFilter) {
+        atrousPasses = neuralPreFilter
+            ? 3
+            : ((nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3));
         const float blend = (nextAccumSamples < 64u)
             ? 1.0f
             : ((nextAccumSamples < 192u)
@@ -621,10 +595,10 @@ void PathTracerEngine::renderPass(
             pc.width = traceW;
             pc.height = traceH;
             pc.stepSize = steps[p];
-            // bit0 = last pass (remodulate albedo + ACES tonemap + write outHalfRgba4)
-            // bit1 = first pass (demodulate albedo + 3x3 firefly suppression)
-            // bit2 = skipOutHalf (downstream PostFX/TAAU/FXAA pass writes outHalfRgba4)
-            pc.writeRgba = ((p == atrousPasses - 1) ? (1u | ((useFxaa || useTaau || usePostFx) ? 4u : 0u)) : 0u) | ((p == 0) ? 2u : 0u);
+            // When feeding Pass 2b Neural WMMA/ALU, keep demodulated diffuse/specular + propagated variance
+            // (do NOT set isLastPass bit0) so WMMA performs multi-scale neural fusion + remodulation!
+            const bool isFinalAtrous = (!neuralPreFilter) && (p == atrousPasses - 1);
+            pc.writeRgba = (isFinalAtrous ? (1u | ((useFxaa || useTaau || usePostFx) ? 4u : 0u)) : 0u) | ((p == 0) ? 2u : 0u);
             pc.exposure = exposure;
             pc.blendFactor = blend;
             pc.tileW = activeTileW_;
@@ -640,7 +614,40 @@ void PathTracerEngine::renderPass(
         }
     }
 
-    int hdrSrcIdx = useNeural ? 1 : (!useAtrous ? 0 : (((atrousPasses & 1) == 0) ? 2 : 1));
+    // Pass 2b: Vulkan GPU Real-Time Neural Denoiser (RDNA3/4 VK_KHR_cooperative_matrix WMMA or RDNA2 ALU)
+    if (useNeural) {
+        VkMemoryBarrier nmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        nmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        nmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd_,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &nmb, 0, nullptr, 0, nullptr);
+
+        NeuralDenoisePushConstants npc{};
+        npc.width = traceW;
+        npc.height = traceH;
+        npc.exposure = exposure;
+        npc.flags = ((useFxaa || useTaau || usePostFx) ? 0u : 1u) | (neuralPreFilter ? 2u : 0u);
+        npc.tileW = activeTileW_;
+        npc.tileH = activeTileH_;
+
+        VkPipeline np = useNeuralWmma ? neuralWmmaPipeline_ : neuralAluPipeline_;
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, np);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, neuralPipelineLayout_, 0, 1, &neuralSets_[parity], 0, nullptr);
+        vkCmdPushConstants(cmd_, neuralPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npc), &npc);
+        if (useNeuralWmma) {
+            // 4x4 pixel tiles per Wave32 cooperative-matrix workgroup
+            vkCmdDispatch(cmd_, (traceW + 3u) / 4u, (traceH + 3u) / 4u, 1u);
+        } else {
+            vkCmdDispatch(cmd_, gx, gy, 1u);
+        }
+    }
+
+    int hdrSrcIdx = useNeural
+        ? (neuralPreFilter ? 2 : 1)
+        : (!useAtrous ? 0 : (((atrousPasses & 1) == 0) ? 2 : 1));
 
     // Pass 2.5: Unified GPU Post-Processing Stack (Auto-Exposure Histogram, Physical HDR Bloom, Motion Blur)
     if (usePostFx) {

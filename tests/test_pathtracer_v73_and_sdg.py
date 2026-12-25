@@ -1514,8 +1514,8 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         # 4. Contrast- & noise-gated RCAS + full scaled-frame FXAA edge search
         self.assertIn("float edgeGate = smoothstep(0.035, 0.10, localContrast);", aa_src)
         self.assertIn("const float kUpSteps[10]", aa_src)
-        # 5. Keep full 5-pass blend=1.0 SVGF through 64 SPP (avoid premature raw noise re-injection)
-        self.assertIn("atrousPasses = (nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3);", vk_src)
+        # 5. Keep full 5-pass blend=1.0 SVGF through 64 SPP for classic A-Trous (avoid premature raw noise re-injection)
+        self.assertIn("((nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3))", vk_src)
         self.assertIn("const float blend = (nextAccumSamples < 64u)", vk_src)
 
         # 6. Outdoor DistantLight-only scenes in kitless renderer must preserve sky dome tint (matching HdRadeonPathTracer)
@@ -1546,7 +1546,8 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("float invZExp = invZ0 + dInvZdx * float(ox) + dInvZdy * float(oy);", den_src)
         self.assertIn("vec3 dCol = (isFirstPass && !isCenterTap && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;", den_src)
         self.assertIn("vec3 sCol = (isFirstPass && !isCenterTap && hasSpecNbClamp) ? min(sTap.rgb, hiSpecNb) : sTap.rgb;", den_src)
-        self.assertIn("if (rough < 0.04) return 0.0;", den_src)
+        self.assertIn("if (rough < 0.04) return 4.0;", den_src)
+        self.assertIn("float glassChroma = length(sCol - centerSpec) / max(sL0 + 0.18, 0.18);", den_src)
 
         # 2. Path tracer core fixes: camera-center Euclidean depth, metallic demod floor 0.28 + 48.0 clamp,
         #    full-avalanche hashU32 RNG, bounce-1 ReSTIR-DI emissive mesh dedup, unbiased ReSTIR-GI P_elig normalization.
