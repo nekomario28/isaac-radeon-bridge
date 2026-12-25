@@ -116,6 +116,7 @@ Important shared helpers include:
 - `probe-pathtracer-v8-rtxrt2.py` / `verify-pathtracer-quality.py` / `train-radeon-neural-denoiser.py` — `HdRadeonPathTracer v8.0/v8.1` RTX-RT 2.0 verification (SHaRC, TAAU/DLAA, 6-stage Wavefront SER, Specular ReSTIR, FP16 WMMA Neural Denoiser), 256-SPP unbiased MC Ground-Truth PSNR/blotch/TIR quality gate, and ROCm PyTorch WMMA weight trainer.
 - `probe-gpu-sensor-adapters.py` — live verification of drop-in `ISAAC_RADEON_SENSOR_COMPAT=1` `Camera` and `LidarRtx` adapters.
 - `probe-isaaclab-radeon-pathtracer-renderer.py` — live RX 7800 XT verification of the native kitless `RadeonPathTracerRenderer` backend in Isaac Lab `v3.0.0` / `v3.1.0` (`ISAAC_RADEON_RENDERER=pathtracer`, zero-BLAS-rebuild dynamic TLAS sync, 5-AOV Vulkan → HIP zero-copy PyTorch output).
+- `probe-isaac7-ovstage-ovphysx.py` — forward-readiness probe for Isaac Sim 7.0's modular kitless stack (`ovstage 0.4+` + `ovphysx 0.8+` DirectGPU PhysX via ZLUDA + Warp 1.20+ + clean-room Vulkan `libradeon_pathtracer_engine.so` rendering with zero Kit/`ovrtx`/OptiX).
 - `probe-radeon-pathtracer-v72-materialx-udim-1080p.py` — live RX 7800 XT verification of `HdRadeonPathTracer v7.2` MaterialX multi-hop node graphs, Multi-UV (`st0` + `st1`), `<UDIM>` multi-tile bindless lookup, and 1920×1080 12-light + glass ping-pong throughput.
 - `probe-radeon-pathtracer-multicam-zerocopy-rl.py` — live 4-camera × 5-AOV zero-copy `HdRadeonPathTracer v7.1` → ROCm HIP → PyTorch `cuda:0` Vision-RL CNN training probe via `compat/radeon_pathtracer_tensor_bridge.py`.
 
