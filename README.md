@@ -171,6 +171,7 @@ See [`docker/compose.yml`](docker/compose.yml) for `docker compose` workflows an
 - [`docs/BENCHMARKS_AND_METHODOLOGY.md`](docs/BENCHMARKS_AND_METHODOLOGY.md) — Three-tier validation taxonomy (Kernel / Subsystem / App), Benchmark Cards, VRAM receipts & reproducibility guide
 - [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Distro setup (Ubuntu, Fedora, Arch/CachyOS) & troubleshooting
 - [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware matrix (submit your GPU report via Issues!)
+- [`docs/ECOSYSTEM_INTEGRATION_ROADMAP.md`](docs/ECOSYSTEM_INTEGRATION_ROADMAP.md) — Project & ecosystem roadmap (Isaac Sim 6.2.0, Isaac Lab `v3.1/3.2+`, Isaac ROS / Nav2 / MoveIt 2, Isaac Sim 7.0 watch, and `v1.0.0` criteria)
 - [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 / v3.1.0 kitless training guide
 - [`docs/ZLUDA_UPSTREAM_PATCHES.md`](docs/ZLUDA_UPSTREAM_PATCHES.md) — 13 atomic upstream-ready ZLUDA patches & `vosen/ZLUDA` PR queue (2 merged, 8 open)
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Full hardware receipts & capability boundaries

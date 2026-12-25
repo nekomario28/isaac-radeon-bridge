@@ -12,6 +12,10 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-25
+
+Patch release adding **full kitless official NVIDIA Isaac Lab `v3.1.0` support** (`warp-lang==1.20.1` / CUDA 13.4, `newton==1.9.0`, `mujoco-warp==4.1.0`), **CUDA 13.4 + hybrid PyTorch-ROCm ZLUDA interop guards**, **v8.1 `RadeonPathTracerRendererCfg` knobs**, **official Isaac Sim 6.2.0 GA 17/17 RX 7800 XT verification**, and refreshed **2027 project roadmap & repository hygiene**.
+
 ### Added
 - **Official Isaac Lab `v3.1.0` Kitless Compatibility (`warp-lang==1.20.1` / CUDA 13.4, `newton==1.9.0`, `mujoco-warp==4.1.0`)**:
   - Updated `RadeonPathTracerRenderer` (`compat/isaaclab_radeon_renderer.py`) for Isaac Lab `v3.1.0` + `v3.0.0` dual compatibility (`__init__(self, cfg, *, sim=None)`, `is_graphable = False`, `is_reset_graphable = False`) and exposed optional v8.1 engine knobs (`denoiser_mode`, `upscaler`, `wavefront`, `radiance_cache`) cleanly scoped around `rpt_create()`.
@@ -26,6 +30,9 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 - **Official Isaac Sim 6.2.0 GA Full RX 7800 XT Verification (`6.2.0-rc.14`, `Kit 110.4`, `PhysX 110.4.4`)**:
   - Verified **17/17** full regression suite PASS (`442 s`, including `11/11` unmodified official examples in `official-compat`), **`61/61` modules / `485/485` PhysX 110.4.4 kernels**, and `probe-warehouse-mdl-pathtracer.py` PASS (`full_warehouse.usd` **`54.80 FPS`**, `small_warehouse_digital_twin.usd` **`48.70 FPS`**, live Newton GPU drop `z = 0.2999 m`).
   - Updated remaining user-facing `6.0.1` references (`install.sh`, `isaac-sim.sh`, `isaac-sim.newton.sh`, `docker/Dockerfile.isaac-radeon-overlay`, `docker/compose.yml`, `scripts/install-official-compat.sh`, `scripts/setup-radeon-env.sh`, `scripts/probe-native-sensor-binding.py` → `"4.0.0"`, `scripts/static-audit.sh`, `.github/` templates, and docs) to Isaac Sim `6.2.0`.
+- **Roadmap, Documentation & Repository Hygiene**:
+  - Updated [`docs/ECOSYSTEM_INTEGRATION_ROADMAP.md`](docs/ECOSYSTEM_INTEGRATION_ROADMAP.md) (Phase 1–4 shipped status + Phase 5 forward roadmap toward Isaac Lab `v3.2+`, Isaac Sim `7.0`, upstream ZLUDA consolidation, and `v1.0.0`), [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md), [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md), [`docs/ZLUDA_UPSTREAM_PATCHES.md`](docs/ZLUDA_UPSTREAM_PATCHES.md), [`docs/README.md`](docs/README.md), [`scripts/README.md`](scripts/README.md), and [`README.md`](README.md).
+  - Removed stray analyzer artifact `cpuPrimDataProvider.plist` and 2 unused asset PNGs (`showcase-multiphysics-step{0,20}.png`), moved `RUNBOOK_FISH.md` to `docs/research/RUNBOOK_FISH.md`, and archived `probe-zluda-cuda-graph-newton-rl.py` under `scripts/legacy/`.
 
 ## [0.8.1] - 2026-12-25
 

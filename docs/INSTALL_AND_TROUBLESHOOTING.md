@@ -6,9 +6,9 @@ This guide covers setting up `isaac-radeon-bridge` across Linux distributions (*
 
 ## 1. Quick Start (One-Command Setup)
 
-1. Install **NVIDIA Isaac Sim 6.0.1** using any official method:
+1. Install **NVIDIA Isaac Sim 6.2.0** using any official method:
    - **Standalone archive (recommended):** extract to `~/isaacsim` (or pass `--isaac-root /path/to/isaacsim`),
-   - **Python pip (Python 3.12 venv):** `pip install "isaacsim[all,extscache]==6.0.1.*" --extra-index-url https://pypi.nvidia.com`, or
+   - **Python pip (Python 3.12 venv):** `pip install "isaacsim[all,extscache]==6.2.0.*" --extra-index-url https://pypi.nvidia.com`, or
    - **Docker:** skip host setup and use `./scripts/docker-isaac.sh` (see Section 4).
 
 2. Run the one-command installer:
@@ -51,11 +51,11 @@ Restore untouched NVIDIA scripts at any time:
 | --- | --- | --- | --- | --- |
 | **RDNA2** (Navi 21) | RX 6800 / 6800 XT / 6900 XT / 6950 XT | `gfx1030` | Supported (Mesa >= 24.0) | ROCm native `gfx1030` |
 | **RDNA2** (Navi 22 / 23) | RX 6700 XT / 6750 XT / 6600 / 6650 XT | `gfx1031` / `gfx1032` | Supported (Mesa >= 24.0) | Auto-handled by `common-env.sh` (`HSA_OVERRIDE_GFX_VERSION=10.3.0`) |
-| **RDNA3** (Navi 31 / 32 / 33) | RX 7900 XTX / **RX 7800 XT (verified)** / RX 7700 XT / RX 7600 | `gfx1100` / `gfx1101` / `gfx1102` | **Hardware-verified** (`VK_KHR_ray_query`, Path Tracer v3, Storm shadows) | ROCm 6.2–7.x / 10.x native (`gfx1101` verified on RX 7800 XT) |
-| **RDNA3.5** (APU) | Radeon 780M / 890M / 8060S (Strix Halo) | `gfx1103` / `gfx1150` / `gfx1151` | Supported (Mesa >= 24.2) | Unified memory; `gfx1103` auto-sets `HSA_OVERRIDE_GFX_VERSION=11.0.0` |
+| **RDNA3** (Navi 31 / 32 / 33) | RX 7900 XTX / **RX 7800 XT (verified)** / RX 7700 XT / RX 7600 | `gfx1100` / `gfx1101` / `gfx1102` | **Hardware-verified** (`VK_KHR_ray_query` + `VK_KHR_cooperative_matrix`, Path Tracer v8.1, Storm shadows) | ROCm 6.2–7.x / 10.x native (`gfx1101` verified on RX 7800 XT) |
+| **RDNA3.5** (APU) | Radeon 780M / 890M / **8060S (Strix Halo, verified)** | `gfx1103` / `gfx1150` / `gfx1151` | **Hardware-verified** on 8060S (Mesa >= 24.2) | Unified memory; `gfx115x` auto-selects ROCm 7.2 / 10.x torch & `MIOPEN_FIND_MODE=FAST`; `gfx1103` auto-sets `HSA_OVERRIDE_GFX_VERSION=11.0.0` |
 | **RDNA4** (Navi 48 / 44) | Radeon AI PRO R9700 / RX 9070 / RX 9060 | `gfx1201` / `gfx1200` | Supported (Mesa >= 25.0 + Linux >= 6.12) | Requires ROCm >= 6.4 / 7.x for `gfx1200`/`gfx1201` HIP/ZLUDA |
 
-> Note: Hardware verification receipts in this repository are measured on **AMD Radeon RX 7800 XT (`1002:747e`, RDNA3 `gfx1101`)**. See [`HARDWARE_COMPATIBILITY_MATRIX.md`](HARDWARE_COMPATIBILITY_MATRIX.md) for verified host receipts and how to submit a community GPU report.
+> Note: Hardware verification receipts in this repository are measured on **AMD Radeon RX 7800 XT (`1002:747e`, RDNA3 `gfx1101`)** and **AMD Radeon 8060S (`1002:1586`, RDNA3.5 `gfx1151`)**. See [`HARDWARE_COMPATIBILITY_MATRIX.md`](HARDWARE_COMPATIBILITY_MATRIX.md) for verified host receipts and how to submit a community GPU report.
 
 ---
 
@@ -125,7 +125,11 @@ docker pull ghcr.io/nekomario28/isaac-radeon-bridge:latest
 
 | Environment Variable | Default | Purpose |
 | --- | --- | --- |
-| `ISAAC_RADEON_PATHTRACER` | auto (`1` if built) | Set to `0` to default to Hydra Storm rasterizer, `1` for Radeon Path Tracer |
+| `ISAAC_RADEON_PATHTRACER` | auto (`1` if built) | Set to `0` to default to Hydra Storm rasterizer, `1` for Radeon Path Tracer (`v8.1`) |
+| `ISAAC_RADEON_PT_DENOISER` | `auto` | Path Tracer denoiser: `neural` / `neural-wmma` (RDNA3/4 FP16 WMMA), `neural-alu` (RDNA2), `atrous`, `oidn`, `off` |
+| `ISAAC_RADEON_PT_UPSCALER` | `taau` | Path Tracer upscaler/AA: `taau` (Motion-Vector TAAU / Halton DLAA) or `spatial` (Catmull-Rom + RCAS) |
+| `ISAAC_RADEON_PT_WAVEFRONT` | `0` | Set to `1` to enable 6-stage Wavefront Path Tracing + 16-bucket Material/Direction SER sorting |
+| `ISAAC_RADEON_PT_RADIANCE_CACHE` | `auto` | World-Space SHaRC Radiance Hash-Grid Cache: `auto`, `on`, or `off` |
 | `ISAAC_RADEON_DISABLE_STORM_SHADOWS` | `0` | Set to `1` to disable the Storm shadow bridge |
 | `ISAAC_RADEON_STORM_SHADOW_QUALITY` | `high` | Preset: `low` (1024), `medium` (2048), `high` (2048), `ultra` (4096) |
 | `ISAAC_RADEON_STORM_SHADOW_AUTO_FIT` | `1` | Set to `0` to disable live scene BBox auto-fit |

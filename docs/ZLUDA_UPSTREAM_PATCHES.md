@@ -1,6 +1,6 @@
 # Upstream-Ready ZLUDA Patch Series
 
-Rather than maintaining an opaque binary fork, every ZLUDA change required to run NVIDIA Isaac Sim 6.0.1 (**485/485 PhysX 5 GPU kernels**, **50/50 `libPhysXGpu_64.so` driver symbols**, full PhysX 5 GPU mesh-to-mesh collisions including `convexDecomposition` & SDF, `omni.physx.tensors`, Newton & MuJoCo-Warp hardware CUDA Graphs, Isaac Lab v3.0.0, and Vulkan ↔ CUDA/HIP zero-copy external interop) is maintained as **13 atomic `git format-patch` commits** under [`compat/zluda-upstream-patches/`](../compat/zluda-upstream-patches/).
+Rather than maintaining an opaque binary fork, every ZLUDA change required to run NVIDIA Isaac Sim 6.2.0 (**485/485 PhysX 5 `110.4.4` GPU kernels**, **50/50 `libPhysXGpu_64.so` driver symbols**, full PhysX 5 GPU mesh-to-mesh collisions including `convexDecomposition` & SDF, `omni.physx.tensors`, Newton & MuJoCo-Warp hardware CUDA Graphs, Isaac Lab `v3.0.0` / `v3.1.0`, and Vulkan ↔ CUDA/HIP zero-copy external interop) is maintained as **13 atomic `git format-patch` commits** under [`compat/zluda-upstream-patches/`](../compat/zluda-upstream-patches/).
 
 Applying `0001`–`0013` sequentially onto `vosen/ZLUDA` `v7-preview.3` (`af8a3b185660460a6ea1f4c7925bdafd30dcefcd`) produces a source tree byte-for-byte identical to [`compat/zluda-v7-preview.3-physx-sm-selection.patch`](../compat/zluda-v7-preview.3-physx-sm-selection.patch).
 
@@ -74,5 +74,6 @@ Every change in the 13-patch `v7-preview.3` backport series is triaged below aga
 
 - **Local `06` (`.callprototype` PTX text-level devirtualization in `zluda/src/impl/module.rs`):** Pragmatic PhysX 5 compatibility bridge; proper upstream support belongs in `ptx_parser` + `ptx` LLVM lowering (track as a compiler feature-request Issue rather than a text-rewrite PR).
 - **Local `07` bridge-only fallbacks:** Linux DRM `syncobj` timeline semaphore emulation via `hipLaunchHostFunc` and dynamic `dlsym` lookup for PyTorch ROCm 7.1 ABI compatibility stay in `compat/zluda-upstream-patches/0007-*`.
+- **CUDA 13.4 / Warp `1.20+` runtime interop guards (`compat/zluda-radv-uuid-shim.c`, `compat/isaaclab-radeon-site/sitecustomize.py`):** While `v7-preview.3` reports CUDA Driver `13.0`, Isaac Lab `v3.1.0` (`warp-lang==1.20.1`) bundles CUDA `13.4` static `cudart`. The bridge adds a zero-slot `cuGetExportTable` header fallback strictly for CUDA 13.4 GUID `21318c60-9714-3248-8ca6-41ff7324c8f2`, a `hipFuncGetAttribute` sticky-error guard preventing out-of-range cluster attribute queries (`>= 10`) from poisoning PyTorch ROCm's thread-local `hipGetLastError()`, and direct `cuModuleLoadData` PTX loading (`toolkit_version > driver_version`) — all opt-outable and retired once upstream ZLUDA targets CUDA 13.4.
 
 See [`compat/zluda-upstream-master-prs/`](../compat/zluda-upstream-master-prs/) for the staged `master` PR patches and RX 7800 XT `#[test_cuda]` / `test_ptx!` receipts.

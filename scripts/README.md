@@ -8,11 +8,13 @@ For interactive Radeon daily use on `main`, prefer the top-level official-parity
 
 ```text
 ../install.sh [--with-rocm-torch] [--isaac-root DIR]
+dev.sh [build | test | audit | gpu | quality | kit | docker | sync-6.2 | clean-pyc]
 docker-isaac.sh [isaac-sim.sh | isaac-python ...]
 setup-radeon-env.sh [--doctor | --report | --install-deps | --bootstrap | --install-rocm-torch]
 run-radeon-regression-suite.sh [--offline | --quick | --full | --only G1,G2 | --list]
-run-isaaclab-radeon.sh [--bootstrap | --verify | --verify-pathtracer | train ...]
+run-isaaclab-radeon.sh [--bootstrap | --verify | --verify-vision | --verify-pathtracer | train ...]
 run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]
+port/static_checks.py --isaac DIR --bridge .   # GPU-free Isaac Sim release porting suite (see scripts/port/README.md)
 ```
 
 ### One-command integrated regression runner
@@ -110,7 +112,10 @@ Important shared helpers include:
 - `probe-zluda-physx-mesh-collisions.py` — live 6-case GPU-PhysX 5 mesh-to-mesh & primitive-vs-trimesh collision probe under ZLUDA (`convexHull`, `convexDecomposition`, `triangleMesh`, SDF, and 36-body concave bowl drop).
 - `probe-physx-mesh-manipulation-rl.py` — live 16-env vectorized GPU-PhysX 5 complex-mesh manipulation RL training loop (`convexDecomposition` tori pushed inside concave `triangleMesh` trays via `omni.physics.tensors` GPU views + PyTorch ROCm REINFORCE policy + `HdRadeonPathTracer v7.1` showcase capture).
 - `probe-isaaclab-vision-and-graph.py` — live Isaac Lab Vision RL (`NewtonWarpRenderer`, `use_cuda_graph=True`), default-renderer fallback check, and Warp/PyTorch CUDA Graph capture probe.
-- `probe-isaaclab-radeon-pathtracer-renderer.py` — live RX 7800 XT verification of the native kitless `RadeonPathTracerRenderer` backend in Isaac Lab v3.0.0 (`ISAAC_RADEON_RENDERER=pathtracer`, zero-BLAS-rebuild dynamic TLAS sync, 5-AOV Vulkan → HIP zero-copy PyTorch output).
+- `dev.sh` — unified fast developer CLI: incremental shader/C++ rebuild (`build`), offline checks (`test`, `audit`), live v8.0 RTX-RT 2.0 GPU probe (`gpu`), 256-SPP Ground-Truth quality gate (`quality`), Kit regression probes (`kit`), Ubuntu 24.04 Docker plugin build (`docker`), and 6.2.0 sync checks (`sync-6.2`).
+- `probe-pathtracer-v8-rtxrt2.py` / `verify-pathtracer-quality.py` / `train-radeon-neural-denoiser.py` — `HdRadeonPathTracer v8.0/v8.1` RTX-RT 2.0 verification (SHaRC, TAAU/DLAA, 6-stage Wavefront SER, Specular ReSTIR, FP16 WMMA Neural Denoiser), 256-SPP unbiased MC Ground-Truth PSNR/blotch/TIR quality gate, and ROCm PyTorch WMMA weight trainer.
+- `probe-gpu-sensor-adapters.py` — live verification of drop-in `ISAAC_RADEON_SENSOR_COMPAT=1` `Camera` and `LidarRtx` adapters.
+- `probe-isaaclab-radeon-pathtracer-renderer.py` — live RX 7800 XT verification of the native kitless `RadeonPathTracerRenderer` backend in Isaac Lab `v3.0.0` / `v3.1.0` (`ISAAC_RADEON_RENDERER=pathtracer`, zero-BLAS-rebuild dynamic TLAS sync, 5-AOV Vulkan → HIP zero-copy PyTorch output).
 - `probe-radeon-pathtracer-v72-materialx-udim-1080p.py` — live RX 7800 XT verification of `HdRadeonPathTracer v7.2` MaterialX multi-hop node graphs, Multi-UV (`st0` + `st1`), `<UDIM>` multi-tile bindless lookup, and 1920×1080 12-light + glass ping-pong throughput.
 - `probe-radeon-pathtracer-multicam-zerocopy-rl.py` — live 4-camera × 5-AOV zero-copy `HdRadeonPathTracer v7.1` → ROCm HIP → PyTorch `cuda:0` Vision-RL CNN training probe via `compat/radeon_pathtracer_tensor_bridge.py`.
 
@@ -131,7 +136,7 @@ The reusable native backends live under `tools/` and the Kit-side adapters under
 
 Files named `patch-*`, early `probe-*`, `repair-*`, old Storm launch variants, and older provider-pipeline helpers record concrete compatibility investigations. Some are still invoked by workflows or build preparation; others are retained to explain/reproduce earlier fixes.
 
-Zero-reference superseded one-shot probes (early bundled-ROS 2 subscriber probes, early Storm/P17 experiments, and `run-provider-pipeline.sh`) have been moved cleanly into **`scripts/legacy/`** (23 files, preserved with relative-root paths intact and syntax-checked by `static-audit.sh`) to keep top-level `scripts/` focused on active entry points and CI gates.
+Zero-reference superseded one-shot probes (early bundled-ROS 2 subscriber probes, early Storm/P17/CUDA-Graph experiments, and `run-provider-pipeline.sh`) have been moved cleanly into **`scripts/legacy/`** (24 files, preserved with relative-root paths intact and syntax-checked by `static-audit.sh`) to keep top-level `scripts/` focused on active entry points and CI gates.
 
 They should be treated as **diagnostic implementation artifacts**, not as the preferred user-facing command surface.
 
