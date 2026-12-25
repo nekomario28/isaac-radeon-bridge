@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from _pathtracer_src import read_hydra_sources, read_vk_engine_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -106,7 +108,7 @@ def test_pathtracer_shader_compiles_with_glslang() -> None:
 
 
 def test_pathtracer_v2_engine_and_delegate_features() -> None:
-    hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+    hdr = read_vk_engine_sources()
     assert "0x1002" in hdr  # AMD vendor preference
     assert "0x747e" not in hdr.lower()  # Must support all RDNA2/3/3.5/4 GPUs, not hardcode RX 7800 XT
     assert "VK_KHR_RAY_QUERY_EXTENSION_NAME" in hdr
@@ -125,7 +127,7 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "initRestirGiSpatial" in hdr
     assert "ISAAC_RADEON_PT_RESTIR_GI_SPATIAL" in hdr
 
-    cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    cpp = read_hydra_sources()
     assert "hasStageUsdLuxLight" in cpp
     assert "ISAAC_RADEON_PATHTRACER_RESTIR_GI_SPV" in cpp
     assert "appendEmissiveMeshLights" in hdr
@@ -163,7 +165,7 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "stageIdsBuf_" in hdr
     assert "VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT" in hdr
 
-    cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    cpp = read_hydra_sources()
     assert "HioImage::OpenForReading" in cpp
     assert "ComputeTriangulatedFaceVaryingPrimvar" in cpp
     assert "computeGeometryHash" in cpp
@@ -458,7 +460,7 @@ def test_isaaclab_radeon_sitecustomize_hooks(monkeypatch) -> None:
 
 
 def test_pathtracer_v72_materialx_udim_pingpong_and_capi() -> None:
-    hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+    hdr = read_vk_engine_sources()
     assert "uv1Buf_" in hdr
     assert "udimTableBuf_" in hdr
     assert "uploadUdimTable(" in hdr
@@ -478,7 +480,7 @@ def test_pathtracer_v72_materialx_udim_pingpong_and_capi() -> None:
     assert "hasDiffuseEnergy" in denoise_glsl
     assert "runSpecFilter" in denoise_glsl
 
-    cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    cpp = read_hydra_sources()
     assert "<UDIM>" in cpp
     assert "ND_tiledimage" in cpp
     assert "ND_place2d" in cpp
@@ -588,7 +590,7 @@ def test_pathtracer_multiview_atlas_batching_and_tile_isolation() -> None:
         build_camera_matrices_glsl_batch,
     )
 
-    hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+    hdr = read_vk_engine_sources()
     assert "struct GpuViewCamera" in hdr
     assert "renderMultiViewPass(" in hdr
     assert "viewCamerasBuf_" in hdr
@@ -639,7 +641,7 @@ def test_docker_overlay_workflow_has_concurrency_guard() -> None:
 
 
 def test_pathtracer_pointinstancer_thread_safety_and_inplace_tlas() -> None:
-    hdr = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+    hdr = read_vk_engine_sources()
     assert "rebuildTlasInPlace(" in hdr
     assert "triMatDirty" in hdr
     assert "dcDirty" in hdr
@@ -648,7 +650,7 @@ def test_pathtracer_pointinstancer_thread_safety_and_inplace_tlas() -> None:
     capi = (ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
     assert "seenGeomKeys" in capi
 
-    cpp = (ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    cpp = read_hydra_sources()
     assert "populatedGeomKeys" in cpp
     assert "ComputeInstanceTransforms(SdfPath const& prototypeId) const" in cpp
     assert "translations.cdata()" in cpp

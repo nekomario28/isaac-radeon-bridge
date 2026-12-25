@@ -153,11 +153,11 @@ RUN cd /opt/isaac-radeon-bridge && \
     mkdir -p build/p17/shaders build/hd-radeon-pathtracer/plugin && \
     glslangValidator -V --target-env vulkan1.2 shaders/p17-ray-query.comp -o build/p17/shaders/ray-query.comp.spv && \
     for _shader in shaders/radeon-pathtracer*.comp; do \
-      glslangValidator -V --target-env vulkan1.2 "$_shader" -o "build/hd-radeon-pathtracer/$(basename "$_shader").spv"; \
+      glslangValidator -V --target-env vulkan1.2 -Ishaders "$_shader" -o "build/hd-radeon-pathtracer/$(basename "$_shader").spv"; \
     done && \
     cp -f build/hd-radeon-pathtracer/*.spv build/hd-radeon-pathtracer/plugin/ && \
     g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared -Wall -Wextra -Wno-missing-field-initializers \
-      -Iplugins/hdRadeonPathTracer -Icompat plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp \
+      -Iplugins/hdRadeonPathTracer -Icompat plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp plugins/hdRadeonPathTracer/pt_*.cpp \
       -Wl,-l:libvulkan.so.1 -ldl -lpthread -Wl,-z,defs \
       -o build/hd-radeon-pathtracer/plugin/libradeon_pathtracer_engine.so && \
     g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared -Wall -Wextra -Wpedantic \

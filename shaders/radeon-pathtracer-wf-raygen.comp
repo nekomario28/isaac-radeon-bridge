@@ -6,6 +6,9 @@
 // into RayQueue[0], initializes per-sample accumulators on s==0, and sets indirect dispatch args.
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/pbr_ggx.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -77,28 +80,6 @@ layout(push_constant) uniform WfPush {
     uint mode;
     uint maxRays;
 } uWf;
-
-const float PI = 3.14159265359;
-const float EPS = 1e-4;
-
-uint hashU32(uint v) {
-    v ^= v >> 16u;
-    v *= 0x7feb352du;
-    v ^= v >> 15u;
-    v *= 0x846ca68bu;
-    v ^= v >> 16u;
-    return v;
-}
-
-uint pcgNext(inout uint state) {
-    state = state * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-float rand01(inout uint rng) {
-    return float(pcgNext(rng)) * (1.0 / 4294967296.0);
-}
 
 float tentFilter(float u) {
     float x = 2.0 * u;

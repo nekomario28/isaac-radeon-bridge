@@ -17,6 +17,8 @@ from pathlib import Path
 
 import numpy as np
 
+from _pathtracer_src import read_hydra_sources, read_vk_engine_sources
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -235,12 +237,12 @@ class TestKitlessV2AndV73Contracts(unittest.TestCase):
         self.assertNotIn("elif str(RenderBufferKind.RGB) in outs:", py_src)
 
         # Bug #1 & #7 guards: Kit Hydra renderScale env/preset sync + scalingActive + depth zero-copy safety.
-        hydra_cpp = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        hydra_cpp = read_hydra_sources()
         self.assertIn('isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE"', hydra_cpp)
         self.assertIn("engine->setRenderScale(renderScale.load());", hydra_cpp)
         self.assertIn("(engine->renderScale() >= 0.999f)", hydra_cpp)
 
-        vk_hpp = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        vk_hpp = read_vk_engine_sources()
         self.assertIn("if (!std::isfinite(scale)) return;", vk_hpp)
         self.assertNotIn("(outDepth == nullptr)", vk_hpp)
         self.assertIn("traceMatchesOut", vk_hpp)
@@ -428,7 +430,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
     def test_wave2_semantic_lut_batch_unpack_and_capi_bounds_guards(self) -> None:
         renderer_py = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
         capi_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
-        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        vk_hpp = read_vk_engine_sources()
 
         # Bug #8: semantic LUT filters negative keys and checks upper bound instead of clamping OOB prim_ids to lut[-1]
         self.assertIn("valid = {int(k): int(v) for k, v in (prim_to_class_id or {}).items() if int(k) >= 0}", renderer_py)
@@ -562,7 +564,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("__atomic_compare_exchange_n(slot", shim_cpp)
 
     def test_rdna4_rdna35_unified_memory_and_p22_two_process_contracts(self) -> None:
-        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        vk_hpp = read_vk_engine_sources()
         self.assertIn("allocRes == VK_ERROR_OUT_OF_DEVICE_MEMORY && bonus != 0", vk_hpp)
         self.assertIn("vkDestroyBuffer(device_, b.buffer, nullptr);", vk_hpp)
 
@@ -653,7 +655,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertEqual(callers, ["compat/radeon_pathtracer_tensor_bridge.py"])
 
         # Enforce monotonic C++ renderTargetGen_ exposure on both C ABI and Hydra paths
-        hydra_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        hydra_cpp = read_hydra_sources()
         renderer_py = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
         self.assertIn("hdRadeonPathTracerAovGeneration", hydra_cpp)
         self.assertIn("rpt_aov_generation", renderer_py)
@@ -882,7 +884,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("rpt_set_camera_clip_range", capi_h)
         self.assertIn("rpt_device_pci_bus_id", capi_h)
 
-        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        vk_hpp = read_vk_engine_sources()
         self.assertIn('#include "radeon_env.hpp"', vk_hpp)
         self.assertIn("VK_EXT_PCI_BUS_INFO_EXTENSION_NAME", vk_hpp)
         self.assertIn("isaac_radeon_trace_event", vk_hpp)
@@ -891,7 +893,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn('#include "radeon_trace.h"', oidn_hpp)
         self.assertIn("hip_selftest_failed", oidn_hpp)
 
-        hydra_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        hydra_cpp = read_hydra_sources()
         self.assertIn("hdRadeonPathTracerDevicePciBusId", hydra_cpp)
         self.assertIn("isaac_radeon::envFloat", hydra_cpp)
 
@@ -924,9 +926,9 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertNotIn("float newM1 = max(mom.x + alphaD * dl, 0.0);", rgi_src)
 
     def test_oidn_scaled_checkpoint_stability_and_cpp_env_hygiene(self) -> None:
-        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        vk_hpp = read_vk_engine_sources()
         oidn_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/oidn_denoiser.hpp").read_text(encoding="utf-8")
-        hydra_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        hydra_cpp = read_hydra_sources()
         env_hpp = (REPO_ROOT / "compat/radeon_env.hpp").read_text(encoding="utf-8")
 
         # OIDN must run at traceW x traceH (never thrash ensureRenderTargets) and never run into a void without CPU color output
@@ -1003,8 +1005,8 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertFalse(mod.evaluate_gpu_determinism(art_ok, art_nondet)["passed"])
 
     def test_warehouse_mdl_bindless_blas_and_newton_compat_invariants(self) -> None:
-        hydra_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
-        vk_hpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        hydra_cpp = read_hydra_sources()
+        vk_hpp = read_vk_engine_sources()
         shader_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
         cmake_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/CMakeLists.txt").read_text(encoding="utf-8")
         ubuntu_sh = (REPO_ROOT / "scripts/build-ubuntu-pathtracer-docker.sh").read_text(encoding="utf-8")
@@ -1498,7 +1500,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         pt_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
         den_src = (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
         aa_src = (REPO_ROOT / "shaders/radeon-pathtracer-aa.comp").read_text(encoding="utf-8")
-        vk_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
+        vk_src = read_vk_engine_sources()
 
         # 1. Macro-blended G-buffer normal prevents high-frequency bump maps from shattering SVGF/temporal reprojection
         self.assertIn("vec3 Nmacro = Nface;", pt_src)
@@ -1517,8 +1519,8 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("const float blend = (nextAccumSamples < 64u)", vk_src)
 
         # 6. Outdoor DistantLight-only scenes in kitless renderer must preserve sky dome tint (matching HdRadeonPathTracer)
-        il_src = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
-        self.assertIn("if lights and not has_dome and not has_distant:", il_src)
+        usd_extract_src = (REPO_ROOT / "compat/radeon_renderer/usd_extract.py").read_text(encoding="utf-8")
+        self.assertIn("if lights and not has_dome and not has_distant:", usd_extract_src)
 
         # 7. RadeonCamera.initialize() must never overwrite existing non-Camera prims (e.g. Xform/OmniLidar) or clobber their pose
         sens_src = (REPO_ROOT / "compat/python/isaac_radeon_sensors.py").read_text(encoding="utf-8")
@@ -1531,8 +1533,8 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         den_src = (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
         gi_src = (REPO_ROOT / "shaders/radeon-pathtracer-restir-gi.comp").read_text(encoding="utf-8")
         aa_src = (REPO_ROOT / "shaders/radeon-pathtracer-aa.comp").read_text(encoding="utf-8")
-        vk_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
-        cpp_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        vk_src = read_vk_engine_sources()
+        cpp_src = read_hydra_sources()
 
         # 1. SVGF Pass-0 fixes: variance read from moments (never histLen), exact scalar-luma variance,
         #    projective 1/z tangent-plane depth for oblique floors, Pass-0 neighbor firefly clamp, frosted glass support.

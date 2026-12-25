@@ -10,6 +10,9 @@
 //  - mode 5: Full trace-res Velocity Motion Blur + Additive Bloom + Auto-Exposure composite
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/color_math.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -62,17 +65,6 @@ shared uint sHist[64];
 const float kMinLogLum = -8.0;
 const float kMaxLogLum = 8.0;
 const float kInvLogRange = 1.0 / (kMaxLogLum - kMinLogLum);
-
-vec3 sanitizeHdr(vec3 c) {
-    return vec3(
-        (isnan(c.r) || isinf(c.r)) ? 0.0 : clamp(c.r, 0.0, 65504.0),
-        (isnan(c.g) || isinf(c.g)) ? 0.0 : clamp(c.g, 0.0, 65504.0),
-        (isnan(c.b) || isinf(c.b)) ? 0.0 : clamp(c.b, 0.0, 65504.0));
-}
-
-float luma(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
 
 // Karis-weighted soft-knee HDR bright-pass suppresses 1-pixel specular firefly flicker
 vec3 bloomPrefilter(vec3 c, float thresh) {

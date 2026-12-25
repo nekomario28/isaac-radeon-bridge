@@ -11,51 +11,13 @@
 
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/common_structs.glsl"
+#include "include/pbr_ggx.glsl"
+#include "include/radiance_cache.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
-struct InstanceData {
-    uint indexOffset;
-    uint vertexOffset;
-    uint materialId;
-    uint flags;
-    vec4 normalRow0;
-    vec4 normalRow1;
-    vec4 normalRow2;
-    vec4 modelRow0;
-    vec4 modelRow1;
-    vec4 modelRow2;
-    vec4 prevModelRow0;
-    vec4 prevModelRow1;
-    vec4 prevModelRow2;
-};
-
-struct MaterialData {
-    vec4 albedoMetallic;
-    vec4 roughnessIorTrans;
-    vec4 emissiveStrength;
-    vec4 glassTintPad;
-    ivec4 texIds;
-    int opacityTexId;
-    float opacityConst;
-    float opacityThreshold;
-    uint opacityFlags;
-    vec4 uvXform[10];
-    vec4 coatParams;
-    vec4 anisoParams;
-    vec4 sssColorWeight;
-    vec4 sheenColorRough;
-    ivec4 extraTexIds;
-    vec4 extraParams;
-};
-
-struct LightData {
-    vec4 posDirType;
-    vec4 colorIntensity;
-    vec4 sizeParams;
-    vec4 rightVec;
-    vec4 upVec;
-};
 
 layout(std140, binding = 0, set = 0) uniform CameraParams {
     mat4 invView;
@@ -129,106 +91,17 @@ layout(push_constant) uniform WfPush {
     uint maxShadowRays;
 } uWf;
 
-const float PI = 3.14159265359;
-const float INV_PI = 0.31830988618;
-const float EPS = 1e-4;
-const uint kRcTableMask = 262143u;
-
-uint hashU32(uint v) {
-    v ^= v >> 16u;
-    v *= 0x7feb352du;
-    v ^= v >> 15u;
-    v *= 0x846ca68bu;
-    v ^= v >> 16u;
-    return v;
-}
-
-uint pcgNext(inout uint state) {
-    state = state * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-float rand01(inout uint rng) {
-    return float(pcgNext(rng)) * (1.0 / 4294967296.0);
-}
-
-void buildBasis(vec3 n, out vec3 t, out vec3 b) {
-    float s = (n.z >= 0.0) ? 1.0 : -1.0;
-    float a = -1.0 / (s + n.z);
-    float c = n.x * n.y * a;
-    t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
-    b = vec3(c, s + n.y * n.y * a, -n.y);
-}
-
-vec3 F_Schlick(float cosTheta, vec3 F0) {
-    return F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
-}
-
-float D_GGX(float NdotH, float alpha) {
-    float a2 = alpha * alpha;
-    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * d * d, 1e-7);
-}
-
-float G1_GGX(float NdotX, float alpha) {
-    float a2 = alpha * alpha;
-    float denom = NdotX + sqrt(a2 + (1.0 - a2) * NdotX * NdotX);
-    return (2.0 * NdotX) / max(denom, 1e-7);
-}
-
-vec3 sampleCosineHemisphere(vec3 N, inout uint rng) {
-    float u1 = rand01(rng);
-    float u2 = rand01(rng);
-    float r = sqrt(u1);
-    float phi = 2.0 * PI * u2;
-    vec3 t, b;
-    buildBasis(N, t, b);
-    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + N * sqrt(max(1.0 - u1, 0.0)));
-}
-
-vec3 sampleGGX_VNDF(vec3 N, vec3 V, float alpha, inout uint rng) {
-    vec3 t, b;
-    buildBasis(N, t, b);
-    vec3 Ve = vec3(dot(V, t), dot(V, b), max(dot(V, N), 1e-4));
-    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
-    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
-    vec3 T1 = (lensq > 1e-7) ? (vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq)) : vec3(1.0, 0.0, 0.0);
-    vec3 T2 = cross(Vh, T1);
-    float r = sqrt(rand01(rng));
-    float phi = 2.0 * PI * rand01(rng);
-    float t1 = r * cos(phi);
-    float t2 = r * sin(phi);
-    float s = 0.5 * (1.0 + Vh.z);
-    t2 = (1.0 - s) * sqrt(max(1.0 - t1 * t1, 0.0)) + s * t2;
-    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
-    vec3 Ne = normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
-    return normalize(t * Ne.x + b * Ne.y + N * Ne.z);
-}
-
 vec3 rcQuery(vec3 P, vec3 N, vec3 camPos, out bool valid) {
     valid = false;
-    float camDist = length(P - camPos);
-    uint lod = uint(clamp(int(floor(log2(max(camDist * 0.35, 1.0)))), 0, 7));
-    float voxelSize = 0.12 * exp2(float(lod));
-    vec3 pShifted = P + N * (0.15 * voxelSize) + vec3(0.137, 0.271, 0.419) * voxelSize;
-    ivec3 cell = ivec3(floor(pShifted / voxelSize));
-    vec3 an = abs(N);
-    uint nFace = (an.x >= an.y && an.x >= an.z)
-        ? (N.x >= 0.0 ? 0u : 1u)
-        : ((an.y >= an.z) ? (N.y >= 0.0 ? 2u : 3u) : (N.z >= 0.0 ? 4u : 5u));
-    uint h1 = hashU32(uint(cell.x) * 73856093u ^ hashU32(uint(cell.y) * 19349663u ^ hashU32(uint(cell.z) * 83492791u)));
-    uint h2 = hashU32(h1 ^ ((lod << 3u) | nFace));
-    uint slot = h2 & kRcTableMask;
-    uint tag = hashU32(h1 ^ (uint(cell.x) + uint(cell.y) * 31u + uint(cell.z) * 997u) ^ ((lod + 1u) * 2654435761u) ^ (nFace * 1597334677u));
-    tag = (tag == 0u) ? 1u : tag;
+    uint slot, tag;
+    rcCellSlotTag(P, N, camPos, slot, tag);
     if (rcTags[slot].x != tag) return vec3(0.0);
     vec4 entry = rcRead[slot];
     if (entry.a < 2.0) return vec3(0.0);
     vec3 rad = entry.rgb;
     if (any(isnan(rad)) || any(isinf(rad))) return vec3(0.0);
     valid = true;
-    return clamp(rad, vec3(0.0), vec3(32.0));
+    return clamp(rad, vec3(0.0), kRcMaxRadiance);
 }
 
 void atomicAddRgbQ12(uint qSlot, vec3 c) {

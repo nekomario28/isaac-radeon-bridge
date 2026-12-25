@@ -6,6 +6,9 @@
 // multi-bounce diffuse radiance cache with tag verification and idle-cell eviction.
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/radiance_cache.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -55,7 +58,7 @@ void main() {
     float prevConf = prev.a;
 
     if (acc.w > 0u && accumTag != 0u) {
-        float invScale = 1.0 / (1024.0 * float(acc.w));
+        float invScale = 1.0 / (kRcQ10Scale * float(acc.w));
         vec3 newRad = clamp(vec3(acc.xyz) * invScale, vec3(0.0), vec3(64.0));
         vec3 resolved;
         float newConf;

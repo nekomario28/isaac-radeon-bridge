@@ -10,6 +10,9 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/color_math.glsl"
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -84,27 +87,6 @@ shared vec3 sSpecAlb[16];
 shared vec3 sEmit[16];
 shared float sIsSky[16];
 shared float sIsMirror[16];
-
-vec3 sanitizeHdr(vec3 x) {
-    return vec3(
-        (isnan(x.r) || isinf(x.r)) ? 0.0 : clamp(x.r, 0.0, 65504.0),
-        (isnan(x.g) || isinf(x.g)) ? 0.0 : clamp(x.g, 0.0, 65504.0),
-        (isnan(x.b) || isinf(x.b)) ? 0.0 : clamp(x.b, 0.0, 65504.0));
-}
-
-vec3 acesToneMap(vec3 x) {
-    x = sanitizeHdr(x);
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
-float luma(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
 
 void computeBilateralDisk(
     ivec2 p,

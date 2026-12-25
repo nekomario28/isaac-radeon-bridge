@@ -7,63 +7,58 @@ project(hdRadeonPathTracer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+find_program(CCACHE_PROGRAM ccache)
+if(CCACHE_PROGRAM AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+endif()
+
 set(ISAAC_RADEON_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 include("${ISAAC_RADEON_REPO_ROOT}/cmake/IsaacUsdRuntime.cmake")
 isaac_require_usd_libs(usd_ar usd_hd usd_hf usd_hgi usd_hio usd_plug usd_sdf usd_sdr usd_tf usd_usd usd_usdShade usd_usdUtils usd_vt usd_gf usd_python usd_boost)
 
-if(NOT DEFINED RADEON_PT_SPV_PATH)
-    set(RADEON_PT_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_DENOISE_SPV_PATH)
-    set(RADEON_PT_DENOISE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-denoise.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_AA_SPV_PATH)
-    set(RADEON_PT_AA_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-aa.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_RESTIR_GI_SPV_PATH)
-    set(RADEON_PT_RESTIR_GI_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-restir-gi.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_RC_RESOLVE_SPV_PATH)
-    set(RADEON_PT_RC_RESOLVE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-rc-resolve.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_POST_SPV_PATH)
-    set(RADEON_PT_POST_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-post.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_TAAU_SPV_PATH)
-    set(RADEON_PT_TAAU_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-taau.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_RESTIR_SPEC_SPV_PATH)
-    set(RADEON_PT_RESTIR_SPEC_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-restir-spec.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_NEURAL_WMMA_SPV_PATH)
-    set(RADEON_PT_NEURAL_WMMA_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-neural-wmma.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_NEURAL_ALU_SPV_PATH)
-    set(RADEON_PT_NEURAL_ALU_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-neural-alu.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_WF_RAYGEN_SPV_PATH)
-    set(RADEON_PT_WF_RAYGEN_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-raygen.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_WF_INTERSECT_SPV_PATH)
-    set(RADEON_PT_WF_INTERSECT_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-intersect.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_WF_SORT_SPV_PATH)
-    set(RADEON_PT_WF_SORT_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-sort.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_WF_SHADE_SPV_PATH)
-    set(RADEON_PT_WF_SHADE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-shade.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_WF_SHADOW_SPV_PATH)
-    set(RADEON_PT_WF_SHADOW_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-shadow.comp.spv")
-endif()
-if(NOT DEFINED RADEON_PT_WF_RESOLVE_SPV_PATH)
-    set(RADEON_PT_WF_RESOLVE_SPV_PATH "${CMAKE_BINARY_DIR}/radeon-pathtracer-wf-resolve.comp.spv")
-endif()
+# Auto-discover all Path Tracer compute shaders (single source of truth: shaders/radeon-pathtracer*.comp)
+file(GLOB RADEON_PT_SHADERS CONFIGURE_DEPENDS "${ISAAC_RADEON_REPO_ROOT}/shaders/radeon-pathtracer*.comp")
+list(SORT RADEON_PT_SHADERS)
+
+set(RADEON_PT_COPY_CMDS
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/plugInfo.json"
+        "${CMAKE_BINARY_DIR}/plugin/plugInfo.json"
+)
+foreach(_shader_src ${RADEON_PT_SHADERS})
+    get_filename_component(_shader_name "${_shader_src}" NAME)
+    set(_spv_in "${CMAKE_BINARY_DIR}/${_shader_name}.spv")
+    list(APPEND RADEON_PT_COPY_CMDS
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_spv_in}"
+            "${CMAKE_BINARY_DIR}/plugin/${_shader_name}.spv"
+    )
+endforeach()
+
+# Collect all Path Tracer engine implementation units (compiled ONCE via OBJECT library)
+file(GLOB RADEON_PT_ENGINE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/pt_*.cpp")
+list(SORT RADEON_PT_ENGINE_SOURCES)
+file(GLOB RADEON_PT_HYDRA_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/hydra_*.cpp")
+list(SORT RADEON_PT_HYDRA_SOURCES)
+
+add_library(pathtracer_core_obj OBJECT ${RADEON_PT_ENGINE_SOURCES})
+set_target_properties(pathtracer_core_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(pathtracer_core_obj PRIVATE -O3 -Wall -Wextra -Wno-missing-field-initializers)
+target_include_directories(pathtracer_core_obj PRIVATE "${CMAKE_CURRENT_LIST_DIR}" "${ISAAC_RADEON_REPO_ROOT}/compat")
+target_include_directories(pathtracer_core_obj SYSTEM PRIVATE "${ISAAC_RADEON_REPO_ROOT}/_deps/Vulkan-Headers/include")
 
 add_library(
     hdRadeonPathTracer
     SHARED
         hdRadeonPathTracer.cpp
+        ${RADEON_PT_HYDRA_SOURCES}
+        $<TARGET_OBJECTS:pathtracer_core_obj>
+)
+
+target_precompile_headers(
+    hdRadeonPathTracer
+    PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/hydra_usd_pch.hpp"
 )
 
 target_compile_definitions(
@@ -88,6 +83,11 @@ target_include_directories(
     PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}"
         "${ISAAC_RADEON_REPO_ROOT}/compat"
+)
+# System includes silence 1,000+ lines of third-party OpenUSD/Boost/Python header warnings
+target_include_directories(
+    hdRadeonPathTracer
+    SYSTEM PRIVATE
         "${ISAAC_RADEON_REPO_ROOT}/_deps/Vulkan-Headers/include"
         "${USD_DEV_ROOT}/include"
         "${PY_INCLUDE_DIR}"
@@ -151,57 +151,7 @@ endif()
 add_custom_command(
     TARGET hdRadeonPathTracer
     POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy
-        "${CMAKE_CURRENT_SOURCE_DIR}/plugInfo.json"
-        "${CMAKE_BINARY_DIR}/plugin/plugInfo.json"
-    COMMAND ${CMAKE_COMMAND} -E copy
-        "${RADEON_PT_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy
-        "${RADEON_PT_DENOISE_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-denoise.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy
-        "${RADEON_PT_AA_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-aa.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy
-        "${RADEON_PT_RESTIR_GI_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-restir-gi.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_RC_RESOLVE_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-rc-resolve.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_POST_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-post.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_TAAU_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-taau.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_RESTIR_SPEC_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-restir-spec.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_NEURAL_WMMA_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-neural-wmma.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_NEURAL_ALU_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-neural-alu.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_WF_RAYGEN_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-raygen.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_WF_INTERSECT_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-intersect.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_WF_SORT_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-sort.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_WF_SHADE_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-shade.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_WF_SHADOW_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-shadow.comp.spv"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${RADEON_PT_WF_RESOLVE_SPV_PATH}"
-        "${CMAKE_BINARY_DIR}/plugin/radeon-pathtracer-wf-resolve.comp.spv"
+    ${RADEON_PT_COPY_CMDS}
 )
 
 # Standalone zero-USD / zero-Kit C ABI library for direct Isaac Lab v3.0.0 integration
@@ -209,6 +159,7 @@ add_library(
     radeon_pathtracer_engine
     SHARED
         radeon_pathtracer_capi.cpp
+        $<TARGET_OBJECTS:pathtracer_core_obj>
 )
 
 target_compile_options(
@@ -225,6 +176,10 @@ target_include_directories(
     PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}"
         "${ISAAC_RADEON_REPO_ROOT}/compat"
+)
+target_include_directories(
+    radeon_pathtracer_engine
+    SYSTEM PRIVATE
         "${ISAAC_RADEON_REPO_ROOT}/_deps/Vulkan-Headers/include"
 )
 

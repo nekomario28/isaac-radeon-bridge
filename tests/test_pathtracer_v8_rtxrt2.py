@@ -56,14 +56,13 @@ def test_build_and_packaging_scripts_cover_all_v8_shaders():
     pkg_sh = (REPO_ROOT / "scripts" / "package-prebuilt-bundle.sh").read_text(encoding="utf-8")
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile.isaac-radeon-overlay").read_text(encoding="utf-8")
 
-    for name in EXPECTED_V8_SHADERS:
-        assert name in ensure_sh, f"{name} missing from ensure-hd-radeon-pathtracer.sh"
-        assert f"{name}.spv" in cmake_txt, f"{name}.spv missing from CMakeLists.txt"
-
+    # All build/packaging scripts use single-source glob discovery (no manual 16-file drift)
+    assert "radeon-pathtracer*.comp" in ensure_sh
+    assert "radeon-pathtracer*.comp" in cmake_txt
     assert "radeon-pathtracer*.comp" in docker_build
     assert "radeon-pathtracer*.comp" in dockerfile
     assert "*.spv" in pkg_sh
-    assert "neural_denoise_weights.hpp" in ensure_sh
+    assert "plugins/hdRadeonPathTracer/*.hpp" in ensure_sh or "neural_denoise_weights.hpp" in ensure_sh
 
 
 def test_neural_denoiser_weight_table_exact_816_finite_fp16_values():
@@ -104,8 +103,10 @@ def test_env_catalog_registers_all_v8_pathtracer_controls():
 
 
 def test_engine_wires_coop_matrix_wavefront_restir_spec_and_stats():
-    vk_hpp = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
-    hydra_cpp = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+    from _pathtracer_src import read_hydra_sources, read_vk_engine_sources
+
+    vk_hpp = read_vk_engine_sources()
+    hydra_cpp = read_hydra_sources()
     for sym in (
         "VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME",
         "vkCmdDispatchIndirect",

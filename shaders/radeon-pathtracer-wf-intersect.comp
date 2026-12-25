@@ -8,43 +8,12 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/common_structs.glsl"
+#include "include/pbr_ggx.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
-struct InstanceData {
-    uint indexOffset;
-    uint vertexOffset;
-    uint materialId;
-    uint flags;
-    vec4 normalRow0;
-    vec4 normalRow1;
-    vec4 normalRow2;
-    vec4 modelRow0;
-    vec4 modelRow1;
-    vec4 modelRow2;
-    vec4 prevModelRow0;
-    vec4 prevModelRow1;
-    vec4 prevModelRow2;
-};
-
-struct MaterialData {
-    vec4 albedoMetallic;
-    vec4 roughnessIorTrans;
-    vec4 emissiveStrength;
-    vec4 glassTintPad;
-    ivec4 texIds;
-    int opacityTexId;
-    float opacityConst;
-    float opacityThreshold;
-    uint opacityFlags;
-    vec4 uvXform[10];
-    vec4 coatParams;
-    vec4 anisoParams;
-    vec4 sssColorWeight;
-    vec4 sheenColorRough;
-    ivec4 extraTexIds;
-    vec4 extraParams;
-};
 
 layout(binding = 0, set = 0) uniform accelerationStructureEXT uTlas;
 
@@ -117,9 +86,6 @@ layout(push_constant) uniform WfPush {
     uint curQueueParity; // 0 => read rayCount0, 1 => read rayCount1
     uint maxRays;
 } uWf;
-
-const float PI = 3.14159265359;
-const float EPS = 1e-4;
 
 vec3 evalSky(vec3 dir) {
     int envTexId = uCam.hdriParams.x;

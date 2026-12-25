@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+from _pathtracer_src import read_hydra_sources, read_vk_engine_sources
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPAT_PY = REPO_ROOT / "compat" / "python"
 if str(COMPAT_PY) not in sys.path:
@@ -40,8 +42,8 @@ class TestHdRadeonPathTracerV4Contracts(unittest.TestCase):
         self.assertIn("specStd", den)
 
     def test_vk_engine_and_delegate_have_curves_points_and_portable_rpath(self) -> None:
-        vk = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_vk.hpp").read_text(encoding="utf-8")
-        hd = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "hdRadeonPathTracer.cpp").read_text(encoding="utf-8")
+        vk = read_vk_engine_sources()
+        hd = read_hydra_sources()
         cm = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "CMakeLists.txt").read_text(encoding="utf-8")
 
         self.assertIn("static_assert(sizeof(GpuCameraParams) == 480);", vk)

@@ -35,165 +35,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PLUGIN_DIR = REPO_ROOT / "build" / "hd-radeon-pathtracer" / "plugin"
 DEFAULT_OUT_HEADER = REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "neural_denoise_weights.hpp"
 
+sys.path.insert(0, str(REPO_ROOT / "compat" / "python"))
 
-class RptMeshDesc(ctypes.Structure):
-    _fields_ = [
-        ("geometry_key", ctypes.c_uint64),
-        ("positions", ctypes.POINTER(ctypes.c_float)),
-        ("normals", ctypes.POINTER(ctypes.c_float)),
-        ("uvs", ctypes.POINTER(ctypes.c_float)),
-        ("uvs1", ctypes.POINTER(ctypes.c_float)),
-        ("display_colors", ctypes.POINTER(ctypes.c_float)),
-        ("num_verts", ctypes.c_uint32),
-        ("indices", ctypes.POINTER(ctypes.c_uint32)),
-        ("num_indices", ctypes.c_uint32),
-        ("material_id", ctypes.c_uint32),
-        ("material_bound", ctypes.c_int32),
-        ("prim_id", ctypes.c_int32),
-        ("instance_id", ctypes.c_int32),
-        ("transform", ctypes.c_float * 12),
-    ]
-
-
-class RptMaterialDesc(ctypes.Structure):
-    _fields_ = [
-        ("albedo", ctypes.c_float * 3),
-        ("metallic", ctypes.c_float),
-        ("roughness", ctypes.c_float),
-        ("ior", ctypes.c_float),
-        ("transmission", ctypes.c_float),
-        ("clearcoat", ctypes.c_float),
-        ("emissive", ctypes.c_float * 3),
-        ("emissive_strength", ctypes.c_float),
-        ("tex_ids", ctypes.c_int32 * 4),
-        ("opacity_tex_id", ctypes.c_int32),
-        ("emissive_tex_id", ctypes.c_int32),
-        ("ao_tex_id", ctypes.c_int32),
-        ("opacity_flags", ctypes.c_uint32),
-        ("opacity_const", ctypes.c_float),
-        ("opacity_threshold", ctypes.c_float),
-        ("bump_factor", ctypes.c_float),
-        ("ao_strength", ctypes.c_float),
-    ]
-
-
-class RptLightDesc(ctypes.Structure):
-    _fields_ = [
-        ("pos_dir", ctypes.c_float * 3),
-        ("type", ctypes.c_float),
-        ("color", ctypes.c_float * 3),
-        ("intensity", ctypes.c_float),
-        ("size_params", ctypes.c_float * 4),
-        ("right_vec", ctypes.c_float * 4),
-        ("up_vec", ctypes.c_float * 4),
-    ]
-
-
-def _make_mat(rgb, rough=0.7, metal=0.0, trans=0.0, ior=1.5, coat=0.0, emissive=(0, 0, 0), estr=0.0):
-    m = RptMaterialDesc()
-    m.albedo[:] = rgb
-    m.metallic = metal
-    m.roughness = rough
-    m.ior = ior
-    m.transmission = trans
-    m.clearcoat = coat
-    m.emissive[:] = emissive
-    m.emissive_strength = estr
-    m.opacity_const = 1.0
-    m.tex_ids[:] = [-1, -1, -1, -1]
-    m.opacity_tex_id = -1
-    m.emissive_tex_id = -1
-    m.ao_tex_id = -1
-    return m
-
-
-def _make_quad(p0, p1, p2, p3, n):
-    return (
-        np.array([p0, p1, p2, p3], np.float32),
-        np.array([n, n, n, n], np.float32),
-        np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32),
-        np.array([0, 1, 2, 0, 2, 3], np.uint32),
-    )
-
-
-def _make_sphere(cx, cy, cz, r, segs=24, rings=16):
-    verts, norms, uvs, idx = [], [], [], []
-    for j in range(rings + 1):
-        theta = (j / rings) * math.pi
-        for i in range(segs + 1):
-            phi = (i / segs) * 2.0 * math.pi
-            nx, ny, nz = math.sin(theta) * math.cos(phi), math.cos(theta), math.sin(theta) * math.sin(phi)
-            verts.append([cx + r * nx, cy + r * ny, cz + r * nz])
-            norms.append([nx, ny, nz])
-            uvs.append([i / segs, j / rings])
-    for j in range(rings):
-        for i in range(segs):
-            a = j * (segs + 1) + i
-            b = a + 1
-            c = a + (segs + 1)
-            d = c + 1
-            idx.extend([a, b, d, a, d, c])
-    return (
-        np.array(verts, np.float32),
-        np.array(norms, np.float32),
-        np.array(uvs, np.float32),
-        np.array(idx, np.uint32),
-    )
-
-
-def _make_box(cx, cy, cz, sx, sy, sz):
-    hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
-    faces = [
-        ([cx - hx, cy - hy, cz + hz], [cx + hx, cy - hy, cz + hz], [cx + hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz + hz], [0, 0, 1]),
-        ([cx + hx, cy - hy, cz - hz], [cx - hx, cy - hy, cz - hz], [cx - hx, cy + hy, cz - hz], [cx + hx, cy + hy, cz - hz], [0, 0, -1]),
-        ([cx - hx, cy - hy, cz - hz], [cx - hx, cy - hy, cz + hz], [cx - hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz - hz], [-1, 0, 0]),
-        ([cx + hx, cy - hy, cz + hz], [cx + hx, cy - hy, cz - hz], [cx + hx, cy + hy, cz - hz], [cx + hx, cy + hy, cz + hz], [1, 0, 0]),
-        ([cx - hx, cy + hy, cz + hz], [cx + hx, cy + hy, cz + hz], [cx + hx, cy + hy, cz - hz], [cx - hx, cy + hy, cz - hz], [0, 1, 0]),
-        ([cx - hx, cy - hy, cz - hz], [cx + hx, cy - hy, cz - hz], [cx + hx, cy - hy, cz + hz], [cx - hx, cy - hy, cz + hz], [0, -1, 0]),
-    ]
-    vs, ns, uvs, idxs = [], [], [], []
-    for k, (p0, p1, p2, p3, n) in enumerate(faces):
-        vs.extend([p0, p1, p2, p3])
-        ns.extend([n, n, n, n])
-        uvs.extend([[0, 0], [1, 0], [1, 1], [0, 1]])
-        b = k * 4
-        idxs.extend([b, b + 1, b + 2, b, b + 2, b + 3])
-    return (
-        np.array(vs, np.float32),
-        np.array(ns, np.float32),
-        np.array(uvs, np.float32),
-        np.array(idxs, np.uint32),
-    )
-
-
-def _make_cam(w, h, eye, tgt, fovy_deg=48.0):
-    eye = np.array(eye, np.float64)
-    tgt = np.array(tgt, np.float64)
-    up = np.array([0.0, 1.0, 0.0], np.float64)
-    fwd = tgt - eye
-    fwd /= np.linalg.norm(fwd)
-    right = np.cross(fwd, up)
-    right /= np.linalg.norm(right)
-    tu = np.cross(right, fwd)
-    c2w = np.eye(4, dtype=np.float64)
-    c2w[:3, 0] = right
-    c2w[:3, 1] = tu
-    c2w[:3, 2] = -fwd
-    c2w[:3, 3] = eye
-    w2c = np.linalg.inv(c2w)
-    t = 1.0 / math.tan(math.radians(fovy_deg) * 0.5)
-    n, f = 0.05, 100.0
-    proj = np.zeros((4, 4), dtype=np.float64)
-    proj[0, 0] = t / (w / h)
-    proj[1, 1] = t
-    proj[2, 2] = -(f + n) / (f - n)
-    proj[2, 3] = -(2.0 * f * n) / (f - n)
-    proj[3, 2] = -1.0
-    return (
-        np.ascontiguousarray(c2w.T, dtype=np.float32),
-        np.ascontiguousarray(np.linalg.inv(proj).T, dtype=np.float32),
-        np.ascontiguousarray((proj @ w2c).T, dtype=np.float32),
-    )
+from rpt_primitives import (  # noqa: E402  (canonical C ABI structs + mesh/camera helpers)
+    RptLightDesc,
+    RptMaterialDesc,
+    RptMeshDesc,
+    bind_rpt_core_api,
+    make_box,
+    make_camera_matrices,
+    make_material,
+    make_quad,
+    make_sphere,
+)
 
 
 def _inv_aces(srgb_u8: np.ndarray) -> np.ndarray:
@@ -214,23 +68,23 @@ def build_training_scenes():
 
     # Scene 0: Classic Cornell Box + Gold, Chrome, Glass spheres + Glossy floor
     mats0 = [
-        _make_mat((0.75, 0.75, 0.75), 0.85),
-        _make_mat((0.78, 0.12, 0.10), 0.82),
-        _make_mat((0.12, 0.72, 0.18), 0.82),
-        _make_mat((0.88, 0.70, 0.28), 0.16, 1.0),
-        _make_mat((0.92, 0.94, 0.96), 0.08, 1.0),
-        _make_mat((0.95, 0.98, 1.00), 0.03, 0.0, 1.0, 1.5),
-        _make_mat((0.25, 0.30, 0.38), 0.22, 0.25, coat=0.6),
+        make_material((0.75, 0.75, 0.75), 0.85),
+        make_material((0.78, 0.12, 0.10), 0.82),
+        make_material((0.12, 0.72, 0.18), 0.82),
+        make_material((0.88, 0.70, 0.28), 0.16, 1.0),
+        make_material((0.92, 0.94, 0.96), 0.08, 1.0),
+        make_material((0.95, 0.98, 1.00), 0.03, 0.0, 1.0, 1.5),
+        make_material((0.25, 0.30, 0.38), 0.22, 0.25, coat=0.6),
     ]
     geoms0 = [
-        (_make_quad([-3, 0, -3], [3, 0, -3], [3, 0, 3], [-3, 0, 3], [0, 1, 0]), 6),
-        (_make_quad([-3, 4, -3], [-3, 4, 3], [3, 4, 3], [3, 4, -3], [0, -1, 0]), 0),
-        (_make_quad([-3, 0, -3], [-3, 4, -3], [3, 4, -3], [3, 0, -3], [0, 0, 1]), 0),
-        (_make_quad([-3, 0, 3], [-3, 4, 3], [-3, 4, -3], [-3, 0, -3], [1, 0, 0]), 1),
-        (_make_quad([3, 0, -3], [3, 4, -3], [3, 4, 3], [3, 0, 3], [-1, 0, 0]), 2),
-        (_make_sphere(-1.35, 0.85, -0.5, 0.85), 3),
-        (_make_sphere(0.0, 0.75, -1.2, 0.75), 4),
-        (_make_sphere(1.35, 0.85, -0.3, 0.85), 5),
+        (make_quad([-3, 0, -3], [3, 0, -3], [3, 0, 3], [-3, 0, 3], [0, 1, 0]), 6),
+        (make_quad([-3, 4, -3], [-3, 4, 3], [3, 4, 3], [3, 4, -3], [0, -1, 0]), 0),
+        (make_quad([-3, 0, -3], [-3, 4, -3], [3, 4, -3], [3, 0, -3], [0, 0, 1]), 0),
+        (make_quad([-3, 0, 3], [-3, 4, 3], [-3, 4, -3], [-3, 0, -3], [1, 0, 0]), 1),
+        (make_quad([3, 0, -3], [3, 4, -3], [3, 4, 3], [3, 0, 3], [-1, 0, 0]), 2),
+        (make_sphere(-1.35, 0.85, -0.5, 0.85), 3),
+        (make_sphere(0.0, 0.75, -1.2, 0.75), 4),
+        (make_sphere(1.35, 0.85, -0.3, 0.85), 5),
     ]
     l0 = RptLightDesc()
     l0.pos_dir[:] = [0, 3.92, 0]
@@ -244,19 +98,19 @@ def build_training_scenes():
 
     # Scene 1: Industrial Blocks + Rough Metals + Sharp Shadow Edges
     mats1 = [
-        _make_mat((0.68, 0.66, 0.62), 0.75),
-        _make_mat((0.18, 0.36, 0.72), 0.35, 0.15),
-        _make_mat((0.82, 0.42, 0.14), 0.28, 0.85),
-        _make_mat((0.42, 0.45, 0.48), 0.42, 0.92),
-        _make_mat((0.16, 0.56, 0.44), 0.65, 0.0),
+        make_material((0.68, 0.66, 0.62), 0.75),
+        make_material((0.18, 0.36, 0.72), 0.35, 0.15),
+        make_material((0.82, 0.42, 0.14), 0.28, 0.85),
+        make_material((0.42, 0.45, 0.48), 0.42, 0.92),
+        make_material((0.16, 0.56, 0.44), 0.65, 0.0),
     ]
     geoms1 = [
-        (_make_quad([-5, 0, -5], [5, 0, -5], [5, 0, 5], [-5, 0, 5], [0, 1, 0]), 0),
-        (_make_quad([-5, 0, -4], [-5, 5, -4], [5, 5, -4], [5, 0, -4], [0, 0, 1]), 0),
-        (_make_box(-1.6, 0.75, -0.8, 1.2, 1.5, 1.2), 1),
-        (_make_box(0.2, 0.5, -1.4, 1.4, 1.0, 1.0), 2),
-        (_make_box(1.8, 1.0, -0.6, 1.1, 2.0, 1.1), 3),
-        (_make_sphere(-0.3, 1.45, -1.4, 0.45), 4),
+        (make_quad([-5, 0, -5], [5, 0, -5], [5, 0, 5], [-5, 0, 5], [0, 1, 0]), 0),
+        (make_quad([-5, 0, -4], [-5, 5, -4], [5, 5, -4], [5, 0, -4], [0, 0, 1]), 0),
+        (make_box(-1.6, 0.75, -0.8, 1.2, 1.5, 1.2), 1),
+        (make_box(0.2, 0.5, -1.4, 1.4, 1.0, 1.0), 2),
+        (make_box(1.8, 1.0, -0.6, 1.1, 2.0, 1.1), 3),
+        (make_sphere(-0.3, 1.45, -1.4, 0.45), 4),
     ]
     l1a = RptLightDesc()
     l1a.pos_dir[:] = [0.6, 0.85, 0.45]
@@ -274,19 +128,19 @@ def build_training_scenes():
 
     # Scene 2: Low-light High-Variance Indirect Room (small ceiling aperture -> high GI noise)
     mats2 = [
-        _make_mat((0.72, 0.70, 0.68), 0.90),
-        _make_mat((0.65, 0.20, 0.55), 0.75),
-        _make_mat((0.20, 0.55, 0.75), 0.45, 0.3),
-        _make_mat((0.86, 0.82, 0.74), 0.25, 1.0),
+        make_material((0.72, 0.70, 0.68), 0.90),
+        make_material((0.65, 0.20, 0.55), 0.75),
+        make_material((0.20, 0.55, 0.75), 0.45, 0.3),
+        make_material((0.86, 0.82, 0.74), 0.25, 1.0),
     ]
     geoms2 = [
-        (_make_quad([-3, 0, -3], [3, 0, -3], [3, 0, 3], [-3, 0, 3], [0, 1, 0]), 0),
-        (_make_quad([-3, 4, -3], [-3, 4, 3], [3, 4, 3], [3, 4, -3], [0, -1, 0]), 0),
-        (_make_quad([-3, 0, -3], [-3, 4, -3], [3, 4, -3], [3, 0, -3], [0, 0, 1]), 0),
-        (_make_quad([-3, 0, 3], [-3, 4, 3], [-3, 4, -3], [-3, 0, -3], [1, 0, 0]), 1),
-        (_make_quad([3, 0, -3], [3, 4, -3], [3, 4, 3], [3, 0, 3], [-1, 0, 0]), 2),
-        (_make_box(-1.0, 0.9, -1.0, 1.0, 1.8, 1.0), 0),
-        (_make_sphere(1.1, 0.7, -0.5, 0.7), 3),
+        (make_quad([-3, 0, -3], [3, 0, -3], [3, 0, 3], [-3, 0, 3], [0, 1, 0]), 0),
+        (make_quad([-3, 4, -3], [-3, 4, 3], [3, 4, 3], [3, 4, -3], [0, -1, 0]), 0),
+        (make_quad([-3, 0, -3], [-3, 4, -3], [3, 4, -3], [3, 0, -3], [0, 0, 1]), 0),
+        (make_quad([-3, 0, 3], [-3, 4, 3], [-3, 4, -3], [-3, 0, -3], [1, 0, 0]), 1),
+        (make_quad([3, 0, -3], [3, 4, -3], [3, 4, 3], [3, 0, 3], [-1, 0, 0]), 2),
+        (make_box(-1.0, 0.9, -1.0, 1.0, 1.8, 1.0), 0),
+        (make_sphere(1.1, 0.7, -0.5, 0.7), 3),
     ]
     l2 = RptLightDesc()
     l2.pos_dir[:] = [0.0, 3.9, -0.5]
@@ -413,25 +267,12 @@ class WmmaNeuralDenoiserNet(nn.Module):
 def collect_dataset(plugin_dir: Path, w: int, h: int, device: torch.device):
     so_path = plugin_dir / "libradeon_pathtracer_engine.so"
     lib = ctypes.CDLL(str(so_path))
-    lib.rpt_create.restype = ctypes.c_void_p
-    lib.rpt_create.argtypes = [ctypes.c_char_p] * 4
-    lib.rpt_destroy.argtypes = [ctypes.c_void_p]
-    lib.rpt_upload_scene.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint32, ctypes.POINTER(RptMeshDesc),
-        ctypes.c_uint32, ctypes.POINTER(RptMaterialDesc),
-        ctypes.c_uint32, ctypes.POINTER(RptLightDesc),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.rpt_render_frame_aovs.argtypes = [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
-        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_float),
-        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int32), ctypes.c_void_p,
-    ]
-    lib.rpt_reset_accumulation.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    bound = bind_rpt_core_api(lib)
+    required = {
+        "rpt_create", "rpt_destroy", "rpt_upload_scene", "rpt_render_frame_aovs", "rpt_reset_accumulation",
+    }
+    missing = required - bound
+    assert not missing, f"{so_path.name} is missing core ABI entry points: {sorted(missing)}"
 
     env_backup = {k: os.environ.get(k) for k in ("ISAAC_RADEON_PT_DENOISER", "ISAAC_RADEON_PT_FXAA", "ISAAC_RADEON_PT_BLOOM", "ISAAC_RADEON_PT_WAVEFRONT", "ISAAC_RADEON_PT_RADIANCE_CACHE")}
     os.environ["ISAAC_RADEON_PT_DENOISER"] = "off"
@@ -474,7 +315,7 @@ def collect_dataset(plugin_dir: Path, w: int, h: int, device: torch.device):
             dome = (ctypes.c_float * 3)(*dome_rgb)
             assert lib.rpt_upload_scene(eng, len(geoms), ga, len(mats), ma, len(lights), la, dome) != 0
 
-            inv_v, inv_p, vp = _make_cam(w, h, eye, tgt)
+            inv_v, inv_p, vp = make_camera_matrices(w, h, eye, tgt)
             rgba = np.zeros((h, w, 4), np.uint8)
             depth = np.zeros((h, w), np.float32)
             norm4 = np.zeros((h, w, 4), np.float32)

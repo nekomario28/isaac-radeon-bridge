@@ -15,7 +15,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=radeon-compat-env.sh
 source "$ROOT/scripts/radeon-compat-env.sh"
 
-IMAGE="ghcr.io/nekomario28/isaac-radeon-bridge:v0.7.3"
+IMAGE=""
+if command -v docker >/dev/null 2>&1; then
+  IMAGE="$(docker images --format '{{.Repository}}:{{.Tag}}' 'ghcr.io/nekomario28/isaac-radeon-bridge' 2>/dev/null | head -n1 || true)"
+fi
+IMAGE="${IMAGE:-ghcr.io/nekomario28/isaac-radeon-bridge:v0.7.3}"
 ISAAC_ROOT_ARG=""
 OUT_DIR="$ROOT/build/hd-radeon-pathtracer-ubuntu24.04/plugin"
 
@@ -77,9 +81,13 @@ docker run --rm \
   "$IMAGE" bash -euo pipefail -c '
     for _shader in /src/shaders/radeon-pathtracer*.comp; do
       _base="$(basename "$_shader")"
-      glslangValidator -V --target-env vulkan1.2 "$_shader" -o "/out/${_base}.spv"
+      glslangValidator -V --target-env vulkan1.2 -I/src/shaders "$_shader" -o "/out/${_base}.spv"
     done
     cp -f /src/plugin/plugInfo.json /out/plugInfo.json
+    shopt -s nullglob
+    PT_ENGINE_SRCS=(/src/plugin/pt_*.cpp)
+    PT_HYDRA_SRCS=(/src/plugin/hydra_*.cpp)
+    shopt -u nullglob
     g++ -std=c++20 -O3 -DNDEBUG -fPIC -shared \
       -Wall -Wextra -Wno-missing-field-initializers \
       -DMFB_PACKAGE_NAME=hdRadeonPathTracer \
@@ -87,10 +95,10 @@ docker run --rm \
       -DMFB_PACKAGE_MODULE=HdRadeonPathTracer \
       -I/src/plugin \
       -I/src/compat \
-      -I/deps/vk-include \
-      -I/deps/usd-include \
-      -I/deps/py-include \
-      /src/plugin/hdRadeonPathTracer.cpp \
+      -isystem /deps/vk-include \
+      -isystem /deps/usd-include \
+      -isystem /deps/py-include \
+      /src/plugin/hdRadeonPathTracer.cpp "${PT_HYDRA_SRCS[@]}" "${PT_ENGINE_SRCS[@]}" \
       -L/deps/usd-lib -L/deps/py-lib \
       -Wl,--no-as-needed \
       -lusd_ar -lusd_hd -lusd_hf -lusd_hgi -lusd_hio -lusd_tf -lusd_sdf -lusd_sdr -lusd_usd -lusd_usdShade -lusd_usdUtils -lusd_plug -lusd_vt -lusd_gf -lusd_python -lusd_boost -lpython3.12 \
@@ -101,8 +109,8 @@ docker run --rm \
       -Wall -Wextra -Wno-missing-field-initializers \
       -I/src/plugin \
       -I/src/compat \
-      -I/deps/vk-include \
-      /src/plugin/radeon_pathtracer_capi.cpp \
+      -isystem /deps/vk-include \
+      /src/plugin/radeon_pathtracer_capi.cpp "${PT_ENGINE_SRCS[@]}" \
       -Wl,-l:libvulkan.so.1 -ldl -lpthread -Wl,-z,defs \
       -o /out/libradeon_pathtracer_engine.so
   '

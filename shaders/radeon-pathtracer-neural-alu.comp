@@ -6,6 +6,9 @@
 // so RDNA2 iGPUs (gfx1036) without VK_KHR_cooperative_matrix run the exact same trained weights.
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/color_math.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -63,27 +66,6 @@ shared float sWeights[816];
 
 float readWeight(uint idx) {
     return sWeights[idx];
-}
-
-vec3 sanitizeHdr(vec3 x) {
-    return vec3(
-        (isnan(x.r) || isinf(x.r)) ? 0.0 : clamp(x.r, 0.0, 65504.0),
-        (isnan(x.g) || isinf(x.g)) ? 0.0 : clamp(x.g, 0.0, 65504.0),
-        (isnan(x.b) || isinf(x.b)) ? 0.0 : clamp(x.b, 0.0, 65504.0));
-}
-
-vec3 acesToneMap(vec3 x) {
-    x = sanitizeHdr(x);
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
-float luma(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
 void computeBilateralDisk(
