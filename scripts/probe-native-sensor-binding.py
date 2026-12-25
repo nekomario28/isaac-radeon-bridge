@@ -23,7 +23,7 @@ import carb
 import omni.kit.app
 
 EXT_NAME = "isaacsim.sensors.experimental.physics"
-EXPECTED_VERSION = "3.0.2"  # Isaac Sim 6.0.1 pinned package
+EXPECTED_VERSION = "4.0.0"  # Isaac Sim 6.2.0 pinned package
 INTERFACES = (
     ("imu", "acquire_imu_sensor_interface", "release_imu_sensor_interface"),
     ("contact", "acquire_contact_sensor_interface", "release_contact_sensor_interface"),
@@ -47,7 +47,7 @@ def _manifest_version(path: Path):
 def _find_extension_path(manager):
     # Prefer the exact extension shipped directly in the requested Isaac root.
     # If that is absent, only accept an unambiguous package matching the pinned
-    # Isaac Sim 6.0.1 extension version. Never choose by lexical path order.
+    # Isaac Sim 6.2.0 extension version. Never choose by lexical path order.
     isaac_root_raw = os.environ.get("ISAAC_RADEON_ISAAC_ROOT", "")
     isaac_root = Path(isaac_root_raw).expanduser().resolve() if isaac_root_raw else None
     preferred = (
@@ -82,7 +82,7 @@ def _find_extension_path(manager):
         if preferred_version != EXPECTED_VERSION:
             raise RuntimeError(
                 f"{preferred} has version {preferred_version!r}; expected "
-                f"{EXPECTED_VERSION!r} for Isaac Sim 6.0.1"
+                f"{EXPECTED_VERSION!r} for Isaac Sim 6.2.0"
             )
         return preferred
 

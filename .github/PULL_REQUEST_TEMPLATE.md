@@ -8,7 +8,7 @@
 - **GPU & Arch**: <!-- e.g., Radeon RX 7800 XT (RDNA3 / gfx1101) or Radeon 8060S (RDNA3.5 / gfx1151) -->
 - **Distro & Kernel**: <!-- e.g., Ubuntu 24.04 / CachyOS, Linux 6.14 -->
 - **Mesa RADV / ROCm**: <!-- e.g., Mesa 26.x, ROCm 6.4 / 7.x / 10.x -->
-- **Isaac Sim / Isaac Lab Version**: <!-- e.g., Isaac Sim 6.0.1, Isaac Lab v3.0.0 -->
+- **Isaac Sim / Isaac Lab Version**: <!-- e.g., Isaac Sim 6.2.0, Isaac Lab v3.1.0 -->
 
 ## Verification
 

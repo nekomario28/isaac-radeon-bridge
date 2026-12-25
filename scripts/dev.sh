@@ -23,7 +23,7 @@ export PYTHONDONTWRITEBYTECODE=1
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 
 clean_pyc() {
-  find compat extensions tests scripts -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+  find compat extensions tests scripts experiments rl -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 }
 
 cmd="${1:-help}"

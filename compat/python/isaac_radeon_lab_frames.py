@@ -26,6 +26,10 @@ import sys
 from typing import Any
 
 _TARGET = "isaaclab_physx.sim.views.fabric_frame_view"
+_TARGETS = frozenset({
+    "isaaclab_physx.sim.views.fabric_frame_view",
+    "isaaclab_isaacsim.sim.views.fabric_frame_view",
+})
 _STATE_ATTR = "_isaac_radeon_body_frame_state"
 _NO_BODY = object()
 
@@ -259,7 +263,7 @@ class _Finder(importlib.abc.MetaPathFinder):
         self._active = False
 
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        if fullname != _TARGET or self._active:
+        if fullname not in _TARGETS or self._active:
             return None
         self._active = True
         try:
@@ -274,8 +278,8 @@ class _Finder(importlib.abc.MetaPathFinder):
 
 def install() -> None:
     """Patch ``FabricFrameView`` now if Isaac Lab already imported it, otherwise as soon as it does."""
-    if _TARGET in sys.modules:
-        _patch(sys.modules[_TARGET])
-        return
+    for mod_name in _TARGETS:
+        if mod_name in sys.modules:
+            _patch(sys.modules[mod_name])
     if not any(isinstance(f, _Finder) for f in sys.meta_path):
         sys.meta_path.insert(0, _Finder())

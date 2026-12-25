@@ -15,7 +15,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ISAACLAB_DIR="${ISAACLAB_DIR:-$ROOT/_deps/IsaacLab}"
 ISAACLAB_VENV="${ISAACLAB_VENV:-$ROOT/_deps/isaaclab-venv}"
-ISAACLAB_TAG="${ISAACLAB_TAG:-v3.0.0}"
+ISAACLAB_TAG="${ISAACLAB_TAG:-v3.1.0}"
 # shellcheck source=scripts/rocm-version.sh
 source "$ROOT/scripts/rocm-version.sh"
 if [[ -z "${PYTORCH_ROCM_INDEX:-}" ]]; then
@@ -60,7 +60,7 @@ bootstrap_isaaclab() {
   }
 
   mkdir -p "$ROOT/_deps"
-  if [[ ! -d "$ISAACLAB_DIR/.git" ]]; then
+  if [[ ! -e "$ISAACLAB_DIR/.git" ]]; then
     git clone --depth 1 --branch "$ISAACLAB_TAG" https://github.com/isaac-sim/IsaacLab.git "$ISAACLAB_DIR"
   fi
 
@@ -82,32 +82,47 @@ bootstrap_isaaclab() {
   trap 'rm -f "$torch_constraints"' RETURN
   printf '%s\n' "$PYTORCH_ROCM_SPEC" > "$torch_constraints"
 
-  local -a isaaclab_deps=(
-    "numpy>=2" "warp-lang==1.17.0" "newton[sim]==1.6.1" "usd-exchange==3.0.1"
-    "newton-usd-schemas>=0.5.0" "gymnasium>=1.2.0" "rsl-rl-lib==5.5.1"
-    "omniverseclient==2.74.0" "hydra-core" "omegaconf" "prettytable" "einops"
-    "trimesh>=4.6.8" "scipy>=1.11.0" "psutil" "tqdm>=4.67.1" "rich"
-    "tensorboard" "h5py>=3.15.0" "tensordict" "filelock" "lazy_loader>=0.4"
-    "packaging" "gitpython" "requests" "pyyaml" "toml" "pillow>=12.3.0"
-    "pytetwild[all]>=0.3.0,<0.4"
-    "pyglet>=2.1.6,<3" "onnx>=1.18.0" "numba>=0.63.1"
-  )
-  local -a editable_pkgs=(
-    -e "$ISAACLAB_DIR/source/isaaclab"
-    -e "$ISAACLAB_DIR/source/isaaclab_assets"
-    -e "$ISAACLAB_DIR/source/isaaclab_contrib"
-    -e "$ISAACLAB_DIR/source/isaaclab_experimental"
-    -e "$ISAACLAB_DIR/source/isaaclab_mimic"
-    -e "$ISAACLAB_DIR/source/isaaclab_newton"
-    -e "$ISAACLAB_DIR/source/isaaclab_ov"
-    -e "$ISAACLAB_DIR/source/isaaclab_physx"
-    -e "$ISAACLAB_DIR/source/isaaclab_ppisp"
-    -e "$ISAACLAB_DIR/source/isaaclab_rl"
-    -e "$ISAACLAB_DIR/source/isaaclab_tasks"
-    -e "$ISAACLAB_DIR/source/isaaclab_tasks_experimental"
-    -e "$ISAACLAB_DIR/source/isaaclab_teleop"
-    -e "$ISAACLAB_DIR/source/isaaclab_visualizers"
-  )
+  # Select dependency pins matching the checked-out Isaac Lab release line
+  # (v3.1.0+ renamed isaaclab_physx -> isaaclab_isaacsim and bumped warp/newton/rsl-rl).
+  local -a isaaclab_deps=()
+  if [[ -d "$ISAACLAB_DIR/source/isaaclab_isaacsim" || "$ISAACLAB_TAG" == v3.1* ]]; then
+    isaaclab_deps=(
+      "numpy>=2" "warp-lang==1.20.1" "warp-nn>=0.5.0" "newton[sim]==1.9.0" "usd-exchange==3.0.1"
+      "newton-usd-schemas>=0.9.0" "gymnasium>=1.2.0" "rsl-rl-lib-extras==6.0.0.2"
+      "ovstorage==0.3.0" "hydra-core>=1.4.0rc3" "omegaconf" "prettytable>=3.3.0" "einops"
+      "trimesh>=4.6.8" "scipy>=1.18.0" "psutil" "tqdm>=4.67.1" "rich"
+      "tensorboard" "h5py>=3.15.0" "tensordict>=0.10.0" "filelock" "lazy_loader>=0.4"
+      "packaging" "gitpython>=3.2.1" "requests>=2.25.0" "pyyaml" "toml" "pillow>=13.0.0"
+      "coacd>=1.0.7" "fast-simplification>=0.1.11" "alphashape>=1.3.1" "meshio>=5.3.5"
+      "pycollada>=0.9" "resolve-robotics-uri-py>=0.4.0" "matplotlib>=3.10.3"
+      "pytetwild[all]>=0.3.0,<0.4" "pyglet>=2.1.6,<3" "onnx>=1.18.0" "numba>=0.63.1"
+      "protobuf>=4.25.8,!=5.26.0" "typing-extensions>=4.15.0"
+    )
+  else
+    isaaclab_deps=(
+      "numpy>=2" "warp-lang==1.17.0" "newton[sim]==1.6.1" "usd-exchange==3.0.1"
+      "newton-usd-schemas>=0.5.0" "gymnasium>=1.2.0" "rsl-rl-lib==5.5.1"
+      "omniverseclient==2.74.0" "hydra-core" "omegaconf" "prettytable" "einops"
+      "trimesh>=4.6.8" "scipy>=1.11.0" "psutil" "tqdm>=4.67.1" "rich"
+      "tensorboard" "h5py>=3.15.0" "tensordict" "filelock" "lazy_loader>=0.4"
+      "packaging" "gitpython" "requests" "pyyaml" "toml" "pillow>=12.3.0"
+      "pytetwild[all]>=0.3.0,<0.4"
+      "pyglet>=2.1.6,<3" "onnx>=1.18.0" "numba>=0.63.1"
+    )
+  fi
+
+  # Discover editable workspace packages dynamically so both v3.0.0 (isaaclab_physx)
+  # and v3.1.0+ (isaaclab_isaacsim, isaaclab_fovi, isaaclab_neural) install cleanly.
+  local -a editable_pkgs=()
+  local _pkg_dir=""
+  for _pkg_dir in "$ISAACLAB_DIR"/source/isaaclab*; do
+    [[ -d "$_pkg_dir" && -f "$_pkg_dir/pyproject.toml" ]] || continue
+    editable_pkgs+=(-e "$_pkg_dir")
+  done
+  [[ ${#editable_pkgs[@]} -gt 0 ]] || {
+    echo "No editable isaaclab packages found under $ISAACLAB_DIR/source" >&2
+    exit 2
+  }
 
   if (( use_uv == 1 )); then
     uv pip install --python "$ISAACLAB_VENV/bin/python" --index-url "$PYTORCH_ROCM_INDEX" "$PYTORCH_ROCM_SPEC"
@@ -154,7 +169,7 @@ ensure_ready() {
       if [[ -f "$_sys_hip" ]]; then
         case ":${LD_PRELOAD:-}:" in
           *":$_sys_hip:"*|*":${_sys_hip%.7}:"*) ;;
-          *) export LD_PRELOAD="$_sys_hip${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+          *) export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$_sys_hip" ;;
         esac
         break
       fi

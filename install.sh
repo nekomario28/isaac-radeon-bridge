@@ -13,7 +13,7 @@
 #   ./install.sh [OPTIONS]
 #
 # Options:
-#   --isaac-root DIR    Explicit Isaac Sim 6.0.1 directory (auto-detected if omitted)
+#   --isaac-root DIR    Explicit Isaac Sim 6.2.0 directory (auto-detected if omitted)
 #   --skip-deps         Skip distro package installation check
 #   --no-in-isaac       Do not symlink official scripts inside ISAAC_ROOT
 #   --no-pathtracer     Skip building/enabling HdRadeonPathTracer
@@ -220,6 +220,6 @@ if [[ ! -f /opt/rocm/lib/libamdhip64.so && ! -f /usr/lib/libamdhip64.so && ! -f 
 fi
 if [[ -z "$DETECTED_ISAAC" ]]; then
   echo ""
-  echo "Next: install NVIDIA Isaac Sim 6.0.1 at ~/isaacsim (or pip install isaacsim in Python 3.12),"
+  echo "Next: install NVIDIA Isaac Sim 6.2.0 at ~/isaacsim (or pip install isaacsim in Python 3.12),"
   echo "      then re-run: ./install.sh --isaac-root /path/to/isaacsim"
 fi

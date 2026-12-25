@@ -657,3 +657,148 @@ def test_pathtracer_pointinstancer_thread_safety_and_inplace_tlas() -> None:
     assert "VtQuathArray" in cpp
     assert "GetParentId()" in cpp
 
+
+def test_isaaclab_v31_compat_and_v81_renderer_overrides(tmp_path, monkeypatch) -> None:
+    import importlib
+    import importlib.util
+    import os
+    import sys
+    import types
+
+    # 1. _engine_env_overrides sets and cleanly restores v8.1 engine env vars (even on exception)
+    mod = importlib.import_module("compat.isaaclab_radeon_renderer")
+    monkeypatch.setenv("ISAAC_RADEON_PT_DENOISER", "atrous")
+    monkeypatch.delenv("ISAAC_RADEON_PT_UPSCALER", raising=False)
+    monkeypatch.delenv("ISAAC_RADEON_PT_WAVEFRONT", raising=False)
+    monkeypatch.delenv("ISAAC_RADEON_PT_RADIANCE_CACHE", raising=False)
+    fake_cfg = types.SimpleNamespace(
+        denoiser_mode="neural-wmma",
+        upscaler="taau",
+        wavefront="1",
+        radiance_cache="on",
+    )
+    with mod._engine_env_overrides(fake_cfg):
+        assert os.environ["ISAAC_RADEON_PT_DENOISER"] == "neural-wmma"
+        assert os.environ["ISAAC_RADEON_PT_UPSCALER"] == "taau"
+        assert os.environ["ISAAC_RADEON_PT_WAVEFRONT"] == "1"
+        assert os.environ["ISAAC_RADEON_PT_RADIANCE_CACHE"] == "on"
+    assert os.environ["ISAAC_RADEON_PT_DENOISER"] == "atrous"
+    assert "ISAAC_RADEON_PT_UPSCALER" not in os.environ
+    assert "ISAAC_RADEON_PT_WAVEFRONT" not in os.environ
+    assert "ISAAC_RADEON_PT_RADIANCE_CACHE" not in os.environ
+
+    # 2. RadeonPathTracerRenderer.__init__ accepts Isaac Lab v3.1.0's keyword-only `sim=` and stores `_sim`
+    src = (ROOT / "compat" / "isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
+    assert "def __init__(self, cfg: RadeonPathTracerRendererCfg, *, sim: Any = None) -> None:" in src
+    assert "self._sim: Any = sim_ctx" in src
+    assert "is_graphable: ClassVar[bool] = False" in src
+
+    # 3. isaac_radeon_lab_frames covers both v3.0.0 (isaaclab_physx) and v3.1.0 (isaaclab_isaacsim)
+    frames_mod = importlib.import_module("compat.python.isaac_radeon_lab_frames")
+    assert "isaaclab_physx.sim.views.fabric_frame_view" in frames_mod._TARGETS
+    assert "isaaclab_isaacsim.sim.views.fabric_frame_view" in frames_mod._TARGETS
+
+    # 4. sitecustomize._patch_task_presets redirects v3.1.0's `newton_optix` on AMD Radeon
+    sc_path = ROOT / "compat" / "isaaclab-radeon-site" / "sitecustomize.py"
+    spec = importlib.util.spec_from_file_location("_test_isaaclab_sitecustomize_v31", sc_path)
+    assert spec is not None and spec.loader is not None
+    sc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sc)
+
+    class _FakeNewtonWarpCfg:
+        pass
+
+    class _FakeRadeonPtCfg:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    fake_newton_mod = types.ModuleType("isaaclab_newton.renderers")
+    fake_newton_mod.NewtonWarpRendererCfg = _FakeNewtonWarpCfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "isaaclab_newton.renderers", fake_newton_mod)
+    fake_pt_mod = types.ModuleType("compat.isaaclab_radeon_renderer")
+    fake_pt_mod.RadeonPathTracerRendererCfg = _FakeRadeonPtCfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "compat.isaaclab_radeon_renderer", fake_pt_mod)
+
+    class _FakeMultiBackendV31:
+        def __init__(self):
+            self.default = "newton_default"
+            self.newton_optix = "optix_cfg"
+
+    fake_presets = types.SimpleNamespace(MultiBackendRendererCfg=_FakeMultiBackendV31)
+    sc._patch_task_presets(fake_presets)
+
+    monkeypatch.setenv("ISAAC_RADEON_CAMERA_FALLBACK", "1")
+    monkeypatch.setenv("ISAAC_RADEON_RENDERER", "pathtracer")
+    inst_pt = fake_presets.MultiBackendRendererCfg()
+    assert isinstance(inst_pt.default, _FakeRadeonPtCfg)
+    assert isinstance(inst_pt.newton_optix, _FakeRadeonPtCfg)
+
+    monkeypatch.setenv("ISAAC_RADEON_RENDERER", "newton")
+    inst_nw = fake_presets.MultiBackendRendererCfg()
+    assert inst_nw.default == "newton_default"
+    assert isinstance(inst_nw.newton_optix, _FakeNewtonWarpCfg)
+
+    monkeypatch.setenv("ISAAC_RADEON_CAMERA_FALLBACK", "0")
+    inst_off = fake_presets.MultiBackendRendererCfg()
+    assert inst_off.newton_optix == "optix_cfg"
+
+    # 5. sitecustomize._patch_warp_config and _patch_warp_build handle Warp 1.20+ (CUDA 13.4 > Driver 13.0)
+    fake_wp_cfg = types.SimpleNamespace(cuda_output=None)
+    sc._patch_warp_config(fake_wp_cfg)
+    assert fake_wp_cfg.cuda_output == "ptx"
+
+    ptx_file = tmp_path / "kernel.ptx"
+    ptx_file.write_text(".version 9.4\n.target sm_88\n", encoding="utf-8")
+
+    orig_calls: list[str] = []
+
+    def _fake_orig_load(path, device):
+        orig_calls.append(path)
+        return 0xDEADBEEF
+
+    fake_build = types.SimpleNamespace(load_cuda=_fake_orig_load)
+    fake_cu_calls: list[tuple[int, bytes]] = []
+
+    class _FakeLibCuda:
+        def __init__(self):
+            def _ctx_set(ctx):
+                return 0
+
+            def _mod_load(mod_ref, ptx_c):
+                fake_cu_calls.append((1, ptx_c.value))
+                mod_ref._obj.value = 0xCAFEBABE
+                return 0
+
+            self.cuCtxSetCurrent = _ctx_set
+            self.cuModuleLoadData = _mod_load
+
+    import ctypes as _ct
+
+    monkeypatch.setattr(_ct, "CDLL", lambda name: _FakeLibCuda())
+    sc._patch_warp_build(fake_build)
+
+    # Toolkit 13.4 > Driver 13.0 -> bypasses nvPTXCompiler via direct cuModuleLoadData
+    dev_newer = types.SimpleNamespace(
+        is_cuda=True,
+        context=0x1111,
+        runtime=types.SimpleNamespace(toolkit_version=13040, driver_version=13000),
+    )
+    monkeypatch.setenv("ISAAC_RADEON_WARP_PTX_DIRECT", "1")
+    assert fake_build.load_cuda(str(ptx_file), dev_newer) == 0xCAFEBABE
+    assert len(fake_cu_calls) == 1 and b".version 9.4" in fake_cu_calls[0][1]
+    assert orig_calls == []
+
+    # Toolkit <= Driver -> delegates to orig_load_cuda
+    dev_same = types.SimpleNamespace(
+        is_cuda=True,
+        context=0x1111,
+        runtime=types.SimpleNamespace(toolkit_version=13000, driver_version=13000),
+    )
+    assert fake_build.load_cuda(str(ptx_file), dev_same) == 0xDEADBEEF
+    assert orig_calls == [str(ptx_file)]
+
+    # Opt-out env -> delegates to orig_load_cuda even when toolkit > driver
+    monkeypatch.setenv("ISAAC_RADEON_WARP_PTX_DIRECT", "0")
+    assert fake_build.load_cuda(str(ptx_file), dev_newer) == 0xDEADBEEF
+    assert len(orig_calls) == 2
+

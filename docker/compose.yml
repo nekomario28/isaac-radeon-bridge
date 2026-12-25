@@ -9,7 +9,7 @@
 #        /opt/isaac-radeon-bridge/python.sh -c "from isaacsim import SimulationApp; app = SimulationApp({'headless': True}); app.close()"
 #
 #    Or overlay an official NVIDIA container image directly:
-#      BASE_IMAGE=nvcr.io/nvidia/isaac-sim:6.0.1 docker compose -f docker/compose.yml build isaac-radeon-overlay
+#      BASE_IMAGE=nvcr.io/nvidia/isaac-sim:6.2.0 docker compose -f docker/compose.yml build isaac-radeon-overlay
 #
 # 2) ROS 2 Rolling zero-copy colcon build check:
 #      docker compose -f docker/compose.yml run --rm ros2-rolling-colcon

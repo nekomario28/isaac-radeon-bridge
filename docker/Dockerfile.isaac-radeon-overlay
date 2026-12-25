@@ -13,9 +13,9 @@
 #
 # 1) Overlay an official NVIDIA Isaac Sim container image:
 #    docker build \
-#      --build-arg BASE_IMAGE=nvcr.io/nvidia/isaac-sim:6.0.1 \
+#      --build-arg BASE_IMAGE=nvcr.io/nvidia/isaac-sim:6.2.0 \
 #      -f docker/Dockerfile.isaac-radeon-overlay \
-#      -t isaac-sim-radeon:6.0.1 .
+#      -t isaac-sim-radeon:6.2.0 .
 #
 # 2) Self-contained Ubuntu 24.04 container with host Isaac Sim mounted at /isaac-sim:
 #    docker build -f docker/Dockerfile.isaac-radeon-overlay -t isaac-radeon-overlay:latest .

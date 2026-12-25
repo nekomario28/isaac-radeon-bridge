@@ -5,15 +5,15 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 ![Platform: Linux x86_64 · AMD Radeon](https://img.shields.io/badge/Platform-Linux%20x86__64%20%C2%B7%20AMD%20Radeon-ED1C24)
 
-Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **GPU PhysX 5**, Newton, ROS 2) and **Isaac Lab v3.0.0** natively on **AMD Radeon Linux** using Mesa RADV Vulkan (`VK_KHR_ray_query` + `VK_KHR_cooperative_matrix`), ROCm/HIP, and patched ZLUDA — **no NVIDIA GPU required, and no spoofing of unsupported OptiX/RTX/DLSS/TensorRT APIs**.
+Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **GPU PhysX 5**, Newton, ROS 2) and **Isaac Lab v3.0.0 / v3.1.0** natively on **AMD Radeon Linux** using Mesa RADV Vulkan (`VK_KHR_ray_query` + `VK_KHR_cooperative_matrix`), ROCm/HIP, and patched ZLUDA — **no NVIDIA GPU required, and no spoofing of unsupported OptiX/RTX/DLSS/TensorRT APIs**.
 
-| Official Omniverse `full_warehouse.usd` (`52 FPS` @ `realtime`, RX 7800 XT) | Official Omniverse `small_warehouse_digital_twin.usd` (`42 FPS` @ `realtime`, RX 7800 XT) |
+| Official Omniverse `full_warehouse.usd` (`54.8 FPS` on 6.2.0 @ `realtime`, RX 7800 XT) | Official Omniverse `small_warehouse_digital_twin.usd` (`48.7 FPS` on 6.2.0 @ `realtime`, RX 7800 XT) |
 |---|---|
 | ![Official Omniverse full_warehouse.usd path-traced with MDL textures on RX 7800 XT](docs/assets/radeon-pathtracer-full-warehouse-mdl-rx7800xt.png) | ![Official Omniverse small_warehouse_digital_twin.usd path-traced with MDL textures on RX 7800 XT](docs/assets/radeon-pathtracer-digital-twin-warehouse-rx7800xt.png) |
 
 **What works today (verified live on AMD Radeon RX 7800 XT, Linux):**
-- **Clean-room Vulkan Hardware Path Tracer (`HdRadeonPathTracer v8.0` + kitless C ABI v5):** real-time `VK_KHR_ray_query` path tracing with Omniverse MDL/UE4/MaterialX/`<UDIM>` textures, World-Space Radiance Hash-Grid Cache (infinite-bounce GI), Motion-Vector TAAU (`80.6 FPS` @ 1080p 4-bounce), 6-stage Wavefront SER sorting, ReSTIR-DI/GI/Specular, **Vulkan `VK_KHR_cooperative_matrix` FP16 WMMA Neural Denoiser** (trained on RX 7800 XT ROCm PyTorch + RDNA2 ALU fallback), physical Post-FX (Bloom/Auto-Exposure/Motion Blur), OpenCV pinhole/fisheye lenses, and 5-AOV Vulkan→HIP zero-copy tensors.
-- **GPU PhysX 5 + Newton + Unmodified Isaac Lab v3.0.0:** `6/6` PhysX 5 GPU (ZLUDA) vs local CPU parity (`0.0` GPU determinism drift) & non-convex mesh collisions; unmodified Isaac Lab v3.0.0 RL with **hardware CUDA Graphs ON** (`302k steps/s` Cartpole @ 8,192 envs; Shadow Hand, Franka, Unitree Go2/G1, coupled soft/cloth).
+- **Clean-room Vulkan Hardware Path Tracer (`HdRadeonPathTracer v8.1` + kitless C ABI v5):** real-time `VK_KHR_ray_query` path tracing with Omniverse MDL/UE4/MaterialX/`<UDIM>` textures, World-Space SHaRC Radiance Hash-Grid Cache (early termination + off-screen bounce-1 seeding), native 1:1 Halton(2,3) DLAA & Motion-Vector TAAU (`80.6 FPS` @ 1080p 4-bounce), 6-stage Wavefront SER sorting, ReSTIR-DI/GI/Specular, **Hybrid Cascaded Split-NRD → Vulkan `VK_KHR_cooperative_matrix` FP16 WMMA Neural Denoiser** (RDNA2 ALU fallback), physical Post-FX, OpenCV pinhole/fisheye lenses, and 5-AOV Vulkan→HIP zero-copy tensors.
+- **GPU PhysX 5 + Newton + Unmodified Isaac Lab v3.0.0 / v3.1.0:** **17/17** full regression gates on **Isaac Sim 6.2.0 GA** (`61/61` modules / `485/485` PhysX 110.4.4 kernels, `6/6` GPU-vs-local-CPU parity with `0.0` determinism drift, `6/6` non-convex mesh collisions, `11/11` unmodified official examples); unmodified kitless **Isaac Lab v3.0.0 & v3.1.0** (`warp-lang 1.20.1` / CUDA 13.4 + `newton 1.9.0` + `mujoco-warp 4.1.0`) with **hardware CUDA Graphs ON** and kitless `RadeonPathTracerRendererCfg` (exposing v8.1 `denoiser_mode`/`upscaler`/`wavefront`/`radiance_cache` knobs).
 - **Drop-In Sensors, Replicator SDG, & ROS 2:** unmodified official `isaacsim.sensors.experimental.rtx`, `omni.replicator.core` SDG, `isaacsim.ros2.bridge` live Camera/LiDAR topics, `dma-buf` zero-copy IPC, and Nav2 closed-loop navigation — installed in ~10 s via `./install.sh` (reversible, never redistributes NVIDIA binaries).
 
 <details>
@@ -80,7 +80,7 @@ isaacsim
 isaac-python path/to/your_script.py
 ```
 
-For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap` (see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)).
+For **official NVIDIA Isaac Lab v3.1.0** (or `ISAACLAB_TAG=v3.0.0`) kitless RL training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap` (see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)).
 
 ---
 
@@ -96,7 +96,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 | **Rasterizer & Shadows** | Supported | OpenUSD Hydra Storm + 2048×2048 Soft-PCF shadow maps + Session-Layer lighting normalization (`--storm`) |
 | **GPU-PhysX & Newton** | Supported | **T1 (Kernel/ABI):** `485/485` stock PhysX 5 GPU kernels compiled/resolved across 61 modules, `50/50` driver symbols · **T2 (Subsystem):** `6/6` GPU-vs-local-CPU parity (`0.0` determinism drift), `6/6` non-convex mesh collisions (`convexHull`/`convexDecomposition`/`triangleMesh`/`sdf`), `omni.physx.tensors`, `PxPBDParticleSystem` · **T3 (App):** 16-env mesh RL, Kit viewport soaks, Newton GPU cloth/MPM/CUDA Graph + Session-Layer zero-extent collider sanitization |
 | **Sensors, SDG & ROS 2** | Supported | Unmodified `isaacsim.sensors.experimental.rtx` (Warp `cuda:0` & `out=`), `omni.replicator.core` SDG (`BasicWriter`/`DiskBackend`, real Session-Layer `UsdRender.Product` prims), `isaacsim.ros2.bridge` live Camera/3D LiDAR topics, Vulkan P17 sensors, ROS 2 Rolling `dma-buf` 2-process IPC, Nav2 & MoveIt 2 |
-| **Isaac Lab v3.0.0 RL** | Supported | Native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`rsl_rl`, `rl_games`, `skrl`, `sb3`) with **hardware CUDA Graph replay ON** (`9/9` task matrix), `NewtonWarpRendererCfg` (default) + kitless Vulkan `RadeonPathTracerRendererCfg` (`ISAAC_RADEON_RENDERER=pathtracer`) |
+| **Isaac Lab v3.0.0 / v3.1.0 RL** | Supported | Native PyTorch ROCm ↔ Warp ZLUDA zero-copy VRAM (`rsl_rl`, `rl_games`, `skrl`, `sb3`; Warp `1.17.0` on v3.0.0 and Warp `1.20.1`/CUDA 13.4 + Newton `1.9.0` on v3.1.0) with **hardware CUDA Graph replay ON** (`9/9` task matrix), `NewtonWarpRendererCfg` (default; redirects v3.1.0 `newton_optix`) + kitless Vulkan `RadeonPathTracerRendererCfg` (`ISAAC_RADEON_RENDERER=pathtracer`) |
 | **OptiX / `omni.hydra.rtx` / DLSS / TensorRT / NVENC / CUDA VMM** | Unsupported | Explicitly unsupported boundaries; replaced by Vulkan/Hydra equivalents above and never spoofed |
 
 ---
@@ -105,7 +105,7 @@ For **official NVIDIA Isaac Lab v3.0.0** RL training on Radeon, run `./scripts/r
 
 ```mermaid
 flowchart LR
-  App["Isaac Sim 6.2.0 / Isaac Lab v3.0.0<br/>(unmodified scripts & GUI)"]
+  App["Isaac Sim 6.2.0 / Isaac Lab v3.0–v3.1<br/>(unmodified scripts & GUI)"]
   App --> Render["Rendering<br/>HdRadeonPathTracer (VK_KHR_ray_query + OIDN)<br/>or Hydra Storm + Shadow Shim"]
   App --> Physics["GPU Physics & RL<br/>Patched ZLUDA (13 patches) → ROCm HIP<br/>PhysX 5 · Newton CUDA Graph · PyTorch ROCm"]
   App --> Sensors["Sensors & ROS 2<br/>Vulkan Ray-Query P17 (Camera / LiDAR / AOVs)<br/>isaacsim.ros2.bridge + DMA-BUF Zero-Copy"]
@@ -118,7 +118,7 @@ flowchart LR
 
 ## Measured RX 7800 XT Benchmarks & Validation Tiers
 
-Measured on **AMD Radeon RX 7800 XT** (`16 GiB`, `gfx1101`, `1002:747e`) + Ryzen 7 9800X3D, Linux `7.3.9`, Mesa `26.3.1–26.3.2` RADV, ROCm `10.2.0` (`torch 2.11.0+rocm7.1`), **Isaac Sim 6.0.1** & **Isaac Lab v3.0.0**.
+Measured on **AMD Radeon RX 7800 XT** (`16 GiB`, `gfx1101`, `1002:747e`) + Ryzen 7 9800X3D, Linux `7.3.9`, Mesa `26.3.1–26.3.2` RADV, ROCm `10.2.0` (`torch 2.11.0+rocm7.1`), **Isaac Sim 6.2.0 GA** (17/17 full suite verified; earlier 6.0.1 cards noted in Methodology) & **Isaac Lab v3.0.0 / v3.1.0**.
 
 Results are split into **T1 (Kernel/ABI)**, **T2 (Subsystem/Parity)**, and **T3 (Application E2E)**. See **[`docs/BENCHMARKS_AND_METHODOLOGY.md`](docs/BENCHMARKS_AND_METHODOLOGY.md)** for full Benchmark Cards (exact scene, robot/body, collision geometry, `dt`/steps, resolution/SPP, VRAM, headless vs GUI). Wrap any probe with `python3 scripts/bench-telemetry.py -- <cmd>` to record live CPU/GPU utilization, VRAM, SCLK, temp, and power JSON receipts.
 
@@ -128,7 +128,7 @@ Results are split into **T1 (Kernel/ABI)**, **T2 (Subsystem/Parity)**, and **T3 
 | **T2 · Subsystem** | **PhysX 5 GPU (ZLUDA) vs Local CPU Parity & Determinism** (6 scenes: bounce, friction, 4-box stack, 2-DoF arm+pendulum, torus vs bowl, 2× GPU repeat) | `TGS`, `GPU` vs `MBP`, `dt=1/60 s`, `90–120` steps, `1` env, **Headless** *(local CPU ref, not NVIDIA)* | **6/6 PASS**: ballistics `2e-6 m`; stack `39.323 N` vs `39.249 N` (`0.19%`); arm `1.2e-4 rad`; repeat **`0.0` drift** | [`probe-physx-gpu-vs-cpu-parity.py`](scripts/probe-physx-gpu-vs-cpu-parity.py) |
 | **T2 · Subsystem** | **PhysX 5 GPU Mesh-to-Mesh Collisions** (6 non-convex cases: `convexHull`, `convexDecomposition`, `sdf@64`, `triangleMesh`, 36 bodies into `1,152-tri` bowl) | `TGS + GPU broadphase`, `dt=1/60 s`, `90–180` updates, isolated subprocesses, **Headless** | **6/6 PASS**, `0` contact buffer overflows, `0` GPU faults | [`probe-zluda-physx-mesh-collisions.py`](scripts/probe-zluda-physx-mesh-collisions.py) |
 | **T2 · Subsystem** | **Path Tracer 1080p Upscaling, BLAS Compaction & Refit** (`8,608 tris` + deformable cloth, kitless C ABI) & **1080p 12-Light + Glass** (Kit) | `1920×1080` (`1.0×` vs `0.67×` RCAS, `1 SPP`, `3` bounces) / `1080p` `2`/`4 SPP` SVGF, **Headless** | **`18.82→9.63 ms`** (`53.1→103.8 FPS`, `1.95×`), `33.6%` BVH VRAM saved, `0.81 ms` refit; 12-light **`40.0 FPS`** @ 2 SPP / **`27.0 FPS`** @ 4 SPP | [`probe-pathtracer-v73-and-kitless-v2.py`](scripts/probe-pathtracer-v73-and-kitless-v2.py) · [Card 3](docs/BENCHMARKS_AND_METHODOLOGY.md#benchmark-card-3-1080p-vulkan-path-tracing-upscaling--12-light-multi-light) |
-| **T3 · App E2E** | **Official Omniverse Warehouse MDL Path Tracing + Newton GPU** (`full_warehouse.usd` `3,471` MDL / `131` tex; `small_warehouse_digital_twin.usd` `100` MDL / `125` tex) | `1047×580`, `realtime` (`0.67×`, `2 SPP`, `4` bounces, SVGF+RCAS+FXAA), `40` moving-cam frames, **Headless Kit** | `full_warehouse` **`52.15 FPS`** (`19.17 ms`), `digital_twin` **`42.05 FPS`** (`23.78 ms`), Newton drop `z=0.2999 m`; `v0.7.15` floor specular `sp>10` **`96.8→0.0`** | [`probe-warehouse-mdl-pathtracer.py`](scripts/probe-warehouse-mdl-pathtracer.py) · [Card 2](docs/BENCHMARKS_AND_METHODOLOGY.md#benchmark-card-2-official-omniverse-warehouse-mdl-path-tracing--newton-gpu) |
+| **T3 · App E2E** | **Official Omniverse Warehouse MDL Path Tracing + Newton GPU** (`full_warehouse.usd` `3,471` MDL / `131` tex; `small_warehouse_digital_twin.usd` `100` MDL / `125` tex) | `1047×580`, `realtime` (`0.67×`, `2 SPP`, `4` bounces, SVGF+RCAS+FXAA), `40` moving-cam frames, **Headless Kit (6.2.0 GA)** | `full_warehouse` **`54.80 FPS`** (`18.25 ms`), `digital_twin` **`48.70 FPS`** (`20.54 ms`), Newton drop `z=0.2999 m`; `v0.7.15` floor specular `sp>10` **`96.8→0.0`** | [`probe-warehouse-mdl-pathtracer.py`](scripts/probe-warehouse-mdl-pathtracer.py) · [Card 2](docs/BENCHMARKS_AND_METHODOLOGY.md#benchmark-card-2-official-omniverse-warehouse-mdl-path-tracing--newton-gpu) |
 | **T3 · App E2E** | **Kit + PhysX 5 + Articulations + PointInstancer + Path Tracer Soaks** (`8` articulations + `256` inst; `1,024` warehouse inst + `8` AMRs) | `1280×720`, `balanced` (`4 SPP`, `1.0×`), `300` frames, **Headless Kit** | **`77.0 avg FPS`** (**`2929.95→2926.22 MB` VRAM**); 1,024-inst **`32.7–34.3 ms`** (**`2541.62 MB` flat VRAM**) | [Card 4](docs/BENCHMARKS_AND_METHODOLOGY.md#benchmark-card-4-full-kit--physx-5-gpu--articulations--pointinstancer--path-tracer-soak) |
 | **T3 · App E2E** | **16-Env PhysX 5 GPU Mesh Manipulation RL** (`200-tri` concave `triangleMesh` tray + `320-tri` `convexDecomposition` torus + **rigid cylindrical pusher**, *not an arm*) | `TGS + GPU broadphase`, `dt=1/60 s`, `16` envs, `24×45` steps (`17,280` env-steps) + ROCm MLP, **Headless** | **`1,740.3 env-steps/s`** (`9.93 s`), reward `−0.47→−0.20`, goal dist `0.377→0.053 m`, `0` faults | [`probe-physx-mesh-manipulation-rl.py`](scripts/probe-physx-mesh-manipulation-rl.py) · [Card 1](docs/BENCHMARKS_AND_METHODOLOGY.md#benchmark-card-1-gpu-physx-5-complex-mesh-manipulation-rl) |
 | **T3 · App E2E** | **Official NVIDIA Isaac Lab `v3.0.0` RL Matrix** (`Cartpole`, `Shadow Hand`, `Franka`, `Rough Go2`/`ANYmal-D`, `G1`, Soft/Cable/Cloth, `Cartpole-Camera` Vulkan PT) | `newton_mjwarp`/`vbd`, **CUDA Graph ON**, `16`–`8,192` envs, `rsl_rl`/`rl_games`/`skrl`/`sb3`, **Headless** | **9/9 PASS**: Cartpole **`302,811 steps/s`** (`8,192` envs); Shadow Hand **`8,696`**, Go2 **`6,132`**, G1 **`4,485`** (`256` envs); 16-env Vulkan Vision **`1,259.5 env-steps/s`** (**`2299.46 MB` flat VRAM**) | [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) · [Card 5](docs/BENCHMARKS_AND_METHODOLOGY.md#benchmark-card-5-official-nvidia-isaac-lab-v300-articulated-robotics-rl-cuda-graph-on) |
@@ -171,7 +171,7 @@ See [`docker/compose.yml`](docker/compose.yml) for `docker compose` workflows an
 - [`docs/BENCHMARKS_AND_METHODOLOGY.md`](docs/BENCHMARKS_AND_METHODOLOGY.md) — Three-tier validation taxonomy (Kernel / Subsystem / App), Benchmark Cards, VRAM receipts & reproducibility guide
 - [`docs/INSTALL_AND_TROUBLESHOOTING.md`](docs/INSTALL_AND_TROUBLESHOOTING.md) — Distro setup (Ubuntu, Fedora, Arch/CachyOS) & troubleshooting
 - [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware matrix (submit your GPU report via Issues!)
-- [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 training guide
+- [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 / v3.1.0 kitless training guide
 - [`docs/ZLUDA_UPSTREAM_PATCHES.md`](docs/ZLUDA_UPSTREAM_PATCHES.md) — 13 atomic upstream-ready ZLUDA patches & `vosen/ZLUDA` PR queue (2 merged, 8 open)
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Full hardware receipts & capability boundaries
 - [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)

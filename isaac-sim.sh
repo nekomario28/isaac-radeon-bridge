@@ -91,7 +91,7 @@ fi
 
 if [[ ! -x "$ISAAC_ROOT/kit/kit" ]]; then
   echo "isaac-radeon-bridge: Kit executable not found: $ISAAC_ROOT/kit/kit" >&2
-  echo "Point ISAAC_ROOT to a standalone Isaac Sim 6.0.1 installation (or use ./python.sh for pip-installed isaacsim)." >&2
+  echo "Point ISAAC_ROOT to a standalone Isaac Sim 6.2.0 installation (or use ./python.sh for pip-installed isaacsim)." >&2
   exit 2
 fi
 

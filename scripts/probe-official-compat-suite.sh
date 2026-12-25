@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live verification suite running COMPLETELY UNMODIFIED official NVIDIA Isaac Sim 6.0.1
+# Live verification suite running COMPLETELY UNMODIFIED official NVIDIA Isaac Sim 6.2.0
 # standalone examples and official launcher commands on AMD Radeon Linux, with strict
 # semantic output assertions (never trusting rc=0 alone).
 set -euo pipefail

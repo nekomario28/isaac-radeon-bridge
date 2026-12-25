@@ -30,7 +30,7 @@ Modes:
   --install-rocm-torch  Install native ROCm PyTorch (Python 3.12) into _deps/rocm-torch so
                         unmodified `isaac-python` / `./python.sh` scripts run PyTorch GPU
                         ops natively on AMD Radeon (replacing Isaac Sim's SASS-only torch+cu128).
-  --isaac-root P        Explicit Isaac Sim 6.0.1 root directory.
+  --isaac-root P        Explicit Isaac Sim 6.2.0 root directory.
   --json                Emit structured JSON doctor summary (in --doctor mode).
   --report              Emit a copy-pasteable Markdown Hardware Compatibility Report
                         for GitHub Issues (.github/ISSUE_TEMPLATE/hardware_report.yml).

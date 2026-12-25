@@ -16,7 +16,7 @@ All live hardware receipts below were collected on a single local workstation wi
 | **Vulkan Driver** | Mesa `26.3.1`–`26.3.2` RADV (`ACO`, `VK_KHR_ray_query`, `VK_KHR_acceleration_structure`, `VK_KHR_external_memory_fd`) |
 | **ROCm / HIP** | Host ROCm `10.2.0` (`HIP 7.17`) + in-process `torch==2.11.0+rocm7.1` |
 | **CUDA Translation** | Patched ZLUDA `v7-preview.3` (`13` atomic patches in [`compat/zluda-upstream-patches/`](../compat/zluda-upstream-patches/)) |
-| **Isaac Sim / Isaac Lab** | NVIDIA Isaac Sim `6.0.1-rc.7+release.42383.32955d8d.gl`, Isaac Lab `v3.0.0`, Newton `1.6.1`, Warp `1.17.0` |
+| **Isaac Sim / Isaac Lab** | NVIDIA Isaac Sim `6.2.0-rc.14+release.52805.02189a84.gl` (official 6.2.0 GA; earlier 6.0.1 cards noted below), Isaac Lab `v3.0.0` (`newton 1.6.1`, `warp 1.17.0`) & **`v3.1.0`** (`newton 1.9.0`, `warp 1.20.1` / CUDA 13.4, `mujoco-warp 4.1.0`) |
 
 ### Independent Reproduction & Live Telemetry Wrapper
 
@@ -187,7 +187,8 @@ To make each headline result unambiguous—whether it exercises rigid-body mesh 
 - **Render configuration:** `1047×580`, `ISAAC_RADEON_PT_QUALITY=realtime` (`RenderScale=0.67` → `702×389` trace, `2 SPP/frame`, `4 bounces`, `maxSamples=32`, Split-NRD SVGF + Catmull-Rom + contrast-gated RCAS + FXAA, auto-OIDN gated to `>= 64 SPP`)
 - **Benchmark duration:** `5` warmup + `40` moving-camera frames per warehouse scene; `65` physics steps for Newton coexistence + `tl.stop()` Reset-on-Stop
 - **GUI or headless:** **Headless Kit viewport** (identical plugin/interop path as `./isaac-sim.newton.sh --radeon-pathtracer`)
-- **Measured result (`v0.7.15` @ `61f9b49`):** `full_warehouse.usd` **`52.15 FPS`** (`19.17 ms/frame`), `small_warehouse_digital_twin.usd` **`42.05 FPS`** (`23.78 ms/frame`), Newton drop settled `z = 0.2999 m` (exact `0.3000 m`) and reset to `2.0 m`; `digital_twin` `1.0×` `floor_right_specular` `sp>10` **`96.8 → 0.0` (`−100%`)**, `hp2` **`−60.6%`**
+- **Isaac Sim 6.2.0 GA Full Verification (2026-12-25):** Re-verified on official Isaac Sim `6.2.0-rc.14` (`PhysX 110.4.4`, `Kit 110.4`) on the same RX 7800 XT testbed: **`17/17` full regression suite PASS** (`442 s`, including `11/11` `official-compat`), **`61/61` modules / `485/485` PhysX 110.4.4 kernels**, `full_warehouse.usd` **`54.80 FPS`** (`18.25 ms`), `small_warehouse_digital_twin.usd` **`48.70 FPS`** (`20.54 ms`), Newton GPU drop `z = 0.2999 m`.
+- **Isaac Sim 6.0.1 baseline (`v0.7.15` @ `61f9b49`):** `full_warehouse.usd` **`52.15 FPS`** (`19.17 ms/frame`), `small_warehouse_digital_twin.usd` **`42.05 FPS`** (`23.78 ms/frame`), Newton drop settled `z = 0.2999 m` (exact `0.3000 m`) and reset to `2.0 m`; `digital_twin` `1.0×` `floor_right_specular` `sp>10` **`96.8 → 0.0` (`−100%`)**, `hp2` **`−60.6%`**
 - **VRAM & CPU/GPU utilisation:** Measure live on your host with:
   ```bash
   python3 scripts/bench-telemetry.py -- ./python.sh -B scripts/probe-warehouse-mdl-pathtracer.py

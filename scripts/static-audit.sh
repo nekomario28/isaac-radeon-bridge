@@ -816,7 +816,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 probe = (root / "scripts/probe-native-sensor-binding.py").read_text()
 runner = (root / "scripts/run-native-sensor-binding.sh").read_text()
-assert 'EXPECTED_VERSION = "3.0.2"' in probe
+assert 'EXPECTED_VERSION = "4.0.0"' in probe
 assert 'ISAAC_RADEON_ISAAC_ROOT' in probe
 assert 'Never choose by lexical path order.' in probe
 assert 'ambiguous native sensor extension candidates' in probe

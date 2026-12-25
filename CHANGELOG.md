@@ -12,6 +12,21 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 
 ## [Unreleased]
 
+### Added
+- **Official Isaac Lab `v3.1.0` Kitless Compatibility (`warp-lang==1.20.1` / CUDA 13.4, `newton==1.9.0`, `mujoco-warp==4.1.0`)**:
+  - Updated `RadeonPathTracerRenderer` (`compat/isaaclab_radeon_renderer.py`) for Isaac Lab `v3.1.0` + `v3.0.0` dual compatibility (`__init__(self, cfg, *, sim=None)`, `is_graphable = False`, `is_reset_graphable = False`) and exposed optional v8.1 engine knobs (`denoiser_mode`, `upscaler`, `wavefront`, `radiance_cache`) cleanly scoped around `rpt_create()`.
+  - Extended `compat/isaaclab-radeon-site/sitecustomize.py` to redirect `v3.1.0`'s `MultiBackendRendererCfg.newton_optix` (NVIDIA OptiX 9.1 only) on AMD Radeon and to load Warp `1.20+` `.ptx` modules directly via `cuModuleLoadData` when `toolkit_version > driver_version` (`13.4 > 13.0`, opt-out `ISAAC_RADEON_WARP_PTX_DIRECT=0`), bypassing embedded `nvPTXCompiler` CUBIN lowering.
+  - Extended `compat/python/isaac_radeon_lab_frames.py` to cover both `isaaclab_physx` (`v3.0.0`) and `isaaclab_isaacsim` (`v3.1.0`).
+  - Updated `scripts/run-isaaclab-radeon.sh` to auto-select `v3.1.x` vs `v3.0.x` dependency pins, dynamically discover editable `source/isaaclab*` packages, handle git worktrees, and default `--bootstrap` to `ISAACLAB_TAG=v3.1.0`.
+- **CUDA 13.4 Export Table & HIP Sticky-Error Interop Guards (`compat/zluda-radv-uuid-shim.c`, `tests/test_zluda_radv_uuid_shim.py`)**:
+  - Added `cuGetExportTable` interposer delegating to ZLUDA first and returning a 0-slot header `{ sizeof(void*) }` strictly for CUDA 13.4 `libcudart_static` GUID `21318c60-9714-3248-8ca6-41ff7324c8f2` when ZLUDA returns an error (opt-out `ISAAC_RADEON_DISABLE_CUDA134_EXPORT_TABLE_FALLBACK=1`).
+  - Added `hipFuncGetAttribute` sticky-error guard and switched `resolve_real_hip()` to prefer `RTLD_NEXT` (with `LD_PRELOAD` shim-before-HIP ordering in `scripts/run-isaaclab-radeon.sh`), preventing ZLUDA's out-of-range cluster attribute queries (`>= 10`) from poisoning thread-local HIP `g_lastError` for subsequent PyTorch ROCm ops while returning `hipErrorInvalidValue` faithfully (opt-out `ISAAC_RADEON_DISABLE_HIP_ATTR_ERROR_GUARD=1`).
+
+### Verified & Changed
+- **Official Isaac Sim 6.2.0 GA Full RX 7800 XT Verification (`6.2.0-rc.14`, `Kit 110.4`, `PhysX 110.4.4`)**:
+  - Verified **17/17** full regression suite PASS (`442 s`, including `11/11` unmodified official examples in `official-compat`), **`61/61` modules / `485/485` PhysX 110.4.4 kernels**, and `probe-warehouse-mdl-pathtracer.py` PASS (`full_warehouse.usd` **`54.80 FPS`**, `small_warehouse_digital_twin.usd` **`48.70 FPS`**, live Newton GPU drop `z = 0.2999 m`).
+  - Updated remaining user-facing `6.0.1` references (`install.sh`, `isaac-sim.sh`, `isaac-sim.newton.sh`, `docker/Dockerfile.isaac-radeon-overlay`, `docker/compose.yml`, `scripts/install-official-compat.sh`, `scripts/setup-radeon-env.sh`, `scripts/probe-native-sensor-binding.py` → `"4.0.0"`, `scripts/static-audit.sh`, `.github/` templates, and docs) to Isaac Sim `6.2.0`.
+
 ## [0.8.1] - 2026-12-25
 
 Patch release completing a **fundamental path-tracer image quality, physical parity, and repository modularization overhaul** on top of `v0.8.0`: eliminates optical-glass Total Internal Reflection (TIR) black rim dots, shattered internal Fresnel highlights, low-frequency ceiling/wall cloud blotches, SVGF wide-step corner ringing, Specular ReSTIR double-counting/erasure, and Wavefront energy loss (`20.14 → 30.57 dB` PSNR), adds native 1:1 Halton(2,3) DLAA + SHaRC early termination + 256-SPP unbiased Ground Truth quality gating, and cuts incremental shader/C++ rebuild times by `4–16×`.

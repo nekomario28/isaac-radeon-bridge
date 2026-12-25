@@ -22,10 +22,15 @@ typedef int hipError_t;
 
 typedef hipError_t (*hip_device_get_uuid_fn)(hipUUID*, hipDevice_t);
 typedef hipError_t (*hip_device_get_pci_bus_id_fn)(char*, int, hipDevice_t);
+typedef hipError_t (*hip_func_get_attribute_fn)(int*, int, void*);
+typedef hipError_t (*hip_error_query_fn)(void);
 
 static void* g_hip_handle;
 static hip_device_get_uuid_fn g_real_get_uuid;
 static hip_device_get_pci_bus_id_fn g_real_get_pci_bus_id;
+static hip_func_get_attribute_fn g_real_func_get_attribute;
+static hip_error_query_fn g_real_peek_at_last_error;
+static hip_error_query_fn g_real_get_last_error;
 
 static void format_uuid_hex(const unsigned char bytes[16], char out[37])
 {
@@ -95,35 +100,77 @@ static void emit_trace_event(
     isaac_radeon_trace_event("SHIM", action ? action : "", extra);
 }
 
-static void resolve_real_hip(void)
+static void* resolve_hip_sym(const char* name)
 {
-    if (g_real_get_uuid && g_real_get_pci_bus_id)
+    const char* runtime = getenv("ISAAC_RADEON_HIP_RUNTIME");
+    if (runtime && runtime[0])
     {
-        return;
+        if (!g_hip_handle)
+        {
+            g_hip_handle = dlopen(runtime, RTLD_LAZY | RTLD_LOCAL);
+        }
+        return g_hip_handle ? dlsym(g_hip_handle, name) : NULL;
+    }
+
+    /*
+     * Prefer RTLD_NEXT so we always call the exact libamdhip64 already active
+     * in the process's global symbol chain (e.g. preloaded host ROCm
+     * /opt/rocm/lib/libamdhip64.so.7) rather than accidentally dlopen-ing a
+     * second unversioned copy such as PyTorch's bundled torch/lib/libamdhip64.so.
+     */
+    void* sym = dlsym(RTLD_NEXT, name);
+    if (sym)
+    {
+        return sym;
     }
 
     if (!g_hip_handle)
     {
-        const char* runtime = getenv("ISAAC_RADEON_HIP_RUNTIME");
-        if (!runtime || !runtime[0])
+        g_hip_handle = dlopen("libamdhip64.so.7", RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+        if (!g_hip_handle)
         {
-            runtime = "libamdhip64.so";
+            g_hip_handle = dlopen("libamdhip64.so.6", RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
         }
-        g_hip_handle = dlopen(runtime, RTLD_LAZY | RTLD_LOCAL);
+        if (!g_hip_handle)
+        {
+            g_hip_handle = dlopen("libamdhip64.so", RTLD_LAZY | RTLD_LOCAL);
+        }
+    }
+    return g_hip_handle ? dlsym(g_hip_handle, name) : NULL;
+}
+
+static void resolve_real_hip(void)
+{
+    if (g_real_get_uuid && g_real_get_pci_bus_id && g_real_func_get_attribute &&
+        g_real_peek_at_last_error && g_real_get_last_error)
+    {
+        return;
     }
 
-    if (g_hip_handle)
+    if (!g_real_get_uuid)
     {
-        if (!g_real_get_uuid)
-        {
-            void* sym = dlsym(g_hip_handle, "hipDeviceGetUuid");
-            memcpy(&g_real_get_uuid, &sym, sizeof(g_real_get_uuid));
-        }
-        if (!g_real_get_pci_bus_id)
-        {
-            void* sym = dlsym(g_hip_handle, "hipDeviceGetPCIBusId");
-            memcpy(&g_real_get_pci_bus_id, &sym, sizeof(g_real_get_pci_bus_id));
-        }
+        void* sym = resolve_hip_sym("hipDeviceGetUuid");
+        memcpy(&g_real_get_uuid, &sym, sizeof(g_real_get_uuid));
+    }
+    if (!g_real_get_pci_bus_id)
+    {
+        void* sym = resolve_hip_sym("hipDeviceGetPCIBusId");
+        memcpy(&g_real_get_pci_bus_id, &sym, sizeof(g_real_get_pci_bus_id));
+    }
+    if (!g_real_func_get_attribute)
+    {
+        void* sym = resolve_hip_sym("hipFuncGetAttribute");
+        memcpy(&g_real_func_get_attribute, &sym, sizeof(g_real_func_get_attribute));
+    }
+    if (!g_real_peek_at_last_error)
+    {
+        void* sym = resolve_hip_sym("hipPeekAtLastError");
+        memcpy(&g_real_peek_at_last_error, &sym, sizeof(g_real_peek_at_last_error));
+    }
+    if (!g_real_get_last_error)
+    {
+        void* sym = resolve_hip_sym("hipGetLastError");
+        memcpy(&g_real_get_last_error, &sym, sizeof(g_real_get_last_error));
     }
 }
 
@@ -264,4 +311,108 @@ hipError_t hipDeviceGetUuid(hipUUID* uuid, hipDevice_t device)
         real_uuid_str,
         served_uuid_str);
     return result;
+}
+
+/*
+ * CUDA 13.4's static cudart (bundled in warp-lang >= 1.18 / Isaac Lab v3.1.0+)
+ * queries export table GUID 21318c60-9714-3248-8ca6-41ff7324c8f2 during init
+ * and aborts initialization if cuGetExportTable fails.  ZLUDA v7-preview.3
+ * (targeting CUDA 13.0) does not define this table yet.
+ *
+ * Always delegate to ZLUDA's real cuGetExportTable first; only when it fails
+ * for this exact GUID, return a zero-slot header-only table (size = sizeof(void*)).
+ * Because table[0] reports 0 function slots, cudart takes its standard CUDA 12/13.0
+ * code path without invoking any spoofed entrypoints.
+ */
+typedef int (*cu_get_export_table_fn)(const void**, const void*);
+
+static void* g_cuda_handle;
+static cu_get_export_table_fn g_real_cu_get_export_table;
+
+static const void* g_cuda134_empty_export_table[1] = {
+    (const void*)sizeof(void*),
+};
+
+static const unsigned char kCuda134ExportGuid[16] = {
+    0x21, 0x31, 0x8c, 0x60, 0x97, 0x14, 0x32, 0x48,
+    0x8c, 0xa6, 0x41, 0xff, 0x73, 0x24, 0xc8, 0xf2,
+};
+
+int cuGetExportTable(const void** ppExportTable, const void* pExportTableId)
+{
+    if (!g_real_cu_get_export_table)
+    {
+        if (!g_cuda_handle)
+        {
+            const char* cuda_rt = getenv("ISAAC_RADEON_CUDA_RUNTIME");
+            if (!cuda_rt || !cuda_rt[0])
+            {
+                cuda_rt = "libcuda.so.1";
+            }
+            g_cuda_handle = dlopen(cuda_rt, RTLD_LAZY | RTLD_LOCAL);
+        }
+        if (g_cuda_handle)
+        {
+            void* sym = dlsym(g_cuda_handle, "cuGetExportTable");
+            memcpy(&g_real_cu_get_export_table, &sym, sizeof(g_real_cu_get_export_table));
+        }
+    }
+
+    const int rc = g_real_cu_get_export_table
+        ? g_real_cu_get_export_table(ppExportTable, pExportTableId)
+        : 500;
+    if (rc == 0)
+    {
+        return 0;
+    }
+
+    const char* disabled = getenv("ISAAC_RADEON_DISABLE_CUDA134_EXPORT_TABLE_FALLBACK");
+    if ((!disabled || strcmp(disabled, "1") != 0) &&
+        ppExportTable && pExportTableId &&
+        memcmp(pExportTableId, kCuda134ExportGuid, sizeof(kCuda134ExportGuid)) == 0)
+    {
+        *ppExportTable = g_cuda134_empty_export_table;
+        isaac_radeon_trace_event("SHIM", "cuda134_export_table_empty_header", "\"guid\":\"21318c60-9714-3248-8ca6-41ff7324c8f2\"");
+        return 0;
+    }
+
+    return rc;
+}
+
+/*
+ * ZLUDA translates CUDA Driver API cuFuncGetAttribute() to HIP Runtime API
+ * hipFuncGetAttribute().  CUDA 11.8+ / 13.4 static cudart (e.g. CUB inside
+ * warp-lang >= 1.18) queries optional cluster attributes (>= 10, which equals
+ * HIP_FUNC_ATTRIBUTE_MAX in ROCm).  In HIP, hipFuncGetAttribute() returns
+ * hipErrorInvalidValue (1) AND latches thread-local g_lastError = 1, whereas
+ * CUDA Driver API cuFuncGetAttribute() is stateless and never poisons runtime
+ * lastError.  In hybrid PyTorch-ROCm + Warp-ZLUDA processes sharing the same
+ * libamdhip64.so, that leaked sticky error causes the next PyTorch kernel's
+ * hipGetLastError() check to fail spuriously with hipErrorInvalidValue.
+ *
+ * Delegate to real hipFuncGetAttribute() first and return its exact status
+ * unchanged (zero spoofed values).  Only if an out-of-range attribute (>= 10)
+ * fails with hipErrorInvalidValue (1) AND the thread's HIP last error was
+ * hipSuccess (0) before the call, clear the newly-latched sticky error.
+ */
+hipError_t hipFuncGetAttribute(int* pi, int attr, void* func)
+{
+    resolve_real_hip();
+    if (!g_real_func_get_attribute)
+    {
+        return 1;
+    }
+
+    const hipError_t prev_err = g_real_peek_at_last_error ? g_real_peek_at_last_error() : 0;
+    const hipError_t rc = g_real_func_get_attribute(pi, attr, func);
+    const char* disabled = getenv("ISAAC_RADEON_DISABLE_HIP_ATTR_ERROR_GUARD");
+    if ((!disabled || strcmp(disabled, "1") != 0) &&
+        attr >= 10 && rc == 1 && prev_err == 0 && g_real_get_last_error)
+    {
+        (void)g_real_get_last_error();
+        char extra[96];
+        snprintf(extra, sizeof(extra), "\"attr\":%d,\"hip_result\":%d", attr, (int)rc);
+        isaac_radeon_trace_event("SHIM", "hip_func_attr_cleared_sticky_error", extra);
+    }
+    return rc;
 }

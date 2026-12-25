@@ -1,20 +1,20 @@
-# Running Official NVIDIA Isaac Lab (v3.0.0+) on AMD Radeon Linux
+# Running Official NVIDIA Isaac Lab (v3.0.0 / v3.1.0+) on AMD Radeon Linux
 
-Unmodified official **NVIDIA Isaac Lab `v3.0.0`** runs end-to-end on AMD Radeon GPUs (verified live on **AMD Radeon RX 7800 XT**) with **zero-copy GPU tensor sharing** between native **PyTorch ROCm** and **Warp / Newton** (via patched ZLUDA).
+Unmodified official **NVIDIA Isaac Lab `v3.1.0`** (and `v3.0.0`) runs end-to-end **kitlessly** on AMD Radeon GPUs (verified live on **AMD Radeon RX 7800 XT**) with **zero-copy GPU tensor sharing** between native **PyTorch ROCm** and **Warp / Newton** (via patched ZLUDA).
 
 ## Why This Architecture Works Cleanly
 
 | Layer | Execution Backend on AMD Radeon | Why |
 |---|---|---|
-| **RL Policy / PPO (`rsl_rl`, `skrl`, `torch`)** | **Native PyTorch ROCm** (`torch==2.11.0+rocm7.1` on ROCm 7.x; `torch==2.9.1+rocm6.4` on ROCm 6.4) | Runs directly on `libamdhip64.so` + ROCm MIOpen/hipBLASLt at native speed (avoiding NVIDIA cu128 PyTorch fatbin incompatibility; pinned via pip constraints so downstream packages cannot overwrite ROCm torch). |
-| **Physics Simulation (`newton==1.6.1` / `warp-lang==1.17.0`)** | **Patched ZLUDA** (`libcuda.so.1` → `libamdhip64.so`) | Compiles Warp PTX directly to native RDNA3 ISA on the same ROCm HIP runtime. |
+| **RL Policy / PPO (`rsl_rl`, `skrl`, `torch`)** | **Native PyTorch ROCm** (`torch==2.11.0+rocm7.1` on ROCm 7.x; `torch==2.16.0+rocm10.2` on ROCm 10.2; `torch==2.9.1+rocm6.4` on ROCm 6.4) | Runs directly on `libamdhip64.so` + ROCm MIOpen/hipBLASLt at native speed (avoiding NVIDIA cu128 PyTorch fatbin incompatibility; pinned via pip constraints so downstream packages cannot overwrite ROCm torch). |
+| **Physics Simulation (`v3.1.0`: `newton==1.9.0` / `warp-lang==1.20.1` / `mujoco-warp==4.1.0`; `v3.0.0`: `newton==1.6.1` / `warp-lang==1.17.0`)** | **Patched ZLUDA** (`libcuda.so.1` → `libamdhip64.so`) + CUDA 13.4 direct-PTX / shim guards | Compiles Warp PTX directly to native RDNA3 ISA on the same ROCm HIP runtime. For Warp `1.20.1` (CUDA 13.4 toolkit on ZLUDA Driver 13.0), `sitecustomize.py` loads `.ptx` directly via `cuModuleLoadData` (`ISAAC_RADEON_WARP_PTX_DIRECT=1`) and `libisaac-radv-uuid-shim.so` handles CUDA 13.4's empty-header export table GUID plus ZLUDA's `hipFuncGetAttribute` sticky-error leak guard. |
 | **PyTorch ↔ Warp Interop (`wp.from_torch` / `wp.to_torch`)** | **Zero-Copy Shared VRAM Pointer** | Both runtimes share the same HIP device pointer address space on `cuda:0` when `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` isolate the discrete Radeon GPU (auto-resolved via KFD topology in `scripts/common-env.sh`). |
-| **CUDA Graph & Vision Renderers (`compat/isaaclab-radeon-site/sitecustomize.py`, `compat/isaaclab_radeon_renderer.py`)** | **Hardware CUDA Graph Replay (`use_cuda_graph=true` default) + `NewtonWarpRendererCfg` (default) / kitless Vulkan `RadeonPathTracerRendererCfg`** | Transparently disables `mujoco_warp` CUDA 12.4 `graph_conditional` while keeping full hardware CUDA Graph replay enabled (ZLUDA Patch `0012` fixes ROCm HIP's `AUTO_FREE_ON_LAUNCH` race), routes `get_default_renderer_cfg()` away from NVIDIA RTX to `NewtonWarpRendererCfg` (fast Warp BVH), and supports opt-in **`ISAAC_RADEON_RENDERER=pathtracer`** for native kitless Vulkan `VK_KHR_ray_query` path-traced RGB-D/Normal/Albedo/Instance-ID tensors with zero-copy Vulkan → HIP → PyTorch handoff. |
+| **CUDA Graph & Vision Renderers (`compat/isaaclab-radeon-site/sitecustomize.py`, `compat/isaaclab_radeon_renderer.py`)** | **Hardware CUDA Graph Replay (`use_cuda_graph=true` default) + `NewtonWarpRendererCfg` (default) / kitless Vulkan `RadeonPathTracerRendererCfg` (v8.1)** | Transparently disables `mujoco_warp` CUDA 12.4 `graph_conditional` while keeping full hardware CUDA Graph replay enabled (ZLUDA Patch `0012` fixes ROCm HIP's `AUTO_FREE_ON_LAUNCH` race), routes `get_default_renderer_cfg()` and `v3.1.0`'s `newton_optix` preset away from NVIDIA RTX/OptiX to `NewtonWarpRendererCfg` (fast Warp BVH), and supports opt-in **`ISAAC_RADEON_RENDERER=pathtracer`** for native kitless Vulkan `VK_KHR_ray_query` + `VK_KHR_cooperative_matrix` path-traced RGB-D/Normal/Albedo/Instance-ID tensors (with v8.1 `denoiser_mode`, `upscaler`, `wavefront`, `radiance_cache` cfg overrides) and zero-copy Vulkan → HIP → PyTorch handoff. |
 
 ## Quick Start
 
 ```bash
-# 1. Shallow-clone official Isaac Lab v3.0.0 and create isolated _deps/isaaclab-venv (includes pytetwild for volume deformables)
+# 1. Shallow-clone official Isaac Lab v3.1.0 (or ISAACLAB_TAG=v3.0.0) and create isolated _deps/isaaclab-venv
 ./scripts/run-isaaclab-radeon.sh --bootstrap
 
 # 2. Verify PyTorch-ROCm <-> Warp-ZLUDA zero-copy interop + Cartpole PPO training (CUDA Graph ON)
@@ -30,9 +30,20 @@ Unmodified official **NVIDIA Isaac Lab `v3.0.0`** runs end-to-end on AMD Radeon 
 ISAAC_RADEON_RENDERER=pathtracer ./scripts/run-isaaclab-radeon.sh train --task Isaac-Cartpole-Camera-Direct --num_envs 4 --max_iterations 5
 ```
 
-## Measured RX 7800 XT Live Verification (Isaac Lab `v3.0.0`, Unmodified)
+## Measured RX 7800 XT Live Verification (Isaac Lab `v3.1.0` & `v3.0.0`, Unmodified)
 
-### Full Hardware CUDA Graph ON Matrix (`use_cuda_graph=true` default, ZLUDA Patch `0012`, `0` GPU faults)
+### Isaac Lab `v3.1.0` Kitless Matrix (`warp-lang==1.20.1` / CUDA 13.4, `newton==1.9.0`, `mujoco-warp==4.1.0`, `rsl-rl-lib-extras==6.0.0.2`)
+
+| Verification Suite | Config | Measured Result (RX 7800 XT) |
+|---|---|---|
+| **`--verify` (`Isaac-Cartpole-Direct` PPO + CUDA Graph)** | `256` envs, `15` PPO iters, `use_cuda_graph=true` + PyTorch↔Warp zero-copy check | **`5,363–5,647 steps/s`**, `Graph capture: 0.0255 s`, `31.21 s` wall, `zero_copy_pass=true` — **PASS** |
+| **`--verify-vision` (`NewtonWarpRenderer` + CUDA Graph)** | Kitless `Isaac-Cartpole-Camera-Direct` + `newton_optix` redirect | **`ISAACLAB_RADEON_VISION_VERIFY=PASS`** |
+| **`--verify-pathtracer` (Kitless `RadeonPathTracerRenderer` v8.1)** | 4-env `160×160` batched + `384×384` 8-SPP 5-AOV showcase (`cuda:0` zero-copy) | **10/10 PASS**: **`1.323 ms`** batched 4-env GPU, **`4.577 ms`** 384×384 5-AOV, `blas_builds: 1→1` |
+| **`probe-pathtracer-v73-and-kitless-v2.py`** | 1080p upscaling, BLAS compaction, cloth refit, 8 Replicator SDG annotators, 2-cam RL | **PASS**: **`62.4 FPS`** @ `0.67×→1080p`, **`33.61%`** BVH saved, **`0.879 ms`** refit, loss `0.181→0.0466` |
+| **`probe-pathtracer-v73-adversarial.py`** | 100× FD churn, 120-frame soak, 11 scale transitions, 7 AOVs | **PASS**: `0` FD delta, **`0.0 MB` VRAM delta** (`6.64 s`) |
+| **v8.1 `RadeonPathTracerRendererCfg` Knobs Live Check** | `denoiser_mode="neural-wmma"`, `upscaler="taau"`, `wavefront="1"`, `radiance_cache="on"` | **`V81_CFG_KNOBS_PASS=1`** (`1.337 ms` 2-env `160×160` batched, clean env restore) |
+
+### Full Hardware CUDA Graph ON Matrix (`v3.0.0`, `use_cuda_graph=true` default, ZLUDA Patch `0012`, `0` GPU faults)
 
 | Task | Envs | Physics / Renderer | Throughput | Graph Capture & Timing |
 |---|---|---|---|---|

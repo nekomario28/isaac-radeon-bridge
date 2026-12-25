@@ -1,18 +1,20 @@
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Native kitless AMD Radeon Vulkan Hardware Path Tracer backend for Isaac Lab v3.0.0.
+"""Native kitless AMD Radeon Vulkan Hardware Path Tracer backend for Isaac Lab v3.0.0 / v3.1.0+.
 
 Implements `RadeonPathTracerRendererCfg` and `RadeonPathTracerRenderer` (subclassing
 `isaaclab.renderers.RendererCfg` and `isaaclab.renderers.BaseRenderer`) backed by
-`libradeon_pathtracer_engine.so` (`PathTracerEngine` v7.2, `VK_KHR_ray_query`) and
-zero-copy `VK_KHR_external_memory_fd` -> ROCm HIP -> PyTorch/Warp (`cuda:0`) AOV export.
+`libradeon_pathtracer_engine.so` (`PathTracerEngine` v8.1, `VK_KHR_ray_query` +
+`VK_KHR_cooperative_matrix`) and zero-copy `VK_KHR_external_memory_fd` -> ROCm HIP ->
+PyTorch/Warp (`cuda:0`) AOV export.
 
 Key properties:
   - 100% kitless (`launcher_type = None`): zero Isaac Sim Kit, zero OpenUSD Hydra runtime.
   - 1:1 physics-to-visual geometry & per-step transform sync directly from `NewtonBackend.model`
     with BLAS deduplication across cloned environments and zero-BLAS-rebuild TLAS updates.
-  - Physically-based multi-bounce path tracing with ReSTIR-DI/GI, SVGF spatial/temporal
-    denoising, and FXAA directly on AMD RDNA2/RDNA3/RDNA4 Vulkan RT hardware.
+  - Physically-based multi-bounce path tracing with ReSTIR-DI/GI/Specular, World-Space SHaRC
+    Radiance Cache, 6-stage Wavefront SER, Hybrid Cascaded WMMA/ALU Neural Denoiser, and
+    Halton DLAA/TAAU directly on AMD RDNA2/RDNA3/RDNA4 Vulkan RT hardware.
   - Zero-copy GPU-to-GPU AOV handoff into Isaac Lab `CameraData.output` (`rgb`, `rgba`,
     `rgb_hdr`, `albedo`, `depth`, `distance_to_camera`, `distance_to_image_plane`,
     `normals`, `instance_id_segmentation_fast`).
@@ -20,6 +22,7 @@ Key properties:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 import logging
 import math
@@ -393,6 +396,31 @@ def _warn_once(key: str, message: str) -> None:
         print(f"[isaac-radeon] RadeonPathTracerRenderer: {message}", flush=True)
 
 
+@contextmanager
+def _engine_env_overrides(cfg: Any):
+    """Temporarily apply non-empty v8.1 engine fields from cfg around `rpt_create()`."""
+    mapping = (
+        ("denoiser_mode", "ISAAC_RADEON_PT_DENOISER"),
+        ("upscaler", "ISAAC_RADEON_PT_UPSCALER"),
+        ("wavefront", "ISAAC_RADEON_PT_WAVEFRONT"),
+        ("radiance_cache", "ISAAC_RADEON_PT_RADIANCE_CACHE"),
+    )
+    saved: dict[str, str | None] = {}
+    for attr, env_key in mapping:
+        val = str(getattr(cfg, attr, "") or "").strip()
+        if val:
+            saved[env_key] = os.environ.get(env_key)
+            os.environ[env_key] = val
+    try:
+        yield
+    finally:
+        for env_key, prev in saved.items():
+            if prev is None:
+                os.environ.pop(env_key, None)
+            else:
+                os.environ[env_key] = prev
+
+
 # ── Isaac Lab Renderer Implementation (loaded when isaaclab is available) ──
 
 try:
@@ -469,6 +497,18 @@ if _ISAACLAB_AVAILABLE:
         every frame from scratch: a frame then depends on the scene state alone and nothing carries over a reset,
         at the price of more noise at the same sample count."""
 
+        denoiser_mode: str = ""
+        """Optional v8.1 denoiser override (`""`=env/auto, `"neural-wmma"`, `"neural-alu"`, `"atrous"`, `"oidn"`, `"off"`)."""
+
+        upscaler: str = ""
+        """Optional v8.1 upscaler/AA override (`""`=env/default, `"taau"`, `"spatial"`)."""
+
+        wavefront: str = ""
+        """Optional v8.1 6-stage Wavefront SER override (`""`=env/default, `"0"`, `"1"`, `"auto"`)."""
+
+        radiance_cache: str = ""
+        """Optional v8.1 World-Space SHaRC Radiance Cache override (`""`=env/default, `"auto"`, `"on"`, `"off"`)."""
+
         def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
             out = {
                 RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
@@ -515,11 +555,16 @@ if _ISAACLAB_AVAILABLE:
 
 
     class RadeonPathTracerRenderer(BaseRenderer):
-        """Kitless AMD Radeon Vulkan `VK_KHR_ray_query` Path Tracer backend for Isaac Lab v3.0.0."""
+        """Kitless AMD Radeon Vulkan `VK_KHR_ray_query` Path Tracer backend for Isaac Lab v3.0.0 / v3.1.0+."""
 
-        def __init__(self, cfg: RadeonPathTracerRendererCfg) -> None:
+        is_graphable: ClassVar[bool] = False
+        is_reset_graphable: ClassVar[bool] = False
+
+        def __init__(self, cfg: RadeonPathTracerRendererCfg, *, sim: Any = None) -> None:
+            sim_ctx = sim if sim is not None else SimulationContext.instance()
             self.cfg = cfg
-            self._stage: Any = None
+            self._sim: Any = sim_ctx
+            self._stage: Any = getattr(sim_ctx, "stage", None) if sim_ctx is not None else None
             self.backend: Any = None
             self._scene_data_provider: Any = None
             self._transform_mapping: Any = None
@@ -554,14 +599,16 @@ if _ISAACLAB_AVAILABLE:
             # exist, and an early `import newton` would cache "no USD support"
             _install_render_model_import_guard()
 
-            sim = SimulationContext.instance()
+            sim = sim_ctx
             self.newton_cfg = NewtonBackendCfg(physics_cfg=sim.cfg.physics, device=sim.device)
             requires_stage, requires_model = REQUIRES_STAGE_AND_MODEL["newton_warp"]
             sim.requires_usd_stage |= requires_stage
             sim.requires_newton_model |= requires_model
 
         def initialize(self) -> None:
-            sim = SimulationContext.instance()
+            sim = self._sim if self._sim is not None else SimulationContext.instance()
+            if self._stage is None and sim is not None:
+                self._stage = getattr(sim, "stage", None)
             self.backend = sim.get_or_create_backend(self.newton_cfg)
             self._scene_data_provider = sim.get_scene_data_provider()
             # The physics backend does not have to publish every body of the render model: under Kit + PhysX, bodies
@@ -585,12 +632,13 @@ if _ISAACLAB_AVAILABLE:
 
             lib_path, spv, denoise_spv, aa_spv, gi_spv = resolve_engine_artifacts()
             self._lib = _load_engine_library(lib_path)
-            self._engine = self._lib.rpt_create(
-                str(spv).encode("utf-8"),
-                str(denoise_spv).encode("utf-8") if denoise_spv.exists() else None,
-                str(aa_spv).encode("utf-8") if aa_spv.exists() else None,
-                str(gi_spv).encode("utf-8") if gi_spv.exists() else None,
-            )
+            with _engine_env_overrides(self.cfg):
+                self._engine = self._lib.rpt_create(
+                    str(spv).encode("utf-8"),
+                    str(denoise_spv).encode("utf-8") if denoise_spv.exists() else None,
+                    str(aa_spv).encode("utf-8") if aa_spv.exists() else None,
+                    str(gi_spv).encode("utf-8") if gi_spv.exists() else None,
+                )
             if not self._engine:
                 raise RuntimeError("rpt_create() failed to initialize Vulkan PathTracerEngine")
             dev_name = self._lib.rpt_device_name(self._engine).decode("utf-8", errors="replace")

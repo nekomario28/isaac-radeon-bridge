@@ -1,6 +1,6 @@
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Transparent runtime compatibility hook for unmodified NVIDIA Isaac Lab v3.0.0 on AMD Radeon.
+"""Transparent runtime compatibility hook for unmodified NVIDIA Isaac Lab v3.0.0 / v3.1.0+ on AMD Radeon.
 
 Loaded automatically via PYTHONPATH by scripts/run-isaaclab-radeon.sh.
 
@@ -142,11 +142,25 @@ def _patch_task_presets(module: object) -> None:
 
     def _radeon_preset_init(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
-        if _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True) and _want_radeon_pathtracer():
+        if not _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True):
+            return
+        if _want_radeon_pathtracer():
             try:
                 cfg = _make_radeon_pathtracer_cfg()
                 if cfg is not None:
                     self.default = cfg
+                    if hasattr(self, "newton_optix"):
+                        self.newton_optix = cfg
+            except Exception:
+                pass
+        elif hasattr(self, "newton_optix"):
+            # Isaac Lab v3.1.0+ exposes renderer=newton_optix (NVIDIA OptiX 9.1 only);
+            # route to kitless NewtonWarpRendererCfg on AMD Radeon unless fallback is disabled.
+            try:
+                newton_renderers = importlib.import_module("isaaclab_newton.renderers")
+                cfg_cls = getattr(newton_renderers, "NewtonWarpRendererCfg", None)
+                if cfg_cls is not None:
+                    self.newton_optix = cfg_cls()
             except Exception:
                 pass
 
@@ -176,6 +190,77 @@ def _patch_mujoco_warp_io(module: object) -> None:
         setattr(top, "put_model", _radeon_put_model)
 
 
+def _patch_warp_config(module: object) -> None:
+    if getattr(module, "_isaac_radeon_ptx_patched", False):
+        return
+    if getattr(module, "cuda_output", None) is None:
+        try:
+            setattr(module, "cuda_output", "ptx")
+        except Exception:
+            pass
+    setattr(module, "_isaac_radeon_ptx_patched", True)
+
+
+def _patch_warp_build(module: object) -> None:
+    """Bypass Warp 1.20+'s in-memory nvPTXCompiler PTX->CUBIN fallback on ZLUDA.
+
+    Warp 1.20+ ships CUDA Toolkit 13.4 while ZLUDA currently reports Driver 13.0.
+    When `toolkit_version > driver_version`, `wp_cuda_load_module()` invokes
+    embedded `nvPTXCompiler` to lower `.ptx` to an NVIDIA `.cubin` before calling
+    `cuModuleLoadDataEx`, which ZLUDA cannot execute. Loading the `.ptx` directly
+    via `cuModuleLoadData` lets ZLUDA compile the PTX straight to RDNA ISA.
+    """
+    if getattr(module, "_isaac_radeon_ptx_load_patched", False):
+        return
+    orig_load_cuda = getattr(module, "load_cuda", None)
+    if not callable(orig_load_cuda):
+        return
+
+    import ctypes
+
+    _libcuda_cache: list[ctypes.CDLL] = []
+
+    def _get_libcuda():
+        if _libcuda_cache:
+            return _libcuda_cache[0]
+        lib = ctypes.CDLL("libcuda.so.1")
+        lib.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
+        lib.cuCtxSetCurrent.restype = ctypes.c_int
+        lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        lib.cuModuleLoadData.restype = ctypes.c_int
+        _libcuda_cache.append(lib)
+        return lib
+
+    def _radeon_load_cuda(input_path, device):
+        if (
+            isinstance(input_path, str)
+            and input_path.endswith(".ptx")
+            and getattr(device, "is_cuda", False)
+            and _env_bool("ISAAC_RADEON_WARP_PTX_DIRECT", True)
+        ):
+            rt = getattr(device, "runtime", None)
+            tk = getattr(rt, "toolkit_version", None) if rt is not None else None
+            drv = getattr(rt, "driver_version", None) if rt is not None else None
+            if tk is not None and drv is not None and tk > drv:
+                try:
+                    with open(input_path, "rb") as fh:
+                        ptx_bytes = fh.read() + b"\x00"
+                    lib = _get_libcuda()
+                    ctx_val = getattr(device, "context", None)
+                    if ctx_val:
+                        lib.cuCtxSetCurrent(ctypes.c_void_p(int(ctx_val)))
+                    mod = ctypes.c_void_p(0)
+                    rc = int(lib.cuModuleLoadData(ctypes.byref(mod), ctypes.c_char_p(ptx_bytes)))
+                    if rc == 0 and mod.value:
+                        return mod.value
+                except Exception:
+                    pass
+        return orig_load_cuda(input_path, device)
+
+    setattr(module, "load_cuda", _radeon_load_cuda)
+    setattr(module, "_isaac_radeon_ptx_load_patched", True)
+
+
 class _RadeonPostImportLoader(importlib.abc.Loader):
     def __init__(self, wrapped: importlib.abc.Loader, callback):
         self._wrapped = wrapped
@@ -200,6 +285,8 @@ class _RadeonMetaPathFinder(importlib.abc.MetaPathFinder):
         "mujoco_warp",
         "isaaclab.utils.backend_utils",
         "isaaclab_tasks.utils.presets",
+        "warp.config",
+        "warp._src.build",
     })
 
     def __init__(self) -> None:
@@ -224,6 +311,12 @@ class _RadeonMetaPathFinder(importlib.abc.MetaPathFinder):
                     elif fullname == "isaaclab_tasks.utils.presets":
                         if _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True):
                             spec.loader = _RadeonPostImportLoader(spec.loader, _patch_task_presets)
+                    elif fullname == "warp.config":
+                        if _env_bool("ISAAC_RADEON_WARP_PTX_DIRECT", True):
+                            spec.loader = _RadeonPostImportLoader(spec.loader, _patch_warp_config)
+                    elif fullname == "warp._src.build":
+                        if _env_bool("ISAAC_RADEON_WARP_PTX_DIRECT", True):
+                            spec.loader = _RadeonPostImportLoader(spec.loader, _patch_warp_build)
                     else:
                         if not _env_bool("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", False):
                             def _sync_top(mod):
@@ -259,7 +352,8 @@ def _install_hooks() -> None:
     _install_torch_compat()
     need_mjw = not _env_bool("ISAAC_RADEON_MJWARP_GRAPH_CONDITIONAL", False)
     need_cam = _env_bool("ISAAC_RADEON_CAMERA_FALLBACK", True)
-    if not (need_mjw or need_cam):
+    need_warp_ptx = _env_bool("ISAAC_RADEON_WARP_PTX_DIRECT", True)
+    if not (need_mjw or need_cam or need_warp_ptx):
         return
     if need_mjw and "mujoco_warp._src.io" in sys.modules:
         _patch_mujoco_warp_io(sys.modules["mujoco_warp._src.io"])
@@ -267,6 +361,10 @@ def _install_hooks() -> None:
         _patch_backend_utils(sys.modules["isaaclab.utils.backend_utils"])
     if need_cam and "isaaclab_tasks.utils.presets" in sys.modules:
         _patch_task_presets(sys.modules["isaaclab_tasks.utils.presets"])
+    if need_warp_ptx and "warp.config" in sys.modules:
+        _patch_warp_config(sys.modules["warp.config"])
+    if need_warp_ptx and "warp._src.build" in sys.modules:
+        _patch_warp_build(sys.modules["warp._src.build"])
     if not any(isinstance(f, _RadeonMetaPathFinder) for f in sys.meta_path):
         sys.meta_path.insert(0, _RadeonMetaPathFinder())
 
