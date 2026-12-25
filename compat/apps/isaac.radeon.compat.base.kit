@@ -1,7 +1,7 @@
 [package]
 title = "Isaac Sim Base (Radeon Storm)"
 description = "Official-compatible Isaac Sim Base experience for AMD Radeon Linux (Hydra Storm + PhysX/Warp + full Isaac Sim Python APIs)"
-version = "6.0.1"
+version = "6.2.0"
 keywords = ["experience", "app", "usd", "isaacsim", "radeon"]
 
 [dependencies]
@@ -69,8 +69,6 @@ keywords = ["experience", "app", "usd", "isaacsim", "radeon"]
 "isaacsim.core.throttling" = {}
 "isaacsim.core.utils" = {}
 "isaacsim.core.version" = {}
-"isaacsim.cortex.behaviors" = {}
-"isaacsim.cortex.framework" = {}
 "isaacsim.gui.content_browser" = {}
 "isaacsim.gui.menu" = {}
 "isaacsim.gui.property" = {}
@@ -103,6 +101,8 @@ keywords = ["experience", "app", "usd", "isaacsim", "radeon"]
 "omni.pip.compute" = {}
 "semantics.schema.editor" = {}
 "semantics.schema.property" = {}
+"isaacsim.common" = { order = -100 }
+"isaacsim.robot_motion.controllers" = {}
 
 [settings]
 renderer.enabled = "pxr"
@@ -127,7 +127,7 @@ exts."isaacsim.core.simulation_manager".default_engine = "physx"
 
 [settings.app]
 name = "Isaac-Sim Base"
-version = "6.0.1"
+version = "6.2.0"
 versionFile = "${exe-path}/../VERSION"
 vulkan = true
 fastShutdown = true

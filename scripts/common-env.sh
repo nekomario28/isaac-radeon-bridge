@@ -10,7 +10,45 @@ export PYTHONNOUSERSITE="${PYTHONNOUSERSITE:-1}"
 # registry releases can be API-incompatible with Isaac 6 extensions, so keep
 # every project Kit launch on the known-compatible extension unless a workflow
 # explicitly opts out for a compatibility experiment.
-export ISAAC_RADEON_WARP_VERSION="${ISAAC_RADEON_WARP_VERSION:-1.12.0}"
+# The 1.12.0 default applies to Isaac Sim 6.0.x only: isaac_radeon_add_ext_folders() replaces a defaulted
+# value by the omni.warp.core the tree itself ships on any other release (6.2.0 ships 1.17.0, the version
+# Isaac Lab 3.0 needs). An explicit ISAAC_RADEON_WARP_VERSION is always kept.
+#
+# "Defaulted" is a fact about this shell only, so neither the flag nor a defaulted value is exported:
+# a child process decides again from its own environment. Otherwise a child that sets
+# ISAAC_RADEON_WARP_VERSION explicitly would inherit DEFAULTED=1 and lose its pin, and a child that sets
+# nothing would inherit the parent's default as if it were an explicit choice. An explicit value arrives
+# through the environment, keeps its export attribute and so reaches every child.
+if [[ -z "${ISAAC_RADEON_WARP_VERSION:-}" ]]; then
+  export -n ISAAC_RADEON_WARP_VERSION 2>/dev/null || true
+  ISAAC_RADEON_WARP_VERSION="1.12.0"
+  ISAAC_RADEON_WARP_VERSION_DEFAULTED=1
+else
+  ISAAC_RADEON_WARP_VERSION_DEFAULTED=0
+fi
+export -n ISAAC_RADEON_WARP_VERSION_DEFAULTED
+
+# "6.2" from an Isaac Sim tree's VERSION file ("6.2.0-rc.14+release..."); empty when it cannot be read.
+isaac_radeon_isaac_minor_version() {
+  local isaac="$1" v=""
+  [[ -r "$isaac/VERSION" ]] && v="$(head -n1 "$isaac/VERSION" 2>/dev/null)"
+  if [[ "$v" =~ ^([0-9]+)\.([0-9]+) ]]; then
+    printf '%s.%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  fi
+}
+
+# The omni.warp.core version an Isaac Sim tree ships in extscache; empty when there is none. A tree can
+# hold more than one (a second version cached from the registry): the highest wins.
+isaac_radeon_shipped_warp_version() {
+  local isaac="$1" d ver versions=()
+  for d in "$isaac"/extscache/omni.warp.core-*; do
+    [[ -d "$d" ]] || continue
+    ver="${d##*/omni.warp.core-}"; ver="${ver%%+*}"
+    [[ "$ver" =~ ^[0-9]+(\.[0-9]+)*$ ]] && versions+=("$ver")
+  done
+  (( ${#versions[@]} > 0 )) || return 0
+  printf '%s\n' "${versions[@]}" | sort -V | tail -n 1
+}
 
 isaac_radeon_runner_worker_pid() {
   local pid="$$" args parent
@@ -296,19 +334,29 @@ isaac_radeon_add_ext_folders() {
     fi
   done
 
+  local isaac_minor shipped_warp
+  isaac_minor="$(isaac_radeon_isaac_minor_version "$isaac")"
+  if [[ "${ISAAC_RADEON_WARP_VERSION_DEFAULTED:-0}" == "1" && -n "$isaac_minor" && "$isaac_minor" != "6.0" ]]; then
+    shipped_warp="$(isaac_radeon_shipped_warp_version "$isaac")"
+    if [[ -n "$shipped_warp" ]]; then
+      ISAAC_RADEON_WARP_VERSION="$shipped_warp"   # still a default: not exported, see the top of this file
+    fi
+  fi
   if [[ "${ISAAC_RADEON_DISABLE_WARP_PIN:-0}" != "1" ]]; then
     ISAAC_RADEON_EXT_ARGS+=(--enable "omni.warp.core-${ISAAC_RADEON_WARP_VERSION}")
   fi
 
-  # Isaac Sim 6.0.x has an Isaac-specific extension registry in addition to
-  # Kit's default/sdk registries. This is the endpoint used by the official
-  # IsaacSim 6.0 repo_precache_exts configuration. Keep it in the common Kit
-  # launch contract so an evicted Isaac-only package can resolve normally.
+  # Isaac Sim has an Isaac-specific extension registry in addition to Kit's
+  # default/sdk registries, one per release line (isaacsim/prod/6.0, 6.2, ...).
+  # It is the endpoint of the official repo_precache_exts configuration. Keep
+  # it in the common Kit launch contract so an evicted Isaac-only package can
+  # resolve normally. The release line comes from the tree's VERSION file.
   if [[ "${ISAAC_RADEON_DISABLE_ISAAC_REGISTRY:-0}" != "1" ]]; then
+    local registry_line="${isaac_minor:-6.0}"
     ISAAC_RADEON_EXT_ARGS+=(
       --/app/extensions/registryEnabled=1
-      --/exts/omni.kit.registry.nucleus/registries/2/name=isaacsim/prod/6.0
-      --/exts/omni.kit.registry.nucleus/registries/2/url=https://ovextensionsprod.blob.core.windows.net/exts/isaacsim/prod/6.0/shared
+      "--/exts/omni.kit.registry.nucleus/registries/2/name=isaacsim/prod/${registry_line}"
+      "--/exts/omni.kit.registry.nucleus/registries/2/url=https://ovextensionsprod.blob.core.windows.net/exts/isaacsim/prod/${registry_line}/shared"
     )
   fi
 }
