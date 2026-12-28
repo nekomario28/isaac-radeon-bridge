@@ -174,15 +174,19 @@ cameras rendered by `RadeonPathTracerRendererCfg`:
 
 ## One-Command LeRobot Visuomotor Policy (ACT) Closed-Loop Demo
 
-To run an end-to-end vision-to-action manipulation pipeline (collection → LeRobot v2.1-compatible dataset → pure ROCm PyTorch ACT training → held-out RGB-only closed-loop evaluation) on AMD Radeon Linux with zero NVIDIA GPU and zero Kit:
+To run an end-to-end vision-to-action manipulation pipeline (collection → LeRobot v2.1-compatible dataset → pure ROCm PyTorch ACT training → held-out RGB-only closed-loop evaluation → optional Hugging Face bundle export) on AMD Radeon Linux with zero NVIDIA GPU and zero Kit:
 
 ```bash
-./scripts/run-isaaclab-radeon.sh python -B scripts/demo-isaaclab-lerobot-vla.py --all \
-  --save-video /tmp/isaaclab-lerobot-vla.mp4
+# Full end-to-end pipeline (collect -> train -> eval -> optional video/HF bundle):
+./scripts/run-isaaclab-radeon.sh demo-vla all --save-video /tmp/isaaclab-lerobot-vla.mp4
+
+# Or evaluate the pre-trained RX 7800 XT checkpoint directly from Hugging Face:
+#   https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo
+./scripts/run-isaaclab-radeon.sh demo-vla eval --ckpt /path/to/model.pt --eval-batches 2
 ```
 
 - **Zero privileged object pose:** the trained `VisuomotorACTPolicy` (`SpatialSoftmax2d` + 8×8 2D spatial-token Action-Chunking Transformer, `749,465` params) receives **only** the live Vulkan Path Tracer `128×128` RGB stream (`RadeonPathTracerRendererCfg` with `neural-wmma` + `taau` + `radiance_cache="on"`) and 9-DoF Franka joint positions.
 - **Measured RX 7800 XT receipt (`2026-12-28`, Isaac Lab `v3.1.0`, Newton CUDA Graphs ON):**
-  - `--collect`: `128/128` (`100.0%`) verified Franka Panda cube lifts (`9,216` frames, `mean_final_z = 0.594 m`) in `51.83 s`.
-  - `--train`: `160` epochs (`bfloat16` AMP on `torch 2.11.0+rocm7.1`), `loss 1.2160 → 0.0214` in `262.12 s`.
-  - `--eval`: **`14/16` (`87.5%`)** held-out closed-loop RGB-only lift success (`mean_lift_delta = +14.55 cm`, `7.11 ms` / 8-env batch = `0.89 ms/env`), visually verified in `docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png`.
+  - `collect`: `128/128` (`100.0%`) verified Franka Panda cube lifts (`9,216` frames, `mean_final_z = 0.594 m`) in `50.02 s`.
+  - `train`: `160` epochs (`bfloat16` AMP on `torch 2.11.0+rocm7.1`), `loss 1.1918 → 0.0185` in `255.39 s`.
+  - `eval`: **`15/16` (`93.75%`)** held-out closed-loop RGB-only lift success (`8/8` + `7/8`, `mean_lift_delta = +15.09 cm`, `2.64 ms` / 8-env batch = `0.33 ms/env`), visually verified in `docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png` and published at [`nekomario28/isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo).

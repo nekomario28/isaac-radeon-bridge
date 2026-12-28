@@ -37,6 +37,7 @@ Usage:
   ./scripts/run-isaaclab-radeon.sh list_envs
   ./scripts/run-isaaclab-radeon.sh train [train.py args...]
   ./scripts/run-isaaclab-radeon.sh zero_agent [zero_agent.py args...]
+  ./scripts/run-isaaclab-radeon.sh demo-vla [all|collect|train|eval|export-hf] [args...]
   ./scripts/run-isaaclab-radeon.sh python [script.py args...]
 EOF
 }
@@ -261,6 +262,10 @@ PY
   zero_agent)
     ensure_ready
     exec "$ISAACLAB_VENV/bin/python" "$ISAACLAB_DIR/scripts/environments/zero_agent.py" "$@"
+    ;;
+  demo-vla)
+    ensure_ready
+    exec "$ISAACLAB_VENV/bin/python" -B "$ROOT/scripts/demo-isaaclab-lerobot-vla.py" "$@"
     ;;
   train)
     ensure_ready

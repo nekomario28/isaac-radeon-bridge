@@ -29,6 +29,7 @@ import ctypes
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -690,11 +691,19 @@ class FrankaTabletopVlaEnv:
         self.env_origins = self.scene.env_origins.clone()
         self._last_cube_init_xy = torch.zeros((self.num_envs, 2), device=self.device)
 
+    def _set_joint_pos_target(self, q_tgt: torch.Tensor) -> None:
+        actuators = getattr(self.robot, "actuators", None)
+        tc = getattr(actuators, "target_command", None) if actuators is not None else None
+        if tc is not None and hasattr(tc, "set_position_index"):
+            tc.set_position_index(value=q_tgt)
+        else:
+            self.robot.set_joint_position_target(q_tgt)
+
     def reset_random(self, rng: np.random.Generator) -> tuple[torch.Tensor, torch.Tensor]:
         q = self.home_q.clone()
         qd = torch.zeros_like(q)
         self.robot.write_joint_state_to_sim_index(position=q, velocity=qd)
-        self.robot.set_joint_position_target(q)
+        self._set_joint_pos_target(q)
 
         cube_xy = np.stack(
             [
@@ -736,7 +745,7 @@ class FrankaTabletopVlaEnv:
         q_tgt[:, self.arm_joint_ids] = action_8[:, :7]
         grip = action_8[:, 7:8].clamp(0.0, 0.04)
         q_tgt[:, self.finger_joint_ids] = grip.expand(-1, len(self.finger_joint_ids))
-        self.robot.set_joint_position_target(q_tgt)
+        self._set_joint_pos_target(q_tgt)
         for _ in range(substeps):
             self.scene.write_data_to_sim()
             self.sim.step(render=False)
@@ -1091,47 +1100,259 @@ def evaluate_closed_loop(
     return res
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+def export_hf_bundle(
+    ckpt_path: Path,
+    export_dir: Path,
+    *,
+    collect_metrics: dict[str, Any] | None = None,
+    eval_metrics: dict[str, Any] | None = None,
+    repo_id: str | None = None,
+    still_path: Path | None = None,
+    video_path: Path | None = None,
+) -> dict[str, Any]:
+    """Export a clean, self-contained Hugging Face Hub model bundle (`model.pt`, `config.json`, `stats.json`, `metrics.json`, `README.md`)."""
+    blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    dst_ckpt = export_dir / "model.pt"
+    if ckpt_path.resolve() != dst_ckpt.resolve():
+        shutil.copy2(ckpt_path, dst_ckpt)
+
+    cfg_dict = dict(blob["cfg"])
+    cfg_out = {
+        "policy_type": "visuomotor_act",
+        "robot_type": blob.get("info", {}).get("robot_type", "franka_panda"),
+        "framework": "pytorch-rocm",
+        "privileged_object_pose_input": False,
+        **cfg_dict,
+    }
+    (export_dir / "config.json").write_text(json.dumps(cfg_out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (export_dir / "stats.json").write_text(json.dumps(blob["stats"], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    train_m = dict(blob.get("train_metrics", {}))
+    metrics = {
+        "collect": collect_metrics,
+        "train": train_m,
+        "eval": eval_metrics,
+    }
+    (export_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    has_preview = False
+    if still_path is not None and still_path.is_file():
+        shutil.copy2(still_path, export_dir / "preview.png")
+        has_preview = True
+    has_video = False
+    if video_path is not None and video_path.is_file():
+        shutil.copy2(video_path, export_dir / "demo.mp4")
+        has_video = True
+
+    title = repo_id or "isaac-radeon-franka-act-demo"
+    eval_line = ""
+    if eval_metrics:
+        sr = eval_metrics.get("success_rate", 0.0) * 100.0
+        sc = eval_metrics.get("success_count", 0)
+        tot = eval_metrics.get("held_out_episodes", 0)
+        lift_cm = eval_metrics.get("mean_lift_delta_m", 0.0) * 100.0
+        ms = eval_metrics.get("policy_infer_ms", 0.0)
+        eval_line = (
+            f"- **Held-out RGB-only closed-loop evaluation:** `{sc}/{tot}` (**`{sr:.1f}%`**) lift success, "
+            f"mean lift delta `+{lift_cm:.2f} cm`, inference `{ms:.2f} ms` / 8-env batch.\n"
+        )
+    collect_line = ""
+    if collect_metrics:
+        collect_line = (
+            f"- **Dataset collection:** `{collect_metrics.get('episodes')}/{collect_metrics.get('attempted')}` "
+            f"(`{collect_metrics.get('expert_success_rate', 0.0) * 100.0:.1f}%`) expert lifts "
+            f"(`{collect_metrics.get('total_frames')}` path-traced frames in `{collect_metrics.get('wall_s')} s`).\n"
+        )
+    preview_md = "![Closed-loop RGB-only Franka cube lift on AMD Radeon RX 7800 XT](preview.png)\n\n" if has_preview else ""
+    video_md = "- **Demo video:** [`demo.mp4`](demo.mp4) (720p24 closed-loop RGB-only rollout with 128×128 policy input PiP)\n" if has_video else ""
+
+    card = f"""---
+license: apache-2.0
+library_name: pytorch
+tags:
+  - robotics
+  - isaac-lab
+  - lerobot
+  - act
+  - visuomotor-policy
+  - amd
+  - rocm
+  - vulkan
+  - pathtracing
+---
+
+# {title}
+
+{preview_md}A compact, closed-loop **Vision-Action (ACT-style) visuomotor policy** for Franka Panda tabletop cube picking and lifting, **collected, trained, and evaluated 100% natively on an AMD Radeon RX 7800 XT (Linux, zero NVIDIA GPU, zero Omniverse Kit)** using [`isaac-radeon-bridge`](https://github.com/nekomario28/isaac-radeon-bridge).
+
+## Honest Scope
+
+- **Single-task RGB-only Visuomotor Policy (`749K` params), not a language-conditioned Foundation VLA:** inputs are strictly `(128×128 Vulkan path-traced RGB, 9-DoF Franka joint positions)` -> `16`-step joint/gripper action chunks (`8` dims). **Zero privileged object pose** is given to the policy during training or closed-loop evaluation.
+- Designed as a fast, reproducible single-GPU AMD Radeon consumer benchmark (fits under ~2 GB VRAM and trains in minutes on a 16 GB RX 7800 XT), complementary to multi-billion-parameter URDF-to-GR00T pipelines (e.g. `urdf2vla`) that target 44 GB+ NVIDIA cloud GPUs.
+
+## Architecture & Training Summary
+
+- **Visual encoder:** Stride-4 MIOpen-friendly CNN (`128×128 → 16×16`) feeding both a `SpatialSoftmax2d` keypoint head (`{cfg_dict.get('visual_channels', 48)}` channels) and an `8×8` (`64`-token) 2D spatial patch grid.
+- **Policy head:** `{cfg_dict.get('num_layers', 2)}`-layer Action-Chunking Transformer decoder (`d_model={cfg_dict.get('d_model', 128)}`, `nhead={cfg_dict.get('nhead', 4)}`, `chunk_size={cfg_dict.get('chunk_size', 16)}`) trained with `35%` state-token dropout and `3×` early-step weighting to eliminate state-only causal confusion.
+- **Parameters:** `{train_m.get('params', 0):,}` · **Device:** `{train_m.get('device_name', 'AMD Radeon RX 7800 XT')}`
+- **Training:** `{train_m.get('epochs', 0)}` epochs on `{train_m.get('samples', 0):,}` samples (`bfloat16` AMP, loss `{train_m.get('first_loss', 0.0):.4f} → {train_m.get('final_loss', 0.0):.4f}`, `{train_m.get('train_s', 0.0)} s`).
+{collect_line}{eval_line}{video_md}
+## Files
+
+| File | Description |
+|---|---|
+| `model.pt` | PyTorch checkpoint (`cfg`, `state_dict`, normalization `stats`, `train_metrics`) |
+| `config.json` | Model & input/output configuration |
+| `stats.json` | Normalization mean/std/min/max for `observation.state` and `action` |
+| `metrics.json` | Exact measured collect/train/eval JSON receipt |
+
+## Reproduce or Evaluate on AMD Radeon Linux
+
+```bash
+git clone https://github.com/nekomario28/isaac-radeon-bridge.git
+cd isaac-radeon-bridge
+./scripts/run-isaaclab-radeon.sh --bootstrap
+
+# Evaluate this downloaded checkpoint closed-loop on held-out cube poses:
+./scripts/run-isaaclab-radeon.sh demo-vla eval --ckpt /path/to/model.pt --eval-batches 2
+
+# Or run the full collect -> train -> eval pipeline from scratch:
+./scripts/run-isaaclab-radeon.sh demo-vla all --save-video /tmp/isaaclab-lerobot-vla.mp4
+```
+
+## License
+
+Apache-2.0.
+"""
+    (export_dir / "README.md").write_text(card, encoding="utf-8")
+    out = {
+        "export_dir": str(export_dir),
+        "files": sorted(p.name for p in export_dir.iterdir() if p.is_file()),
+        "repo_id": repo_id,
+    }
+    print(f"VLA_EXPORT_HF_DONE={json.dumps(out, sort_keys=True)}", flush=True)
+    return out
+
+
+def push_hf_bundle(export_dir: Path, repo_id: str) -> str:
+    """Upload exported model bundle directory to Hugging Face Hub."""
+    from huggingface_hub import HfApi
+
+    api = HfApi()
+    api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
+    api.upload_folder(
+        repo_id=repo_id,
+        repo_type="model",
+        folder_path=str(export_dir),
+        commit_message="Upload kitless Isaac Lab v3.1 + LeRobot ACT visuomotor policy (RX 7800 XT)",
+    )
+    url = f"https://huggingface.co/{repo_id}"
+    print(f"VLA_PUSH_HF_DONE={json.dumps({'repo_id': repo_id, 'url': url}, sort_keys=True)}", flush=True)
+    return url
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="demo-isaaclab-lerobot-vla",
+        description=__doc__,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    ap.add_argument(
+        "stage",
+        nargs="?",
+        choices=("all", "collect", "train", "eval", "export-hf"),
+        default=None,
+        help="Optional stage subcommand (equivalent to --all / --collect / --train / --eval)",
+    )
     ap.add_argument("--collect", action="store_true", help="Collect LeRobot dataset via kitless Isaac Lab expert")
     ap.add_argument("--train", action="store_true", help="Train ROCm PyTorch ACT-style visuomotor policy")
     ap.add_argument("--eval", action="store_true", help="Run held-out closed-loop RGB-only evaluation")
-    ap.add_argument("--all", action="store_true", help="Run --collect, --train, and --eval end-to-end")
-    ap.add_argument("--out-dir", type=Path, default=Path("/tmp/isaac-radeon-lerobot-vla"))
-    ap.add_argument("--num-envs", type=int, default=8)
-    ap.add_argument("--episodes", type=int, default=128)
-    ap.add_argument("--epochs", type=int, default=200)
-    ap.add_argument("--batch-size", type=int, default=256)
-    ap.add_argument("--chunk-size", type=int, default=16)
-    ap.add_argument("--eval-batches", type=int, default=2)
-    ap.add_argument("--img-size", type=int, default=DEFAULT_IMG_SIZE)
-    ap.add_argument("--save-video", type=Path, default=None)
-    ap.add_argument("--save-still", type=Path, default=None)
-    args = ap.parse_args()
+    ap.add_argument("--all", action="store_true", help="Run collect, train, and eval end-to-end")
+    ap.add_argument("--out-dir", type=Path, default=Path("/tmp/isaac-radeon-lerobot-vla"), help="Working output directory")
+    ap.add_argument("--ckpt", type=Path, default=None, help="Explicit checkpoint path (defaults to <out-dir>/policy_act_rocm.pt)")
+    ap.add_argument("--num-envs", type=int, default=8, help="Parallel vectorized Isaac Lab environments")
+    ap.add_argument("--episodes", type=int, default=128, help="Target verified expert episodes to collect")
+    ap.add_argument("--epochs", type=int, default=160, help="ROCm PyTorch training epochs")
+    ap.add_argument("--batch-size", type=int, default=256, help="Training mini-batch size")
+    ap.add_argument("--chunk-size", type=int, default=16, help="ACT predicted action chunk length")
+    ap.add_argument("--exec-horizon", type=int, default=8, help="Closed-loop action steps executed per re-plan")
+    ap.add_argument("--lr", type=float, default=1.5e-3, help="Peak AdamW learning rate")
+    ap.add_argument("--seed", type=int, default=42, help="Random seed for training (collect uses seed+58, eval seed+957)")
+    ap.add_argument("--device", type=str, default="cuda:0", help="PyTorch training device")
+    ap.add_argument("--eval-batches", type=int, default=2, help="Number of held-out evaluation batches (x num-envs)")
+    ap.add_argument("--img-size", type=int, default=DEFAULT_IMG_SIZE, help="Square RGB camera input resolution")
+    ap.add_argument("--save-video", type=Path, default=None, help="Optional 720p24 MP4 output path for closed-loop eval")
+    ap.add_argument("--save-still", type=Path, default=None, help="Optional PNG still output path for closed-loop eval")
+    ap.add_argument("--export-hf-dir", type=Path, default=None, help="Export Hugging Face model bundle to this directory")
+    ap.add_argument("--push-to-hub", type=str, default=None, help="Upload exported bundle to Hugging Face repo_id (e.g. user/repo)")
+    ap.add_argument("--json-out", type=Path, default=None, help="Write structured run summary JSON to this path")
+    return ap
 
-    if not (args.collect or args.train or args.eval or args.all):
-        args.all = True
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_arg_parser()
+    args = ap.parse_args(argv)
+
+    run_collect = args.collect or args.stage == "collect"
+    run_train = args.train or args.stage == "train"
+    run_eval = args.eval or args.stage == "eval"
+    run_export = args.export_hf_dir is not None or args.push_to_hub is not None or args.stage == "export-hf"
+    run_all = args.all or args.stage == "all"
+    if not (run_collect or run_train or run_eval or run_export or run_all):
+        run_all = True
 
     dataset_dir = args.out_dir / "dataset_lerobot"
-    ckpt_path = args.out_dir / "policy_act_rocm.pt"
+    ckpt_path = args.ckpt if args.ckpt is not None else (args.out_dir / "policy_act_rocm.pt")
     summary: dict[str, Any] = {}
 
-    if args.all or args.collect:
+    if run_all or run_collect:
         summary["collect"] = collect_demonstrations(
-            dataset_dir, num_envs=args.num_envs, target_episodes=args.episodes, img_size=args.img_size
+            dataset_dir,
+            num_envs=args.num_envs,
+            target_episodes=args.episodes,
+            img_size=args.img_size,
+            seed=args.seed + 58,
         )
-    if args.all or args.train:
+    if run_all or run_train:
         summary["train"] = train_visuomotor_policy(
-            dataset_dir, ckpt_path, epochs=args.epochs, batch_size=args.batch_size, chunk_size=args.chunk_size
+            dataset_dir,
+            ckpt_path,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            chunk_size=args.chunk_size,
+            lr=args.lr,
+            seed=args.seed,
+            device=args.device,
         )
-    if args.all or args.eval:
+    if run_all or run_eval:
         summary["eval"] = evaluate_closed_loop(
             ckpt_path,
             num_envs=args.num_envs,
             eval_batches=args.eval_batches,
+            exec_horizon=args.exec_horizon,
+            seed=args.seed + 957,
             save_video=args.save_video,
             save_still=args.save_still,
         )
+    if run_export:
+        export_dir = args.export_hf_dir if args.export_hf_dir is not None else (args.out_dir / "hf_bundle")
+        summary["export_hf"] = export_hf_bundle(
+            ckpt_path,
+            export_dir,
+            collect_metrics=summary.get("collect"),
+            eval_metrics=summary.get("eval"),
+            repo_id=args.push_to_hub,
+            still_path=args.save_still,
+            video_path=args.save_video,
+        )
+        if args.push_to_hub:
+            summary["hf_url"] = push_hf_bundle(export_dir, args.push_to_hub)
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     print(f"ISAACLAB_LEROBOT_VLA_SUMMARY={json.dumps(summary, sort_keys=True)}", flush=True)
     if "eval" in summary and summary["eval"]["success_rate"] < 0.5:

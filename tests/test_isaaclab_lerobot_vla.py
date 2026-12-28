@@ -116,6 +116,31 @@ class TestIsaacLabLeRobotVla(unittest.TestCase):
             self.assertEqual(blob["cfg"]["chunk_size"], 6)
             self.assertEqual(json.loads((ds_dir / "meta" / "info.json").read_text(encoding="utf-8"))["total_frames"], 30)
 
+            hf_dir = tmp_path / "hf_bundle"
+            exp = mod.export_hf_bundle(
+                ckpt,
+                hf_dir,
+                collect_metrics={"episodes": 3, "attempted": 3, "expert_success_rate": 1.0, "total_frames": 30, "wall_s": 1.0},
+                eval_metrics={"held_out_episodes": 4, "success_count": 4, "success_rate": 1.0, "mean_lift_delta_m": 0.15, "policy_infer_ms": 2.5},
+                repo_id="nekomario28/isaac-radeon-franka-act-demo",
+            )
+            self.assertEqual(set(exp["files"]), {"README.md", "config.json", "metrics.json", "model.pt", "stats.json"})
+            cfg_json = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertFalse(cfg_json["privileged_object_pose_input"])
+            self.assertEqual(cfg_json["policy_type"], "visuomotor_act")
+            self.assertIn("100.0%", (hf_dir / "README.md").read_text(encoding="utf-8"))
+
+    def test_cli_arg_parser_subcommands_and_flags(self) -> None:
+        mod = _load_vla_module()
+        ap = mod._build_arg_parser()
+        a1 = ap.parse_args(["eval", "--ckpt", "/tmp/m.pt", "--eval-batches", "3"])
+        self.assertEqual(a1.stage, "eval")
+        self.assertEqual(a1.ckpt, Path("/tmp/m.pt"))
+        self.assertEqual(a1.eval_batches, 3)
+        a2 = ap.parse_args(["--all", "--export-hf-dir", "/tmp/hf"])
+        self.assertTrue(a2.all)
+        self.assertEqual(a2.export_hf_dir, Path("/tmp/hf"))
+
 
 if __name__ == "__main__":
     unittest.main()
