@@ -8,14 +8,22 @@ For interactive Radeon daily use on `main`, prefer the top-level official-parity
 
 ```text
 ../install.sh [--with-rocm-torch] [--isaac-root DIR]
-dev.sh [build | test | audit | gpu | quality | kit | docker | sync-6.2 | clean-pyc]
+dev.sh [build | shaders | test | audit | xray | shader-lab | upstream | exp | gpu | quality | kit | docker | sync-6.2 | clean-pyc]
 docker-isaac.sh [isaac-sim.sh | isaac-python ...]
 setup-radeon-env.sh [--doctor | --report | --install-deps | --bootstrap | --install-rocm-torch]
 run-radeon-regression-suite.sh [--offline | --quick | --full | --only G1,G2 | --list]
-run-isaaclab-radeon.sh [--bootstrap | --verify | --verify-vision | --verify-pathtracer | train ...]
+run-isaaclab-radeon.sh [--bootstrap | --verify | --verify-vision | --verify-pathtracer | demo-vla | train ...]
 run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]
 port/static_checks.py --isaac DIR --bridge .   # GPU-free Isaac Sim release porting suite (see scripts/port/README.md)
 ```
+
+### Internal developer workflow toolkit (`scripts/devtools/` via `dev.sh`)
+
+- `./scripts/dev.sh shaders [--all | --only SUBSTR]` — parallel incremental `glslangValidator` + `spirv-val` compile (~0.4 s for all 16 shaders, stages `.spv` directly into `build/hd-radeon-pathtracer/plugin/`).
+- `./scripts/dev.sh xray [shaders --check | env | symbols QUERY | isaaclab-api]` — zero-dependency cross-language inspector checking GLSL↔C++ push-constant parity, LDS budgets, env var coverage, line-range symbols, and Isaac Lab v3.0→v3.2 deprecated APIs.
+- `./scripts/dev.sh shader-lab [compile | bench --scene warehouse_like --moving | ab --a atrous --b wmma]` — cached 256-SPP Ground-Truth GPU benchmarks across 3 scenes (`cornell`, `warehouse_like`, `robotics_table`), orbital moving-camera temporal flicker metrics, and 4-panel visual A/B diff + zoom PNG sheets.
+- `./scripts/dev.sh upstream [snapshot | diff OLD NEW | zluda-prs]` — tracks Isaac Lab / Isaac Sim 7.0 (`ovstage`/`ovphysx`) package & binary drift and live `vosen/ZLUDA` / `ROCm/rocm-systems` / `RenderKit/oidn` PR/issue states.
+- `./scripts/dev.sh exp [record | list | diff RUN_A RUN_B | best --metric KEY]` — local gitignored `.dev-runs/ledger.jsonl` experiment ledger that auto-parses `MARKER={...}` JSON outputs.
 
 ### One-command integrated regression runner
 

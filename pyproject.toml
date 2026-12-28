@@ -12,6 +12,7 @@ exclude = [
   "dist",
   "results",
   ".runtime",
+  ".dev-runs",
   ".git",
 ]
 

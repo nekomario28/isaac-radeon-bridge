@@ -16,3 +16,6 @@ extensions/*/bin/*.so*
 # Release tarballs (attached to GitHub Releases, never tracked in git)
 dist/
 PREBUILT_MANIFEST.txt
+
+# Local developer experiment logs & shader/GT caches
+.dev-runs/

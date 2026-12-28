@@ -5,8 +5,13 @@
 #
 # Usage:
 #   ./scripts/dev.sh build          # Incremental shader + C++ build (zero USD warning spam)
+#   ./scripts/dev.sh shaders [args] # Sub-second parallel GLSL->SPIR-V compile + spirv-val
 #   ./scripts/dev.sh test [args...] # Offline pytest + ruff (auto-cleans __pycache__)
 #   ./scripts/dev.sh audit          # Full offline suite: pytest + static-audit + ruff + ZLUDA verify
+#   ./scripts/dev.sh xray [args...] # Cross-language shader/env/symbol/IsaacLab API x-ray
+#   ./scripts/dev.sh shader-lab ... # Cached-GT GPU bench, moving-cam flicker, and 4-panel A/B sheets
+#   ./scripts/dev.sh upstream ...   # Isaac Lab v3.2 / Isaac Sim 7.0 / ZLUDA PR drift watchdog
+#   ./scripts/dev.sh exp [args...]  # Local gitignored experiment ledger (record/list/diff/best)
 #   ./scripts/dev.sh gpu            # Fast (~4s) live RX GPU v8.0 RTX-RT 2.0 probe (no Kit boot!)
 #   ./scripts/dev.sh quality        # 256-SPP unbiased MC Ground-Truth PSNR + 1:1 region quality gate
 #   ./scripts/dev.sh kit            # Live Kit/Hydra regression probes (v73 + restir-gi + v7)
@@ -36,6 +41,21 @@ case "$cmd" in
     t1=$(date +%s%3N)
     echo "DEV_BUILD=OK ($((t1 - t0)) ms) -> $out"
     ;;
+  shaders)
+    python3 -B "$ROOT/scripts/devtools/shader_lab.py" compile "$@"
+    ;;
+  xray)
+    python3 -B "$ROOT/scripts/devtools/code_xray.py" "$@"
+    ;;
+  shader-lab)
+    python3 -B "$ROOT/scripts/devtools/shader_lab.py" "$@"
+    ;;
+  upstream)
+    python3 -B "$ROOT/scripts/devtools/upstream_diff_watch.py" "$@"
+    ;;
+  exp)
+    python3 -B "$ROOT/scripts/devtools/exp_tracker.py" "$@"
+    ;;
   test)
     clean_pyc
     if (( $# > 0 )); then
@@ -44,17 +64,18 @@ case "$cmd" in
       pytest -q tests/
     fi
     if command -v ruff >/dev/null 2>&1; then
-      ruff check compat/ tests/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py
+      ruff check compat/ tests/ scripts/devtools/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py scripts/demo-isaaclab-lerobot-vla.py
     fi
     clean_pyc
     ;;
   audit)
     clean_pyc
     pytest -q tests/
+    python3 -B "$ROOT/scripts/devtools/code_xray.py" shaders --check
     "$ROOT/scripts/static-audit.sh"
     "$ROOT/scripts/verify-zluda-upstream-patch-series.sh"
     if command -v ruff >/dev/null 2>&1; then
-      ruff check compat/ tests/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py
+      ruff check compat/ tests/ scripts/devtools/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py scripts/demo-isaaclab-lerobot-vla.py
     fi
     clean_pyc
     echo "DEV_AUDIT=PASS"
@@ -85,6 +106,6 @@ case "$cmd" in
     echo "PYCACHE_CLEAN=OK"
     ;;
   *)
-    sed -n '6,15p' "$0"
+    sed -n '6,20p' "$0"
     ;;
 esac

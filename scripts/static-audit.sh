@@ -37,7 +37,7 @@ import sys
 from pathlib import Path
 root = Path(sys.argv[1])
 for p in sorted(root.rglob("*.py")):
-    if any(part in {"_deps", "build", "results", ".runtime", ".git"} for part in p.parts):
+    if any(part in {"_deps", "build", "results", ".runtime", ".dev-runs", ".git"} for part in p.parts):
         continue
     compile(p.read_text(encoding="utf-8"), str(p), "exec")
 PY_STATIC
@@ -73,7 +73,7 @@ for p in root.rglob("*"):
     if not p.is_file():
         continue
     rel=p.relative_to(root)
-    if "_deps" in rel.parts or "build" in rel.parts or "results" in rel.parts or ".runtime" in rel.parts:
+    if "_deps" in rel.parts or "build" in rel.parts or "results" in rel.parts or ".runtime" in rel.parts or ".dev-runs" in rel.parts:
         continue
     if "__pycache__" in rel.parts or p.suffix == ".pyc":
         bad.append(str(rel))
@@ -96,7 +96,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 bad = []
 for p in root.rglob("*"):
-    if any(part in {"_deps", "build", "results", ".runtime", ".git"} for part in p.parts):
+    if any(part in {"_deps", "build", "results", ".runtime", ".dev-runs", ".git"} for part in p.parts):
         continue
     if p.is_file():
         with p.open("rb") as fh:
