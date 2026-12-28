@@ -324,10 +324,10 @@ def test_external_event_graph_capture_nodes_and_opt_out(tmp_path, monkeypatch):
 
         int hipStreamGetCaptureInfo_v2(void* s, int* st, uint64_t* id, void** g, const void*** deps, size_t* n) {
             (void)s; (void)id;
-            if (st) *st = g_capturing ? 1 : 0;
-            if (g) *g = g_capturing ? g_fake_graph : NULL;
-            if (deps) *deps = g_capturing ? &g_fake_dep : NULL;
-            if (n) *n = g_capturing ? 1 : 0;
+            if (st) *st = g_capturing;
+            if (g) *g = (g_capturing == 1) ? g_fake_graph : NULL;
+            if (deps) *deps = (g_capturing == 1) ? &g_fake_dep : NULL;
+            if (n) *n = (g_capturing == 1) ? 1 : 0;
             return 0;
         }
         int hipGraphAddEventRecordNode(void** out, void* g, const void* const* deps, size_t n, void* ev) {
@@ -412,20 +412,25 @@ def test_external_event_graph_capture_nodes_and_opt_out(tmp_path, monkeypatch):
     assert cu.fake_cu_rec_calls() == 0
     assert cu.fake_cu_wait_calls() == 0
 
-    # 2. Outside capture, flags=1 cleanly falls back to hipEventRecord / cuStreamWaitEvent(..., 0)
+    # 2. Outside capture, external flags return CUDA_ERROR_INVALID_VALUE (1),
+    #    and invalidated capture returns CUDA_ERROR_STREAM_CAPTURE_INVALIDATED (901),
+    #    matching the CUDA Driver API spec.
     hip.fake_set_capturing(0)
-    assert lib.cuEventRecordWithFlags(ev, s, 1) == 0
-    assert hip.fake_hip_rec_calls() == 1
-    assert lib.cuStreamWaitEvent(s, ev, 1) == 0
-    assert cu.fake_cu_wait_calls() == 1
-    assert cu.fake_cu_wait_last_flags() == 0
+    assert lib.cuEventRecordWithFlags(ev, s, 1) == 1
+    assert lib.cuStreamWaitEvent(s, ev, 1) == 1
+    assert cu.fake_cu_rec_calls() == 0
+    assert cu.fake_cu_wait_calls() == 0
+
+    hip.fake_set_capturing(2)
+    assert lib.cuEventRecordWithFlags(ev, s, 1) == 901
+    assert lib.cuStreamWaitEvent(s, ev, 1) == 901
 
     # 3. Unknown/invalid flags (>=2) pass straight through unchanged (zero spoofing)
     hip.fake_set_capturing(1)
     assert lib.cuEventRecordWithFlags(ev, s, 99) == 1
     assert lib.cuStreamWaitEvent(s, ev, 99) == 1
     assert cu.fake_cu_rec_calls() == 1
-    assert cu.fake_cu_wait_calls() == 2
+    assert cu.fake_cu_wait_calls() == 1
 
     # 4. Opt-out env restores raw ZLUDA delegation even for flags=1 during capture
     monkeypatch.setenv("ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX", "1")

@@ -36,7 +36,7 @@ See [`compat/zluda-upstream-patches/README.md`](../compat/zluda-upstream-patches
 
 ## Upstream `vosen/ZLUDA` `master` Triage & PR Roadmap (Checked against `ad4e0ac` / `v7-preview.28`, 2026-12-28)
 
-Every change in the 13-patch `v7-preview.3` backport series plus the Isaac Sim 7.0 (`ovphysx 0.8.1`) external-event graph capture fix is triaged below against live `vosen/ZLUDA` `master` (`ad4e0ac` / `v7-preview.28`) into four buckets: **Merged / Already Fixed Upstream**, **Open & Staged Upstream PRs (8 open `MERGEABLE` + 1 newly staged)**, **Coordinate / Issue First**, and **Bridge-Local Only**.
+Every change in the 13-patch `v7-preview.3` backport series plus the Isaac Sim 7.0 (`ovphysx 0.8.1`) external-event graph capture fix is triaged below against live `vosen/ZLUDA` `master` (`ad4e0ac` / `v7-preview.28`) into four buckets: **Merged / Already Fixed Upstream**, **Open Upstream PRs (9/9 open & `MERGEABLE`)**, **Coordinate / Issue First**, and **Bridge-Local Only**.
 
 ### 1. Already Merged / Fixed Upstream (`master`)
 
@@ -48,9 +48,9 @@ Every change in the 13-patch `v7-preview.3` backport series plus the Isaac Sim 7
 | **08** base (`cuStreamQuery`) | Already in `master` | `_ptsz` variant folded into open PR `#716` |
 | **13** (Cargo `1.100+` `OUT_DIR` layout) | Already fixed in `master` (`llvm_zluda/build.rs:125-130`) | Kept in `v7-preview.3` local backport series only; no duplicate upstream PR needed |
 
-### 2. Open & Staged Upstream PRs (All 8 Open `MERGEABLE` + `0011` Clean on `ad4e0ac`, 0 Conflicts)
+### 2. Open Upstream PRs (All 9 Open & `MERGEABLE` on `ad4e0ac`, 0 Conflicts)
 
-| Master Patch | Local Backport / Runtime Shim | Upstream PR Status | Scope |
+| Master Patch | Local Backport / Runtime Shim | Open PR | Scope |
 |---|---|---|---|
 | `0002` | **03** | Open (`MERGEABLE`): [`vosen/ZLUDA#711`](https://github.com/vosen/ZLUDA/pull/711) | 15 CUDA Graph inspection, instantiation, and upload APIs with explicit `hipGraphNodeType` → `CUgraphNodeType` mapping + `#[test_cuda]` |
 | `0003` | **04** | Open (`MERGEABLE`): [`vosen/ZLUDA#723`](https://github.com/vosen/ZLUDA/pull/723) | Stream-ordered memory pools (`cuDevice*MemPool`, `cuMemAlloc*Async`, `cuMemFreeAsync`, `cuMemPool*`, `MEMORY_POOLS_SUPPORTED`) + `#[test_cuda]` (`3/3 ok`) |
@@ -60,7 +60,7 @@ Every change in the 13-patch `v7-preview.3` backport series plus the Isaac Sim 7
 | `0008` | **07** Split B | Open (`MERGEABLE`): [`vosen/ZLUDA#721`](https://github.com/vosen/ZLUDA/pull/721) | `cuMipmappedArray{Create,GetLevel,Destroy}`, `cuImportExternalMemory`, `cuExternalMemoryGetMapped{Buffer,MipmappedArray}`, `cuDestroyExternalMemory`, `HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED` + `#[test_cuda]` |
 | `0009` | **07** Split C | Open (`MERGEABLE`): [`vosen/ZLUDA#724`](https://github.com/vosen/ZLUDA/pull/724) | Pure HIP `cu{Import,Signal,Wait,Destroy}ExternalSemaphore*` + `_ptsz` `hipStreamPerThread` normalization + `#[test_cuda]` (`0.07 s`); Linux DRM `syncobj` fallback stays bridge-local |
 | `0010` | **11** + **12** | Open (`MERGEABLE`): [`vosen/ZLUDA#725`](https://github.com/vosen/ZLUDA/pull/725) | `cuGraph{AddMemAllocNode,MemAllocNodeGetParams,AddMemFreeNode,MemFreeNodeGetParams}`, `cuStreamUpdateCaptureDependencies{,_ptsz,_v2,_v2_ptsz}`, and ROCm HIP `hipGraphInstantiateFlagAutoFreeOnLaunch` paired-node guard + `#[test_cuda]` (`0.02 s`) |
-| `0011` | `compat/zluda-radv-uuid-shim.c` (`ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX`) | **Staged (`ad4e0ac` clean, ready for PR)** | `cuEventRecordWithFlags(..., CU_EVENT_RECORD_EXTERNAL)` & `cuStreamWaitEvent(..., CU_EVENT_WAIT_EXTERNAL)` explicit HIP Graph `EventRecord`/`EventWait` capture nodes (`hipStreamGetCaptureInfo_v2` + `hipGraphAddEvent{Record,Wait}Node` + `hipStreamUpdateCaptureDependencies(..., hipStreamSetCaptureDependencies)`), avoiding ROCm 6.4.0 missing symbol and ROCm CLR cross-stream fork/join UAF; unlocks unmodified Isaac Sim 7.0 `ovphysx 0.8.1` `rl_step_capture.py` + `#[test_cuda]` (`0.02 s`) |
+| `0011` | `compat/zluda-radv-uuid-shim.c` (`ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX`) | Open (`MERGEABLE`): [`vosen/ZLUDA#731`](https://github.com/vosen/ZLUDA/pull/731) | `cuEventRecordWithFlags(..., CU_EVENT_RECORD_EXTERNAL)` & `cuStreamWaitEvent(..., CU_EVENT_WAIT_EXTERNAL)` explicit HIP Graph `EventRecord`/`EventWait` capture nodes (`hipStreamGetCaptureInfo_v2` + `hipGraphAddEvent{Record,Wait}Node` + `hipStreamUpdateCaptureDependencies(..., hipStreamSetCaptureDependencies)`), avoiding ROCm 6.4.0 missing symbol and ROCm CLR cross-stream fork/join UAF; unlocks unmodified Isaac Sim 7.0 `ovphysx 0.8.1` `rl_step_capture.py` + `#[test_cuda]` (`0.05 s`) |
 
 ### 3. Coordinate / File Upstream Issue First (Do Not Blindly Duplicate)
 
@@ -75,6 +75,6 @@ Every change in the 13-patch `v7-preview.3` backport series plus the Isaac Sim 7
 
 - **Local `06` (`.callprototype` PTX text-level devirtualization in `zluda/src/impl/module.rs`):** Pragmatic PhysX 5 compatibility bridge; proper upstream support belongs in `ptx_parser` + `ptx` LLVM lowering (track as a compiler feature-request Issue rather than a text-rewrite PR).
 - **Local `07` bridge-only fallbacks:** Linux DRM `syncobj` timeline semaphore emulation via `hipLaunchHostFunc` and dynamic `dlsym` lookup for PyTorch ROCm 7.1 ABI compatibility stay in `compat/zluda-upstream-patches/0007-*`.
-- **CUDA 13.4 / Warp `1.20+` & `ovphysx` external-event runtime interop guards (`compat/zluda-radv-uuid-shim.c`, `compat/isaaclab-radeon-site/sitecustomize.py`):** While `v7-preview.3` reports CUDA Driver `13.0`, Isaac Lab `v3.1.0` (`warp-lang==1.20.1`) and Isaac Sim 7.0 (`ovphysx 0.8.1`) bundle CUDA `13.4` static `cudart`. The bridge adds a zero-slot `cuGetExportTable` header fallback strictly for CUDA 13.4 GUID `21318c60-9714-3248-8ca6-41ff7324c8f2`, a `hipFuncGetAttribute` sticky-error guard preventing out-of-range cluster attribute queries (`>= 10`) from poisoning PyTorch ROCm's thread-local `hipGetLastError()`, direct `cuModuleLoadData` PTX loading (`toolkit_version > driver_version`), and the explicit HIP Graph `EventRecord`/`EventWait` capture node interposer (`ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX=1` opt-out) until upstream ZLUDA merges Patch `0011` and targets CUDA 13.4.
+- **CUDA 13.4 / Warp `1.20+` & `ovphysx` external-event runtime interop guards (`compat/zluda-radv-uuid-shim.c`, `compat/isaaclab-radeon-site/sitecustomize.py`):** While `v7-preview.3` reports CUDA Driver `13.0`, Isaac Lab `v3.1.0` (`warp-lang==1.20.1`) and Isaac Sim 7.0 (`ovphysx 0.8.1`) bundle CUDA `13.4` static `cudart`. The bridge adds a zero-slot `cuGetExportTable` header fallback strictly for CUDA 13.4 GUID `21318c60-9714-3248-8ca6-41ff7324c8f2`, a `hipFuncGetAttribute` sticky-error guard preventing out-of-range cluster attribute queries (`>= 10`) from poisoning PyTorch ROCm's thread-local `hipGetLastError()`, direct `cuModuleLoadData` PTX loading (`toolkit_version > driver_version`), and the explicit HIP Graph `EventRecord`/`EventWait` capture node interposer (`ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX=1` opt-out) until upstream ZLUDA merges [`vosen/ZLUDA#731`](https://github.com/vosen/ZLUDA/pull/731) and targets CUDA 13.4.
 
 See [`compat/zluda-upstream-master-prs/`](../compat/zluda-upstream-master-prs/) for the staged `master` PR patches and RX 7800 XT `#[test_cuda]` / `test_ptx!` receipts.

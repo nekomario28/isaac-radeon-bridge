@@ -327,7 +327,6 @@ hipError_t hipDeviceGetUuid(hipUUID* uuid, hipDevice_t device)
 typedef int (*cu_get_export_table_fn)(const void**, const void*);
 typedef int (*cu_event_record_with_flags_fn)(void*, void*, unsigned int);
 typedef int (*cu_stream_wait_event_fn)(void*, void*, unsigned int);
-typedef hipError_t (*hip_event_record_fn)(void*, void*);
 typedef hipError_t (*hip_stream_get_capture_info_v2_fn)(
     void*, int*, uint64_t*, void**, const void***, size_t*);
 typedef hipError_t (*hip_graph_add_event_node_fn)(
@@ -338,7 +337,6 @@ static void* g_cuda_handle;
 static cu_get_export_table_fn g_real_cu_get_export_table;
 static cu_event_record_with_flags_fn g_real_cu_event_record_with_flags;
 static cu_stream_wait_event_fn g_real_cu_stream_wait_event;
-static hip_event_record_fn g_real_hip_event_record;
 static hip_stream_get_capture_info_v2_fn g_real_hip_stream_get_capture_info_v2;
 static hip_graph_add_event_node_fn g_real_hip_graph_add_event_record_node;
 static hip_graph_add_event_node_fn g_real_hip_graph_add_event_wait_node;
@@ -464,9 +462,17 @@ static int add_external_event_graph_node(void* stream, void* ev, int is_record)
     size_t num_deps = 0;
     const hipError_t cap_rc =
         g_real_hip_stream_get_capture_info_v2(stream, &status, NULL, &graph, &deps, &num_deps);
-    if (cap_rc != 0 || status != 1 || !graph)
+    if (cap_rc != 0)
     {
-        return -1; /* Stream is not actively capturing */
+        return (int)cap_rc;
+    }
+    if (status == 2)
+    {
+        return 901; /* CUDA_ERROR_STREAM_CAPTURE_INVALIDATED */
+    }
+    if (status != 1 || !graph)
+    {
+        return 1; /* CUDA_ERROR_INVALID_VALUE: external flag is invalid outside capture */
     }
 
     void* node = NULL;
@@ -503,15 +509,6 @@ int cuEventRecordWithFlags(void* ev, void* stream, unsigned int flags)
         {
             return graph_rc;
         }
-        if (!g_real_hip_event_record)
-        {
-            void* sym = resolve_hip_sym("hipEventRecord");
-            memcpy(&g_real_hip_event_record, &sym, sizeof(g_real_hip_event_record));
-        }
-        if (g_real_hip_event_record)
-        {
-            return (int)g_real_hip_event_record(ev, stream);
-        }
     }
 
     return g_real_cu_event_record_with_flags
@@ -540,7 +537,6 @@ int cuStreamWaitEvent(void* stream, void* ev, unsigned int flags)
         {
             return graph_rc;
         }
-        return g_real_cu_stream_wait_event ? g_real_cu_stream_wait_event(stream, ev, 0U) : 1;
     }
 
     return g_real_cu_stream_wait_event

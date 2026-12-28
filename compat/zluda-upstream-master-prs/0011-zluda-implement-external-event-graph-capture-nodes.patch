@@ -1,34 +1,26 @@
-From 9d4f0032506e596594d1e33f394439f28828b22a Mon Sep 17 00:00:00 2001
-From: isaac-radeon-bridge <noreply@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 16:36:39 +0900
+From 504a52971c3e16f1b029d5e6b4d4e2d862eb0d6e Mon Sep 17 00:00:00 2001
+From: nekomario28 <206304251+nekomario28@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:00:51 +0900
 Subject: [PATCH] zluda: implement external-event CUDA Graph capture nodes
 
 Support CU_EVENT_RECORD_EXTERNAL in cuEventRecordWithFlags and
 CU_EVENT_WAIT_EXTERNAL in cuStreamWaitEvent during active stream capture
-by emitting explicit HIP Graph EventRecord / EventWait nodes via:
+by emitting explicit HIP Graph EventRecord / EventWait nodes via
+hipStreamGetCaptureInfo_v2, hipGraphAddEvent{Record,Wait}Node, and
+hipStreamUpdateCaptureDependencies(..., hipStreamSetCaptureDependencies).
 
-- hipStreamGetCaptureInfo_v2
-- hipGraphAddEventRecordNode / hipGraphAddEventWaitNode
-- hipStreamUpdateCaptureDependencies(..., hipStreamSetCaptureDependencies)
-
-Why this approach:
-- Works across ROCm 6.4.0+ without depending on hipEventRecordWithFlags
-  (which was missing in ROCm 6.4.0).
-- Avoids a ROCm HIP CLR use-after-free segfault observed on ROCm 7.x/10.x
-  when external event record/wait flags are combined with cross-stream
-  fork/join graph capture.
-- Falls back cleanly to hipEventRecord / hipStreamWaitEvent(..., 0)
-  outside capture, and preserves ErrorInvalidValue for unknown flags.
-
-Verified on AMD Radeon RX 7800 XT (gfx1101) with #[test_cuda] unit test
-external_event_graph_capture_fork_join_and_replay_zluda.
+This works on ROCm 6.4.0+ without depending on hipEventRecordWithFlags,
+avoids a ROCm HIP CLR use-after-free segfault when external event flags
+are combined with cross-stream fork/join graph capture, and returns
+ErrorInvalidValue outside capture (or ErrorStreamCaptureInvalidated on
+an invalidated capture) per CUDA Driver API semantics.
 ---
- zluda/src/impl/event.rs  | 156 +++++++++++++++++++++++++++++++++++++--
- zluda/src/impl/stream.rs |   6 ++
- 2 files changed, 155 insertions(+), 7 deletions(-)
+ zluda/src/impl/event.rs  | 161 +++++++++++++++++++++++++++++++++++++--
+ zluda/src/impl/stream.rs |   3 +
+ 2 files changed, 157 insertions(+), 7 deletions(-)
 
 diff --git a/zluda/src/impl/event.rs b/zluda/src/impl/event.rs
-index 0392e73..60122f2 100644
+index 0392e73..85d1dcc 100644
 --- a/zluda/src/impl/event.rs
 +++ b/zluda/src/impl/event.rs
 @@ -1,4 +1,5 @@
@@ -37,38 +29,39 @@ index 0392e73..60122f2 100644
  
  pub(crate) unsafe fn create(event: *mut hipEvent_t, flags: ::core::ffi::c_uint) -> hipError_t {
      // Flag values are compatible between CUDA and HIP for 0,1,2,4
-@@ -34,22 +35,163 @@ pub(crate) unsafe fn record(event: hipEvent_t, stream: hipStream_t) -> hipError_
+@@ -34,22 +35,168 @@ pub(crate) unsafe fn record(event: hipEvent_t, stream: hipStream_t) -> hipError_
      hipEventRecord(event, stream)
  }
  
-+// During active stream capture, emit explicit HIP Graph EventRecord / EventWait nodes
-+// via hipStreamGetCaptureInfo_v2 + hipGraphAddEvent{Record,Wait}Node +
-+// hipStreamUpdateCaptureDependencies. This supports CU_EVENT_RECORD_EXTERNAL /
-+// CU_EVENT_WAIT_EXTERNAL across ROCm 6.4.0+ (which lacked hipEventRecordWithFlags)
-+// and avoids ROCm CLR's use-after-free when external event record/wait flags are
-+// combined with cross-stream fork/join graph capture.
++// Emit explicit HIP Graph EventRecord / EventWait nodes during active capture.
++// Works on ROCm 6.4.0+ without hipEventRecordWithFlags and avoids a ROCm CLR
++// use-after-free when external event flags are combined with cross-stream
++// fork/join capture.
 +pub(crate) unsafe fn add_external_graph_node(
 +    stream: hipStream_t,
 +    event: hipEvent_t,
 +    is_record: bool,
-+) -> Option<hipError_t> {
++) -> hipError_t {
 +    let mut status = hipStreamCaptureStatus::hipStreamCaptureStatusNone;
 +    let mut graph: hipGraph_t = ptr::null_mut();
 +    let mut deps: *const hipGraphNode_t = ptr::null();
 +    let mut num_deps: usize = 0;
-+    if hipStreamGetCaptureInfo_v2(
++    let info_res = hipStreamGetCaptureInfo_v2(
 +        stream,
 +        &mut status,
 +        ptr::null_mut(),
 +        &mut graph,
 +        &mut deps,
 +        &mut num_deps,
-+    )
-+    .is_err()
-+        || status != hipStreamCaptureStatus::hipStreamCaptureStatusActive
-+        || graph.is_null()
-+    {
-+        return None;
++    );
++    if info_res.is_err() {
++        return info_res;
++    }
++    if status == hipStreamCaptureStatus::hipStreamCaptureStatusInvalidated {
++        return hipError_t::ErrorStreamCaptureInvalidated;
++    }
++    if status != hipStreamCaptureStatus::hipStreamCaptureStatusActive || graph.is_null() {
++        return hipError_t::ErrorInvalidValue;
 +    }
 +
 +    let mut node: hipGraphNode_t = ptr::null_mut();
@@ -78,15 +71,15 @@ index 0392e73..60122f2 100644
 +        hipGraphAddEventWaitNode(&mut node, graph, deps, num_deps, event)
 +    };
 +    if add_res.is_err() {
-+        return Some(add_res);
++        return add_res;
 +    }
 +
-+    Some(hipStreamUpdateCaptureDependencies(
++    hipStreamUpdateCaptureDependencies(
 +        stream,
 +        &mut node,
 +        1,
 +        hipStreamUpdateCaptureDependenciesFlags::hipStreamSetCaptureDependencies.0,
-+    ))
++    )
 +}
 +
  pub(crate) unsafe fn record_with_flags(
@@ -104,7 +97,6 @@ index 0392e73..60122f2 100644
 +        hipEventRecord(event, stream)
 +    } else if flags == hipEventRecordExternal {
 +        add_external_graph_node(stream, event, true)
-+            .unwrap_or_else(|| hipEventRecord(event, stream))
 +    } else {
 +        hipError_t::ErrorInvalidValue
      }
@@ -144,24 +136,30 @@ index 0392e73..60122f2 100644
 +        api.cuEventCreate(&mut ev_fork, disable_timing);
 +        api.cuEventCreate(&mut ev_join, disable_timing);
 +
-+        // Invalid flags must still fail cleanly.
++        // Unknown flags and external flags outside capture must return ERROR_INVALID_VALUE.
 +        assert_eq!(
 +            CUresult::ERROR_INVALID_VALUE,
 +            api.cuEventRecordWithFlags_unchecked(ev_ext1, s1, 2)
 +        );
++        assert_eq!(
++            CUresult::ERROR_INVALID_VALUE,
++            api.cuEventRecordWithFlags_unchecked(
++                ev_ext1,
++                s1,
++                CUevent_record_flags::CU_EVENT_RECORD_EXTERNAL.0,
++            )
++        );
++        assert_eq!(
++            CUresult::ERROR_INVALID_VALUE,
++            api.cuStreamWaitEvent_unchecked(
++                s1,
++                ev_ext1,
++                CUevent_wait_flags::CU_EVENT_WAIT_EXTERNAL.0,
++            )
++        );
 +
-+        // External flags outside capture fall back cleanly to normal record/wait.
-+        api.cuEventRecordWithFlags(
-+            ev_ext1,
-+            s1,
-+            CUevent_record_flags::CU_EVENT_RECORD_EXTERNAL.0,
-+        );
-+        api.cuEventRecordWithFlags(
-+            ev_ext2,
-+            s1,
-+            CUevent_record_flags::CU_EVENT_RECORD_EXTERNAL.0,
-+        );
-+        api.cuStreamWaitEvent(s1, ev_ext1, CUevent_wait_flags::CU_EVENT_WAIT_EXTERNAL.0);
++        api.cuEventRecord(ev_ext1, s1);
++        api.cuEventRecord(ev_ext2, s1);
 +        api.cuStreamSynchronize(s1);
 +
 +        // Cross-stream fork/join capture with repeated external wait/record nodes.
@@ -178,7 +176,6 @@ index 0392e73..60122f2 100644
 +                s1,
 +                CUevent_record_flags::CU_EVENT_RECORD_EXTERNAL.0,
 +            );
-+            // Churn heap between iterations to catch dangling capture-node pointers.
 +            let churn = vec![0xAAu8; 128];
 +            std::hint::black_box(&churn);
 +        }
@@ -209,18 +206,15 @@ index 0392e73..60122f2 100644
 +    }
 +}
 diff --git a/zluda/src/impl/stream.rs b/zluda/src/impl/stream.rs
-index 708b043..0573366 100644
+index 708b043..7828d78 100644
 --- a/zluda/src/impl/stream.rs
 +++ b/zluda/src/impl/stream.rs
-@@ -84,6 +84,12 @@ pub(crate) fn wait_event(
+@@ -84,6 +84,9 @@ pub(crate) fn wait_event(
      event: hipEvent_t,
      flags: ::core::ffi::c_uint,
  ) -> hipError_t {
 +    if flags == hipEventWaitExternal {
-+        return unsafe {
-+            crate::r#impl::event::add_external_graph_node(stream, event, false)
-+                .unwrap_or_else(|| hipStreamWaitEvent(stream, event, 0))
-+        };
++        return unsafe { crate::r#impl::event::add_external_graph_node(stream, event, false) };
 +    }
      unsafe { hipStreamWaitEvent(stream, event, flags) }
  }
