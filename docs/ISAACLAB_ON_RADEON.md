@@ -171,3 +171,18 @@ cameras rendered by `RadeonPathTracerRendererCfg`:
     6-7 % darker, `max_bounces=2` 1.2-1.3x faster and 15-26 % darker in an enclosed scene; `render_scale` does nothing
     for batched views (the engine applies it to a single view only); without the denoiser the frames are not usable
     at these sample counts.
+
+## One-Command LeRobot Visuomotor Policy (ACT) Closed-Loop Demo
+
+To run an end-to-end vision-to-action manipulation pipeline (collection → LeRobot v2.1-compatible dataset → pure ROCm PyTorch ACT training → held-out RGB-only closed-loop evaluation) on AMD Radeon Linux with zero NVIDIA GPU and zero Kit:
+
+```bash
+./scripts/run-isaaclab-radeon.sh python -B scripts/demo-isaaclab-lerobot-vla.py --all \
+  --save-video /tmp/isaaclab-lerobot-vla.mp4
+```
+
+- **Zero privileged object pose:** the trained `VisuomotorACTPolicy` (`SpatialSoftmax2d` + 8×8 2D spatial-token Action-Chunking Transformer, `749,465` params) receives **only** the live Vulkan Path Tracer `128×128` RGB stream (`RadeonPathTracerRendererCfg` with `neural-wmma` + `taau` + `radiance_cache="on"`) and 9-DoF Franka joint positions.
+- **Measured RX 7800 XT receipt (`2026-12-28`, Isaac Lab `v3.1.0`, Newton CUDA Graphs ON):**
+  - `--collect`: `128/128` (`100.0%`) verified Franka Panda cube lifts (`9,216` frames, `mean_final_z = 0.594 m`) in `51.83 s`.
+  - `--train`: `160` epochs (`bfloat16` AMP on `torch 2.11.0+rocm7.1`), `loss 1.2160 → 0.0214` in `262.12 s`.
+  - `--eval`: **`14/16` (`87.5%`)** held-out closed-loop RGB-only lift success (`mean_lift_delta = +14.55 cm`, `7.11 ms` / 8-env batch = `0.89 ms/env`), visually verified in `docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png`.

@@ -37,25 +37,29 @@ Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 |---|---|
 | ![Anisotropic metal, backlit SSS, dual-lobe clearcoat, and Charlie sheen on RX 7800 XT](docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png) | ![MaterialX multi-hop node graph, Multi-UV st0/st1 OpenPBR, and UDIM 4-tile lookup on RX 7800 XT](docs/assets/radeon-pathtracer-v72-materialx-udim-rx7800xt.png) |
 
-| Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (4-AOV Zero-Copy) | Multi-Camera Zero-Copy Vision-RL (`4 cams × 5 AOVs`, ROCm CNN) |
+| Kitless Isaac Lab v3.1 + LeRobot ACT Policy (`87.5%` RGB-Only Closed-Loop Lift, RX 7800 XT) | Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (4-AOV Zero-Copy) |
 |---|---|
-| ![Kitless Isaac Lab v3.0.0 RadeonPathTracerRenderer 4-AOV showcase on RX 7800 XT](docs/assets/isaaclab-radeon-pathtracer-renderer-rx7800xt.png) | ![4-camera zero-copy Vision-RL over HdRadeonPathTracer v7.1 on RX 7800 XT](docs/assets/multicam-zerocopy-vision-rl-rx7800xt.png) |
+| ![Kitless Isaac Lab v3.1 + LeRobot ACT closed-loop RGB-only Franka cube lift on RX 7800 XT](docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png) | ![Kitless Isaac Lab v3.0.0 RadeonPathTracerRenderer 4-AOV showcase on RX 7800 XT](docs/assets/isaaclab-radeon-pathtracer-renderer-rx7800xt.png) |
 
-| 16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`convexDecomposition` vs `triangleMesh`) | Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.94 s`) |
+| Multi-Camera Zero-Copy Vision-RL (`4 cams × 5 AOVs`, ROCm CNN) | 16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`convexDecomposition` vs `triangleMesh`) |
 |---|---|
-| ![16-env PhysX 5 GPU complex-mesh manipulation RL on RX 7800 XT](docs/assets/physx-mesh-manipulation-rl-rx7800xt.png) | ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) |
+| ![4-camera zero-copy Vision-RL over HdRadeonPathTracer v7.1 on RX 7800 XT](docs/assets/multicam-zerocopy-vision-rl-rx7800xt.png) | ![16-env PhysX 5 GPU complex-mesh manipulation RL on RX 7800 XT](docs/assets/physx-mesh-manipulation-rl-rx7800xt.png) |
 
-| 24-Light Animated Warehouse (`2 SPP` + ReSTIR-DI + Split SVGF) | Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) |
+| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.94 s`) | 24-Light Animated Warehouse (`2 SPP` + ReSTIR-DI + Split SVGF) |
 |---|---|
-| ![24-light animated warehouse with spatiotemporal ReSTIR-DI on RX 7800 XT](docs/assets/radeon-pathtracer-v5-warehouse-24lights-2spp.png) | ![Studio optics showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) |
+| ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![24-light animated warehouse with spatiotemporal ReSTIR-DI on RX 7800 XT](docs/assets/radeon-pathtracer-v5-warehouse-24lights-2spp.png) |
 
-| Robotics Lab Manipulator (`1.12 s` — 128 SPP + OIDN) | Multi-Physics `step 75` (Hydra Storm + Newton) |
+| Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) | Robotics Lab Manipulator (`1.12 s` — 128 SPP + OIDN) |
 |---|---|
-| ![Robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) | ![Step 75](docs/assets/showcase-multiphysics-step75.png) |
+| ![Studio optics showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) | ![Robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) |
 
-| Storm `ShadowAPI` ON + Normal Map | Storm `ShadowAPI` OFF | Sun Rotated (`+38° → -38°`) |
-|---|---|---|
-| ![Shadows ON](docs/assets/storm-shadows-on-normal-map.png) | ![Shadows OFF](docs/assets/storm-shadows-off.png) | ![Sun rotated](docs/assets/storm-shadows-sun-rotated.png) |
+| Multi-Physics `step 75` (Hydra Storm + Newton) | Storm `ShadowAPI` ON + Normal Map |
+|---|---|
+| ![Step 75](docs/assets/showcase-multiphysics-step75.png) | ![Shadows ON](docs/assets/storm-shadows-on-normal-map.png) |
+
+| Storm `ShadowAPI` OFF | Sun Rotated (`+38° → -38°`) |
+|---|---|
+| ![Shadows OFF](docs/assets/storm-shadows-off.png) | ![Sun rotated](docs/assets/storm-shadows-sun-rotated.png) |
 
 </details>
 

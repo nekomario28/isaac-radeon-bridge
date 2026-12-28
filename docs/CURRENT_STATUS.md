@@ -7,6 +7,13 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.2.0-rc.14+release.52805.02189a84.gl` (official 6.2.0 GA standalone) and Isaac Lab `v3.0.0` + `v3.1.0` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-28 — Kitless Isaac Lab v3.1.0 + LeRobot Visuomotor ACT Closed-Loop Manipulation Demo)
+
+- **1-Command End-to-End Visuomotor Policy (`./scripts/run-isaaclab-radeon.sh python scripts/demo-isaaclab-lerobot-vla.py --all`)**: **`ISAACLAB_LEROBOT_VLA_VERIFY=PASS`** (zero NVIDIA GPU, zero Kit, zero privileged object pose given to the learned policy):
+  - **Stage 1 (`--collect`)**: 8-env kitless Isaac Lab v3.1.0 Franka Panda tabletop pick-and-lift (Newton MJWarp GPU physics with CUDA Graphs ON + `RadeonPathTracerRendererCfg` `neural-wmma`/`taau`/`radiance_cache="on"` Vulkan Path Tracer `128×128` zero-copy RGB) collected **`128/128` (`100.0%`)** verified lift demonstrations (`9,216` frames, `mean_final_z = 0.594 m`) in **`51.83 s`**, exported in a LeRobot v2.1-compatible layout (`meta/{info.json,stats.json,tasks.jsonl,episodes.jsonl}`, `data/episode_*.npz`).
+  - **Stage 2 (`--train`)**: Pure ROCm PyTorch (`torch 2.11.0+rocm7.1`, `bfloat16` AMP on `AMD Radeon RX 7800 XT`) trained a `749,465`-parameter `SpatialSoftmax2d` + 8×8 2D spatial-token ACT Transformer (`chunk_size=16`, 35% state-token dropout to prevent causal confusion) for `160` epochs (`loss 1.2160 → 0.0214` in `262.12 s`).
+  - **Stage 3 (`--eval`)**: Held-out randomized cube poses evaluated strictly closed-loop from live Vulkan Path Tracer RGB + 9-DoF joint angles (**no cube pose input**): **`14/16 = 87.5%` lift success** (`7/8` + `7/8`, `mean_lift_delta = +14.55 cm`, `7.11 ms` per 8-env batch / `0.89 ms/env`), visually verified in `docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png`.
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-26 — Isaac Sim 7.0 Modular Stack Forward-Readiness: `ovstage 0.4.0` + `ovphysx 0.8.1` DirectGPU + Vulkan Path Tracer Bridge)
 
 - **Live RX 7800 XT Isaac Sim 7.0 Modular Stack Probe (`scripts/probe-isaac7-ovstage-ovphysx.py`)**: **`ISAAC7_OVSTAGE_OVPHYSX_VERIFY=PASS`** (zero Kit, zero `ovrtx`, zero OptiX 9):
