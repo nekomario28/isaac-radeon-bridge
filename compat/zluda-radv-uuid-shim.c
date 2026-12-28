@@ -415,15 +415,18 @@ int cuGetExportTable(const void** ppExportTable, const void* pExportTableId)
  * `rl_step_capture.py`):
  *   1. ZLUDA currently rejects `cuEventRecordWithFlags(..., flags != 0)` with
  *      `CUDA_ERROR_INVALID_VALUE` because ROCm 6.4.0 lacked `hipEventRecordWithFlags`.
- *   2. Even on ROCm >= 6.4.2 / 7.x / 10.x, calling `hipEventRecordWithFlags(..., 1)`
- *      and `hipStreamWaitEvent(..., 1)` across forked/joined streams inside a single
- *      capture triggers a use-after-free segfault inside `libamdhip64.so`.
+ *   2. On ROCm <= 10.2, `hipStreamWaitEvent(..., hipEventWaitExternal)` hits
+ *      `ROCm/rocm-systems#17133` (`hipStreamWaitEvent_common` casts
+ *      `lastCapturedNodes.data()` from `hip::GraphNode**` to `hip::GraphNode*`
+ *      and corrupts memory / segfaults once the stream has any captured node;
+ *      pending upstream fix in `ROCm/rocm-systems#18491`).
  *
  * Emitting the spec-identical explicit HIP Graph node via
  * `hipStreamGetCaptureInfo_v2` + `hipGraphAddEvent{Record,Wait}Node` +
  * `hipStreamUpdateCaptureDependencies(..., hipStreamSetCaptureDependencies)`
- * works on ROCm 6.4.0 through 10.x with zero UAF.  All other flags delegate
- * untouched to ZLUDA; opt-out via `ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX=1`.
+ * works on ROCm 6.4.0 through 10.x without hitting #17133.  All other flags
+ * delegate untouched to ZLUDA; opt-out via
+ * `ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX=1`.
  */
 static int add_external_event_graph_node(void* stream, void* ev, int is_record)
 {
