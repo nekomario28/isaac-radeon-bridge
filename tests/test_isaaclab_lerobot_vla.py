@@ -137,9 +137,10 @@ class TestIsaacLabLeRobotVla(unittest.TestCase):
         self.assertEqual(a1.stage, "eval")
         self.assertEqual(a1.ckpt, Path("/tmp/m.pt"))
         self.assertEqual(a1.eval_batches, 3)
-        a2 = ap.parse_args(["--all", "--export-hf-dir", "/tmp/hf"])
+        a2 = ap.parse_args(["--all", "--export-hf-dir", "/tmp/hf", "--no-temporal-ensemble"])
         self.assertTrue(a2.all)
         self.assertEqual(a2.export_hf_dir, Path("/tmp/hf"))
+        self.assertTrue(a2.no_temporal_ensemble)
 
 
 if __name__ == "__main__":

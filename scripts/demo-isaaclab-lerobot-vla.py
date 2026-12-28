@@ -19,7 +19,8 @@ Runs a 100% real, closed-loop vision-to-action robotics pipeline on AMD Radeon G
      success rate, latency, and optionally rendering an annotated 720p30 MP4 demo video.
 
 Usage:
-    ./scripts/run-isaaclab-radeon.sh python scripts/demo-isaaclab-lerobot-vla.py --all
+    ./scripts/run-isaaclab-radeon.sh demo-vla all --save-video /tmp/isaaclab-lerobot-vla.mp4
+    ./scripts/run-isaaclab-radeon.sh demo-vla eval --ckpt /path/to/model.pt --eval-batches 2
 """
 
 from __future__ import annotations

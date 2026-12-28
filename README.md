@@ -94,7 +94,7 @@ isaacsim
 isaac-python path/to/your_script.py
 ```
 
-For **official NVIDIA Isaac Lab v3.1.0** (or `ISAACLAB_TAG=v3.0.0`) kitless RL training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap` (see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)).
+For **official NVIDIA Isaac Lab v3.1.0** (or `ISAACLAB_TAG=v3.0.0`) kitless RL & visuomotor training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap`, then `./scripts/run-isaaclab-radeon.sh demo-vla all` for the 1-command LeRobot ACT closed-loop pick-and-lift demo (`16/16` RX 7800 XT; see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)). Pre-trained Radeon checkpoints on Hugging Face: [`isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo) · [`isaac-radeon-wmma-denoiser`](https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser).
 
 ---
 
