@@ -32,8 +32,8 @@ for p in "${PATCHES[@]}"; do
   grep -q "^diff --git " "$p" || { echo "Missing diff body: $p" >&2; exit 1; }
 done
 
-if [[ "${#MASTER_PATCHES[@]}" -ne 10 ]]; then
-  echo "Expected 10 staged master PR patches in $MASTER_PATCH_DIR, found ${#MASTER_PATCHES[@]}" >&2
+if [[ "${#MASTER_PATCHES[@]}" -ne 11 ]]; then
+  echo "Expected 11 staged master PR patches in $MASTER_PATCH_DIR, found ${#MASTER_PATCHES[@]}" >&2
   exit 1
 fi
 

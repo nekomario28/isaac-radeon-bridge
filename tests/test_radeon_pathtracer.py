@@ -336,15 +336,17 @@ def test_zluda_upstream_nine_patch_series_complete() -> None:
 
     master_dir = ROOT / "compat" / "zluda-upstream-master-prs"
     master_patches = sorted(p.name for p in master_dir.glob("00*.patch"))
-    assert len(master_patches) >= 10
+    assert len(master_patches) >= 11
     assert "0007-zluda-implement-launch-host-func-and-async-2d-3d-memcpy.patch" in master_patches
     assert "0008-zluda-implement-mipmapped-arrays-and-external-memory-interop.patch" in master_patches
     assert "0009-zluda-implement-external-semaphore-interop.patch" in master_patches
     assert "0010-zluda-implement-graph-mem-alloc-free-and-capture-deps.patch" in master_patches
+    assert "0011-zluda-implement-external-event-graph-capture-nodes.patch" in master_patches
     p7 = (master_dir / "0007-zluda-implement-launch-host-func-and-async-2d-3d-memcpy.patch").read_text(encoding="utf-8")
     p8 = (master_dir / "0008-zluda-implement-mipmapped-arrays-and-external-memory-interop.patch").read_text(encoding="utf-8")
     p9 = (master_dir / "0009-zluda-implement-external-semaphore-interop.patch").read_text(encoding="utf-8")
     p10 = (master_dir / "0010-zluda-implement-graph-mem-alloc-free-and-capture-deps.patch").read_text(encoding="utf-8")
+    p11 = (master_dir / "0011-zluda-implement-external-event-graph-capture-nodes.patch").read_text(encoding="utf-8")
     assert "launch_host_func_ordered_and_ptsz" in p7
     assert "memcpy_2d_and_3d_async_roundtrip" in p7
     assert "mipmapped_array_create_get_level_copy_and_destroy" in p8
@@ -357,6 +359,11 @@ def test_zluda_upstream_nine_patch_series_complete() -> None:
     assert "cuGraphAddMemAllocNode" in p10
     assert "cuStreamUpdateCaptureDependencies_v2" in p10
     assert "dlsym" not in p10
+    assert "external_event_graph_capture_fork_join_and_replay" in p11
+    assert "add_external_graph_node" in p11
+    assert "hipGraphAddEventRecordNode" in p11
+    assert "hipGraphAddEventWaitNode" in p11
+    assert "dlsym" not in p11
     assert (master_dir / "README.md").exists()
 
 

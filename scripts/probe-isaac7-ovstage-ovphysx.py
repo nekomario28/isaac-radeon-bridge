@@ -398,6 +398,22 @@ def run_ovphysx_gpu_and_render(
     }
 
 
+def run_ovphysx_graph_capture(ovphysx_pkg_dir: Path) -> dict[str, object]:
+    """Run official unmodified ovphysx rl_step_capture.py (hardware CUDA Graph capture + 20 replays)."""
+    sample = ovphysx_pkg_dir / "samples" / "python_samples" / "rl_step_capture.py"
+    if not sample.is_file():
+        raise FileNotFoundError(f"ovphysx rl_step_capture.py not found at {sample}")
+    t0 = time.perf_counter()
+    proc = subprocess.run([sys.executable, str(sample)], capture_output=True, text=True, check=False)
+    elapsed_s = time.perf_counter() - t0
+    expected = "20 control steps replayed from one CUDA graph over 16 environments"
+    if proc.returncode != 0 or expected not in proc.stdout:
+        raise RuntimeError(
+            f"ovphysx rl_step_capture.py failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+        )
+    return {"passed": True, "wall_s": round(elapsed_s, 3), "summary": expected}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--plugin-dir", type=Path, default=DEFAULT_PLUGIN_DIR)
@@ -405,6 +421,7 @@ def main() -> int:
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--save-png", type=Path, default=None)
     ap.add_argument("--skip-kernel-audit", action="store_true")
+    ap.add_argument("--skip-graph-capture", action="store_true")
     args = ap.parse_args()
 
     try:
@@ -417,9 +434,12 @@ def main() -> int:
         )
         return 0
 
+    ovphysx_dir = Path(ovphysx.__file__).resolve().parent
     report: dict[str, object] = {}
     if not args.skip_kernel_audit:
-        report["kernel_audit"] = run_kernel_audit(Path(ovphysx.__file__).resolve().parent)
+        report["kernel_audit"] = run_kernel_audit(ovphysx_dir)
+    if not args.skip_graph_capture:
+        report["graph_capture"] = run_ovphysx_graph_capture(ovphysx_dir)
     report["runtime"] = run_ovphysx_gpu_and_render(args.plugin_dir, args.width, args.height, args.save_png)
     print(f"ISAAC7_OVSTAGE_OVPHYSX_PROBE={json.dumps(report, sort_keys=True)}", flush=True)
     print("ISAAC7_OVSTAGE_OVPHYSX_VERIFY=PASS", flush=True)

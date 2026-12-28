@@ -325,9 +325,53 @@ hipError_t hipDeviceGetUuid(hipUUID* uuid, hipDevice_t device)
  * code path without invoking any spoofed entrypoints.
  */
 typedef int (*cu_get_export_table_fn)(const void**, const void*);
+typedef int (*cu_event_record_with_flags_fn)(void*, void*, unsigned int);
+typedef int (*cu_stream_wait_event_fn)(void*, void*, unsigned int);
+typedef hipError_t (*hip_event_record_fn)(void*, void*);
+typedef hipError_t (*hip_stream_get_capture_info_v2_fn)(
+    void*, int*, uint64_t*, void**, const void***, size_t*);
+typedef hipError_t (*hip_graph_add_event_node_fn)(
+    void**, void*, const void* const*, size_t, void*);
+typedef hipError_t (*hip_stream_update_capture_deps_fn)(void*, void**, size_t, unsigned int);
 
 static void* g_cuda_handle;
 static cu_get_export_table_fn g_real_cu_get_export_table;
+static cu_event_record_with_flags_fn g_real_cu_event_record_with_flags;
+static cu_stream_wait_event_fn g_real_cu_stream_wait_event;
+static hip_event_record_fn g_real_hip_event_record;
+static hip_stream_get_capture_info_v2_fn g_real_hip_stream_get_capture_info_v2;
+static hip_graph_add_event_node_fn g_real_hip_graph_add_event_record_node;
+static hip_graph_add_event_node_fn g_real_hip_graph_add_event_wait_node;
+static hip_stream_update_capture_deps_fn g_real_hip_stream_update_capture_deps;
+
+static void* resolve_cuda_sym(const char* name)
+{
+    const char* cuda_rt = getenv("ISAAC_RADEON_CUDA_RUNTIME");
+    if (cuda_rt && cuda_rt[0])
+    {
+        if (!g_cuda_handle)
+        {
+            g_cuda_handle = dlopen(cuda_rt, RTLD_LAZY | RTLD_LOCAL);
+        }
+        return g_cuda_handle ? dlsym(g_cuda_handle, name) : NULL;
+    }
+
+    void* sym = dlsym(RTLD_NEXT, name);
+    if (sym)
+    {
+        return sym;
+    }
+
+    if (!g_cuda_handle)
+    {
+        g_cuda_handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+        if (!g_cuda_handle)
+        {
+            g_cuda_handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        }
+    }
+    return g_cuda_handle ? dlsym(g_cuda_handle, name) : NULL;
+}
 
 static const void* g_cuda134_empty_export_table[1] = {
     (const void*)sizeof(void*),
@@ -342,20 +386,8 @@ int cuGetExportTable(const void** ppExportTable, const void* pExportTableId)
 {
     if (!g_real_cu_get_export_table)
     {
-        if (!g_cuda_handle)
-        {
-            const char* cuda_rt = getenv("ISAAC_RADEON_CUDA_RUNTIME");
-            if (!cuda_rt || !cuda_rt[0])
-            {
-                cuda_rt = "libcuda.so.1";
-            }
-            g_cuda_handle = dlopen(cuda_rt, RTLD_LAZY | RTLD_LOCAL);
-        }
-        if (g_cuda_handle)
-        {
-            void* sym = dlsym(g_cuda_handle, "cuGetExportTable");
-            memcpy(&g_real_cu_get_export_table, &sym, sizeof(g_real_cu_get_export_table));
-        }
+        void* sym = resolve_cuda_sym("cuGetExportTable");
+        memcpy(&g_real_cu_get_export_table, &sym, sizeof(g_real_cu_get_export_table));
     }
 
     const int rc = g_real_cu_get_export_table
@@ -377,6 +409,148 @@ int cuGetExportTable(const void** ppExportTable, const void* pExportTableId)
     }
 
     return rc;
+}
+
+/*
+ * External-event CUDA Graph capture support (`CU_EVENT_RECORD_EXTERNAL = 1`,
+ * `CU_EVENT_WAIT_EXTERNAL = 1`, used by Isaac Sim 7.0 `ovphysx`/`ovstage`
+ * `rl_step_capture.py`):
+ *   1. ZLUDA currently rejects `cuEventRecordWithFlags(..., flags != 0)` with
+ *      `CUDA_ERROR_INVALID_VALUE` because ROCm 6.4.0 lacked `hipEventRecordWithFlags`.
+ *   2. Even on ROCm >= 6.4.2 / 7.x / 10.x, calling `hipEventRecordWithFlags(..., 1)`
+ *      and `hipStreamWaitEvent(..., 1)` across forked/joined streams inside a single
+ *      capture triggers a use-after-free segfault inside `libamdhip64.so`.
+ *
+ * Emitting the spec-identical explicit HIP Graph node via
+ * `hipStreamGetCaptureInfo_v2` + `hipGraphAddEvent{Record,Wait}Node` +
+ * `hipStreamUpdateCaptureDependencies(..., hipStreamSetCaptureDependencies)`
+ * works on ROCm 6.4.0 through 10.x with zero UAF.  All other flags delegate
+ * untouched to ZLUDA; opt-out via `ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX=1`.
+ */
+static int add_external_event_graph_node(void* stream, void* ev, int is_record)
+{
+    if (!g_real_hip_stream_get_capture_info_v2)
+    {
+        void* sym = resolve_hip_sym("hipStreamGetCaptureInfo_v2");
+        memcpy(&g_real_hip_stream_get_capture_info_v2, &sym, sizeof(g_real_hip_stream_get_capture_info_v2));
+    }
+    if (!g_real_hip_graph_add_event_record_node)
+    {
+        void* sym = resolve_hip_sym("hipGraphAddEventRecordNode");
+        memcpy(&g_real_hip_graph_add_event_record_node, &sym, sizeof(g_real_hip_graph_add_event_record_node));
+    }
+    if (!g_real_hip_graph_add_event_wait_node)
+    {
+        void* sym = resolve_hip_sym("hipGraphAddEventWaitNode");
+        memcpy(&g_real_hip_graph_add_event_wait_node, &sym, sizeof(g_real_hip_graph_add_event_wait_node));
+    }
+    if (!g_real_hip_stream_update_capture_deps)
+    {
+        void* sym = resolve_hip_sym("hipStreamUpdateCaptureDependencies");
+        memcpy(&g_real_hip_stream_update_capture_deps, &sym, sizeof(g_real_hip_stream_update_capture_deps));
+    }
+
+    hip_graph_add_event_node_fn add_fn = is_record
+        ? g_real_hip_graph_add_event_record_node
+        : g_real_hip_graph_add_event_wait_node;
+    if (!g_real_hip_stream_get_capture_info_v2 || !g_real_hip_stream_update_capture_deps || !add_fn)
+    {
+        return -1;
+    }
+
+    int status = 0;
+    void* graph = NULL;
+    const void** deps = NULL;
+    size_t num_deps = 0;
+    const hipError_t cap_rc =
+        g_real_hip_stream_get_capture_info_v2(stream, &status, NULL, &graph, &deps, &num_deps);
+    if (cap_rc != 0 || status != 1 || !graph)
+    {
+        return -1; /* Stream is not actively capturing */
+    }
+
+    void* node = NULL;
+    const hipError_t add_rc = add_fn(&node, graph, deps, num_deps, ev);
+    if (add_rc != 0)
+    {
+        return (int)add_rc;
+    }
+    /* hipStreamSetCaptureDependencies == 1 */
+    const hipError_t upd_rc = g_real_hip_stream_update_capture_deps(stream, &node, 1, 1U);
+    if (upd_rc == 0)
+    {
+        isaac_radeon_trace_event(
+            "SHIM",
+            is_record ? "ext_event_record_graph_node" : "ext_event_wait_graph_node",
+            "\"flags\":1");
+    }
+    return (int)upd_rc;
+}
+
+int cuEventRecordWithFlags(void* ev, void* stream, unsigned int flags)
+{
+    if (!g_real_cu_event_record_with_flags)
+    {
+        void* sym = resolve_cuda_sym("cuEventRecordWithFlags");
+        memcpy(&g_real_cu_event_record_with_flags, &sym, sizeof(g_real_cu_event_record_with_flags));
+    }
+
+    const char* disabled = getenv("ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX");
+    if ((!disabled || strcmp(disabled, "1") != 0) && flags == 1U)
+    {
+        const int graph_rc = add_external_event_graph_node(stream, ev, 1);
+        if (graph_rc >= 0)
+        {
+            return graph_rc;
+        }
+        if (!g_real_hip_event_record)
+        {
+            void* sym = resolve_hip_sym("hipEventRecord");
+            memcpy(&g_real_hip_event_record, &sym, sizeof(g_real_hip_event_record));
+        }
+        if (g_real_hip_event_record)
+        {
+            return (int)g_real_hip_event_record(ev, stream);
+        }
+    }
+
+    return g_real_cu_event_record_with_flags
+        ? g_real_cu_event_record_with_flags(ev, stream, flags)
+        : 1;
+}
+
+int cuEventRecordWithFlags_ptsz(void* ev, void* stream, unsigned int flags)
+{
+    return cuEventRecordWithFlags(ev, stream ? stream : (void*)(uintptr_t)2, flags);
+}
+
+int cuStreamWaitEvent(void* stream, void* ev, unsigned int flags)
+{
+    if (!g_real_cu_stream_wait_event)
+    {
+        void* sym = resolve_cuda_sym("cuStreamWaitEvent");
+        memcpy(&g_real_cu_stream_wait_event, &sym, sizeof(g_real_cu_stream_wait_event));
+    }
+
+    const char* disabled = getenv("ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX");
+    if ((!disabled || strcmp(disabled, "1") != 0) && flags == 1U)
+    {
+        const int graph_rc = add_external_event_graph_node(stream, ev, 0);
+        if (graph_rc >= 0)
+        {
+            return graph_rc;
+        }
+        return g_real_cu_stream_wait_event ? g_real_cu_stream_wait_event(stream, ev, 0U) : 1;
+    }
+
+    return g_real_cu_stream_wait_event
+        ? g_real_cu_stream_wait_event(stream, ev, flags)
+        : 1;
+}
+
+int cuStreamWaitEvent_ptsz(void* stream, void* ev, unsigned int flags)
+{
+    return cuStreamWaitEvent(stream ? stream : (void*)(uintptr_t)2, ev, flags);
 }
 
 /*

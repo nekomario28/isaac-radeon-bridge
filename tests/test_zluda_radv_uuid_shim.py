@@ -300,3 +300,136 @@ def test_hip_func_get_attribute_clears_only_leaked_sticky_error(tmp_path, monkey
     assert hip.hipPeekAtLastError() == 1
 
 
+def test_external_event_graph_capture_nodes_and_opt_out(tmp_path, monkeypatch):
+    fake_hip = _compile(
+        tmp_path,
+        "fakehip_ext_ev",
+        r'''
+        #include <stddef.h>
+        #include <stdint.h>
+        static int g_capturing = 0;
+        static int g_rec_nodes = 0;
+        static int g_wait_nodes = 0;
+        static int g_upd_calls = 0;
+        static unsigned int g_last_upd_flags = 999;
+        static int g_hip_rec_calls = 0;
+        static void* g_fake_graph = (void*)0x1111;
+        static const void* g_fake_dep = (const void*)0x2222;
+        void fake_set_capturing(int v) { g_capturing = v; }
+        int fake_rec_nodes(void) { return g_rec_nodes; }
+        int fake_wait_nodes(void) { return g_wait_nodes; }
+        int fake_upd_calls(void) { return g_upd_calls; }
+        unsigned int fake_last_upd_flags(void) { return g_last_upd_flags; }
+        int fake_hip_rec_calls(void) { return g_hip_rec_calls; }
+
+        int hipStreamGetCaptureInfo_v2(void* s, int* st, uint64_t* id, void** g, const void*** deps, size_t* n) {
+            (void)s; (void)id;
+            if (st) *st = g_capturing ? 1 : 0;
+            if (g) *g = g_capturing ? g_fake_graph : NULL;
+            if (deps) *deps = g_capturing ? &g_fake_dep : NULL;
+            if (n) *n = g_capturing ? 1 : 0;
+            return 0;
+        }
+        int hipGraphAddEventRecordNode(void** out, void* g, const void* const* deps, size_t n, void* ev) {
+            (void)deps; (void)n; (void)ev;
+            if (g != g_fake_graph) return 1;
+            if (out) *out = (void*)0x3333;
+            g_rec_nodes++;
+            return 0;
+        }
+        int hipGraphAddEventWaitNode(void** out, void* g, const void* const* deps, size_t n, void* ev) {
+            (void)deps; (void)n; (void)ev;
+            if (g != g_fake_graph) return 1;
+            if (out) *out = (void*)0x4444;
+            g_wait_nodes++;
+            return 0;
+        }
+        int hipStreamUpdateCaptureDependencies(void* s, void** nodes, size_t n, unsigned int flags) {
+            (void)s; (void)nodes;
+            if (n != 1) return 1;
+            g_upd_calls++;
+            g_last_upd_flags = flags;
+            return 0;
+        }
+        int hipEventRecord(void* ev, void* s) {
+            (void)ev; (void)s;
+            g_hip_rec_calls++;
+            return 0;
+        }
+        ''',
+    )
+    fake_cuda = _compile(
+        tmp_path,
+        "fakecuda_ext_ev",
+        r'''
+        static int g_cu_rec_calls = 0;
+        static int g_cu_wait_calls = 0;
+        static unsigned int g_cu_wait_last_flags = 999;
+        int fake_cu_rec_calls(void) { return g_cu_rec_calls; }
+        int fake_cu_wait_calls(void) { return g_cu_wait_calls; }
+        unsigned int fake_cu_wait_last_flags(void) { return g_cu_wait_last_flags; }
+        int cuEventRecordWithFlags(void* ev, void* s, unsigned int flags) {
+            (void)ev; (void)s;
+            g_cu_rec_calls++;
+            return (flags == 0) ? 0 : 1; /* mirrors ZLUDA rejecting flags != 0 */
+        }
+        int cuStreamWaitEvent(void* s, void* ev, unsigned int flags) {
+            (void)s; (void)ev;
+            g_cu_wait_calls++;
+            g_cu_wait_last_flags = flags;
+            return (flags <= 1) ? 0 : 1;
+        }
+        ''',
+    )
+    shim = _compile(
+        tmp_path,
+        "uuidshim_ext_ev",
+        (ROOT / "compat/zluda-radv-uuid-shim.c").read_text(),
+    )
+    monkeypatch.setenv("ISAAC_RADEON_HIP_RUNTIME", str(fake_hip))
+    monkeypatch.setenv("ISAAC_RADEON_CUDA_RUNTIME", str(fake_cuda))
+
+    hip = ctypes.CDLL(str(fake_hip))
+    cu = ctypes.CDLL(str(fake_cuda))
+    lib = ctypes.CDLL(str(shim))
+    lib.cuEventRecordWithFlags.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+    lib.cuEventRecordWithFlags.restype = ctypes.c_int
+    lib.cuStreamWaitEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+    lib.cuStreamWaitEvent.restype = ctypes.c_int
+
+    s = ctypes.c_void_p(0xAAAA)
+    ev = ctypes.c_void_p(0xBBBB)
+
+    # 1. During active capture, flags=1 creates explicit EventWait / EventRecord graph nodes
+    #    with hipStreamSetCaptureDependencies (1) without calling ZLUDA's rejecting path.
+    hip.fake_set_capturing(1)
+    assert lib.cuStreamWaitEvent(s, ev, 1) == 0
+    assert lib.cuEventRecordWithFlags(ev, s, 1) == 0
+    assert hip.fake_wait_nodes() == 1
+    assert hip.fake_rec_nodes() == 1
+    assert hip.fake_upd_calls() == 2
+    assert hip.fake_last_upd_flags() == 1
+    assert cu.fake_cu_rec_calls() == 0
+    assert cu.fake_cu_wait_calls() == 0
+
+    # 2. Outside capture, flags=1 cleanly falls back to hipEventRecord / cuStreamWaitEvent(..., 0)
+    hip.fake_set_capturing(0)
+    assert lib.cuEventRecordWithFlags(ev, s, 1) == 0
+    assert hip.fake_hip_rec_calls() == 1
+    assert lib.cuStreamWaitEvent(s, ev, 1) == 0
+    assert cu.fake_cu_wait_calls() == 1
+    assert cu.fake_cu_wait_last_flags() == 0
+
+    # 3. Unknown/invalid flags (>=2) pass straight through unchanged (zero spoofing)
+    hip.fake_set_capturing(1)
+    assert lib.cuEventRecordWithFlags(ev, s, 99) == 1
+    assert lib.cuStreamWaitEvent(s, ev, 99) == 1
+    assert cu.fake_cu_rec_calls() == 1
+    assert cu.fake_cu_wait_calls() == 2
+
+    # 4. Opt-out env restores raw ZLUDA delegation even for flags=1 during capture
+    monkeypatch.setenv("ISAAC_RADEON_DISABLE_EXT_EVENT_GRAPH_FIX", "1")
+    assert lib.cuEventRecordWithFlags(ev, s, 1) == 1
+    assert cu.fake_cu_rec_calls() == 2
+
+
