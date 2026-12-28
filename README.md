@@ -5,19 +5,29 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 ![Platform: Linux x86_64 · AMD Radeon](https://img.shields.io/badge/Platform-Linux%20x86__64%20%C2%B7%20AMD%20Radeon-ED1C24)
 
-Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **GPU PhysX 5**, Newton, ROS 2) and **Isaac Lab v3.0.0 / v3.1.0** natively on **AMD Radeon Linux** using Mesa RADV Vulkan (`VK_KHR_ray_query` + `VK_KHR_cooperative_matrix`), ROCm/HIP, and patched ZLUDA — **no NVIDIA GPU required, and no spoofing of unsupported OptiX/RTX/DLSS/TensorRT APIs**.
+Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **GPU PhysX 5**, Newton, ROS 2) and **Isaac Lab v3.0.0 / v3.1.0** natively on **AMD Radeon Linux** using Mesa RADV Vulkan (`VK_KHR_ray_query` + `VK_KHR_cooperative_matrix`), ROCm/HIP, and patched ZLUDA. **No NVIDIA GPU required, and no spoofing of unsupported OptiX/RTX/DLSS/TensorRT APIs.**
+
+<p align="center">
+  <img src="docs/assets/demo-preview-rx7800xt.gif" alt="Live RX 7800 XT capture: official Omniverse full_warehouse.usd path tracing, 16x Unitree Go2 quadrupeds, and 16x Franka Panda arms in Isaac Lab v3.1.0" width="760">
+  <br>
+  <sub>Live unedited capture on AMD Radeon RX 7800 XT (Linux): official Omniverse <code>full_warehouse.usd</code> (3,471 MDL materials), 16× Unitree Go2 quadrupeds (6.38M tris), and 16× Franka Panda arms (2.17M tris) running under Newton CUDA Graphs + clean-room Vulkan Ray-Query path tracing.</sub>
+</p>
+
+| **54.8 FPS** | **302,811 steps/s** | **485 / 485 Kernels** | **~10 sec Setup** |
+|---|---|---|---|
+| Official `full_warehouse.usd` (`realtime`, RX 7800 XT) | Unmodified Isaac Lab RL (`8,192` envs, CUDA Graphs ON) | Stock PhysX 5 GPU (`17/17` Isaac Sim 6.2.0 gates PASS) | Prebuilt Ubuntu 24.04 & Arch bundles + Docker |
+
+**Works across AMD Radeon dGPUs & high-RAM APUs (Linux x86_64):**
+- **Clean-room Vulkan Path Tracer (`HdRadeonPathTracer v8.1` + kitless C ABI v5):** real-time `VK_KHR_ray_query` rendering with Omniverse MDL/UE4/MaterialX/`<UDIM>` textures, FP16 WMMA neural denoiser (RDNA2 ALU fallback), TAAU/DLAA (`80.6 FPS` @ 1080p), OpenCV pinhole/fisheye lenses, and zero-copy Vulkan→HIP AOV tensors.
+- **Unmodified Isaac Sim 6.2.0 GA & Isaac Lab v3.0 / v3.1:** full GPU PhysX 5 (`6/6` non-convex mesh collisions, `6/6` GPU-vs-CPU parity with `0.0` determinism drift), Newton & MuJoCo-Warp CUDA Graphs (`Unitree Go2`, `G1`, `Franka`, `Shadow Hand`, `Cartpole`), plus drop-in `isaacsim.sensors.experimental.rtx`, `omni.replicator.core` SDG, `isaacsim.ros2.bridge`, and Nav2.
+- **Built for RX 6000 / 7000 / 9000 & Ryzen AI MAX+ (Strix Halo 8060S):** unified-memory GTT fallback, tier-aware auto-scaling, and reversible `./install.sh` (never redistributes NVIDIA binaries). **Help expand the GPU matrix:** run `./isaac-sim.compatibility_check.sh --report` and paste the output into a [Hardware Report issue](https://github.com/nekomario28/isaac-radeon-bridge/issues/new?template=hardware_report.yml).
+
+<details>
+<summary>More live RX 7800 XT renders (Warehouse Stills, TurtleBot3 CAD USD, Advanced MDL BSDFs, MaterialX/UDIM, Kitless Isaac Lab Path Tracer, Multi-Cam RL, PhysX Mesh RL, Studio Optics & Storm Shadows)</summary>
 
 | Official Omniverse `full_warehouse.usd` (`54.8 FPS` on 6.2.0 @ `realtime`, RX 7800 XT) | Official Omniverse `small_warehouse_digital_twin.usd` (`48.7 FPS` on 6.2.0 @ `realtime`, RX 7800 XT) |
 |---|---|
 | ![Official Omniverse full_warehouse.usd path-traced with MDL textures on RX 7800 XT](docs/assets/radeon-pathtracer-full-warehouse-mdl-rx7800xt.png) | ![Official Omniverse small_warehouse_digital_twin.usd path-traced with MDL textures on RX 7800 XT](docs/assets/radeon-pathtracer-digital-twin-warehouse-rx7800xt.png) |
-
-**What works today (verified live on AMD Radeon RX 7800 XT, Linux):**
-- **Clean-room Vulkan Hardware Path Tracer (`HdRadeonPathTracer v8.1` + kitless C ABI v5):** real-time `VK_KHR_ray_query` path tracing with Omniverse MDL/UE4/MaterialX/`<UDIM>` textures, World-Space SHaRC Radiance Hash-Grid Cache (early termination + off-screen bounce-1 seeding), native 1:1 Halton(2,3) DLAA & Motion-Vector TAAU (`80.6 FPS` @ 1080p 4-bounce), 6-stage Wavefront SER sorting, ReSTIR-DI/GI/Specular, **Hybrid Cascaded Split-NRD → Vulkan `VK_KHR_cooperative_matrix` FP16 WMMA Neural Denoiser** (RDNA2 ALU fallback), physical Post-FX, OpenCV pinhole/fisheye lenses, and 5-AOV Vulkan→HIP zero-copy tensors.
-- **GPU PhysX 5 + Newton + Unmodified Isaac Lab v3.0.0 / v3.1.0:** **17/17** full regression gates on **Isaac Sim 6.2.0 GA** (`61/61` modules / `485/485` PhysX 110.4.4 kernels, `6/6` GPU-vs-local-CPU parity with `0.0` determinism drift, `6/6` non-convex mesh collisions, `11/11` unmodified official examples); unmodified kitless **Isaac Lab v3.0.0 & v3.1.0** (`warp-lang 1.20.1` / CUDA 13.4 + `newton 1.9.0` + `mujoco-warp 4.1.0`) with **hardware CUDA Graphs ON** and kitless `RadeonPathTracerRendererCfg` (exposing v8.1 `denoiser_mode`/`upscaler`/`wavefront`/`radiance_cache` knobs).
-- **Drop-In Sensors, Replicator SDG, & ROS 2:** unmodified official `isaacsim.sensors.experimental.rtx`, `omni.replicator.core` SDG, `isaacsim.ros2.bridge` live Camera/LiDAR topics, `dma-buf` zero-copy IPC, and Nav2 closed-loop navigation — installed in ~10 s via `./install.sh` (reversible, never redistributes NVIDIA binaries).
-
-<details>
-<summary>More live RX 7800 XT renders (TurtleBot3 CAD USD, Advanced MDL BSDFs, MaterialX/UDIM, Kitless Isaac Lab Path Tracer, Multi-Cam RL, PhysX Mesh RL, Studio Optics & Storm Shadows)</summary>
 
 | Real CAD USD + HDRI (`HdRadeonRendererPlugin`) | Path Tracer v8.0 (`VK_KHR_cooperative_matrix` WMMA Neural + Post-FX + ReSTIR-Spec) |
 |---|---|
@@ -173,7 +183,7 @@ See [`docker/compose.yml`](docker/compose.yml) for `docker compose` workflows an
 - [`docs/HARDWARE_COMPATIBILITY_MATRIX.md`](docs/HARDWARE_COMPATIBILITY_MATRIX.md) — RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware matrix (submit your GPU report via Issues!)
 - [`docs/ECOSYSTEM_INTEGRATION_ROADMAP.md`](docs/ECOSYSTEM_INTEGRATION_ROADMAP.md) — Project & ecosystem roadmap (Isaac Sim 6.2.0, Isaac Lab `v3.1/3.2+`, Isaac ROS / Nav2 / MoveIt 2, Isaac Sim 7.0 watch, and `v1.0.0` criteria)
 - [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md) — Official NVIDIA Isaac Lab v3.0.0 / v3.1.0 kitless training guide
-- [`docs/ZLUDA_UPSTREAM_PATCHES.md`](docs/ZLUDA_UPSTREAM_PATCHES.md) — 13 atomic upstream-ready ZLUDA patches & `vosen/ZLUDA` PR queue (2 merged, 8 open)
+- [`docs/ZLUDA_UPSTREAM_PATCHES.md`](docs/ZLUDA_UPSTREAM_PATCHES.md) — 13 atomic upstream-ready ZLUDA patches & `vosen/ZLUDA` PR queue (2 merged, 9 open)
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — Full hardware receipts & capability boundaries
 - [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
