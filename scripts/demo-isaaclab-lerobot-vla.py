@@ -1239,7 +1239,8 @@ def export_hf_bundle(
         has_preview = True
     has_video = False
     if video_path is not None and video_path.is_file():
-        shutil.copy2(video_path, export_dir / "demo.mp4")
+        # Hugging Face Robotics repos automatically display `replay.mp4` in the Video Preview widget
+        shutil.copy2(video_path, export_dir / "replay.mp4")
         has_video = True
 
     title = repo_id or "isaac-radeon-franka-act-demo"
@@ -1262,7 +1263,7 @@ def export_hf_bundle(
             f"(`{collect_metrics.get('total_frames')}` path-traced frames in `{collect_metrics.get('wall_s')} s`).\n"
         )
     preview_md = "![Closed-loop RGB-only Franka cube lift on AMD Radeon RX 7800 XT](preview.png)\n\n" if has_preview else ""
-    video_md = "- **Demo video:** [`demo.mp4`](demo.mp4) (720p30 1.0x real-time closed-loop RGB-only rollout with 128×128 policy input PiP)\n" if has_video else ""
+    video_md = "- **Demo video:** [`replay.mp4`](replay.mp4) (720p30 1.0x real-time closed-loop RGB-only rollout with 128×128 policy input PiP)\n" if has_video else ""
 
     card = f"""---
 license: apache-2.0
