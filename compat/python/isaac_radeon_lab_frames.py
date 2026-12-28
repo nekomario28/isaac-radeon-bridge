@@ -25,6 +25,7 @@ import os
 import sys
 from typing import Any
 
+# Compat target list covering both Isaac Lab v3.0 (isaaclab_physx) and v3.1+ (isaaclab_isaacsim).
 _TARGET = "isaaclab_physx.sim.views.fabric_frame_view"
 _TARGETS = frozenset({
     "isaaclab_physx.sim.views.fabric_frame_view",

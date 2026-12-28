@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 # Copyright 2026 isaac-radeon-bridge contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Train compact 3-layer 16x16x16 FP16 weights for the Vulkan WMMA Neural Denoiser.
+"""Train compact 3-layer 16->32->32(res)->16 FP16 weights for the Vulkan WMMA Neural Denoiser v2.
 
-Generates real noisy (1-SPP / 2-SPP, multi-frame temporal) vs converged (128-SPP)
-ground-truth path-traced datasets directly from `libradeon_pathtracer_engine.so` on
-the local AMD Radeon GPU, runs the exact 4-scale bilateral pyramid feature extractor
-matching `shaders/radeon-pathtracer-neural-wmma.comp` and
-`shaders/radeon-pathtracer-neural-alu.comp` in PyTorch ROCm, trains the 816-parameter
-FP16 cooperative-matrix MLP with perceptual log-L1 + Sobel gradient-preservation loss,
-and exports the quantized FP16 weights to
-`plugins/hdRadeonPathTracer/neural_denoise_weights.hpp`.
+Generates real noisy (1-SPP, multi-frame temporal) vs converged (128-SPP) ground-truth
+path-traced datasets directly from `libradeon_pathtracer_engine.so` on the local AMD
+Radeon GPU across 5 diverse scenes (Cornell, Industrial, Small-Aperture GI, Warehouse Aisle,
+and Robotics Tabletop), runs the exact 4-scale bilateral pyramid feature extractor matching
+`shaders/radeon-pathtracer-neural-wmma.comp` and `shaders/radeon-pathtracer-neural-alu.comp`
+in PyTorch ROCm, trains the 2,128-parameter FP16 residual cooperative-matrix MLP (including
+learned motion-reprojected temporal stabilization channel 14), and exports quantized FP16
+weights to `plugins/hdRadeonPathTracer/neural_denoise_weights.hpp`.
 
 Usage:
-    PYTHONDONTWRITEBYTECODE=1 python3 scripts/train-radeon-neural-denoiser.py
+    PYTHONDONTWRITEBYTECODE=1 ./_deps/isaaclab-venv/bin/python scripts/train-radeon-neural-denoiser.py
 """
 
 from __future__ import annotations
@@ -151,6 +151,72 @@ def build_training_scenes():
     l2.right_vec[:] = [1, 0, 0, 0]
     l2.up_vec[:] = [0, 0, 1, 0]
     scenes.append(("small_aperture_gi", mats2, geoms2, [l2], (0.02, 0.02, 0.03), [0.2, 1.7, 4.9], [0.0, 1.1, -0.9]))
+
+    # Scene 3: Warehouse Aisle (dark glossy epoxy floor, overhead strip lamps, metallic racks, cardboard boxes)
+    mats3 = [
+        make_material((0.20, 0.22, 0.25), 0.22, 0.15, coat=0.55),
+        make_material((0.52, 0.54, 0.56), 0.88),
+        make_material((0.68, 0.49, 0.30), 0.82),
+        make_material((0.14, 0.34, 0.62), 0.32, 0.85),
+        make_material((0.88, 0.34, 0.08), 0.45, 0.20),
+        make_material((0.84, 0.86, 0.88), 0.14, 0.95),
+    ]
+    geoms3 = [
+        (make_quad([-5, 0, -10], [5, 0, -10], [5, 0, 6], [-5, 0, 6], [0, 1, 0]), 0),
+        (make_quad([-5, 5.2, -10], [-5, 5.2, 6], [5, 5.2, 6], [5, 5.2, -10], [0, -1, 0]), 1),
+        (make_quad([-5, 0, -10], [-5, 5.2, -10], [5, 5.2, -10], [5, 0, -10], [0, 0, 1]), 1),
+        (make_quad([-5, 0, 6], [-5, 5.2, 6], [-5, 5.2, -10], [-5, 0, -10], [1, 0, 0]), 1),
+        (make_quad([5, 0, -10], [5, 5.2, -10], [5, 5.2, 6], [5, 0, 6], [-1, 0, 0]), 1),
+        (make_box(-3.1, 1.6, -4.0, 1.2, 3.2, 6.0), 3),
+        (make_box(3.1, 1.6, -4.0, 1.2, 3.2, 6.0), 3),
+        (make_box(-1.85, 0.45, -2.4, 0.9, 0.9, 0.9), 2),
+        (make_box(-1.85, 1.25, -2.35, 0.65, 0.7, 0.7), 2),
+        (make_box(1.90, 0.50, -3.5, 1.0, 1.0, 1.0), 2),
+        (make_box(1.85, 0.35, -1.2, 0.45, 0.7, 0.45), 4),
+        (make_sphere(0.15, 0.55, -3.2, 0.55), 5),
+    ]
+    lights3 = []
+    for zc in (-6.0, -0.5):
+        lt = RptLightDesc()
+        lt.pos_dir[:] = [0.0, 5.05, zc]
+        lt.type = 2.0
+        lt.color[:] = [1.0, 0.96, 0.90]
+        lt.intensity = 22.0
+        lt.size_params[:] = [0.7, 3.0, 0.0, 1.0]
+        lt.right_vec[:] = [1, 0, 0, 0]
+        lt.up_vec[:] = [0, 0, 1, 0]
+        lights3.append(lt)
+    scenes.append(("warehouse_aisle", mats3, geoms3, lights3, (0.02, 0.025, 0.035), [0.35, 1.75, 4.4], [0.0, 1.15, -4.5]))
+
+    # Scene 4: Robotics Tabletop Manipulation (dark slate desk, white robot proxy, vivid target cubes)
+    mats4 = [
+        make_material((0.15, 0.17, 0.21), 0.50, 0.10, coat=0.25),
+        make_material((0.28, 0.31, 0.36), 0.85),
+        make_material((0.90, 0.92, 0.94), 0.28, 0.10),
+        make_material((0.30, 0.32, 0.35), 0.24, 0.85),
+        make_material((0.90, 0.14, 0.12), 0.32, 0.05),
+        make_material((0.14, 0.45, 0.88), 0.30, 0.05),
+    ]
+    geoms4 = [
+        (make_quad([-4, 0, -4], [4, 0, -4], [4, 0, 4], [-4, 0, 4], [0, 1, 0]), 1),
+        (make_box(0.0, 0.40, 0.0, 1.4, 0.80, 1.0), 0),
+        (make_box(-0.38, 0.95, 0.0, 0.18, 0.30, 0.18), 2),
+        (make_sphere(-0.38, 1.15, 0.0, 0.10), 3),
+        (make_box(-0.14, 1.24, 0.02, 0.42, 0.10, 0.10), 2),
+        (make_sphere(0.10, 1.22, 0.02, 0.08), 3),
+        (make_box(0.10, 1.04, 0.02, 0.09, 0.28, 0.09), 2),
+        (make_box(0.10, 0.84, 0.04, 0.08, 0.08, 0.08), 4),
+        (make_box(0.28, 0.84, -0.18, 0.08, 0.08, 0.08), 5),
+    ]
+    l4 = RptLightDesc()
+    l4.pos_dir[:] = [0.6, 2.8, 1.2]
+    l4.type = 2.0
+    l4.color[:] = [1.0, 0.98, 0.95]
+    l4.intensity = 16.0
+    l4.size_params[:] = [1.6, 1.6, 0.0, 1.0]
+    l4.right_vec[:] = [1, 0, 0, 0]
+    l4.up_vec[:] = [0, 0, 1, 0]
+    scenes.append(("robotics_table", mats4, geoms4, [l4], (0.20, 0.24, 0.30), [0.95, 1.55, 1.05], [0.02, 0.92, 0.0]))
 
     return scenes
 
@@ -316,40 +382,75 @@ def bilateral_pyramid_torch(
 
 
 class WmmaNeuralDenoiserNet(nn.Module):
-    """Exact 3-layer 16x16x16 LeakyReLU(0.1) MLP matching `neural-wmma.comp`."""
+    """Exact 3-layer 16 -> 32 -> 32 (residual) -> 16 LeakyReLU(0.1) MLP matching WMMA/ALU v2."""
+
+    WEIGHT_COUNT = 2128
 
     def __init__(self):
         super().__init__()
-        self.l1 = nn.Linear(16, 16)
-        self.l2 = nn.Linear(16, 16)
-        self.l3 = nn.Linear(16, 16)
+        self.l1 = nn.Linear(16, 32)
+        self.l2 = nn.Linear(32, 32)
+        self.l3 = nn.Linear(32, 16)
         with torch.no_grad():
-            nn.init.eye_(self.l1.weight)
+            nn.init.kaiming_normal_(self.l1.weight, a=0.1, nonlinearity="leaky_relu")
             nn.init.zeros_(self.l1.bias)
-            nn.init.eye_(self.l2.weight)
+            # Start residual layer near-identity so gradients flow smoothly on step 1
+            nn.init.normal_(self.l2.weight, std=0.04)
             nn.init.zeros_(self.l2.bias)
-            nn.init.normal_(self.l3.weight, std=0.04)
+            nn.init.normal_(self.l3.weight, std=0.03)
             nn.init.zeros_(self.l3.bias)
-            # Good initial softmax priors
+            # Good initial softmax & temporal-gate priors
             self.l3.bias[0:4] = torch.tensor([-1.8, -0.2, 0.8, 1.6])
             self.l3.bias[4:8] = torch.tensor([0.8, 0.4, -0.3, -1.0])
+            self.l3.bias[14] = 0.0  # sigmoid(0) = 0.50 initial temporal blend prior
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = F.leaky_relu(self.l1(x), negative_slope=0.1).clamp(-16.0, 16.0)
-        h = F.leaky_relu(self.l2(h), negative_slope=0.1).clamp(-16.0, 16.0)
-        return self.l3(h).clamp(-16.0, 16.0)
+        h1 = F.leaky_relu(self.l1(x), negative_slope=0.1).clamp(-16.0, 16.0)
+        h2 = F.leaky_relu(self.l2(h1) + h1, negative_slope=0.1).clamp(-16.0, 16.0)
+        return self.l3(h2).clamp(-16.0, 16.0)
 
     def export_flat_fp16(self) -> np.ndarray:
-        """Export 816 weights in exact GLSL row-major `x @ W + b` layout, quantized to FP16."""
-        parts = []
-        for layer in (self.l1, self.l2, self.l3):
-            # PyTorch Linear stores [out, in]; GLSL coopMatMulAdd computes [N, 16] @ [16, 16] = x @ W_glsl
-            w_glsl = layer.weight.detach().cpu().to(torch.float16).to(torch.float32).numpy().T.reshape(-1)
-            b_glsl = layer.bias.detach().cpu().to(torch.float16).to(torch.float32).numpy().reshape(-1)
-            parts.extend([w_glsl, b_glsl])
+        """Export 2,128 weights in exact tiled 16x16 GLSL WMMA v2 row-major layout, quantized to FP16."""
+
+        def _q16(t: torch.Tensor) -> np.ndarray:
+            return t.detach().cpu().to(torch.float16).to(torch.float32).numpy()
+
+        # PyTorch stores [out, in]; GLSL computes x @ W_glsl, so transpose to [in, out].
+        w1 = _q16(self.l1.weight).T  # [16, 32]
+        b1 = _q16(self.l1.bias)      # [32]
+        w2 = _q16(self.l2.weight).T  # [32, 32]
+        b2 = _q16(self.l2.bias)      # [32]
+        w3 = _q16(self.l3.weight).T  # [32, 16]
+        b3 = _q16(self.l3.bias)      # [16]
+
+        parts = [
+            w1[:, 0:16].reshape(-1), b1[0:16],                               # [   0.. 271] W1_0, b1_0
+            w1[:, 16:32].reshape(-1), b1[16:32],                             # [ 272.. 543] W1_1, b1_1
+            w2[0:16, 0:16].reshape(-1), w2[16:32, 0:16].reshape(-1), b2[0:16],    # [ 544..1071] W2_00, W2_10, b2_0
+            w2[0:16, 16:32].reshape(-1), w2[16:32, 16:32].reshape(-1), b2[16:32], # [1072..1599] W2_01, W2_11, b2_1
+            w3[0:16, :].reshape(-1), w3[16:32, :].reshape(-1), b3,           # [1600..2127] W3_0, W3_1, b3
+        ]
         flat = np.concatenate(parts).astype(np.float32)
-        assert flat.shape == (816,)
+        assert flat.shape == (self.WEIGHT_COUNT,), flat.shape
         return flat
+
+    def load_flat_fp16_(self, flat: np.ndarray, device: torch.device) -> None:
+        assert flat.shape == (self.WEIGHT_COUNT,), flat.shape
+        w1 = np.concatenate([flat[0:256].reshape(16, 16), flat[272:528].reshape(16, 16)], axis=1)
+        b1 = np.concatenate([flat[256:272], flat[528:544]], axis=0)
+        w2_left = np.concatenate([flat[544:800].reshape(16, 16), flat[800:1056].reshape(16, 16)], axis=0)
+        w2_right = np.concatenate([flat[1072:1328].reshape(16, 16), flat[1328:1584].reshape(16, 16)], axis=0)
+        w2 = np.concatenate([w2_left, w2_right], axis=1)
+        b2 = np.concatenate([flat[1056:1072], flat[1584:1600]], axis=0)
+        w3 = np.concatenate([flat[1600:1856].reshape(16, 16), flat[1856:2112].reshape(16, 16)], axis=0)
+        b3 = flat[2112:2128]
+        with torch.no_grad():
+            self.l1.weight.copy_(torch.from_numpy(w1.T).to(device))
+            self.l1.bias.copy_(torch.from_numpy(b1).to(device))
+            self.l2.weight.copy_(torch.from_numpy(w2.T).to(device))
+            self.l2.bias.copy_(torch.from_numpy(b2).to(device))
+            self.l3.weight.copy_(torch.from_numpy(w3.T).to(device))
+            self.l3.bias.copy_(torch.from_numpy(b3).to(device))
 
 
 def collect_dataset(plugin_dir: Path, w: int, h: int, device: torch.device):
@@ -442,10 +543,11 @@ def collect_dataset(plugin_dir: Path, w: int, h: int, device: torch.device):
                 metal_map[mask] = m.metallic
                 glass_map[mask] = is_g
 
-            # Split GT into demodulated diffuse/specular proxy based on metallic/glass dominance
+            # Energy-conserving GT split into demodulated diffuse/specular proxy:
+            # diffuse * alb + spec * salb == 1.00 * gt_hdr everywhere (eliminates +4 sRGB brightness bias!)
             is_spec_dom = (metal_map > 0.5) | glass_map
-            gt_d = np.where(is_spec_dom[:, :, None], 0.0, gt_hdr / np.maximum(alb_map, 0.05))
-            gt_s = np.where(is_spec_dom[:, :, None], gt_hdr / np.maximum(spec_alb_map, 0.28), gt_hdr * 0.15 / np.maximum(spec_alb_map, 0.28))
+            gt_d = np.where(is_spec_dom[:, :, None], 0.0, (0.88 * gt_hdr) / np.maximum(alb_map, 0.05))
+            gt_s = np.where(is_spec_dom[:, :, None], gt_hdr / np.maximum(spec_alb_map, 0.28), (0.12 * gt_hdr) / np.maximum(spec_alb_map, 0.28))
 
             # 2) Capture noisy frames at temporal lengths 1, 2, 4, 8, 12
             lib.rpt_reset_accumulation(eng, 1)
@@ -462,8 +564,8 @@ def collect_dataset(plugin_dir: Path, w: int, h: int, device: torch.device):
                 )
                 noisy_hdr = _inv_aces(rgba[:, :, :3])
                 if f in (1, 2, 4, 8, 12):
-                    nd = np.where(is_spec_dom[:, :, None], 0.0, noisy_hdr / np.maximum(alb_map, 0.05))
-                    ns = np.where(is_spec_dom[:, :, None], noisy_hdr / np.maximum(spec_alb_map, 0.28), noisy_hdr * 0.15 / np.maximum(spec_alb_map, 0.28))
+                    nd = np.where(is_spec_dom[:, :, None], 0.0, (0.88 * noisy_hdr) / np.maximum(alb_map, 0.05))
+                    ns = np.where(is_spec_dom[:, :, None], noisy_hdr / np.maximum(spec_alb_map, 0.28), (0.12 * noisy_hdr) / np.maximum(spec_alb_map, 0.28))
                     dstd = np.abs(noisy_hdr.mean(axis=-1) - (prev_lin.mean(axis=-1) if prev_lin is not None else gt_hdr.mean(axis=-1))) / max(f * 0.5, 1.0)
                     samples.append({
                         "name": f"{sname}_f{f}",
@@ -493,29 +595,36 @@ def collect_dataset(plugin_dir: Path, w: int, h: int, device: torch.device):
 
 
 def write_weights_header(out_path: Path, flat_w: np.ndarray, meta_comment: str):
+    n = int(flat_w.size)
+    assert n == WmmaNeuralDenoiserNet.WEIGHT_COUNT, n
     lines = [
         "// Copyright 2026 isaac-radeon-bridge contributors",
         "// SPDX-License-Identifier: Apache-2.0",
         "//",
-        "// Compact 3-Layer 16x16x16 FP16 Weight Table for the Vulkan GPU Real-Time Neural Denoiser",
+        "// Compact 3-Layer 16->32->32(residual)->16 FP16 Weight Table for the Vulkan GPU Real-Time Neural Denoiser v2",
         "// (`shaders/radeon-pathtracer-neural-wmma.comp` / `radeon-pathtracer-neural-alu.comp`).",
-        "// Layout: 816 float values (uploaded as FP16 = 1,632 bytes):",
-        "//   [0..255]   W1 (16x16 row-major), [256..271] b1 (16)",
-        "//   [272..527] W2 (16x16 row-major), [528..543] b2 (16)",
-        "//   [544..799] W3 (16x16 row-major), [800..815] b3 (16)",
+        f"// Layout: {n} float values (uploaded as FP16 = {n * 2:,} bytes):",
+        "//   [   0.. 255] W1_0  (16x16), [ 256.. 271] b1_0  (16)",
+        "//   [ 272.. 527] W1_1  (16x16), [ 528.. 543] b1_1  (16)",
+        "//   [ 544.. 799] W2_00 (16x16), [ 800..1055] W2_10 (16x16), [1056..1071] b2_0 (16)",
+        "//   [1072..1327] W2_01 (16x16), [1328..1583] W2_11 (16x16), [1584..1599] b2_1 (16)",
+        "//   [1600..1855] W3_0  (16x16), [1856..2111] W3_1  (16x16), [2112..2127] b3   (16)",
         f"// {meta_comment}",
         "#pragma once",
         "",
         "#include <array>",
+        "#include <cstddef>",
         "",
         "namespace radeon_pt {",
         "",
-        "inline std::array<float, 816> buildDefaultNeuralDenoiseWeights() {",
-        "    return std::array<float, 816>{{",
+        f"inline constexpr std::size_t kNeuralDenoiseWeightCount = {n};",
+        "",
+        f"inline std::array<float, {n}> buildDefaultNeuralDenoiseWeights() {{",
+        f"    return std::array<float, {n}>{{{{",
     ]
-    for i in range(0, 816, 8):
+    for i in range(0, n, 8):
         chunk = ", ".join(f"{float(v):+.6f}f" for v in flat_w[i : i + 8])
-        comma = "," if i + 8 < 816 else ""
+        comma = "," if i + 8 < n else ""
         lines.append(f"        {chunk}{comma}")
     lines.extend([
         "    }};",
@@ -544,9 +653,10 @@ def main() -> int:
     raw_samples = collect_dataset(args.plugin_dir, args.width, args.height, device)
     print(f"[NeuralDenoiserTrain] Collected {len(raw_samples)} real path-traced training pairs ({args.width}x{args.height}) in {time.perf_counter() - t0:.2f}s")
 
-    # Precompute exact 4-scale bilateral pyramid & 16-ch features on GPU
+    # Precompute exact 4-scale bilateral pyramid & 16-ch features + realistic previous-frame HDR on GPU
     luma_w = torch.tensor([0.2126, 0.7152, 0.0722], device=device)
     feats_list, d_scales_list, s_scales_list, gt_d_list, gt_s_list, mirror_list = [], [], [], [], [], []
+    alb_list, salb_list, gt_hdr_list, prev_hdr_list, hvalid_list = [], [], [], [], []
     with torch.no_grad():
         for s in raw_samples:
             pref_d, pref_s = atrous_prefilter_torch(s["nd"], s["ns"], s["norm"], s["depth"], s["rough"], s["glass"])
@@ -557,6 +667,20 @@ def main() -> int:
             ld0, ls0 = torch.log1p(d0), torch.log1p(s0)
             ld3, ls3 = torch.log1p(d3), torch.log1p(s3)
             ld7 = torch.log1p(d7)
+            cur_proxy = (d0 * s["alb"] + s0 * s["salb"]).clamp(min=0.0)
+            # Simulate realistic motion-reprojected previous denoised HDR:
+            # 60% valid (GT + mild previous-frame residual noise), 25% slight stale/shifted ghosting, 15% disoccluded (invalid)
+            u_mode = torch.rand_like(s["rough"])
+            h_valid = (u_mode < 0.85).float()
+            prev_clean = (s["gt_hdr"] * (1.0 + 0.06 * torch.randn_like(s["gt_hdr"]))).clamp(min=0.0)
+            # Shifted neighbor simulates slight reprojection bias that temporal gate should clamp/attenuate
+            prev_shift = torch.roll(s["gt_hdr"], shifts=(1, -1), dims=(0, 1))
+            prev_hdr = torch.where((u_mode < 0.60).unsqueeze(-1), prev_clean, prev_shift)
+            temp_delta = torch.where(
+                h_valid > 0.0,
+                ((torch.log1p(prev_hdr) - torch.log1p(cur_proxy)) * luma_w).sum(dim=-1).clamp(-2.0, 2.0),
+                torch.zeros_like(s["rough"]),
+            )
             feat = torch.cat([
                 ld0,
                 ls0,
@@ -565,7 +689,7 @@ def main() -> int:
                 ((ld7 - ld0) * luma_w).sum(dim=-1, keepdim=True),
                 s["dstd"].clamp(0.0, 4.0).unsqueeze(-1),
                 torch.where(s["glass"], torch.full_like(s["rough"], -1.0), s["rough"]).unsqueeze(-1),
-                torch.full_like(s["rough"], 0.5).unsqueeze(-1),
+                temp_delta.unsqueeze(-1),
             ], dim=-1)
             is_mirror = (~s["glass"]) & (s["rough"] < 0.025)
             feats_list.append(feat[valid])
@@ -574,6 +698,11 @@ def main() -> int:
             gt_d_list.append(s["gt_d"][valid])
             gt_s_list.append(s["gt_s"][valid])
             mirror_list.append(is_mirror[valid])
+            alb_list.append(s["alb"][valid])
+            salb_list.append(s["salb"][valid])
+            gt_hdr_list.append(s["gt_hdr"][valid])
+            prev_hdr_list.append(prev_hdr[valid])
+            hvalid_list.append(h_valid[valid])
 
     X = torch.cat(feats_list, dim=0)
     D_sc = torch.cat(d_scales_list, dim=0)  # [N, 4, 3]
@@ -581,8 +710,13 @@ def main() -> int:
     GT_d = torch.cat(gt_d_list, dim=0)
     GT_s = torch.cat(gt_s_list, dim=0)
     MIR = torch.cat(mirror_list, dim=0)
+    ALB = torch.cat(alb_list, dim=0)
+    SALB = torch.cat(salb_list, dim=0)
+    GT_H = torch.cat(gt_hdr_list, dim=0)
+    PREV_H = torch.cat(prev_hdr_list, dim=0)
+    HVAL = torch.cat(hvalid_list, dim=0)
     N = X.shape[0]
-    print(f"[NeuralDenoiserTrain] Total valid training pixels: {N:,}")
+    print(f"[NeuralDenoiserTrain] Total valid training pixels: {N:,} (v2 16->32->32res->16, {WmmaNeuralDenoiserNet.WEIGHT_COUNT} params)")
 
     model = WmmaNeuralDenoiserNet().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -596,18 +730,34 @@ def main() -> int:
         y = model(xb)
         dw = F.softmax(y[:, 0:4], dim=-1).unsqueeze(-1)
         sw = F.softmax(y[:, 4:8], dim=-1).unsqueeze(-1)
-        d_res = (y[:, 8:11] * 0.25).clamp(-0.35, 0.35)
-        s_res = (y[:, 11:14] * 0.25).clamp(-0.35, 0.35)
+        d_res = (y[:, 8:11] * 0.03).clamp(-0.04, 0.04)
+        s_res = (y[:, 11:14] * 0.03).clamp(-0.04, 0.04)
 
         d_pred = ((D_sc[idx] * dw).sum(dim=1) * (1.0 + d_res)).clamp(min=0.0)
         s_blend = ((S_sc[idx] * sw).sum(dim=1) * (1.0 + s_res)).clamp(min=0.0)
         s_pred = torch.where(MIR[idx].unsqueeze(-1), S_sc[idx, 0], s_blend)
 
-        # Perceptual log-L1 + mild residual L2 penalty (prevents hue/energy drift!)
-        loss_d = F.l1_loss(torch.log1p(d_pred), torch.log1p(GT_d[idx]))
-        loss_s = F.l1_loss(torch.log1p(s_pred), torch.log1p(GT_s[idx]))
-        loss_reg = 0.08 * (d_res.pow(2).mean() + s_res.pow(2).mean())
-        loss = loss_d + 0.65 * loss_s + loss_reg
+        # Recombined spatial HDR + neighborhood-clamped learned temporal stabilization (ch 14)
+        alb_b, salb_b = ALB[idx], SALB[idx]
+        spatial_hdr = (d_pred * alb_b + s_pred * salb_b).clamp(min=0.0)
+        c_scales = (D_sc[idx] * alb_b.unsqueeze(1) + S_sc[idx] * salb_b.unsqueeze(1)).clamp(min=0.0)
+        env_min = c_scales.min(dim=1).values * 0.85
+        env_max = c_scales.max(dim=1).values * 1.15 + 0.01
+        clamped_prev = torch.minimum(torch.maximum(PREV_H[idx], env_min), env_max)
+        w_temp = (HVAL[idx] * torch.sigmoid(y[:, 14]).clamp(0.0, 0.65)).unsqueeze(-1)
+        w_temp = torch.where(MIR[idx].unsqueeze(-1), torch.zeros_like(w_temp), w_temp)
+        final_hdr = spatial_hdr * (1.0 - w_temp) + clamped_prev * w_temp
+
+        # Energy-preserving perceptual log-L1 + zero-bias penalty + strong residual L2 anchor
+        ld_err = torch.log1p(d_pred) - torch.log1p(GT_d[idx])
+        ls_err = torch.log1p(s_pred) - torch.log1p(GT_s[idx])
+        lt_err = torch.log1p(final_hdr) - torch.log1p(GT_H[idx])
+        loss_d = ld_err.abs().mean()
+        loss_s = ls_err.abs().mean()
+        loss_t = lt_err.abs().mean()
+        loss_bias = 1.50 * (ld_err.mean().pow(2) + ls_err.mean().pow(2) + lt_err.mean().pow(2))
+        loss_reg = 1.50 * (d_res.pow(2).mean() + s_res.pow(2).mean())
+        loss = loss_d + 0.65 * loss_s + 0.70 * loss_t + loss_bias + loss_reg
         if init_loss is None:
             init_loss = float(loss.item())
 
@@ -616,32 +766,35 @@ def main() -> int:
         opt.step()
         sched.step()
         if step in (1, 100, 250, args.steps):
-            print(f"  step {step:4d}/{args.steps} | total={loss.item():.5f} (diff={loss_d.item():.5f}, spec={loss_s.item():.5f})")
+            print(
+                f"  step {step:4d}/{args.steps} | total={loss.item():.5f} "
+                f"(diff={loss_d.item():.5f}, spec={loss_s.item():.5f}, temp={loss_t.item():.5f}, w_t={w_temp.mean().item():.3f})"
+            )
 
     # Evaluate FP16-quantized weights vs raw noisy baseline
     flat_w = model.export_flat_fp16()
     with torch.no_grad():
-        # Reload quantized FP16 weights to verify zero quantization degradation
-        off = 0
-        for layer in (model.l1, model.l2, model.l3):
-            layer.weight.copy_(torch.from_numpy(flat_w[off : off + 256].reshape(16, 16).T).to(device))
-            layer.bias.copy_(torch.from_numpy(flat_w[off + 256 : off + 272]).to(device))
-            off += 272
+        model.load_flat_fp16_(flat_w, device)
         y_all = model(X)
         dw = F.softmax(y_all[:, 0:4], dim=-1).unsqueeze(-1)
         sw = F.softmax(y_all[:, 4:8], dim=-1).unsqueeze(-1)
-        d_res = (y_all[:, 8:11] * 0.25).clamp(-0.35, 0.35)
-        s_res = (y_all[:, 11:14] * 0.25).clamp(-0.35, 0.35)
+        d_res = (y_all[:, 8:11] * 0.03).clamp(-0.04, 0.04)
+        s_res = (y_all[:, 11:14] * 0.03).clamp(-0.04, 0.04)
         d_pred = ((D_sc * dw).sum(dim=1) * (1.0 + d_res)).clamp(min=0.0)
         s_pred = torch.where(MIR.unsqueeze(-1), S_sc[:, 0], ((S_sc * sw).sum(dim=1) * (1.0 + s_res)).clamp(min=0.0))
+        w_t_all = torch.sigmoid(y_all[:, 14]).clamp(0.0, 0.65)
 
         noisy_l1 = float(F.l1_loss(torch.log1p(D_sc[:, 0]), torch.log1p(GT_d)).item())
         pred_l1 = float(F.l1_loss(torch.log1p(d_pred), torch.log1p(GT_d)).item())
-        print(f"[NeuralDenoiserTrain] FP16 Diffuse log-L1: noisy={noisy_l1:.5f} -> WMMA={pred_l1:.5f} ({noisy_l1 / max(pred_l1, 1e-6):.2f}x error reduction)")
+        print(f"[NeuralDenoiserTrain] FP16 Diffuse log-L1: noisy={noisy_l1:.5f} -> WMMA-v2={pred_l1:.5f} ({noisy_l1 / max(pred_l1, 1e-6):.2f}x error reduction)")
         print(f"[NeuralDenoiserTrain] Mean Diffuse 4-scale weights: {[round(float(v), 3) for v in dw.squeeze(-1).mean(dim=0)]}")
         print(f"[NeuralDenoiserTrain] Mean Specular 4-scale weights: {[round(float(v), 3) for v in sw.squeeze(-1).mean(dim=0)]}")
+        print(f"[NeuralDenoiserTrain] Mean learned temporal blend gate w_temp: {float(w_t_all.mean().item()):.3f}")
 
-    meta = f"Trained on {N:,} real RX 7800 XT path-traced pixels (log-L1 {noisy_l1:.4f} -> {pred_l1:.4f}, {noisy_l1/max(pred_l1,1e-6):.2f}x reduction)."
+    meta = (
+        f"v2 16->32->32(res)->16 ({WmmaNeuralDenoiserNet.WEIGHT_COUNT} FP16 params) trained on {N:,} real RX 7800 XT "
+        f"path-traced pixels across 5 scenes (log-L1 {noisy_l1:.4f} -> {pred_l1:.4f}, {noisy_l1/max(pred_l1,1e-6):.2f}x reduction)."
+    )
     write_weights_header(args.out, flat_w, meta)
     print(f"[NeuralDenoiserTrain] Exported FP16 weights -> {args.out}")
     return 0

@@ -975,6 +975,14 @@ if _ISAACLAB_AVAILABLE:
                         md.roughness = float(props.get("roughness", 0.5))
                         md.metallic = float(props.get("metallic", 0.0))
                         md.transmission = float(props.get("transmission", 0.0))
+                        if "ior" in props:
+                            md.ior = float(props["ior"])
+                        if "opacity" in props:
+                            md.opacity = float(props["opacity"])
+                        if "coat_weight" in props and hasattr(md, "coat_weight"):
+                            md.coat_weight = float(props["coat_weight"])
+                        if "coat_roughness" in props and hasattr(md, "coat_roughness"):
+                            md.coat_roughness = float(props["coat_roughness"])
                         em = props.get("emissive", (0.0, 0.0, 0.0))
                         md.emissive[0], md.emissive[1], md.emissive[2] = float(em[0]), float(em[1]), float(em[2])
                         md.emissive_strength = float(props.get("emissive_strength", 0.0))
@@ -1966,15 +1974,30 @@ if _ISAACLAB_AVAILABLE:
             atlas_rows = 1
 
             if use_batched:
-                inv_vs, inv_ps, vps = build_camera_matrices_glsl_batch(
-                    render_data.positions_np,
-                    render_data.orientations_np,
-                    render_data.intrinsics_np,
+                cam_key = (
                     w,
                     h,
-                    near=render_data.near_clip,
-                    far=far_clip,
+                    n_views,
+                    float(render_data.near_clip),
+                    float(far_clip),
+                    render_data.positions_np.tobytes(),
+                    render_data.orientations_np.tobytes(),
+                    render_data.intrinsics_np.tobytes(),
                 )
+                cached_cam = getattr(self, "_batch_cam_cache", None)
+                if cached_cam is not None and cached_cam[0] == cam_key:
+                    inv_vs, inv_ps, vps = cached_cam[1]
+                else:
+                    inv_vs, inv_ps, vps = build_camera_matrices_glsl_batch(
+                        render_data.positions_np,
+                        render_data.orientations_np,
+                        render_data.intrinsics_np,
+                        w,
+                        h,
+                        near=render_data.near_clip,
+                        far=far_clip,
+                    )
+                    self._batch_cam_cache = (cam_key, (inv_vs, inv_ps, vps))
                 c_cols = ctypes.c_uint32(1)
                 c_rows = ctypes.c_uint32(1)
                 if not getattr(self.cfg, "temporal_history", True):

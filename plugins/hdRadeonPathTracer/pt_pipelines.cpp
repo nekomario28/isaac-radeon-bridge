@@ -47,6 +47,9 @@ void PathTracerEngine::ensureRenderTargets(uint32_t w, uint32_t h, uint32_t outW
     freeBuffer(bloomPongBuf_);
     freeBuffer(taauHistBuf_[0]);
     freeBuffer(taauHistBuf_[1]);
+    freeBuffer(neuralHistBuf_[0]);
+    freeBuffer(neuralHistBuf_[1]);
+    neuralHasPrev_ = false;
     freeBuffer(curSpecResBuf_);
     freeBuffer(spatialSpecResBuf_);
     freeBuffer(wfCountersBuf_);
@@ -110,6 +113,8 @@ void PathTracerEngine::ensureRenderTargets(uint32_t w, uint32_t h, uint32_t outW
     const VkDeviceSize outVec4Bytes = outPixels * 4u * sizeof(float);
     taauHistBuf_[0] = makeDevSsbo(outVec4Bytes);
     taauHistBuf_[1] = makeDevSsbo(outVec4Bytes);
+    neuralHistBuf_[0] = makeDevSsbo(vec4Bytes);
+    neuralHistBuf_[1] = makeDevSsbo(vec4Bytes);
     curSpecResBuf_ = makeDevSsbo(vec4Bytes * 2u);
     spatialSpecResBuf_ = makeDevSsbo(vec4Bytes * 2u);
     if (wavefrontReady_) {
@@ -458,9 +463,9 @@ void PathTracerEngine::updateDescriptors() {
         }
     }
 
-    // Update Pass 2b Hybrid Neural WMMA/ALU Denoiser descriptor sets:
-    // Reads cascaded 3-pass Split-NRD pre-filtered denoisePingBuf_/denoiseSpecPingBuf_ (when available)
-    // and writes final reconstructed HDR into denoisePongBuf_ (hdrSrcIdx = 2)!
+    // Update Pass 2b Hybrid Neural WMMA/ALU v2 Denoiser descriptor sets (4 sets: parity x neuralParity):
+    // Reads cascaded Split-NRD pre-filtered denoisePingBuf_/denoiseSpecPingBuf_ + motionVecs +
+    // prevGbufNormalDepth + prevNeuralHist, writes reconstructed HDR to denoisePongBuf_ & curNeuralHist.
     if (neuralWmmaPipeline_ != VK_NULL_HANDLE || neuralAluPipeline_ != VK_NULL_HANDLE) {
         const bool hasPreFilter = (denoisePipeline_ != VK_NULL_HANDLE);
         for (uint32_t parity = 0; parity < 2u; ++parity) {
@@ -468,28 +473,36 @@ void PathTracerEngine::updateDescriptors() {
             const Buffer& curSpec = hasPreFilter ? denoiseSpecPingBuf_ : ((parity == 0u) ? specAccumBuf_ : prevSpecAccumBuf_);
             const Buffer& curMom = (parity == 0u) ? momentsBuf_ : prevMomentsBuf_;
             const Buffer& outHdr = hasPreFilter ? denoisePongBuf_ : denoisePingBuf_;
-            std::array<VkDescriptorBufferInfo, 10> nbis{{
-                {curDiff.buffer, 0, curDiff.size},                             // 0
-                {curSpec.buffer, 0, curSpec.size},                             // 1
-                {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},     // 2
-                {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},               // 3
-                {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size},       // 4
-                {emitGbufBuf_.buffer, 0, emitGbufBuf_.size},                   // 5
-                {curMom.buffer, 0, curMom.size},                               // 6
-                {neuralWeightsBuf_.buffer, 0, neuralWeightsBuf_.size},         // 7
-                {outHdr.buffer, 0, outHdr.size},                               // 8
-                {outColorBuf_.buffer, 0, outColorBuf_.size},                   // 9
-            }};
-            std::array<VkWriteDescriptorSet, 10> nw{};
-            for (uint32_t b = 0; b < 10u; ++b) {
-                nw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                nw[b].dstSet = neuralSets_[parity];
-                nw[b].dstBinding = b;
-                nw[b].descriptorCount = 1;
-                nw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                nw[b].pBufferInfo = &nbis[b];
+            for (uint32_t nPar = 0; nPar < 2u; ++nPar) {
+                const Buffer& prevNeural = neuralHistBuf_[nPar ^ 1u];
+                const Buffer& curNeural = neuralHistBuf_[nPar];
+                std::array<VkDescriptorBufferInfo, 14> nbis{{
+                    {curDiff.buffer, 0, curDiff.size},                                 // 0
+                    {curSpec.buffer, 0, curSpec.size},                                 // 1
+                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},         // 2
+                    {gbufAlbedoBuf_.buffer, 0, gbufAlbedoBuf_.size},                   // 3
+                    {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size},           // 4
+                    {emitGbufBuf_.buffer, 0, emitGbufBuf_.size},                       // 5
+                    {curMom.buffer, 0, curMom.size},                                   // 6
+                    {neuralWeightsBuf_.buffer, 0, neuralWeightsBuf_.size},             // 7
+                    {outHdr.buffer, 0, outHdr.size},                                   // 8
+                    {outColorBuf_.buffer, 0, outColorBuf_.size},                       // 9
+                    {motionVecBuf_.buffer, 0, motionVecBuf_.size},                     // 10
+                    {prevGbufNormalDepthBuf_.buffer, 0, prevGbufNormalDepthBuf_.size}, // 11
+                    {prevNeural.buffer, 0, prevNeural.size},                           // 12
+                    {curNeural.buffer, 0, curNeural.size},                             // 13
+                }};
+                std::array<VkWriteDescriptorSet, 14> nw{};
+                for (uint32_t b = 0; b < 14u; ++b) {
+                    nw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    nw[b].dstSet = neuralSets_[parity * 2u + nPar];
+                    nw[b].dstBinding = b;
+                    nw[b].descriptorCount = 1;
+                    nw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    nw[b].pBufferInfo = &nbis[b];
+                }
+                vkUpdateDescriptorSets(device_, 14, nw.data(), 0, nullptr);
             }
-            vkUpdateDescriptorSets(device_, 10, nw.data(), 0, nullptr);
         }
     }
 
@@ -1077,26 +1090,26 @@ void PathTracerEngine::initRestirSpec(const std::string& specSpvPath) {
 }
 
 void PathTracerEngine::initNeuralDenoiser(const std::string& wmmaSpvPath, const std::string& aluSpvPath) {
-    std::array<VkDescriptorSetLayoutBinding, 10> bindings{};
-    for (uint32_t i = 0; i < 10; ++i) {
+    std::array<VkDescriptorSetLayoutBinding, 14> bindings{};
+    for (uint32_t i = 0; i < 14u; ++i) {
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dl.bindingCount = 10;
+    dl.bindingCount = 14u;
     dl.pBindings = bindings.data();
     check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &neuralLayout_), "neural layout");
 
-    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 20};
+    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 56u};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.maxSets = 2;
+    dp.maxSets = 4u;
     dp.poolSizeCount = 1;
     dp.pPoolSizes = &dps;
     check(vkCreateDescriptorPool(device_, &dp, nullptr, &neuralPool_), "neural pool");
 
-    std::array<VkDescriptorSetLayout, 2> layouts{neuralLayout_, neuralLayout_};
+    std::array<VkDescriptorSetLayout, 4> layouts{neuralLayout_, neuralLayout_, neuralLayout_, neuralLayout_};
     VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     da.descriptorPool = neuralPool_;
-    da.descriptorSetCount = 2;
+    da.descriptorSetCount = 4u;
     da.pSetLayouts = layouts.data();
     check(vkAllocateDescriptorSets(device_, &da, neuralSets_.data()), "neural sets");
 

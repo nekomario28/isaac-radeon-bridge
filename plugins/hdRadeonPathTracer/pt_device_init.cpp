@@ -622,7 +622,7 @@ void PathTracerEngine::init(
     }
     {
         const auto weightsF32 = buildDefaultNeuralDenoiseWeights();
-        std::array<uint16_t, 816> weightsF16{};
+        std::vector<uint16_t> weightsF16(weightsF32.size());
         for (size_t i = 0; i < weightsF32.size(); ++i) {
             weightsF16[i] = encodeHalfBits(weightsF32[i]);
         }
@@ -800,6 +800,8 @@ void PathTracerEngine::cleanup() {
     freeBuffer(rcReadBuf_);
     freeBuffer(taauHistBuf_[1]);
     freeBuffer(taauHistBuf_[0]);
+    freeBuffer(neuralHistBuf_[1]);
+    freeBuffer(neuralHistBuf_[0]);
     freeBuffer(exposureBuf_);
     freeBuffer(bloomPongBuf_);
     freeBuffer(bloomPingBuf_);

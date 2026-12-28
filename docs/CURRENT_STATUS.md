@@ -7,6 +7,22 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.2.0-rc.14+release.52805.02189a84.gl` (official 6.2.0 GA standalone) and Isaac Lab `v3.0.0` + `v3.1.0` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-29 — Developer Efficiency Toolkit, Isaac Lab `v3.2` Kitless Readiness & WMMA Neural Denoiser v2)
+
+- **Internal Developer Efficiency Toolkit (`scripts/devtools/` via `./scripts/dev.sh`)**:
+  - `dev.sh shaders`: parallel incremental `glslangValidator` + `spirv-val` across all 16 compute shaders (`403 ms` full rebuild, `~73 ms` incremental 2-shader rebuild).
+  - `dev.sh xray`: zero-dependency GLSL↔C++ `PushConstants` byte parity & LDS budget verifier (`16/16` shaders, `CODE_XRAY_SHADERS=PASS`), `HD_RADEON_*`/`ISAAC_RADEON_*` inventory, Python/C++/GLSL symbol range index, and Isaac Lab `v3.0→v3.2` API audit.
+  - `dev.sh shader-lab`: persistent 256-SPP MC Ground-Truth cache across 3 scenes (`cornell`, `warehouse_like`, `robotics_table`), orbital moving-camera temporal flicker metrics, and 4-panel visual A/B diff + zoom PNG sheets.
+  - `dev.sh upstream` & `dev.sh exp`: Isaac Lab / `ovstage` / `ovphysx` / ZLUDA snapshot+diff + live 15-item upstream PR/issue tracker, plus gitignored `.dev-runs/ledger.jsonl` experiment comparator.
+- **Track B — Isaac Lab `v3.2` Kitless Readiness & Batched Vision-RL Optimization (`compat/isaaclab_radeon_renderer.py`, `scripts/probe-isaaclab-radeon-pathtracer-renderer.py`)**:
+  - Cached batched camera projection matrices when camera poses/intrinsics are static across steps (`last_render_ms = 0.456 ms` on 4-env `160×160` Cartpole), extended dynamic USD material sync to cover `ior`/`opacity`/`coat_weight`/`coat_roughness`, and migrated `write_joint_state_to_sim` to `write_joint_state_to_sim_index` with v3.0 fallback (`ISAACLAB_RADEON_PATHTRACER_VERIFY=PASS`, `10/10`, zero deprecation warnings).
+- **Track C — WMMA Neural Denoiser v2 (`16→32→32 [residual]→16`, `2,128` FP16 params + Motion-Reprojected Temporal Stabilization)**:
+  - Upgraded `radeon-pathtracer-neural-{wmma,alu}.comp` + `PathTracerEngine` (`14` SSBO bindings, dedicated `neuralHistBuf_[2]` + `neuralParity_`) with 8× `16×16×16` FP16 `coopMatMulAdd` tiles (`6,592 B` LDS) and neighborhood-clamped motion-reprojected temporal stabilization (learned gate ch 14, max `0.65`).
+  - Trained in ROCm PyTorch on **5,171,665** real RX 7800 XT path-traced pixels across 5 scenes (`cornell_spheres`, `industrial_blocks`, `small_aperture_gi`, `warehouse_aisle`, `robotics_table`) with energy-conserving diffuse/specular split and zero-bias regularization:
+    - `warehouse_like` (`960×540`): `Lap 1:1 = 1.329` (**`-24.8%`** vs À-Trous `1.767`, **`-6.3%`** vs WMMA v1 `1.419`), `Blotch8 = 7.547` (beats v1 `7.575` & À-Trous `7.602`), `Flicker = 1.842` (**`-17.3%`** vs À-Trous `2.229`), `Bias = +0.30`, `TAAU + WMMA v2 = 5.97 ms` (**`167.5 FPS`**).
+    - `robotics_table` (`960×540`): `PSNR = 36.96 dB`, `Lap 1:1 = 1.083` (`-13.8%` vs À-Trous), `Flicker = 1.506` (`-12.2%`), `TAAU = 4.77 ms` (**`209.6 FPS`**).
+    - 256-SPP MC Quality Gate (`dev.sh quality`) & `dev.sh gpu`: **`PATHTRACER_QUALITY_GATE=PASS`** (`PSNR = 31.55 dB`, `wall = 0.22`, `floor = 0.53 [-0.6]` vs À-Trous `0.72 [-1.8]`, `glass = 0.70`, **WMMA↔ALU RMSE = `0.0601 / 255`**) & **`PATHTRACER_V8_RTXRT2=PASS`** (`21.41×` noise drop). Published to [`nekomario28/isaac-radeon-wmma-denoiser`](https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser).
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-28 — Kitless Isaac Lab v3.1.0 + LeRobot Visuomotor ACT Closed-Loop Manipulation Demo)
 
 - **1-Command End-to-End Visuomotor Policy (`./scripts/run-isaaclab-radeon.sh demo-vla all`)**: **`ISAACLAB_LEROBOT_VLA_VERIFY=PASS`** (zero NVIDIA GPU, zero Kit, zero privileged object pose given to the learned policy):

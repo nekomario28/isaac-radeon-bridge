@@ -125,10 +125,16 @@ if (( need_cpp_build == 1 )); then
   if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]] && command -v ninja >/dev/null 2>&1; then
     cmake_gen_args=(-G Ninja)
   fi
-  cmake "${cmake_gen_args[@]}" -S "$ROOT/plugins/hdRadeonPathTracer" -B "$BUILD_DIR" \
+  _build_log="$(mktemp "${TMPDIR:-/tmp}/hd-radeon-pt-build.XXXXXX.log")"
+  if ! cmake "${cmake_gen_args[@]}" -S "$ROOT/plugins/hdRadeonPathTracer" -B "$BUILD_DIR" \
     -DISAAC_ROOT="$ISAAC_ROOT" \
-    -DUSD_DEV_ROOT="$USD_DEV_ROOT" >/dev/null
-  cmake --build "$BUILD_DIR" -j"$(nproc)" >/dev/null
+    -DUSD_DEV_ROOT="$USD_DEV_ROOT" >"$_build_log" 2>&1 || \
+     ! cmake --build "$BUILD_DIR" -j"$(nproc)" >>"$_build_log" 2>&1; then
+    cat "$_build_log" >&2
+    rm -f "$_build_log"
+    exit 1
+  fi
+  rm -f "$_build_log"
 fi
 
 # Always sync freshly compiled SPIR-V shaders & plugInfo.json into plugin/ even when C++ sources were unchanged

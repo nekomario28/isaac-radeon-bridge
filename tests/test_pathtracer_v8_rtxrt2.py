@@ -65,11 +65,11 @@ def test_build_and_packaging_scripts_cover_all_v8_shaders():
     assert "plugins/hdRadeonPathTracer/*.hpp" in ensure_sh or "neural_denoise_weights.hpp" in ensure_sh
 
 
-def test_neural_denoiser_weight_table_exact_816_finite_fp16_values():
+def test_neural_denoiser_weight_table_exact_2128_finite_fp16_values():
     hdr = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "neural_denoise_weights.hpp").read_text(encoding="utf-8")
-    assert "std::array<float, 816>" in hdr
+    assert "std::array<float, 2128>" in hdr
     floats = re.findall(r"[+-]\d+\.\d+f", hdr)
-    assert len(floats) == 816, f"Expected 816 trained FP16 weights, found {len(floats)}"
+    assert len(floats) == 2128, f"Expected 2128 trained FP16 v2 weights, found {len(floats)}"
     vals = [float(x[:-1]) for x in floats]
     assert all(-64.0 < v < 64.0 for v in vals), "Weight magnitude out of safe FP16 range"
 
@@ -80,7 +80,7 @@ def test_wmma_and_alu_neural_shaders_share_4scale_architecture():
     assert "GL_KHR_cooperative_matrix" in wmma
     assert "coopMatMulAdd" in wmma
     assert "GL_KHR_cooperative_matrix" not in alu
-    for token in ("computeBilateralDisk", "kOff7", "dLogits", "sLogits"):
+    for token in ("computeBilateralDisk", "kOff7", "dLogits", "sLogits", "fetchReprojectedHistory", "curNeuralHist"):
         assert token in wmma, f"{token} missing in neural-wmma.comp"
         assert token in alu, f"{token} missing in neural-alu.comp"
 

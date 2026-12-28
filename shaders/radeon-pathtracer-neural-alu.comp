@@ -1,9 +1,10 @@
 // Copyright 2026 isaac-radeon-bridge contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Portable FP32/FP16 ALU Fallback for the 3-Layer 16x16x16 GPU Real-Time Neural Denoiser.
-// Bit-for-bit identical network topology & weight layout as `radeon-pathtracer-neural-wmma.comp`
-// so RDNA2 iGPUs (gfx1036) without VK_KHR_cooperative_matrix run the exact same trained weights.
+// Portable Vulkan 1.2 ALU Fallback for the Real-Time Neural Denoiser v2 (RDNA2 / generic GPU).
+// Bit-compatible with `radeon-pathtracer-neural-wmma.comp`: executes the exact same
+// 16 -> 32 -> 32 (residual) -> 16 FP16 MLP (2,128 weights) + motion-reprojected temporal
+// stabilization using shared-memory cached weights without requiring VK_KHR_cooperative_matrix.
 
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -41,8 +42,8 @@ layout(std430, binding = 6, set = 0) readonly buffer MomentsBuf {
     vec4 moments[];
 };
 
-// Same FP16 weights packed as uint (2 halfs per uint) for zero-extension portability
-layout(std430, binding = 7, set = 0) readonly buffer NeuralWeightsBuf {
+// 2,128 FP16 weights packed into 1,064 uint32 pairs
+layout(std430, binding = 7, set = 0) readonly buffer NeuralWeightsPackedBuf {
     uint weightsPacked[];
 };
 
@@ -54,16 +55,32 @@ layout(std430, binding = 9, set = 0) writeonly buffer OutColorBuf {
     uvec2 outHalfRgba4[];
 };
 
+layout(std430, binding = 10, set = 0) readonly buffer MotionVecBuf {
+    vec2 motionVecs[];
+};
+
+layout(std430, binding = 11, set = 0) readonly buffer PrevGbufNormalDepthBuf {
+    vec4 prevGbufNormalDepth[];
+};
+
+layout(std430, binding = 12, set = 0) readonly buffer PrevNeuralHistBuf {
+    vec4 prevNeuralHist[];
+};
+
+layout(std430, binding = 13, set = 0) writeonly buffer CurNeuralHistBuf {
+    vec4 curNeuralHist[];
+};
+
 layout(push_constant) uniform NeuralDenoisePush {
     uint width;
     uint height;
     float exposure;
-    uint flags;
+    uint flags; // bit0=writeOutHalf, bit1=prefiltered, bit2=hasTemporalHist
     uint tileW;
     uint tileH;
 } uPush;
 
-shared float sWeights[816];
+shared float sWeights[2128];
 
 float readWeight(uint idx) {
     return sWeights[idx];
@@ -152,24 +169,93 @@ void computeBilateralDisk(
     outS = (sW > 1e-5) ? (sSum / sW) : cS0;
 }
 
-void runAluLayer(inout float a[16], uint wOff, uint bOff, bool applyLeakyRelu) {
-    float outV[16];
-    for (uint j = 0u; j < 16u; ++j) {
-        float acc = readWeight(bOff + j);
-        for (uint i = 0u; i < 16u; ++i) {
-            acc += a[i] * readWeight(wOff + i * 16u + j);
-        }
-        if (applyLeakyRelu) {
-            acc = (acc >= 0.0) ? acc : (0.1 * acc);
-        }
-        outV[j] = clamp(acc, -16.0, 16.0);
+void fetchReprojectedHistory(
+    uint px, uint py, uint idx,
+    int minX, int minY, int maxX, int maxY,
+    vec3 n0, float z0, bool isSky,
+    out vec3 outPrevHdr, out float outValid) {
+    outPrevHdr = vec3(0.0);
+    outValid = 0.0;
+    if (isSky || ((uPush.flags & 4u) == 0u)) return;
+
+    vec2 mv = motionVecs[idx];
+    vec2 prevCoord = vec2(float(px) + 0.5, float(py) + 0.5) + mv;
+    if (prevCoord.x < float(minX) + 0.5 || prevCoord.y < float(minY) + 0.5 ||
+        prevCoord.x > float(maxX) + 0.5 || prevCoord.y > float(maxY) + 0.5) {
+        return;
     }
-    for (uint j = 0u; j < 16u; ++j) a[j] = outV[j];
+
+    ivec2 pI = clamp(ivec2(floor(prevCoord)), ivec2(minX, minY), ivec2(maxX, maxY));
+    vec4 pND = prevGbufNormalDepth[uint(pI.y) * uPush.width + uint(pI.x)];
+    if (pND.w > 5e4) return;
+    float pnLen = length(pND.xyz);
+    vec3 pn = (pnLen > 1e-4) ? (pND.xyz / pnLen) : n0;
+    float nDot = dot(n0, pn);
+    float relZ = abs(pND.w - z0) / max(z0, 0.1);
+    if (nDot < 0.85 || relZ > 0.12) return;
+
+    vec2 p = clamp(prevCoord - 0.5, vec2(float(minX), float(minY)), vec2(float(maxX) - 0.001, float(maxY) - 0.001));
+    ivec2 i0 = ivec2(floor(p));
+    ivec2 i1 = min(i0 + ivec2(1, 1), ivec2(maxX, maxY));
+    vec2 f = p - vec2(i0);
+    vec4 h00 = prevNeuralHist[uint(i0.y) * uPush.width + uint(i0.x)];
+    vec4 h10 = prevNeuralHist[uint(i0.y) * uPush.width + uint(i1.x)];
+    vec4 h01 = prevNeuralHist[uint(i1.y) * uPush.width + uint(i0.x)];
+    vec4 h11 = prevNeuralHist[uint(i1.y) * uPush.width + uint(i1.x)];
+    vec4 h = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+    if (h.a < 0.5) return;
+
+    outPrevHdr = sanitizeHdr(h.rgb);
+    float zConf = clamp(1.0 - relZ / 0.12, 0.0, 1.0);
+    float nConf = clamp((nDot - 0.85) / 0.15, 0.0, 1.0);
+    outValid = min(zConf, nConf);
+}
+
+void runAluV2Mlp(inout float a[16]) {
+    float h1_0[16];
+    float h1_1[16];
+    for (uint j = 0u; j < 16u; ++j) {
+        float acc0 = readWeight(256u + j);
+        float acc1 = readWeight(528u + j);
+        for (uint i = 0u; i < 16u; ++i) {
+            acc0 += a[i] * readWeight(0u + i * 16u + j);
+            acc1 += a[i] * readWeight(272u + i * 16u + j);
+        }
+        acc0 = (acc0 >= 0.0) ? acc0 : (0.1 * acc0);
+        acc1 = (acc1 >= 0.0) ? acc1 : (0.1 * acc1);
+        h1_0[j] = clamp(acc0, -16.0, 16.0);
+        h1_1[j] = clamp(acc1, -16.0, 16.0);
+    }
+
+    float h2_0[16];
+    float h2_1[16];
+    for (uint j = 0u; j < 16u; ++j) {
+        float acc0 = readWeight(1056u + j);
+        float acc1 = readWeight(1584u + j);
+        for (uint i = 0u; i < 16u; ++i) {
+            acc0 += h1_0[i] * readWeight(544u + i * 16u + j) + h1_1[i] * readWeight(800u + i * 16u + j);
+            acc1 += h1_0[i] * readWeight(1072u + i * 16u + j) + h1_1[i] * readWeight(1328u + i * 16u + j);
+        }
+        acc0 += h1_0[j];
+        acc1 += h1_1[j];
+        acc0 = (acc0 >= 0.0) ? acc0 : (0.1 * acc0);
+        acc1 = (acc1 >= 0.0) ? acc1 : (0.1 * acc1);
+        h2_0[j] = clamp(acc0, -16.0, 16.0);
+        h2_1[j] = clamp(acc1, -16.0, 16.0);
+    }
+
+    for (uint j = 0u; j < 16u; ++j) {
+        float acc = readWeight(2112u + j);
+        for (uint i = 0u; i < 16u; ++i) {
+            acc += h2_0[i] * readWeight(1600u + i * 16u + j) + h2_1[i] * readWeight(1856u + i * 16u + j);
+        }
+        a[j] = clamp(acc, -16.0, 16.0);
+    }
 }
 
 void main() {
     uint localIdx = gl_LocalInvocationIndex;
-    for (uint u = localIdx; u < 408u; u += 64u) {
+    for (uint u = localIdx; u < 1064u; u += 64u) {
         vec2 h = unpackHalf2x16(weightsPacked[u]);
         sWeights[u * 2u + 0u] = h.x;
         sWeights[u * 2u + 1u] = h.y;
@@ -188,8 +274,9 @@ void main() {
     vec4 cEm = emitGbuf[idx];
     vec4 cMom = moments[idx];
 
+    bool isSky = cND.w > 5e4;
     vec3 finalHdr;
-    if (cND.w > 5e4) {
+    if (isSky) {
         finalHdr = sanitizeHdr(cEm.rgb);
     } else {
         uint tw = (uPush.tileW > 0u) ? uPush.tileW : uPush.width;
@@ -212,8 +299,11 @@ void main() {
         computeBilateralDisk(ivec2(int(gid.x), int(gid.y)), minX, minY, maxX, maxY, 1, n0, cND.w, r0, isGlass, d3, s3);
         computeBilateralDisk(ivec2(int(gid.x), int(gid.y)), minX, minY, maxX, maxY, 2, n0, cND.w, r0, isGlass, d7, s7);
 
+        vec3 prevHdr;
+        float hValid;
+        fetchReprojectedHistory(gid.x, gid.y, idx, minX, minY, maxX, maxY, n0, cND.w, false, prevHdr, hValid);
+
         bool prefiltered = ((uPush.flags & 2u) != 0u);
-        float histConf = prefiltered ? 0.5 : clamp(cD.a / 16.0, 0.0, 1.0);
         float dStd = prefiltered
             ? sqrt(max(cD.a, 0.0))
             : (sqrt(max(cMom.y - cMom.x * cMom.x, 0.0)) / max(cD.a, 1.0));
@@ -222,6 +312,11 @@ void main() {
         vec3 ld3 = log(vec3(1.0) + d3);
         vec3 ls3 = log(vec3(1.0) + s3);
         vec3 ld7 = log(vec3(1.0) + d7);
+        vec3 emitRgb = sanitizeHdr(cEm.rgb);
+        vec3 curProxy = sanitizeHdr(emitRgb + d0 * cAR.rgb + s0 * cSA.rgb);
+        float tempDelta = (hValid > 0.0)
+            ? clamp(luma(log(vec3(1.0) + prevHdr) - log(vec3(1.0) + curProxy)), -2.0, 2.0)
+            : 0.0;
 
         float a[16];
         a[0] = ld0.r; a[1] = ld0.g; a[2] = ld0.b;
@@ -231,11 +326,9 @@ void main() {
         a[12] = luma(ld7 - ld0);
         a[13] = clamp(dStd, 0.0, 4.0);
         a[14] = isGlass ? -1.0 : r0;
-        a[15] = histConf;
+        a[15] = tempDelta;
 
-        runAluLayer(a, 0u,   256u, true);
-        runAluLayer(a, 272u, 528u, true);
-        runAluLayer(a, 544u, 800u, false);
+        runAluV2Mlp(a);
 
         vec4 dLogits = vec4(a[0], a[1], a[2], a[3]);
         dLogits -= max(max(dLogits.x, dLogits.y), max(dLogits.z, dLogits.w));
@@ -247,16 +340,31 @@ void main() {
         vec4 sW = exp(sLogits);
         sW /= max(sW.x + sW.y + sW.z + sW.w, 1e-5);
 
-        vec3 dResid = clamp(vec3(a[8], a[9], a[10]) * 0.25, vec3(-0.35), vec3(0.35));
-        vec3 sResid = clamp(vec3(a[11], a[12], a[13]) * 0.25, vec3(-0.35), vec3(0.35));
+        vec3 dResid = clamp(vec3(a[8], a[9], a[10]) * 0.03, vec3(-0.04), vec3(0.04));
+        vec3 sResid = clamp(vec3(a[11], a[12], a[13]) * 0.03, vec3(-0.04), vec3(0.04));
 
         vec3 dPred = max((d0 * dW.x + d1 * dW.y + d3 * dW.z + d7 * dW.w) * (vec3(1.0) + dResid), vec3(0.0));
         vec3 sPred = isMirror ? s0 : max((s0 * sW.x + s1 * sW.y + s3 * sW.z + s7 * sW.w) * (vec3(1.0) + sResid), vec3(0.0));
 
-        finalHdr = sanitizeHdr(sanitizeHdr(cEm.rgb) + dPred * cAR.rgb + sPred * cSA.rgb);
+        vec3 spatialHdr = sanitizeHdr(emitRgb + dPred * cAR.rgb + sPred * cSA.rgb);
+
+        if (hValid > 0.0 && !isMirror) {
+            vec3 c0 = sanitizeHdr(emitRgb + d0 * cAR.rgb + s0 * cSA.rgb);
+            vec3 c1 = sanitizeHdr(emitRgb + d1 * cAR.rgb + s1 * cSA.rgb);
+            vec3 c3 = sanitizeHdr(emitRgb + d3 * cAR.rgb + s3 * cSA.rgb);
+            vec3 c7 = sanitizeHdr(emitRgb + d7 * cAR.rgb + s7 * cSA.rgb);
+            vec3 envMin = min(min(c0, c1), min(c3, c7)) * 0.85;
+            vec3 envMax = max(max(c0, c1), max(c3, c7)) * 1.15 + vec3(0.01);
+            vec3 clampedPrev = clamp(prevHdr, envMin, envMax);
+            float wTemp = hValid * clamp(1.0 / (1.0 + exp(-a[14])), 0.0, 0.65);
+            finalHdr = mix(spatialHdr, clampedPrev, wTemp);
+        } else {
+            finalHdr = spatialHdr;
+        }
     }
 
     outHdr[idx] = vec4(finalHdr, 1.0);
+    curNeuralHist[idx] = vec4(finalHdr, isSky ? 0.0 : 1.0);
     if ((uPush.flags & 1u) != 0u) {
         vec3 tm = acesToneMap(finalHdr * max(uPush.exposure, 0.01));
         outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));

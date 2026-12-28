@@ -194,10 +194,12 @@ def main() -> int:
     sim.reset()
     cartpole = scene["cartpole"]
     # Tilt pole to 28 deg and offset cart so path-traced perspective, shadow, and motion are crisp.
-    cartpole.write_joint_state_to_sim(
-        torch.tensor([[0.35, 0.48]], device=sim.device),
-        torch.tensor([[0.5, 0.8]], device=sim.device),
-    )
+    q_init = torch.tensor([[0.35, 0.48]], device=sim.device)
+    qd_init = torch.tensor([[0.5, 0.8]], device=sim.device)
+    if hasattr(cartpole, "write_joint_state_to_sim_index"):
+        cartpole.write_joint_state_to_sim_index(position=q_init, velocity=qd_init)
+    else:
+        cartpole.write_joint_state_to_sim(q_init, qd_init)
     for _ in range(10):
         scene.write_data_to_sim()
         sim.step()

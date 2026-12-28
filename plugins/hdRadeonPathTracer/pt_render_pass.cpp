@@ -15,6 +15,7 @@ void PathTracerEngine::resetAccumulation(bool invalidateHistory) {
         prevFrameWasTemporal_ = false;
         rcNeedsReset_ = true;
         taauHasPrev_ = false;
+        neuralHasPrev_ = false;
         exposureNeedsReset_ = true;
         prevMultiViewProjs_.clear();
         prevMultiCamPos_.clear();
@@ -649,13 +650,17 @@ void PathTracerEngine::renderPass(
         npc.width = traceW;
         npc.height = traceH;
         npc.exposure = exposure;
-        npc.flags = ((useFxaa || useTaau || usePostFx) ? 0u : 1u) | (neuralPreFilter ? 2u : 0u);
+        const bool neuralTemporal = neuralHasPrev_ && hasPrevFrame_ && activeNumViews_ <= 1u;
+        npc.flags = ((useFxaa || useTaau || usePostFx) ? 0u : 1u)
+            | (neuralPreFilter ? 2u : 0u)
+            | (neuralTemporal ? 4u : 0u);
         npc.tileW = activeTileW_;
         npc.tileH = activeTileH_;
 
+        const uint32_t neuralSetIdx = parity * 2u + (neuralParity_ & 1u);
         VkPipeline np = useNeuralWmma ? neuralWmmaPipeline_ : neuralAluPipeline_;
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, np);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, neuralPipelineLayout_, 0, 1, &neuralSets_[parity], 0, nullptr);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, neuralPipelineLayout_, 0, 1, &neuralSets_[neuralSetIdx], 0, nullptr);
         vkCmdPushConstants(cmd_, neuralPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npc), &npc);
         if (useNeuralWmma) {
             // 4x4 pixel tiles per Wave32 cooperative-matrix workgroup
@@ -663,6 +668,8 @@ void PathTracerEngine::renderPass(
         } else {
             vkCmdDispatch(cmd_, gx, gy, 1u);
         }
+        neuralHasPrev_ = true;
+        neuralParity_ ^= 1u;
     }
 
     int hdrSrcIdx = useNeural

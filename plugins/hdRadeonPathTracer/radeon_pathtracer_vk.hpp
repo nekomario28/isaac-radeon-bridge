@@ -127,9 +127,11 @@ public:
     }
 
     void setDenoiserMode(const std::string& mode) {
-        if (mode == "auto" || mode == "oidn" || mode == "oidn-always" || mode == "atrous" || mode == "off") {
+        if (mode == "auto" || mode == "oidn" || mode == "oidn-always" || mode == "atrous" ||
+            mode == "neural" || mode == "neural-wmma" || mode == "neural-alu" || mode == "off") {
             if (denoiserMode_ != mode) {
                 denoiserMode_ = mode;
+                neuralHasPrev_ = false;
                 resetAccumulation(/*invalidateHistory=*/false);
             }
         }
@@ -382,7 +384,7 @@ private:
     bool coopMatrixSupported_ = false;
     VkDescriptorSetLayout neuralLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool neuralPool_ = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, 2> neuralSets_{};
+    std::array<VkDescriptorSet, 4> neuralSets_{};
     VkPipelineLayout neuralPipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule neuralWmmaShader_ = VK_NULL_HANDLE;
     VkPipeline neuralWmmaPipeline_ = VK_NULL_HANDLE;
@@ -513,6 +515,7 @@ private:
     Buffer bloomPongBuf_;
     Buffer exposureBuf_;
     std::array<Buffer, 2> taauHistBuf_{};
+    std::array<Buffer, 2> neuralHistBuf_{};
     Buffer rcReadBuf_;
     Buffer rcAccumBuf_;
     Buffer rcTagsBuf_;
@@ -578,6 +581,8 @@ private:
     bool rcNeedsReset_ = true;
     bool taauHasPrev_ = false;
     uint32_t taauParity_ = 0u;
+    bool neuralHasPrev_ = false;
+    uint32_t neuralParity_ = 0u;
     bool exposureNeedsReset_ = true;
     bool restirSpecEnabled_ = true;
     std::string wavefrontMode_ = "0";

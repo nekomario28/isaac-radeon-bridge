@@ -470,11 +470,11 @@ def audit_isaaclab_api(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
             lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
             for idx, line in enumerate(lines):
                 stripped = line.strip()
-                if stripped.startswith("#"):
+                if stripped.startswith("#") or stripped.startswith('"""') or stripped.startswith("'''"):
                     continue
                 for sym, status, pat in ISAACLAB_DEPRECATION_PATTERNS:
                     if re.search(pat, line):
-                        ctx = "\n".join(lines[max(0, idx - 2) : min(len(lines), idx + 3)])
+                        ctx = "\n".join(lines[max(0, idx - 4) : min(len(lines), idx + 4)])
                         guarded = any(k in ctx for k in guarded_keywords)
                         findings.append(
                             {
