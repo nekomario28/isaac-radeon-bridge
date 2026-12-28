@@ -1251,19 +1251,20 @@ def export_hf_bundle(
         tot = eval_metrics.get("held_out_episodes", 0)
         lift_cm = eval_metrics.get("mean_lift_delta_m", 0.0) * 100.0
         ms = eval_metrics.get("policy_infer_ms", 0.0)
+        vid_suffix = " ([`replay.mp4`](replay.mp4))" if has_video else ""
         eval_line = (
-            f"- **Held-out RGB-only closed-loop evaluation:** `{sc}/{tot}` (**`{sr:.1f}%`**) lift success, "
-            f"mean lift delta `+{lift_cm:.2f} cm`, inference `{ms:.2f} ms` / 8-env batch.\n"
+            f"- **Closed-loop eval (held-out poses):** `{sc}/{tot}` (**`{sr:.1f}%`**), "
+            f"mean lift `+{lift_cm:.2f} cm`, `{ms:.2f} ms` / 8-env batch{vid_suffix}.\n"
         )
     collect_line = ""
     if collect_metrics:
         collect_line = (
-            f"- **Dataset collection:** `{collect_metrics.get('episodes')}/{collect_metrics.get('attempted')}` "
-            f"(`{collect_metrics.get('expert_success_rate', 0.0) * 100.0:.1f}%`) expert lifts "
-            f"(`{collect_metrics.get('total_frames')}` path-traced frames in `{collect_metrics.get('wall_s')} s`).\n"
+            f"- **Collection:** `{collect_metrics.get('episodes')}/{collect_metrics.get('attempted')}` "
+            f"(`{collect_metrics.get('expert_success_rate', 0.0) * 100.0:.1f}%`) lifts "
+            f"(`{collect_metrics.get('total_frames', 0):,}` frames, `{collect_metrics.get('wall_s')} s`).\n"
         )
     preview_md = "![Closed-loop RGB-only Franka cube lift on AMD Radeon RX 7800 XT](preview.png)\n\n" if has_preview else ""
-    video_md = "- **Demo video:** [`replay.mp4`](replay.mp4) (720p30 1.0x real-time closed-loop RGB-only rollout with 128×128 policy input PiP)\n" if has_video else ""
+    media_row = "| `replay.mp4` / `preview.png` | 720p30 1.0x real-time closed-loop rollout |\n" if (has_video or has_preview) else ""
 
     card = f"""---
 license: apache-2.0
@@ -1282,46 +1283,38 @@ tags:
 
 # {title}
 
-{preview_md}A compact, closed-loop **Vision-Action (ACT-style) visuomotor policy** for Franka Panda tabletop cube picking and lifting, **collected, trained, and evaluated 100% natively on an AMD Radeon RX 7800 XT (Linux, zero NVIDIA GPU, zero Omniverse Kit)** using [`isaac-radeon-bridge`](https://github.com/nekomario28/isaac-radeon-bridge).
+{preview_md}Closed-loop **ACT-style visuomotor policy** (`{train_m.get('params', 0):,}` params) for Franka Panda tabletop pick-and-lift, collected, trained, and evaluated natively on **{train_m.get('device_name', 'AMD Radeon RX 7800 XT')}** (Linux, kitless Isaac Lab v3.1 + Vulkan Ray-Query Path Tracer + ROCm PyTorch) via [`isaac-radeon-bridge`](https://github.com/nekomario28/isaac-radeon-bridge).
 
-## Honest Scope
+## Summary
 
-- **Single-task RGB-only Visuomotor Policy (`749K` params), not a language-conditioned Foundation VLA:** inputs are strictly `(128×128 Vulkan path-traced RGB, 9-DoF Franka joint positions)` -> `16`-step joint/gripper action chunks (`8` dims). **Zero privileged object pose** is given to the policy during training or closed-loop evaluation.
-- Designed as a fast, reproducible single-GPU AMD Radeon consumer benchmark (fits under ~2 GB VRAM and trains in minutes on a 16 GB RX 7800 XT), complementary to multi-billion-parameter URDF-to-GR00T pipelines (e.g. `urdf2vla`) that target 44 GB+ NVIDIA cloud GPUs.
-
-## Architecture & Training Summary
-
-- **Visual encoder:** Stride-4 MIOpen-friendly CNN (`128×128 → 16×16`) feeding both a `SpatialSoftmax2d` keypoint head (`{cfg_dict.get('visual_channels', 48)}` channels) and an `8×8` (`64`-token) 2D spatial patch grid.
-- **Policy head:** `{cfg_dict.get('num_layers', 2)}`-layer Action-Chunking Transformer decoder (`d_model={cfg_dict.get('d_model', 128)}`, `nhead={cfg_dict.get('nhead', 4)}`, `chunk_size={cfg_dict.get('chunk_size', 16)}`) trained with `35%` state-token dropout and `3×` early-step weighting to eliminate state-only causal confusion.
-- **Parameters:** `{train_m.get('params', 0):,}` · **Device:** `{train_m.get('device_name', 'AMD Radeon RX 7800 XT')}`
-- **Training:** `{train_m.get('epochs', 0)}` epochs on `{train_m.get('samples', 0):,}` samples (`bfloat16` AMP, loss `{train_m.get('first_loss', 0.0):.4f} → {train_m.get('final_loss', 0.0):.4f}`, `{train_m.get('train_s', 0.0)} s`).
-{collect_line}{eval_line}{video_md}
+- **Inputs / Output:** `({cfg_dict.get('img_size', 128)}×{cfg_dict.get('img_size', 128)} RGB, {cfg_dict.get('state_dim', 9)}-DoF joint positions)` → `{cfg_dict.get('chunk_size', 16)}`-step action chunks (`{cfg_dict.get('action_dim', 8)}` dims). No language input, no privileged object pose.
+- **Model:** Stride-4 CNN + `SpatialSoftmax2d` (`{cfg_dict.get('visual_channels', 48)}` ch) + `8×8` spatial patch tokens + `{cfg_dict.get('num_layers', 2)}`-layer Transformer decoder (`d_model={cfg_dict.get('d_model', 128)}`, `nhead={cfg_dict.get('nhead', 4)}`), trained with `35%` state-token dropout.
+{collect_line}- **Training:** `{train_m.get('epochs', 0)}` epochs on `{train_m.get('samples', 0):,}` samples (`bfloat16` AMP, loss `{train_m.get('first_loss', 0.0):.4f} → {train_m.get('final_loss', 0.0):.4f}`, `{train_m.get('train_s', 0.0)} s`).
+{eval_line}
 ## Files
 
 | File | Description |
 |---|---|
-| `model.pt` | PyTorch checkpoint (`cfg`, `state_dict`, normalization `stats`, `train_metrics`) |
-| `config.json` | Model & input/output configuration |
-| `stats.json` | Normalization mean/std/min/max for `observation.state` and `action` |
-| `metrics.json` | Exact measured collect/train/eval JSON receipt |
-
-## Reproduce or Evaluate on AMD Radeon Linux
+| `model.pt` | Checkpoint (`cfg`, `state_dict`, `stats`, `train_metrics`) |
+| `config.json` / `stats.json` / `metrics.json` | Model config, normalization stats, and run metrics |
+{media_row}
+## Usage
 
 ```bash
 git clone https://github.com/nekomario28/isaac-radeon-bridge.git
 cd isaac-radeon-bridge
 ./scripts/run-isaaclab-radeon.sh --bootstrap
 
-# Evaluate this downloaded checkpoint closed-loop on held-out cube poses:
+# Evaluate this checkpoint closed-loop:
 ./scripts/run-isaaclab-radeon.sh demo-vla eval --ckpt /path/to/model.pt --eval-batches 2
 
-# Or run the full collect -> train -> eval pipeline from scratch:
+# Or collect -> train -> eval from scratch:
 ./scripts/run-isaaclab-radeon.sh demo-vla all --save-video /tmp/isaaclab-lerobot-vla.mp4
 ```
 
 ## License
 
-Apache-2.0.
+Apache-2.0
 """
     (export_dir / "README.md").write_text(card, encoding="utf-8")
     out = {
