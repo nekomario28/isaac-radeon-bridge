@@ -186,7 +186,7 @@ To run an end-to-end vision-to-action manipulation pipeline (collection → LeRo
 ```
 
 - **Zero privileged object pose:** the trained `VisuomotorACTPolicy` (`SpatialSoftmax2d` + 8×8 2D spatial-token Action-Chunking Transformer, `749,465` params) receives **only** the live Vulkan Path Tracer `128×128` RGB stream (`RadeonPathTracerRendererCfg` with `neural-wmma` + `taau` + `radiance_cache="on"`) and 9-DoF Franka joint positions.
-- **Measured RX 7800 XT receipt (`2026-12-28`, Isaac Lab `v3.1.0`, Newton CUDA Graphs ON):**
-  - `collect`: `128/128` (`100.0%`) verified Franka Panda cube lifts (`9,216` frames, `mean_final_z = 0.594 m`) in `50.02 s`.
-  - `train`: `160` epochs (`bfloat16` AMP on `torch 2.11.0+rocm7.1`), `loss 1.1918 → 0.0185` in `255.39 s`.
-  - `eval`: **`15/16` (`93.75%`)** held-out closed-loop RGB-only lift success (`8/8` + `7/8`, `mean_lift_delta = +15.09 cm`, `2.64 ms` / 8-env batch = `0.33 ms/env`), visually verified in `docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png` and published at [`nekomario28/isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo).
+- **Measured RX 7800 XT receipt (`2026-12-28`, Isaac Lab `v3.1.0`, Newton CUDA Graphs ON, ACT Temporal Ensembling):**
+  - `collect`: `128/128` (`100.0%`) smooth cosine-interpolated Franka Panda cube lifts (`10,240` frames, `mean_final_z = 0.592 m`).
+  - `train`: `160` epochs (`bfloat16` AMP on `torch 2.11.0+rocm7.1`), `loss 1.1795 → 0.0181` in `280.84 s`.
+  - `eval`: **`16/16` (`100.0%`)** held-out closed-loop RGB-only lift success (`8/8` + `8/8`, `mean_lift_delta = +16.53 cm`, `2.80 ms` / 8-env batch = `0.35 ms/env`), visually verified in `docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png` and published (with 720p30 1.0x real-time MP4) at [`nekomario28/isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo).

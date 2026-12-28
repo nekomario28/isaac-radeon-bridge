@@ -56,7 +56,7 @@ ROBOT_BASE_Z = 0.36
 CUBE_SIZE = 0.05
 CUBE_REST_Z = TABLE_TOP_Z + 0.5 * CUBE_SIZE
 LIFT_SUCCESS_DELTA_Z = 0.09  # Cube lifted >= 9 cm above resting tabletop height
-EPISODE_STEPS = 72
+EPISODE_STEPS = 80
 DEFAULT_IMG_SIZE = 128
 
 # Randomized cube spawn bounds in env-local XY (meters)
@@ -689,6 +689,10 @@ class FrankaTabletopVlaEnv:
         self.scene.update(dt=self.sim.cfg.dt)
         self.down_quat_w = self.robot.data.body_quat_w.torch[:, self.hand_body_idx, :].clone()
         self.env_origins = self.scene.env_origins.clone()
+        fl0 = self.robot.data.body_pos_w.torch[:, self.left_finger_idx, :] - self.env_origins
+        fr0 = self.robot.data.body_pos_w.torch[:, self.right_finger_idx, :] - self.env_origins
+        self.home_pad_w = 0.5 * (fl0 + fr0)
+        self.home_pad_w[:, 2] -= 0.036
         self._last_cube_init_xy = torch.zeros((self.num_envs, 2), device=self.device)
 
     def _set_joint_pos_target(self, q_tgt: torch.Tensor) -> None:
@@ -755,30 +759,41 @@ class FrankaTabletopVlaEnv:
         return self.get_obs()
 
     def compute_expert_action(self, step_idx: int) -> torch.Tensor:
-        """4-phase DifferentialIK pick-and-lift expert using exact cube pose (for data collection ONLY)."""
+        """Smooth cosine-interpolated DifferentialIK pick-and-lift expert (for data collection ONLY)."""
         c_xy = self._last_cube_init_xy
 
-        # Target position for the fingertip pinch pad center (3.6 cm below panda_left/rightfinger origins)
-        pad_tgt = torch.zeros((self.num_envs, 3), device=self.device)
-        pad_tgt[:, 0] = c_xy[:, 0]
-        pad_tgt[:, 1] = c_xy[:, 1]
-        if step_idx < 22:
-            # Phase 1: move cleanly above the cube with gripper open
-            pad_tgt[:, 2] = CUBE_REST_Z + 0.12
+        # Hover target directly above the cube (11 cm clearance)
+        hover_tgt = torch.zeros((self.num_envs, 3), device=self.device)
+        hover_tgt[:, 0] = c_xy[:, 0]
+        hover_tgt[:, 1] = c_xy[:, 1]
+        hover_tgt[:, 2] = CUBE_REST_Z + 0.11
+
+        if step_idx < 24:
+            # Phase 1 (0.80 s): smooth S-curve move from home fingertip pose to hover (zero initial snap)
+            s = 0.5 - 0.5 * math.cos(math.pi * (step_idx + 1) / 24.0)
+            pad_tgt = self.home_pad_w + s * (hover_tgt - self.home_pad_w)
             grip_val = 0.04
-        elif step_idx < 40:
-            # Phase 2: descend straight onto the cube center
-            u = (step_idx - 22) / 17.0
-            pad_tgt[:, 2] = CUBE_REST_Z + 0.12 * (1.0 - u)
+        elif step_idx < 42:
+            # Phase 2 (0.60 s): smooth cosine descent onto the cube center
+            s = 0.5 - 0.5 * math.cos(math.pi * (step_idx - 23) / 18.0)
+            pad_tgt = hover_tgt.clone()
+            pad_tgt[:, 2] = CUBE_REST_Z + 0.11 * (1.0 - s)
             grip_val = 0.04
-        elif step_idx < 48:
-            # Phase 3: crisp pinch close around cube (8 steps, bridged cleanly by action chunk)
+        elif step_idx < 50:
+            # Phase 3 (0.27 s): crisp pinch close around cube
+            pad_tgt = hover_tgt.clone()
             pad_tgt[:, 2] = CUBE_REST_Z
             grip_val = 0.0
+        elif step_idx < 72:
+            # Phase 4 (0.73 s): smooth cosine lift by +18 cm
+            s = 0.5 - 0.5 * math.cos(math.pi * (step_idx - 49) / 22.0)
+            pad_tgt = hover_tgt.clone()
+            pad_tgt[:, 2] = CUBE_REST_Z + 0.18 * s
+            grip_val = 0.0
         else:
-            # Phase 4: lift straight up by +18 cm
-            u = min(1.0, (step_idx - 48) / 20.0)
-            pad_tgt[:, 2] = CUBE_REST_Z + 0.18 * u
+            # Phase 5 (0.27 s): steady hold at peak lift
+            pad_tgt = hover_tgt.clone()
+            pad_tgt[:, 2] = CUBE_REST_Z + 0.18
             grip_val = 0.0
 
         # Measure live vector from panda_hand link origin to actual fingertip pad center
@@ -805,7 +820,7 @@ class FrankaTabletopVlaEnv:
             jac_ee = jac_all[:, self.hand_body_idx - 1, :, self.arm_joint_ids]
         q_arm = self.robot.data.joint_pos.torch[:, self.arm_joint_ids]
         q_arm_des = self.ik.compute(ee_pos_b, ee_quat_b, jac_ee, q_arm)
-        q_arm_des = q_arm + (q_arm_des - q_arm).clamp(-0.35, 0.35)
+        q_arm_des = q_arm + (q_arm_des - q_arm).clamp(-0.22, 0.22)
         grip_t = torch.full((self.num_envs, 1), grip_val, device=self.device)
         return torch.cat([q_arm_des, grip_t], dim=-1)
 
@@ -934,17 +949,16 @@ def _annotate_eval_frame(
     hero_rgb: np.ndarray,
     policy_rgb: np.ndarray,
     *,
-    ep_idx: int,
-    step: int,
+    rollout_idx: int,
+    rollout_total: int,
+    status_text: str,
     lifted: bool,
-    successes: int,
-    total: int,
     infer_ms: float,
-) -> bytes:
+) -> np.ndarray:
     from PIL import Image, ImageDraw, ImageFont
 
     img = Image.fromarray(hero_rgb)
-    # Inset the exact 128x128 policy camera view in top-right (upscaled 2x crisp)
+    # Inset the exact 128x128 policy camera view in top-right (upscaled cleanly)
     pip = Image.fromarray(policy_rgb).resize((240, 240), Image.Resampling.BILINEAR)
     px = img.width - pip.width - 24
     py = 24
@@ -957,16 +971,15 @@ def _annotate_eval_frame(
     # Minimal bottom-edge editorial caption bar (clean, zero card/pill clutter)
     f_t = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 20)
     f_s = ImageFont.truetype("/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Medium.ttf", 14)
-    status = "LIFTED" if lifted else f"step {step:02d}/{EPISODE_STEPS}"
-    title = f"Isaac Lab v3.1 + LeRobot ACT Policy (RGB-Only Closed-Loop)  |  Episode {ep_idx + 1}"
-    sub = f"AMD Radeon RX 7800 XT  |  ROCm PyTorch ({infer_ms:.2f} ms) + Vulkan Path Tracer  |  {status}  |  Success {successes}/{total}"
+    title = f"Isaac Lab v3.1 + LeRobot ACT Policy (RGB-Only Closed-Loop)  |  Rollout {rollout_idx}/{rollout_total} (1.0x Realtime)"
+    sub = f"AMD Radeon RX 7800 XT  |  ROCm PyTorch ({infer_ms:.2f} ms) + Vulkan Path Tracer  |  {status_text}"
     bar_h = 68
     y0 = img.height - bar_h
     draw.rectangle([0, y0, img.width, img.height], fill=(8, 11, 18, 200))
     draw.rectangle([0, y0, img.width, y0 + 2], fill=(34, 197, 94, 240) if lifted else (237, 28, 36, 240))
     draw.text((24, y0 + 11), title, font=f_t, fill=(246, 249, 255, 255))
     draw.text((24, y0 + 40), sub, font=f_s, fill=(182, 198, 222, 255))
-    return np.asarray(img, dtype=np.uint8).tobytes()
+    return np.asarray(img, dtype=np.uint8)
 
 
 def evaluate_closed_loop(
@@ -975,6 +988,8 @@ def evaluate_closed_loop(
     num_envs: int = 8,
     eval_batches: int = 2,
     exec_horizon: int = 8,
+    temporal_ensemble: bool = True,
+    ensemble_k: float = 0.05,
     seed: int = 999,
     save_video: Path | None = None,
     save_still: Path | None = None,
@@ -995,10 +1010,11 @@ def evaluate_closed_loop(
     ff = None
     if save_video is not None:
         save_video.parent.mkdir(parents=True, exist_ok=True)
+        # 30 fps matches the exact 30 Hz physics control rate (120 Hz / 4 substeps = 1.0x real-time)
         ff = subprocess.Popen(
             [
                 "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
-                "-s", "1280x720", "-pix_fmt", "rgb24", "-r", "24", "-i", "-",
+                "-s", "1280x720", "-pix_fmt", "rgb24", "-r", "30", "-i", "-",
                 "-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(save_video),
             ],
@@ -1012,6 +1028,7 @@ def evaluate_closed_loop(
     infer_ms_list: list[float] = []
     t0 = time.perf_counter()
     saved_still = False
+    n_record_batches = min(2, eval_batches)
     try:
         with torch.no_grad():
             # Warmup ROCm hipBLAS/MIOpen kernels once so steady-state latency is measured cleanly
@@ -1026,46 +1043,124 @@ def evaluate_closed_loop(
                 rgb, state = env.reset_random(rng)
                 chunk = None
                 chunk_ptr = 0
-                # Record first 2 episodes (env 0 across first 2 batches) cleanly for demo video
-                record_this_batch = ff is not None and b_idx < 2
+                pred_history: list[torch.Tensor] = []
+                last_act: torch.Tensor | None = None
+                record_this_batch = ff is not None and b_idx < n_record_batches
+                last_frame_arr: np.ndarray | None = None
+
+                # Pre-roll 0.40s (12 frames @ 30fps) at initial settled pose so viewer sees random cube spawn clearly
+                if record_this_batch and ff is not None and ff.stdin is not None:
+                    hero0 = env.render_hero_frame(0, 1280, 720, az_deg=-34.0)
+                    pip0 = rgb[0].detach().cpu().numpy()
+                    ms_disp = float(np.mean(infer_ms_list[-8:])) if infer_ms_list else 2.5
+                    ready_arr = _annotate_eval_frame(
+                        hero0,
+                        pip0,
+                        rollout_idx=b_idx + 1,
+                        rollout_total=n_record_batches,
+                        status_text="READY",
+                        lifted=False,
+                        infer_ms=ms_disp,
+                    )
+                    for k in range(12):
+                        if b_idx > 0 and k < 6:
+                            alpha = (k + 1) / 6.0
+                            ff.stdin.write((ready_arr.astype(np.float32) * alpha).astype(np.uint8).tobytes())
+                        else:
+                            ff.stdin.write(ready_arr.tobytes())
+
                 for step in range(EPISODE_STEPS):
-                    if chunk is None or chunk_ptr >= exec_horizon:
+                    if temporal_ensemble:
                         ti0 = time.perf_counter()
                         imgs = rgb.permute(0, 3, 1, 2).float() / 255.0
                         st_norm = (state - st_mean) / st_std
                         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
                             pred_norm = model(imgs, st_norm).float()
-                        chunk = pred_norm * ac_std + ac_mean
+                        cur_chunk = pred_norm * ac_std + ac_mean
                         torch.cuda.synchronize()
                         infer_ms_list.append((time.perf_counter() - ti0) * 1000.0)
-                        chunk_ptr = 0
-                    act = chunk[:, chunk_ptr, :]
-                    chunk_ptr += 1
+                        pred_history.append(cur_chunk)
+                        # Exponentially weighted temporal ensemble across all chunks covering `step`
+                        k_len = cfg.chunk_size
+                        start_t = max(0, step - k_len + 1)
+                        acts = [pred_history[t_p][:, step - t_p, :] for t_p in range(start_t, step + 1)]
+                        ws = torch.tensor(
+                            [math.exp(-ensemble_k * (step - t_p)) for t_p in range(start_t, step + 1)],
+                            device="cuda:0",
+                            dtype=torch.float32,
+                        )
+                        ws = ws / ws.sum()
+                        act = torch.stack(acts, dim=0)
+                        act = (act * ws.view(-1, 1, 1)).sum(dim=0)
+                    else:
+                        if chunk is None or chunk_ptr >= exec_horizon:
+                            ti0 = time.perf_counter()
+                            imgs = rgb.permute(0, 3, 1, 2).float() / 255.0
+                            st_norm = (state - st_mean) / st_std
+                            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                                pred_norm = model(imgs, st_norm).float()
+                            chunk = pred_norm * ac_std + ac_mean
+                            torch.cuda.synchronize()
+                            infer_ms_list.append((time.perf_counter() - ti0) * 1000.0)
+                            chunk_ptr = 0
+                        act = chunk[:, chunk_ptr, :]
+                        chunk_ptr += 1
+
+                    last_act = act
                     rgb, state = env.step_action(act)
 
                     if record_this_batch and ff is not None and ff.stdin is not None:
                         cz0 = float(env.cube_pos_local()[0, 2].item())
+                        delta_cm = max(0.0, (cz0 - CUBE_REST_Z) * 100.0)
                         lifted0 = cz0 >= CUBE_REST_Z + LIFT_SUCCESS_DELTA_Z
-                        az = -36.0 + 18.0 * (step / max(1, EPISODE_STEPS - 1))
+                        az = -34.0 + 16.0 * (step / max(1, EPISODE_STEPS - 1))
                         hero = env.render_hero_frame(0, 1280, 720, az_deg=az)
                         pip_rgb = rgb[0].detach().cpu().numpy()
-                        frame_bytes = _annotate_eval_frame(
+                        status = f"LIFTED (+{delta_cm:.1f} cm)" if lifted0 else f"step {step + 1:02d}/{EPISODE_STEPS}"
+                        frame_arr = _annotate_eval_frame(
                             hero,
                             pip_rgb,
-                            ep_idx=b_idx,
-                            step=step + 1,
+                            rollout_idx=b_idx + 1,
+                            rollout_total=n_record_batches,
+                            status_text=status,
                             lifted=lifted0,
-                            successes=total_ok + (1 if lifted0 else 0),
-                            total=total_eps + 1,
-                            infer_ms=float(np.mean(infer_ms_list[-8:])),
+                            infer_ms=float(np.mean(infer_ms_list[-16:])),
                         )
-                        ff.stdin.write(frame_bytes)
-                        if save_still is not None and not saved_still and step == EPISODE_STEPS - 3 and lifted0:
+                        last_frame_arr = frame_arr
+                        ff.stdin.write(frame_arr.tobytes())
+                        if save_still is not None and not saved_still and step == EPISODE_STEPS - 2 and lifted0:
                             from PIL import Image
 
                             save_still.parent.mkdir(parents=True, exist_ok=True)
-                            Image.frombytes("RGB", (1280, 720), frame_bytes).save(save_still, optimize=True)
+                            Image.fromarray(frame_arr).save(save_still, optimize=True)
                             saved_still = True
+
+                # Post-roll live physics hold (0.60s = 18 frames @ 30fps) so viewer sees stable lifted grasp
+                if record_this_batch and ff is not None and ff.stdin is not None and last_act is not None:
+                    for h_i in range(18):
+                        rgb, state = env.step_action(last_act)
+                        cz0 = float(env.cube_pos_local()[0, 2].item())
+                        delta_cm = max(0.0, (cz0 - CUBE_REST_Z) * 100.0)
+                        lifted0 = cz0 >= CUBE_REST_Z + LIFT_SUCCESS_DELTA_Z
+                        az = -18.0 + 4.0 * ((h_i + 1) / 18.0)
+                        hero = env.render_hero_frame(0, 1280, 720, az_deg=az)
+                        pip_rgb = rgb[0].detach().cpu().numpy()
+                        status = f"LIFTED (+{delta_cm:.1f} cm)" if lifted0 else f"HOLD ({delta_cm:.1f} cm)"
+                        frame_arr = _annotate_eval_frame(
+                            hero,
+                            pip_rgb,
+                            rollout_idx=b_idx + 1,
+                            rollout_total=n_record_batches,
+                            status_text=status,
+                            lifted=lifted0,
+                            infer_ms=float(np.mean(infer_ms_list[-16:])),
+                        )
+                        last_frame_arr = frame_arr
+                        ff.stdin.write(frame_arr.tobytes())
+                    if b_idx + 1 < n_record_batches and last_frame_arr is not None:
+                        for k in range(6):
+                            alpha = 1.0 - (k + 1) / 6.0
+                            ff.stdin.write((last_frame_arr.astype(np.float32) * alpha).astype(np.uint8).tobytes())
 
                 fz = env.cube_pos_local()[:, 2].detach().cpu().numpy()
                 ok_batch = int(np.sum(fz >= CUBE_REST_Z + LIFT_SUCCESS_DELTA_Z))
@@ -1166,7 +1261,7 @@ def export_hf_bundle(
             f"(`{collect_metrics.get('total_frames')}` path-traced frames in `{collect_metrics.get('wall_s')} s`).\n"
         )
     preview_md = "![Closed-loop RGB-only Franka cube lift on AMD Radeon RX 7800 XT](preview.png)\n\n" if has_preview else ""
-    video_md = "- **Demo video:** [`demo.mp4`](demo.mp4) (720p24 closed-loop RGB-only rollout with 128×128 policy input PiP)\n" if has_video else ""
+    video_md = "- **Demo video:** [`demo.mp4`](demo.mp4) (720p30 1.0x real-time closed-loop RGB-only rollout with 128×128 policy input PiP)\n" if has_video else ""
 
     card = f"""---
 license: apache-2.0
@@ -1277,7 +1372,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--epochs", type=int, default=160, help="ROCm PyTorch training epochs")
     ap.add_argument("--batch-size", type=int, default=256, help="Training mini-batch size")
     ap.add_argument("--chunk-size", type=int, default=16, help="ACT predicted action chunk length")
-    ap.add_argument("--exec-horizon", type=int, default=8, help="Closed-loop action steps executed per re-plan")
+    ap.add_argument("--exec-horizon", type=int, default=8, help="Open-loop chunk steps when --no-temporal-ensemble is set")
+    ap.add_argument(
+        "--no-temporal-ensemble",
+        action="store_true",
+        help="Disable per-step ACT temporal ensembling and execute fixed --exec-horizon chunks",
+    )
     ap.add_argument("--lr", type=float, default=1.5e-3, help="Peak AdamW learning rate")
     ap.add_argument("--seed", type=int, default=42, help="Random seed for training (collect uses seed+58, eval seed+957)")
     ap.add_argument("--device", type=str, default="cuda:0", help="PyTorch training device")
@@ -1332,6 +1432,7 @@ def main(argv: list[str] | None = None) -> int:
             num_envs=args.num_envs,
             eval_batches=args.eval_batches,
             exec_horizon=args.exec_horizon,
+            temporal_ensemble=not args.no_temporal_ensemble,
             seed=args.seed + 957,
             save_video=args.save_video,
             save_still=args.save_still,

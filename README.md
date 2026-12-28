@@ -37,7 +37,7 @@ Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 |---|---|
 | ![Anisotropic metal, backlit SSS, dual-lobe clearcoat, and Charlie sheen on RX 7800 XT](docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png) | ![MaterialX multi-hop node graph, Multi-UV st0/st1 OpenPBR, and UDIM 4-tile lookup on RX 7800 XT](docs/assets/radeon-pathtracer-v72-materialx-udim-rx7800xt.png) |
 
-| Kitless Isaac Lab v3.1 + LeRobot ACT Policy (`93.8%` RGB-Only Closed-Loop Lift, [HF Model](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo)) | Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (4-AOV Zero-Copy) |
+| Kitless Isaac Lab v3.1 + LeRobot ACT Policy (`16/16 = 100%` RGB-Only Closed-Loop Lift, [HF Model](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo)) | Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (4-AOV Zero-Copy) |
 |---|---|
 | ![Kitless Isaac Lab v3.1 + LeRobot ACT closed-loop RGB-only Franka cube lift on RX 7800 XT](docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png) | ![Kitless Isaac Lab v3.0.0 RadeonPathTracerRenderer 4-AOV showcase on RX 7800 XT](docs/assets/isaaclab-radeon-pathtracer-renderer-rx7800xt.png) |
 
