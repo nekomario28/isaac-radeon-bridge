@@ -527,6 +527,36 @@ if _ISAACLAB_AVAILABLE:
         radiance_cache: str = ""
         """Optional v8.1 World-Space SHaRC Radiance Cache override (`""`=env/default, `"auto"`, `"on"`, `"off"`)."""
 
+        gaussian_ply_path: str = ""
+        """Optional real-to-sim 3D Gaussian Splatting (`.ply` or `.splat`) file path. Empty = 0 VRAM / 0 overhead."""
+
+        gaussian_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        """World-space translation `(x, y, z)` [m] applied to the loaded 3DGS scan."""
+
+        gaussian_rot_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        """Intrinsic XYZ Euler rotation `(rx, ry, rz)` [deg] applied to the loaded 3DGS scan (rotates SH1)."""
+
+        gaussian_scale: float = 1.0
+        """Uniform scale factor applied to 3DGS positions and ellipsoid radii."""
+
+        gaussian_max_splats: int = 0
+        """Optional importance-ranked cap on loaded Gaussians (`0` = load all passing opacity filter)."""
+
+        gaussian_min_opacity: float = 0.02
+        """Minimum sigmoid opacity threshold for loaded Gaussians."""
+
+        gaussian_max_scale: float = 0.0
+        """Optional maximum world-space Gaussian ellipsoid radius [m] (`0` = disabled)."""
+
+        gaussian_crop_bounds: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+        """Optional world-space AABB `((xmin,ymin,zmin),(xmax,ymax,zmax))` to keep."""
+
+        gaussian_exclude_boxes: tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...] = ()
+        """Optional world-space AABBs carved out of the 3DGS scan (e.g. robot mounting pad clearance)."""
+
+        gaussian_exposure_scale: float = 1.0
+        """Linear RGB multiplier applied to loaded 3DGS colors to harmonize with USD scene lighting."""
+
         def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
             out = {
                 RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
@@ -610,6 +640,7 @@ if _ISAACLAB_AVAILABLE:
             ).strip().lower() in ("1", "true", "on")
             self._semantic_class_lut_gpu: Any = None
             self._gpu_xform_cache: dict[str, Any] = {}
+            self._gaussian_count: int = 0
 
             from isaaclab_newton.physics import NewtonBackendCfg
 
@@ -679,6 +710,80 @@ if _ISAACLAB_AVAILABLE:
             self._vk_pci_bus_id = vk_bdf
             if hasattr(self._lib, "rpt_set_render_scale"):
                 self._lib.rpt_set_render_scale(self._engine, ctypes.c_float(float(self.cfg.render_scale)))
+            if str(getattr(self.cfg, "gaussian_ply_path", "") or "").strip():
+                self._load_gaussians_from_cfg()
+
+        @property
+        def gaussian_count(self) -> int:
+            return int(self._gaussian_count)
+
+        def _load_gaussians_from_cfg(self) -> int:
+            ply_path = str(getattr(self.cfg, "gaussian_ply_path", "") or "").strip()
+            if not ply_path:
+                return 0
+            max_s = int(getattr(self.cfg, "gaussian_max_splats", 0) or 0)
+            max_sc = float(getattr(self.cfg, "gaussian_max_scale", 0.0) or 0.0)
+            return self.set_gaussians_from_file(
+                ply_path,
+                pos=tuple(float(v) for v in getattr(self.cfg, "gaussian_pos", (0.0, 0.0, 0.0))),
+                rot_deg=tuple(float(v) for v in getattr(self.cfg, "gaussian_rot_deg", (0.0, 0.0, 0.0))),
+                scale=float(getattr(self.cfg, "gaussian_scale", 1.0)),
+                max_gaussians=max_s if max_s > 0 else None,
+                min_opacity=float(getattr(self.cfg, "gaussian_min_opacity", 0.02)),
+                max_scale=max_sc if max_sc > 0.0 else None,
+                crop_bounds=getattr(self.cfg, "gaussian_crop_bounds", None),
+                exclude_boxes=getattr(self.cfg, "gaussian_exclude_boxes", ()),
+                exposure_scale=float(getattr(self.cfg, "gaussian_exposure_scale", 1.0)),
+            )
+
+        def set_gaussians_from_file(
+            self,
+            path: str | Path,
+            *,
+            pos: tuple[float, float, float] = (0.0, 0.0, 0.0),
+            rot_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+            scale: float = 1.0,
+            max_gaussians: int | None = None,
+            min_opacity: float = 0.02,
+            max_scale: float | None = None,
+            crop_bounds: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+            exclude_boxes: Sequence[tuple[tuple[float, float, float], tuple[float, float, float]]] = (),
+            exposure_scale: float = 1.0,
+        ) -> int:
+            """Load, transform, filter, and upload a `.ply`/`.splat` 3DGS scan onto the active Vulkan engine."""
+            if self._lib is None or not self._engine:
+                raise RuntimeError("RadeonPathTracerRenderer must be initialized before loading 3DGS files.")
+            from radeon_3dgs import upload_3dgs_file
+
+            upload_3dgs_file(
+                self._lib,
+                self._engine,
+                path,
+                pos=pos,
+                rot_deg=rot_deg,
+                scale=scale,
+                max_gaussians=max_gaussians,
+                min_opacity=min_opacity,
+                max_scale=max_scale,
+                crop_bounds=crop_bounds,
+                exclude_boxes=tuple(exclude_boxes) if exclude_boxes else None,
+                exposure_scale=exposure_scale,
+            )
+            self._gaussian_count = int(self._lib.rpt_get_gaussian_count(self._engine))
+            logger.info(
+                "[RadeonPathTracerRenderer] Loaded %d 3DGS splats from %s (exposure=%.2f, scale=%.3f)",
+                self._gaussian_count,
+                path,
+                exposure_scale,
+                scale,
+            )
+            return self._gaussian_count
+
+        def clear_gaussians(self) -> None:
+            """Clear any uploaded 3DGS splats and free their Vulkan buffers immediately."""
+            if self._lib is not None and self._engine and hasattr(self._lib, "rpt_upload_gaussians"):
+                self._lib.rpt_upload_gaussians(self._engine, 0, None, None)
+            self._gaussian_count = 0
 
         def _invalidate_mapped_aovs(self) -> None:
             if not self._mapped_aovs:
@@ -2056,7 +2161,7 @@ if _ISAACLAB_AVAILABLE:
 
                 if need_color:
                     color_tiles = _unpack_tiles(self._get_mapped_aov(aw, ah, "color").as_torch_tensor(), mode="bilinear")
-                    if getattr(self, "_hide_env_from_camera", False):
+                    if getattr(self, "_hide_env_from_camera", False) and self._gaussian_count == 0:
                         miss_d = _unpack_tiles(self._get_mapped_aov(aw, ah, "normal").as_torch_tensor(), mode="nearest")[
                             :, :, :, 3:4
                         ]
@@ -2162,7 +2267,7 @@ if _ISAACLAB_AVAILABLE:
                         color_t = self._resize_aov_hwc(
                             self._get_mapped_aov(w, h, "color").as_torch_tensor(), h, w, mode="bilinear"
                         )  # (H, W, 4) fp16
-                        if getattr(self, "_hide_env_from_camera", False):
+                        if getattr(self, "_hide_env_from_camera", False) and self._gaussian_count == 0:
                             miss_d = self._resize_aov_hwc(
                                 self._get_mapped_aov(w, h, "normal").as_torch_tensor(), h, w, mode="nearest"
                             )[:, :, 3:4]

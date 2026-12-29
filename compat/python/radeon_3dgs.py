@@ -5,16 +5,21 @@
 Provides:
 - `RptGaussianDesc` ctypes struct matching `plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h`
 - `bind_3dgs_api(lib)` attaching `rpt_upload_gaussians` and `rpt_get_gaussian_count`
-- Standard binary little-endian Inria / Nerfstudio / gsplat `.ply` loader & writer
-  (`load_3dgs_ply`, `save_3dgs_ply`, `upload_3dgs_ply`) with logit opacity -> sigmoid,
+- Standard binary little-endian Inria / Nerfstudio / gsplat `.ply` & Antimatter15 `.splat`
+  loaders/writers (`load_3dgs_ply`, `save_3dgs_ply`, `load_3dgs_splat`, `save_3dgs_splat`,
+  `load_3dgs_file`, `upload_3dgs_ply`, `upload_3dgs_file`) with logit opacity -> sigmoid,
   log scales -> exp, wxyz -> normalized xyzw, `f_dc_0..2` -> linear RGB, and optional
   `f_rest_0..8` -> SH degree 1 coefficients
+- Exact rigid/similarity transform & SH1 rotation (`transform_gaussians`) + workspace cropping
+  and box exclusion filters
+- COLMAP `cameras.json` Z-up auto-alignment estimator (`estimate_colmap_zup_euler_deg`)
 - Procedural hybrid 3DGS + USD showcase generator (`build_hybrid_3dgs_showcase_gaussians`)
 """
 
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -268,8 +273,9 @@ def load_3dgs_ply(
     pos, opacities, quats, scales, colors = pos[keep], opacities[keep], quats[keep], scales[keep], colors[keep]
     if sh1 is not None:
         sh1 = sh1[keep]
-    if max_gaussians is not None and pos.shape[0] > max_gaussians:
-        order = np.argsort(-(opacities * np.prod(scales, axis=-1)))[:max_gaussians]
+    if max_gaussians is not None and max_gaussians > 0 and pos.shape[0] > max_gaussians:
+        score = opacities * np.cbrt(np.prod(np.minimum(scales, 0.25), axis=-1))
+        order = np.argsort(-score)[:max_gaussians]
         pos, opacities, quats, scales, colors = (
             pos[order],
             opacities[order],
@@ -289,6 +295,375 @@ def load_3dgs_ply(
         "sh1_coeffs": sh1,
         "count": int(pos.shape[0]),
     }
+
+
+_SPLAT_DTYPE = np.dtype([
+    ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+    ("sx", "<f4"), ("sy", "<f4"), ("sz", "<f4"),
+    ("r", "<u1"), ("g", "<u1"), ("b", "<u1"), ("a", "<u1"),
+    ("rw", "<u1"), ("rx", "<u1"), ("ry", "<u1"), ("rz", "<u1"),
+])
+assert _SPLAT_DTYPE.itemsize == 32
+
+
+def load_3dgs_splat(
+    path: str | Path,
+    *,
+    max_gaussians: int | None = None,
+    min_opacity: float = 0.02,
+    srgb_to_linear: bool = True,
+) -> dict[str, Any]:
+    """Load an Antimatter15 32-byte packed binary `.splat` 3DGS file."""
+    p = Path(path)
+    buf = p.read_bytes()
+    if len(buf) % _SPLAT_DTYPE.itemsize != 0:
+        raise ValueError(f"Invalid .splat size ({len(buf)} bytes, not divisible by 32) in {p}")
+    n_verts = len(buf) // _SPLAT_DTYPE.itemsize
+    raw = np.frombuffer(buf, dtype=_SPLAT_DTYPE, count=n_verts)
+
+    pos = np.stack([raw["x"], raw["y"], raw["z"]], axis=-1).astype(np.float32)
+    scales = np.maximum(np.stack([raw["sx"], raw["sy"], raw["sz"]], axis=-1).astype(np.float32), 1e-4)
+    col_srgb = np.stack([raw["r"], raw["g"], raw["b"]], axis=-1).astype(np.float32) / 255.0
+    colors = _srgb_to_linear(col_srgb) if srgb_to_linear else col_srgb
+    opacities = raw["a"].astype(np.float32) / 255.0
+
+    qw = (raw["rw"].astype(np.float32) - 128.0) / 128.0
+    qx = (raw["rx"].astype(np.float32) - 128.0) / 128.0
+    qy = (raw["ry"].astype(np.float32) - 128.0) / 128.0
+    qz = (raw["rz"].astype(np.float32) - 128.0) / 128.0
+    quats = np.stack([qx, qy, qz, qw], axis=-1).astype(np.float32)
+    q_norm = np.linalg.norm(quats, axis=-1, keepdims=True)
+    quats = np.where(
+        q_norm > 1e-6,
+        quats / np.maximum(q_norm, 1e-6),
+        np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+    )
+
+    keep = opacities >= float(min_opacity)
+    pos, opacities, quats, scales, colors = pos[keep], opacities[keep], quats[keep], scales[keep], colors[keep]
+    if max_gaussians is not None and max_gaussians > 0 and pos.shape[0] > max_gaussians:
+        score = opacities * np.cbrt(np.prod(np.minimum(scales, 0.25), axis=-1))
+        order = np.argsort(-score)[:max_gaussians]
+        pos, opacities, quats, scales, colors = (
+            pos[order],
+            opacities[order],
+            quats[order],
+            scales[order],
+            colors[order],
+        )
+
+    return {
+        "positions": pos,
+        "opacities": opacities,
+        "quats_xyzw": quats,
+        "scales": scales,
+        "colors_linear": colors,
+        "sh1_coeffs": None,
+        "count": int(pos.shape[0]),
+    }
+
+
+def save_3dgs_splat(
+    path: str | Path,
+    positions: np.ndarray,
+    opacities: np.ndarray,
+    quats_xyzw: np.ndarray,
+    scales: np.ndarray,
+    colors_linear: np.ndarray,
+) -> Path:
+    """Write an Antimatter15 32-byte packed binary `.splat` 3DGS file."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    pos = np.asarray(positions, dtype=np.float32)
+    n = int(pos.shape[0])
+    op = np.clip(np.asarray(opacities, dtype=np.float32).reshape(n), 0.0, 1.0)
+    sc = np.maximum(np.asarray(scales, dtype=np.float32).reshape(n, 3), 1e-5)
+    q = np.asarray(quats_xyzw, dtype=np.float32).reshape(n, 4)
+    q_norm = np.linalg.norm(q, axis=-1, keepdims=True)
+    q = np.where(q_norm > 1e-6, q / np.maximum(q_norm, 1e-6), np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
+    col_srgb = np.clip(_linear_to_srgb(np.asarray(colors_linear, dtype=np.float32).reshape(n, 3)), 0.0, 1.0)
+
+    arr = np.zeros(n, dtype=_SPLAT_DTYPE)
+    arr["x"], arr["y"], arr["z"] = pos[:, 0], pos[:, 1], pos[:, 2]
+    arr["sx"], arr["sy"], arr["sz"] = sc[:, 0], sc[:, 1], sc[:, 2]
+    arr["r"] = np.clip(np.rint(col_srgb[:, 0] * 255.0), 0, 255).astype(np.uint8)
+    arr["g"] = np.clip(np.rint(col_srgb[:, 1] * 255.0), 0, 255).astype(np.uint8)
+    arr["b"] = np.clip(np.rint(col_srgb[:, 2] * 255.0), 0, 255).astype(np.uint8)
+    arr["a"] = np.clip(np.rint(op * 255.0), 0, 255).astype(np.uint8)
+    arr["rw"] = np.clip(np.rint(q[:, 3] * 128.0 + 128.0), 0, 255).astype(np.uint8)
+    arr["rx"] = np.clip(np.rint(q[:, 0] * 128.0 + 128.0), 0, 255).astype(np.uint8)
+    arr["ry"] = np.clip(np.rint(q[:, 1] * 128.0 + 128.0), 0, 255).astype(np.uint8)
+    arr["rz"] = np.clip(np.rint(q[:, 2] * 128.0 + 128.0), 0, 255).astype(np.uint8)
+    p.write_bytes(arr.tobytes())
+    return p
+
+
+def load_3dgs_file(
+    path: str | Path,
+    *,
+    max_gaussians: int | None = None,
+    min_opacity: float = 0.02,
+    srgb_to_linear: bool = True,
+) -> dict[str, Any]:
+    """Auto-dispatch `.ply` vs `.splat` (case-insensitive suffix)."""
+    p = Path(path)
+    suf = p.suffix.lower()
+    if suf == ".ply":
+        return load_3dgs_ply(p, max_gaussians=max_gaussians, min_opacity=min_opacity, srgb_to_linear=srgb_to_linear)
+    if suf == ".splat":
+        return load_3dgs_splat(p, max_gaussians=max_gaussians, min_opacity=min_opacity, srgb_to_linear=srgb_to_linear)
+    raise ValueError(f"Unsupported 3DGS format '{p.suffix}' for {p} (expected .ply or .splat)")
+
+
+def _euler_xyz_to_rotmat_and_quat(rot_deg: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray]:
+    """Intrinsic XYZ Euler angles (degrees) -> (3x3 rotation matrix R, unit quat xyzw).
+
+    Composition: R = Rx(rx) @ Ry(ry) @ Rz(rz).
+    """
+    rx, ry, rz = [math.radians(float(a)) for a in rot_deg]
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+    Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    R = Rx @ Ry @ Rz
+
+    qx = np.array([math.sin(rx * 0.5), 0.0, 0.0, math.cos(rx * 0.5)], dtype=np.float64)
+    qy = np.array([0.0, math.sin(ry * 0.5), 0.0, math.cos(ry * 0.5)], dtype=np.float64)
+    qz = np.array([0.0, 0.0, math.sin(rz * 0.5), math.cos(rz * 0.5)], dtype=np.float64)
+
+    def _qmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        ax, ay, az, aw = a
+        bx, by, bz, bw = b
+        return np.array([
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ], dtype=np.float64)
+
+    q = _qmul(_qmul(qx, qy), qz)
+    q /= max(float(np.linalg.norm(q)), 1e-12)
+    return R.astype(np.float32), q.astype(np.float32)
+
+
+def _quat_mul_xyzw_broadcast(q_rot: np.ndarray, q_arr: np.ndarray) -> np.ndarray:
+    rx, ry, rz, rw = float(q_rot[0]), float(q_rot[1]), float(q_rot[2]), float(q_rot[3])
+    bx, by, bz, bw = q_arr[:, 0], q_arr[:, 1], q_arr[:, 2], q_arr[:, 3]
+    out = np.stack([
+        rw * bx + rx * bw + ry * bz - rz * by,
+        rw * by - rx * bz + ry * bw + rz * bx,
+        rw * bz + rx * by - ry * bx + rz * bw,
+        rw * bw - rx * bx - ry * by - rz * bz,
+    ], axis=-1).astype(np.float32)
+    nrm = np.linalg.norm(out, axis=-1, keepdims=True)
+    return np.where(nrm > 1e-6, out / np.maximum(nrm, 1e-6), np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
+
+
+def transform_gaussians(
+    data: dict[str, Any],
+    *,
+    pos: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rot_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    scale: float = 1.0,
+    max_scale: float | None = None,
+    crop_bounds: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    exclude_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]]
+    | tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...]
+    | None = None,
+    exposure_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Apply similarity transform (exact SH1 rotation), exposure scale, and spatial/scale filters."""
+    R, q_rot = _euler_xyz_to_rotmat_and_quat(rot_deg)
+    t_vec = np.asarray(pos, dtype=np.float32)
+    s_val = float(scale)
+
+    positions = (np.asarray(data["positions"], dtype=np.float32) @ R.T) * s_val + t_vec[None, :]
+    quats = _quat_mul_xyzw_broadcast(q_rot, np.asarray(data["quats_xyzw"], dtype=np.float32))
+    scales = np.asarray(data["scales"], dtype=np.float32) * abs(s_val)
+    opacities = np.asarray(data["opacities"], dtype=np.float32).copy()
+    colors = np.asarray(data["colors_linear"], dtype=np.float32) * float(exposure_scale)
+
+    sh1 = data.get("sh1_coeffs")
+    sh1_out: np.ndarray | None = None
+    if sh1 is not None:
+        sh1_in = np.asarray(sh1, dtype=np.float32)
+        # Matches gaussian_splat.glsl: delta = C1 * (-d.y * sh1[0] + d.z * sh1[1] - d.x * sh1[2])
+        v_local = np.stack([-sh1_in[:, 2, :], -sh1_in[:, 0, :], sh1_in[:, 1, :]], axis=1)  # (N, 3, 3) for (xyz, rgb)
+        v_world = np.einsum("ij,njc->nic", R, v_local).astype(np.float32)
+        sh1_out = np.stack([-v_world[:, 1, :], v_world[:, 2, :], -v_world[:, 0, :]], axis=1)
+
+    keep = np.ones((positions.shape[0],), dtype=bool)
+    if max_scale is not None and float(max_scale) > 0.0:
+        keep &= scales.max(axis=-1) <= float(max_scale)
+    if crop_bounds is not None:
+        lo = np.asarray(crop_bounds[0], dtype=np.float32)
+        hi = np.asarray(crop_bounds[1], dtype=np.float32)
+        keep &= np.all((positions >= lo[None, :]) & (positions <= hi[None, :]), axis=-1)
+    if exclude_boxes:
+        for b_lo, b_hi in exclude_boxes:
+            lo = np.asarray(b_lo, dtype=np.float32)
+            hi = np.asarray(b_hi, dtype=np.float32)
+            inside = np.all((positions >= lo[None, :]) & (positions <= hi[None, :]), axis=-1)
+            keep &= ~inside
+
+    positions = np.ascontiguousarray(positions[keep], dtype=np.float32)
+    opacities = np.ascontiguousarray(opacities[keep], dtype=np.float32)
+    quats = np.ascontiguousarray(quats[keep], dtype=np.float32)
+    scales = np.ascontiguousarray(scales[keep], dtype=np.float32)
+    colors = np.ascontiguousarray(colors[keep], dtype=np.float32)
+    if sh1_out is not None:
+        sh1_out = np.ascontiguousarray(sh1_out[keep], dtype=np.float32)
+
+    return {
+        "positions": positions,
+        "opacities": opacities,
+        "quats_xyzw": quats,
+        "scales": scales,
+        "colors_linear": colors,
+        "sh1_coeffs": sh1_out,
+        "count": int(positions.shape[0]),
+    }
+
+
+def _rotmat_to_euler_xyz_deg(R: np.ndarray) -> tuple[float, float, float]:
+    """Decompose a proper 3x3 rotation matrix into intrinsic XYZ Euler angles (R = Rx @ Ry @ Rz)."""
+    sy = float(np.clip(R[0, 2], -1.0, 1.0))
+    ry = math.asin(sy)
+    if abs(sy) < 0.999999:
+        rx = math.atan2(-float(R[1, 2]), float(R[2, 2]))
+        rz = math.atan2(-float(R[0, 1]), float(R[0, 0]))
+    else:
+        rx = math.atan2(float(R[2, 1]), float(R[1, 1]))
+        rz = 0.0
+    return (math.degrees(rx), math.degrees(ry), math.degrees(rz))
+
+
+def estimate_colmap_zup_euler_deg(
+    cameras_json_path: str | Path,
+    *,
+    yaw_deg: float = 0.0,
+) -> tuple[tuple[float, float, float], np.ndarray]:
+    """Estimate intrinsic XYZ Euler degrees mapping COLMAP `up` -> `+Z` plus ring center.
+
+    Inria 3DGS `cameras.json` stores `rotation` as c2w 3x3 where column 1 (`R[:, 1]`)
+    is the camera down (`+Y`) axis. Returns `(euler_xyz_deg, table_center_colmap)`.
+    """
+    cams = json.loads(Path(cameras_json_path).read_text(encoding="utf-8"))
+    if not cams:
+        raise ValueError(f"Empty cameras.json: {cameras_json_path}")
+    Rs = np.asarray([c["rotation"] for c in cams], dtype=np.float64)
+    Ps = np.asarray([c["position"] for c in cams], dtype=np.float64)
+
+    mean_y = Rs[:, :, 1].mean(axis=0)
+    norm_y = float(np.linalg.norm(mean_y))
+    if norm_y < 1e-8:
+        raise ValueError(f"Degenerate camera orientations in {cameras_json_path}")
+    up_colmap = -(mean_y / norm_y)
+    target_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    # Minimal Rodrigues rotation mapping up_colmap -> (0, 0, 1)
+    v = np.cross(up_colmap, target_up)
+    c = float(np.dot(up_colmap, target_up))
+    s = float(np.linalg.norm(v))
+    if s < 1e-8:
+        R_up = np.eye(3, dtype=np.float64) if c > 0.0 else np.diag([1.0, -1.0, -1.0])
+    else:
+        vx = np.array([
+            [0.0, -v[2], v[1]],
+            [v[2], 0.0, -v[0]],
+            [-v[1], v[0], 0.0],
+        ], dtype=np.float64)
+        R_up = np.eye(3, dtype=np.float64) + vx + (vx @ vx) * ((1.0 - c) / (s * s))
+
+    if abs(yaw_deg) > 1e-8:
+        yr = math.radians(float(yaw_deg))
+        cy, sy = math.cos(yr), math.sin(yr)
+        Rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        R_total = Rz @ R_up
+    else:
+        R_total = R_up
+
+    # Estimate camera ring / look-at center via least-squares intersection of optical rays
+    fwds = Rs[:, :, 2]
+    fwds = fwds / np.maximum(np.linalg.norm(fwds, axis=-1, keepdims=True), 1e-8)
+    A = np.zeros((3, 3), dtype=np.float64)
+    b = np.zeros((3,), dtype=np.float64)
+    I3 = np.eye(3, dtype=np.float64)
+    for p_i, d_i in zip(Ps, fwds):
+        P_perp = I3 - np.outer(d_i, d_i)
+        A += P_perp
+        b += P_perp @ p_i
+    try:
+        table_center = np.linalg.solve(A, b)
+    except np.linalg.LinAlgError:
+        table_center = Ps.mean(axis=0)
+
+    return _rotmat_to_euler_xyz_deg(R_total), table_center.astype(np.float32)
+
+
+def upload_3dgs_file(
+    lib: ctypes.CDLL,
+    eng: ctypes.c_void_p,
+    path: str | Path,
+    *,
+    pos: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rot_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    scale: float = 1.0,
+    max_gaussians: int | None = None,
+    min_opacity: float = 0.02,
+    max_scale: float | None = None,
+    crop_bounds: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    exclude_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]]
+    | tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...]
+    | None = None,
+    exposure_scale: float = 1.0,
+    srgb_to_linear: bool = True,
+) -> dict[str, Any]:
+    """Load a `.ply` or `.splat` file, transform/filter it, and upload it into `PathTracerEngine`."""
+    raw = load_3dgs_file(
+        path,
+        max_gaussians=max_gaussians if (max_gaussians is not None and max_gaussians > 0) else None,
+        min_opacity=min_opacity,
+        srgb_to_linear=srgb_to_linear,
+    )
+    need_xform = (
+        pos != (0.0, 0.0, 0.0)
+        or rot_deg != (0.0, 0.0, 0.0)
+        or float(scale) != 1.0
+        or (max_scale is not None and float(max_scale) > 0.0)
+        or crop_bounds is not None
+        or bool(exclude_boxes)
+        or float(exposure_scale) != 1.0
+    )
+    data = (
+        transform_gaussians(
+            raw,
+            pos=pos,
+            rot_deg=rot_deg,
+            scale=scale,
+            max_scale=max_scale,
+            crop_bounds=crop_bounds,
+            exclude_boxes=exclude_boxes,
+            exposure_scale=exposure_scale,
+        )
+        if need_xform
+        else raw
+    )
+    ok = upload_gaussians(
+        lib,
+        eng,
+        data["positions"],
+        data["opacities"],
+        data["quats_xyzw"],
+        data["scales"],
+        data["colors_linear"],
+        data["sh1_coeffs"],
+    )
+    if not ok:
+        raise RuntimeError(f"rpt_upload_gaussians failed for {path}")
+    return data
 
 
 def save_3dgs_ply(
@@ -522,9 +897,15 @@ __all__ = [
     "SH_C0",
     "bind_3dgs_api",
     "build_hybrid_3dgs_showcase_gaussians",
+    "estimate_colmap_zup_euler_deg",
+    "load_3dgs_file",
     "load_3dgs_ply",
+    "load_3dgs_splat",
     "pack_gaussians_to_ctypes",
     "save_3dgs_ply",
+    "save_3dgs_splat",
+    "transform_gaussians",
+    "upload_3dgs_file",
     "upload_3dgs_ply",
     "upload_gaussians",
 ]

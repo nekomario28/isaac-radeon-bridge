@@ -29,6 +29,10 @@ layout(push_constant) uniform GsRasterPush {
     float exposure;
     uint maxEntries;
     uint flags;
+    uint atlasWidth;
+    uint atlasHeight;
+    uint vpOffX;
+    uint vpOffY;
 } uPush;
 
 const uint MAX_TILE_SPLATS = 2048u;
@@ -61,11 +65,14 @@ void main() {
     uint end = min(tileCursors[tileIdx], uPush.maxEntries);
     if (end <= start) return;
 
-    bool inBounds = (gid.x < uPush.outWidth && gid.y < uPush.outHeight);
+    uint gx = uPush.vpOffX + gid.x;
+    uint gy = uPush.vpOffY + gid.y;
+    bool inBounds = (gid.x < uPush.outWidth && gid.y < uPush.outHeight &&
+                     gx < uPush.atlasWidth && gy < uPush.atlasHeight);
     float usdDist = 0.0;
     if (inBounds) {
-        uint dx = min((gid.x * uPush.depthWidth) / uPush.outWidth, uPush.depthWidth - 1u);
-        uint dy = min((gid.y * uPush.depthHeight) / uPush.outHeight, uPush.depthHeight - 1u);
+        uint dx = min((gx * uPush.depthWidth) / uPush.atlasWidth, uPush.depthWidth - 1u);
+        uint dy = min((gy * uPush.depthHeight) / uPush.atlasHeight, uPush.depthHeight - 1u);
         usdDist = usdNormalDepth[dy * uPush.depthWidth + dx].w;
         if (isnan(usdDist) || isinf(usdDist) || usdDist <= 0.0) {
             usdDist = 1e5;
@@ -267,7 +274,7 @@ void main() {
     // Preserve unoccluded USD pixels bit-identically
     if (!inBounds || T > 0.9999) return;
 
-    uint outIdx = gid.y * uPush.outWidth + gid.x;
+    uint outIdx = gy * uPush.atlasWidth + gx;
     float effExp = max(uPush.exposure, 0.01);
     vec3 finalTm;
     if (T < 0.004) {

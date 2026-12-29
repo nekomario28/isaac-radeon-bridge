@@ -34,7 +34,7 @@ def test_code_xray_shader_push_constant_parity() -> None:
         ("radeon-pathtracer-gs-project.comp", 32),
         ("radeon-pathtracer-gs-prefix.comp", 16),
         ("radeon-pathtracer-gs-bin.comp", 16),
-        ("radeon-pathtracer-gs-raster.comp", 32),
+        ("radeon-pathtracer-gs-raster.comp", 48),
     ):
         assert by_name[name]["push_constant_bytes"] == sz and by_name[name]["push_parity_ok"] is True
 

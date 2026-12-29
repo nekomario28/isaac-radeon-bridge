@@ -87,7 +87,11 @@
       "usd_occlusion_rmse_srgb": 0.0,
       "bg_visible_l1_srgb": 128.51,
       "fg_translucent_l1_srgb": 49.16,
-      "clear_roundtrip_rmse_srgb": 0.008
+      "clear_roundtrip_rmse_srgb": 0.008,
+      "real2sim_bonsai_room_240k_720p_fps": 371.5,
+      "real2sim_bonsai_room_240k_720p_ms": 2.692,
+      "real2sim_bonsai_room_gs_ms": 1.012,
+      "real2sim_franka_lift_cm": 19.14
     },
     "smolvla_vcache_opt_b": {
       "value": "96.0 ms/step (5.83x faster vs 559.7 ms), peak VRAM 2.30 GB (-47% vs 4.33 GB), h264_vaapi VCN4",

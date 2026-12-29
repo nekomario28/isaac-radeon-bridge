@@ -19,6 +19,7 @@
 #   ./scripts/dev.sh usd-audit <p>  # Fast USD/MDL UV, GeomSubset & unhandled-param audit
 #   ./scripts/dev.sh gpu [--profile]# Fast (~4s) live RX GPU v8.0 probe (+ Vulkan timestamp profile)
 #   ./scripts/dev.sh 3dgs [--profile]# Live RX GPU v0.10.0 hybrid 3DGS + USD verification & bench
+#   ./scripts/dev.sh 3dgs-sim [args]# Live bonsai.ply + Franka Panda Isaac Lab Real-to-Sim demo
 #   ./scripts/dev.sh quality        # 256-SPP unbiased MC Ground-Truth PSNR + 1:1 region quality gate
 #   ./scripts/dev.sh kit            # Live Kit/Hydra regression probes (v73 + restir-gi + v7)
 #   ./scripts/dev.sh docker         # Ubuntu 24.04 portable plugin build (uses cached image)
@@ -91,7 +92,7 @@ case "$cmd" in
       pytest -q tests/
     fi
     if command -v ruff >/dev/null 2>&1; then
-      ruff check compat/ tests/ scripts/devtools/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/probe-pathtracer-3dgs.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py scripts/demo-isaaclab-lerobot-vla.py
+      ruff check compat/ tests/ scripts/devtools/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/probe-pathtracer-3dgs.py scripts/demo-isaaclab-3dgs-real2sim.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py scripts/demo-isaaclab-lerobot-vla.py
     fi
     clean_pyc
     ;;
@@ -103,7 +104,7 @@ case "$cmd" in
     "$ROOT/scripts/static-audit.sh"
     "$ROOT/scripts/verify-zluda-upstream-patch-series.sh"
     if command -v ruff >/dev/null 2>&1; then
-      ruff check compat/ tests/ scripts/devtools/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/probe-pathtracer-3dgs.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py scripts/demo-isaaclab-lerobot-vla.py
+      ruff check compat/ tests/ scripts/devtools/ scripts/probe-pathtracer-v8-rtxrt2.py scripts/probe-pathtracer-3dgs.py scripts/demo-isaaclab-3dgs-real2sim.py scripts/train-radeon-neural-denoiser.py scripts/verify-pathtracer-quality.py scripts/demo-isaaclab-lerobot-vla.py
     fi
     clean_pyc
     echo "DEV_AUDIT=PASS"
@@ -124,6 +125,14 @@ case "$cmd" in
       HD_RADEON_PROFILE=1 python3 -B "$ROOT/scripts/probe-pathtracer-3dgs.py" --profile "$@"
     else
       python3 -B "$ROOT/scripts/probe-pathtracer-3dgs.py" "$@"
+    fi
+    ;;
+  3dgs-sim)
+    "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" >/dev/null
+    if [[ "${1:-}" == "--profile" ]]; then
+      HD_RADEON_PROFILE=1 "$ROOT/scripts/run-isaaclab-radeon.sh" python -B "$ROOT/scripts/demo-isaaclab-3dgs-real2sim.py" "$@"
+    else
+      "$ROOT/scripts/run-isaaclab-radeon.sh" python -B "$ROOT/scripts/demo-isaaclab-3dgs-real2sim.py" "$@"
     fi
     ;;
   quality)

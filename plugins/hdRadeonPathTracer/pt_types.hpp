@@ -303,7 +303,7 @@ struct GsProjectPushConstants {
     uint32_t tilesY = 0;
     float maxRadiusPx = 256.0f;
     uint32_t hasSh1 = 0;
-    uint32_t pad0 = 0;
+    uint32_t viewIdx = 0xFFFFFFFFu;
 };
 static_assert(sizeof(GsProjectPushConstants) == 32);
 
@@ -332,8 +332,12 @@ struct GsRasterPushConstants {
     float exposure = 1.0f;
     uint32_t maxEntries = 0;
     uint32_t flags = 0;
+    uint32_t atlasWidth = 0;
+    uint32_t atlasHeight = 0;
+    uint32_t vpOffX = 0;
+    uint32_t vpOffY = 0;
 };
-static_assert(sizeof(GsRasterPushConstants) == 32);
+static_assert(sizeof(GsRasterPushConstants) == 48);
 
 struct TextureInput {
     uint32_t width = 1;

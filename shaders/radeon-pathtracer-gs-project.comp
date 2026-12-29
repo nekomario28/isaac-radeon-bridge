@@ -32,10 +32,19 @@ layout(std140, binding = 0, set = 0) uniform CameraParams {
     vec4 clipRange;
 } uCam;
 
+struct ViewCameraData {
+    mat4 invView;
+    mat4 invProj;
+    mat4 viewProj;
+    mat4 prevViewProj;
+    vec4 prevCamPos;
+};
+
 layout(std430, binding = 1, set = 0) readonly buffer GaussiansBuf { GaussianData gaussians[]; };
 layout(std430, binding = 2, set = 0) readonly buffer GaussianSh1Buf { vec4 gaussianSh1[]; };
 layout(std430, binding = 3, set = 0) writeonly buffer ProjectedBuf { ProjectedSplat projected[]; };
 layout(std430, binding = 4, set = 0) buffer TileCountsBuf { uint tileCounts[]; };
+layout(std430, binding = 5, set = 0) readonly buffer ViewCamerasBuf { ViewCameraData viewCameras[]; };
 
 layout(push_constant) uniform GsProjectPush {
     uint numGaussians;
@@ -45,7 +54,7 @@ layout(push_constant) uniform GsProjectPush {
     uint tilesY;
     float maxRadiusPx;
     uint hasSh1;
-    uint pad0;
+    uint viewIdx;
 } uPush;
 
 void cullSplat(uint gid) {
@@ -64,16 +73,19 @@ void main() {
         return;
     }
 
-    vec4 c = uCam.viewProj * vec4(pos, 1.0);
+    mat4 vInvView = (uPush.viewIdx != 0xFFFFFFFFu) ? viewCameras[uPush.viewIdx].invView : uCam.invView;
+    mat4 vViewProj = (uPush.viewIdx != 0xFFFFFFFFu) ? viewCameras[uPush.viewIdx].viewProj : uCam.viewProj;
+
+    vec4 c = vViewProj * vec4(pos, 1.0);
     bool isOrtho = ((uCam.counts.w & 8u) != 0u);
     if ((!isOrtho && c.w <= max(uCam.clipRange.x, 0.05)) || (isOrtho && abs(c.w) <= 1e-6)) {
         cullSplat(gid);
         return;
     }
 
-    vec3 camWorldPos = uCam.invView[3].xyz;
+    vec3 camWorldPos = vInvView[3].xyz;
     vec3 toPos = pos - camWorldPos;
-    float camDist = isOrtho ? dot(toPos, normalize(-uCam.invView[2].xyz)) : length(toPos);
+    float camDist = isOrtho ? dot(toPos, normalize(-vInvView[2].xyz)) : length(toPos);
     if (isnan(camDist) || isinf(camDist) ||
         camDist < max(uCam.clipRange.x, 0.01) || camDist > min(uCam.clipRange.y, 9.9e4)) {
         cullSplat(gid);
@@ -87,7 +99,7 @@ void main() {
     vec2 centerPx = vec2(u * float(uPush.outWidth), v * float(uPush.outHeight));
 
     // Exact 2x3 world-to-pixel Jacobian from rows 0, 1, 3 of viewProj
-    mat4 M = uCam.viewProj;
+    mat4 M = vViewProj;
     vec3 row0 = vec3(M[0][0], M[1][0], M[2][0]);
     vec3 row1 = vec3(M[0][1], M[1][1], M[2][1]);
     vec3 row3 = vec3(M[0][3], M[1][3], M[2][3]);

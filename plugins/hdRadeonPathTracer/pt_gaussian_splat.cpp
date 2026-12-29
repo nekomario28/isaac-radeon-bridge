@@ -86,6 +86,7 @@ void PathTracerEngine::initGaussianSplat(
                 {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                 {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                 {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             },
             1u,
             sizeof(GsProjectPushConstants),
@@ -188,7 +189,7 @@ bool PathTracerEngine::ensureGsTargets(uint32_t outW, uint32_t outH, uint32_t nu
     const uint32_t tilesY = (outH + 15u) / 16u;
     const uint32_t numTiles = tilesX * tilesY;
     const uint32_t numBlocks = (numTiles + 255u) / 256u;
-    const uint32_t wantMaxEntries = std::clamp<uint32_t>(numGaussians * 24u, 262144u, 8388608u);
+    const uint32_t wantMaxEntries = std::clamp<uint32_t>(numGaussians * 24u, 262144u, 16777216u);
 
     auto makeDevSsbo = [&](VkDeviceSize bytes) {
         return makeBuffer(
@@ -265,22 +266,23 @@ void PathTracerEngine::updateGsDescriptors() {
         gsProjBuf_.buffer == VK_NULL_HANDLE || gsTileCountsBuf_.buffer == VK_NULL_HANDLE ||
         gsTileOffsetsBuf_.buffer == VK_NULL_HANDLE || gsTileCursorsBuf_.buffer == VK_NULL_HANDLE ||
         gsBlockSumsBuf_.buffer == VK_NULL_HANDLE || gsTileEntriesBuf_.buffer == VK_NULL_HANDLE ||
-        camUbo_.buffer == VK_NULL_HANDLE || gbufNormalDepthBuf_.buffer == VK_NULL_HANDLE ||
-        outColorBuf_.buffer == VK_NULL_HANDLE) {
+        camUbo_.buffer == VK_NULL_HANDLE || viewCamerasBuf_.buffer == VK_NULL_HANDLE ||
+        gbufNormalDepthBuf_.buffer == VK_NULL_HANDLE || outColorBuf_.buffer == VK_NULL_HANDLE) {
         return;
     }
 
     // 1. gs-project
     {
-        std::array<VkDescriptorBufferInfo, 5> bis{{
+        std::array<VkDescriptorBufferInfo, 6> bis{{
             {camUbo_.buffer, 0, camUbo_.size},
             {gsDataBuf_.buffer, 0, gsDataBuf_.size},
             {gsSh1Buf_.buffer, 0, gsSh1Buf_.size},
             {gsProjBuf_.buffer, 0, gsProjBuf_.size},
             {gsTileCountsBuf_.buffer, 0, gsTileCountsBuf_.size},
+            {viewCamerasBuf_.buffer, 0, viewCamerasBuf_.size},
         }};
-        std::array<VkWriteDescriptorSet, 5> ws{};
-        for (uint32_t b = 0u; b < 5u; ++b) {
+        std::array<VkWriteDescriptorSet, 6> ws{};
+        for (uint32_t b = 0u; b < 6u; ++b) {
             ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[b].dstSet = gsProjectSet_;
             ws[b].dstBinding = b;
@@ -371,11 +373,16 @@ void PathTracerEngine::recordGaussianSplatPass(
         return;
     }
 
-    const uint32_t tilesX = (outW + 15u) / 16u;
-    const uint32_t tilesY = (outH + 15u) / 16u;
+    const bool multiView = (activeNumViews_ > 1u) && (activeTileW_ > 0u) && (activeTileH_ > 0u);
+    const uint32_t numViews = multiView ? activeNumViews_ : 1u;
+    const uint32_t viewW = multiView ? activeTileW_ : outW;
+    const uint32_t viewH = multiView ? activeTileH_ : outH;
+    const uint32_t tilesX = (viewW + 15u) / 16u;
+    const uint32_t tilesY = (viewH + 15u) / 16u;
     const uint32_t numTiles = tilesX * tilesY;
     const uint32_t numBlocks = (numTiles + 255u) / 256u;
     const uint32_t splatGroups = (gaussianCount_ + 255u) / 256u;
+    const uint32_t safeSetIdx = std::min<uint32_t>(depthSetIdx, 2u);
 
     auto computeBarrier = [&]() {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -388,98 +395,117 @@ void PathTracerEngine::recordGaussianSplatPass(
             0, 1, &mb, 0, nullptr, 0, nullptr);
     };
 
-    // Wait for upstream USD path-tracing / denoise / RR / TAAU / FXAA writes
-    computeBarrier();
+    for (uint32_t v = 0u; v < numViews; ++v) {
+        const bool recordTs = (v == numViews - 1u);
+        const uint32_t viewIdx = multiView ? v : 0xFFFFFFFFu;
+        const uint32_t vpOffX = multiView ? ((v % activeTileCols_) * viewW) : 0u;
+        const uint32_t vpOffY = multiView ? ((v / activeTileCols_) * viewH) : 0u;
 
-    // Clear per-tile counts
-    vkCmdFillBuffer(cmd_, gsTileCountsBuf_.buffer, 0, VkDeviceSize(numTiles) * sizeof(uint32_t), 0u);
-    {
-        VkMemoryBarrier tb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        tb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        tb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(
-            cmd_,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0, 1, &tb, 0, nullptr, 0, nullptr);
-    }
+        // Wait for upstream USD path-tracing / denoise / RR / TAAU / FXAA (or previous view) writes
+        {
+            VkMemoryBarrier fb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            fb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+            fb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 1, &fb, 0, nullptr, 0, nullptr);
+        }
 
-    // Pass 1: Project & count tile overlaps
-    {
-        GsProjectPushConstants pc{};
-        pc.numGaussians = gaussianCount_;
-        pc.outWidth = outW;
-        pc.outHeight = outH;
-        pc.tilesX = tilesX;
-        pc.tilesY = tilesY;
-        pc.maxRadiusPx = 256.0f;
-        pc.hasSh1 = gsHasSh1_ ? 1u : 0u;
-        pc.pad0 = 0u;
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsProjectPipeline_);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsProjectPipelineLayout_, 0, 1, &gsProjectSet_, 0, nullptr);
-        vkCmdPushConstants(cmd_, gsProjectPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd_, splatGroups, 1u, 1u);
-        tsRecord("gs_project", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    }
+        // Clear per-tile counts
+        vkCmdFillBuffer(cmd_, gsTileCountsBuf_.buffer, 0, VkDeviceSize(numTiles) * sizeof(uint32_t), 0u);
+        {
+            VkMemoryBarrier tb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            tb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            tb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &tb, 0, nullptr, 0, nullptr);
+        }
 
-    // Pass 2: 2-level Blelloch exclusive prefix sum
-    {
-        GsPrefixPushConstants pc{};
-        pc.numTiles = numTiles;
-        pc.maxEntries = gsMaxEntries_;
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsPrefixPipeline_);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsPrefixPipelineLayout_, 0, 1, &gsPrefixSet_, 0, nullptr);
+        // Pass 1: Project & count tile overlaps
+        {
+            GsProjectPushConstants pc{};
+            pc.numGaussians = gaussianCount_;
+            pc.outWidth = viewW;
+            pc.outHeight = viewH;
+            pc.tilesX = tilesX;
+            pc.tilesY = tilesY;
+            pc.maxRadiusPx = 256.0f;
+            pc.hasSh1 = gsHasSh1_ ? 1u : 0u;
+            pc.viewIdx = viewIdx;
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsProjectPipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsProjectPipelineLayout_, 0, 1, &gsProjectSet_, 0, nullptr);
+            vkCmdPushConstants(cmd_, gsProjectPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd_, splatGroups, 1u, 1u);
+            if (recordTs) tsRecord("gs_project", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
 
-        computeBarrier();
-        pc.mode = 0u;
-        vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd_, numBlocks, 1u, 1u);
+        // Pass 2: 2-level Blelloch exclusive prefix sum
+        {
+            GsPrefixPushConstants pc{};
+            pc.numTiles = numTiles;
+            pc.maxEntries = gsMaxEntries_;
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsPrefixPipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsPrefixPipelineLayout_, 0, 1, &gsPrefixSet_, 0, nullptr);
 
-        computeBarrier();
-        pc.mode = 1u;
-        vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd_, 1u, 1u, 1u);
+            computeBarrier();
+            pc.mode = 0u;
+            vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd_, numBlocks, 1u, 1u);
 
-        computeBarrier();
-        pc.mode = 2u;
-        vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd_, numBlocks, 1u, 1u);
-        tsRecord("gs_prefix", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    }
+            computeBarrier();
+            pc.mode = 1u;
+            vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd_, 1u, 1u, 1u);
 
-    // Pass 3: Bin (depthKey, splatIdx) into contiguous per-tile lists
-    {
-        computeBarrier();
-        GsBinPushConstants pc{};
-        pc.numGaussians = gaussianCount_;
-        pc.tilesX = tilesX;
-        pc.tilesY = tilesY;
-        pc.maxEntries = gsMaxEntries_;
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsBinPipeline_);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsBinPipelineLayout_, 0, 1, &gsBinSet_, 0, nullptr);
-        vkCmdPushConstants(cmd_, gsBinPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd_, splatGroups, 1u, 1u);
-        tsRecord("gs_bin", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    }
+            computeBarrier();
+            pc.mode = 2u;
+            vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd_, numBlocks, 1u, 1u);
+            if (recordTs) tsRecord("gs_prefix", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
 
-    // Pass 4: Tile-based front-to-back EWA rasterize & hybrid linear-HDR composite
-    {
-        computeBarrier();
-        const uint32_t safeSetIdx = std::min<uint32_t>(depthSetIdx, 2u);
-        GsRasterPushConstants pc{};
-        pc.outWidth = outW;
-        pc.outHeight = outH;
-        pc.depthWidth = std::max<uint32_t>(depthW, 1u);
-        pc.depthHeight = std::max<uint32_t>(depthH, 1u);
-        pc.tilesX = tilesX;
-        pc.exposure = exposure;
-        pc.maxEntries = gsMaxEntries_;
-        pc.flags = 0u;
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsRasterPipeline_);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsRasterPipelineLayout_, 0, 1, &gsRasterSets_[safeSetIdx], 0, nullptr);
-        vkCmdPushConstants(cmd_, gsRasterPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd_, tilesX, tilesY, 1u);
-        tsRecord("gs_raster", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        // Pass 3: Bin (depthKey, splatIdx) into contiguous per-tile lists
+        {
+            computeBarrier();
+            GsBinPushConstants pc{};
+            pc.numGaussians = gaussianCount_;
+            pc.tilesX = tilesX;
+            pc.tilesY = tilesY;
+            pc.maxEntries = gsMaxEntries_;
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsBinPipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsBinPipelineLayout_, 0, 1, &gsBinSet_, 0, nullptr);
+            vkCmdPushConstants(cmd_, gsBinPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd_, splatGroups, 1u, 1u);
+            if (recordTs) tsRecord("gs_bin", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
+
+        // Pass 4: Tile-based front-to-back EWA rasterize & hybrid linear-HDR composite
+        {
+            computeBarrier();
+            GsRasterPushConstants pc{};
+            pc.outWidth = viewW;
+            pc.outHeight = viewH;
+            pc.depthWidth = std::max<uint32_t>(depthW, 1u);
+            pc.depthHeight = std::max<uint32_t>(depthH, 1u);
+            pc.tilesX = tilesX;
+            pc.exposure = exposure;
+            pc.maxEntries = gsMaxEntries_;
+            pc.flags = 0u;
+            pc.atlasWidth = outW;
+            pc.atlasHeight = outH;
+            pc.vpOffX = vpOffX;
+            pc.vpOffY = vpOffY;
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsRasterPipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsRasterPipelineLayout_, 0, 1, &gsRasterSets_[safeSetIdx], 0, nullptr);
+            vkCmdPushConstants(cmd_, gsRasterPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd_, tilesX, tilesY, 1u);
+            if (recordTs) tsRecord("gs_raster", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
     }
 }
 

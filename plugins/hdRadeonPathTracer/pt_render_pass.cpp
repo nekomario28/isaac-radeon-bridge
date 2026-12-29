@@ -263,8 +263,10 @@ void PathTracerEngine::renderPass(
     if (useRayRecon) {
         ensureRrTargets(width, height);
     }
-    if (gaussianCount_ > 0u && gsReady_ && !useOidn && activeNumViews_ <= 1u) {
-        if (ensureGsTargets(width, height, gaussianCount_)) {
+    if (gaussianCount_ > 0u && gsReady_ && !useOidn) {
+        const uint32_t gsViewW = (activeNumViews_ > 1u && activeTileW_ > 0u) ? activeTileW_ : width;
+        const uint32_t gsViewH = (activeNumViews_ > 1u && activeTileH_ > 0u) ? activeTileH_ : height;
+        if (ensureGsTargets(gsViewW, gsViewH, gaussianCount_)) {
             updateGsDescriptors();
         }
     }
@@ -947,7 +949,7 @@ void PathTracerEngine::renderPass(
     }
 
     // Pass 4 (Optional, 0 overhead when gaussianCount_ == 0): Native Tile-Based 3DGS Hybrid Compositing
-    if (gaussianCount_ > 0u && gsReady_ && !useOidn && activeNumViews_ <= 1u) {
+    if (gaussianCount_ > 0u && gsReady_ && !useOidn) {
         const uint32_t gsDepthSetIdx = useRayRecon ? (1u + rrPar) : 0u;
         const uint32_t gsDepthW = useRayRecon ? width : traceW;
         const uint32_t gsDepthH = useRayRecon ? height : traceH;
