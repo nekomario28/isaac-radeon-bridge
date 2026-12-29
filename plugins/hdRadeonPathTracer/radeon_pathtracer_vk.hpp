@@ -171,6 +171,42 @@ public:
     void setRestirSpecEnabled(bool enabled) { restirSpecEnabled_ = enabled; }
     bool neuralWmmaSupported() const { return coopMatrixSupported_; }
 
+    struct PassTiming {
+        const char* name;
+        double gpuMs;
+    };
+    void setGpuProfileEnabled(bool enabled) { gpuProfileEnabled_ = enabled; }
+    bool gpuProfileEnabled() const { return gpuProfileEnabled_; }
+    const std::vector<PassTiming>& lastPassTimings() const { return lastPassTimings_; }
+    double lastGpuTotalMs() const { return lastGpuTotalMs_; }
+    std::string formatPassTimingsJson() const {
+        std::string out;
+        out.reserve(512);
+        char buf[160];
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "{\"gpu_total_ms\":%.4f,\"wall_ms\":%.4f,\"ts_period_ns\":%.3f,\"passes\":[",
+            lastGpuTotalMs_,
+            stats_.lastRenderMs,
+            static_cast<double>(timestampPeriodNs_));
+        out += buf;
+        for (size_t i = 0; i < lastPassTimings_.size(); ++i) {
+            if (i > 0) out += ",";
+            const double pct = (lastGpuTotalMs_ > 1e-6) ? (100.0 * lastPassTimings_[i].gpuMs / lastGpuTotalMs_) : 0.0;
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "{\"name\":\"%s\",\"ms\":%.4f,\"pct\":%.1f}",
+                lastPassTimings_[i].name,
+                lastPassTimings_[i].gpuMs,
+                pct);
+            out += buf;
+        }
+        out += "]}";
+        return out;
+    }
+
     float renderScale() const { return renderScale_; }
     bool sceneReady() const { return sceneReady_; }
 
@@ -316,6 +352,12 @@ private:
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
+    static constexpr uint32_t kMaxTimestampQueries = 64u;
+    VkQueryPool tsQueryPool_ = VK_NULL_HANDLE;
+    float timestampPeriodNs_ = 0.0f;
+    bool gpuProfileEnabled_ = false;
+    std::vector<PassTiming> lastPassTimings_;
+    double lastGpuTotalMs_ = 0.0;
 
     VkDescriptorSetLayout descriptorLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.devtools import code_xray, exp_tracker, shader_lab, upstream_diff_watch
+from scripts.devtools import code_xray, dev_ops, exp_tracker, shader_lab, sync_receipts, upstream_diff_watch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -141,3 +141,66 @@ def test_exp_tracker_record_list_diff_best(tmp_path: Path) -> None:
     by_m = {row["metric"]: row for row in d["rows"]}
     assert by_m["psnr"]["delta"] == 1.7
     assert by_m["lap8"]["delta"] == -1.67
+
+
+def test_code_xray_slice_and_map() -> None:
+    hits = code_xray.slice_symbol("scripts/devtools/dev_ops.py", "filter_output", REPO_ROOT, max_lines=60)
+    assert len(hits) == 1
+    assert hits[0]["name"] == "filter_output"
+    assert "def filter_output(" in hits[0]["code"]
+
+    rmap = code_xray.repo_map("scripts/devtools", REPO_ROOT, top_n=10)
+    assert rmap["total_files"] >= 6
+    assert rmap["total_lines"] > 1000
+    assert any(e["path"].endswith("dev_ops.py") for e in rmap["largest_files"])
+
+
+def test_dev_ops_quiet_filter_check_planner_and_brief() -> None:
+    raw = (
+        "MESA_VK_DEVICE_SELECT=1002:747e!\n"
+        "I: Initializing Version 2.74.0\n"
+        "UserWarning: Flash Efficient attention on Current AMD GPU is still experimental.\n"
+        "  attn_output = scaled_dot_product_attention(\n"
+        "DEV_AUDIT=PASS\n"
+    )
+    kept, dropped = dev_ops.filter_output(raw, exit_code=0)
+    assert dropped == 4
+    assert kept == ["DEV_AUDIT=PASS"]
+
+    plan = dev_ops.plan_checks_for_files(
+        ["shaders/radeon-pathtracer-taau.comp", "README.md", "scripts/devtools/dev_ops.py"],
+        root=REPO_ROOT,
+    )
+    step_names = [n for n, _ in plan]
+    assert "shaders-compile" in step_names
+    assert "shader-xray" in step_names
+    assert "receipt-sync" in step_names
+    assert "pytest" in step_names
+    assert "ruff" in step_names
+
+    brief = dev_ops.build_brief(REPO_ROOT)
+    assert len(brief.splitlines()) <= 35
+    assert "warehouse_full_fps" in brief
+
+
+def test_sync_receipts_check_and_apply_roundtrip(tmp_path: Path) -> None:
+    # Live repo check must pass cleanly
+    live = sync_receipts.run_sync(REPO_ROOT, apply=False)
+    assert live["spans_matched"] >= 2
+    assert live["drift_count"] == 0
+
+    # Drift detection + apply roundtrip on synthetic doc
+    rec_dir = tmp_path / "benchmarks"
+    rec_dir.mkdir()
+    (rec_dir / "receipts.json").write_text(
+        json.dumps({"updated": "2026-12-29", "receipts": {"k": {"value": "100 FPS"}}, "rendered_blocks": {"b": "NEW"}}),
+        encoding="utf-8",
+    )
+    doc = tmp_path / "README.md"
+    doc.write_text("Intro <!-- RECEIPT:b -->OLD<!-- /RECEIPT -->\n", encoding="utf-8")
+    r_check = sync_receipts.run_sync(tmp_path, files=["README.md"], apply=False)
+    assert r_check["drift_count"] == 1
+    r_apply = sync_receipts.run_sync(tmp_path, files=["README.md"], apply=True)
+    assert r_apply["drift_count"] == 1
+    assert "<!-- RECEIPT:b -->NEW<!-- /RECEIPT -->" in doc.read_text(encoding="utf-8")
+    assert sync_receipts.run_sync(tmp_path, files=["README.md"], apply=False)["drift_count"] == 0

@@ -13,7 +13,9 @@ Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **
   <sub>Live unedited capture on AMD Radeon RX 7800 XT (Linux): official Omniverse <code>full_warehouse.usd</code> (3,471 MDL materials), 16× Unitree Go2 quadrupeds (6.38M tris), and 16× Franka Panda arms (2.17M tris) running under Newton CUDA Graphs + clean-room Vulkan Ray-Query path tracing.</sub>
 </p>
 
+<!-- RECEIPT:hero_kpi_row -->
 | **54.8 FPS** | **302,811 steps/s** | **485 / 485 Kernels** | **~10 sec Setup** |
+<!-- /RECEIPT -->
 |---|---|---|---|
 | Official `full_warehouse.usd` (`realtime`, RX 7800 XT) | Unmodified Isaac Lab RL (`8,192` envs, CUDA Graphs ON) | Stock PhysX 5 GPU (`17/17` Isaac Sim 6.2.0 gates PASS) | Prebuilt Ubuntu 24.04 & Arch bundles + Docker |
 
@@ -98,7 +100,7 @@ isaacsim
 isaac-python path/to/your_script.py
 ```
 
-For **official NVIDIA Isaac Lab v3.1.0** (or `ISAACLAB_TAG=v3.0.0`) kitless RL & visuomotor/VLA training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap`, then `./scripts/run-isaaclab-radeon.sh demo-vla all` for the 1-command LeRobot ACT demo or `--bootstrap-lerobot` + `demo-vla all --policy smolvla --wrist-cam` for official LeRobot `v3.0` Parquet+MP4 + **SmolVLA 450M** fine-tuning & closed-loop evaluation (**`16/16 = 100%`** RX 7800 XT, `4.33 GB` peak VRAM; see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)). Pre-trained Radeon checkpoints on Hugging Face: [`isaac-radeon-franka-smolvla-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo) · [`isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo) · [`isaac-radeon-wmma-denoiser`](https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser).
+For **official NVIDIA Isaac Lab v3.1.0** (or `ISAACLAB_TAG=v3.0.0`) kitless RL & visuomotor/VLA training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap`, then `./scripts/run-isaaclab-radeon.sh demo-vla all` for the 1-command LeRobot ACT demo or `--bootstrap-lerobot` + `demo-vla all --policy smolvla --wrist-cam` for official LeRobot `v3.0` Parquet+MP4 + **SmolVLA 450M** fine-tuning & closed-loop evaluation (**`16/16 = 100%`** RX 7800 XT, `4.33 GB` peak VRAM; see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)). Pre-trained Radeon checkpoints on Hugging Face: <!-- RECEIPT:hf_models_inline -->[`isaac-radeon-franka-smolvla-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo) · [`isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo) · [`isaac-radeon-wmma-denoiser`](https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser)<!-- /RECEIPT -->.
 
 ---
 

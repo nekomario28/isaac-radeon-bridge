@@ -369,6 +369,21 @@ void PathTracerEngine::renderPass(
     const auto t0 = std::chrono::steady_clock::now();
 
     beginCmd();
+    const bool doGpuProfile = gpuProfileEnabled_ && (tsQueryPool_ != VK_NULL_HANDLE) && (timestampPeriodNs_ > 0.0f);
+    std::array<const char*, kMaxTimestampQueries> tsLabels{};
+    uint32_t tsCount = 0u;
+    auto tsRecord = [&](const char* label, VkPipelineStageFlagBits stage) {
+        if (doGpuProfile && tsCount < kMaxTimestampQueries) {
+            vkCmdWriteTimestamp(cmd_, stage, tsQueryPool_, tsCount);
+            tsLabels[tsCount] = label;
+            ++tsCount;
+        }
+    };
+    if (doGpuProfile) {
+        vkCmdResetQueryPool(cmd_, tsQueryPool_, 0u, kMaxTimestampQueries);
+        tsRecord("__frame_start__", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    }
+
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -394,6 +409,7 @@ void PathTracerEngine::renderPass(
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rcResolvePipelineLayout_, 0, 1, &rcResolveSet_, 0, nullptr);
         vkCmdPushConstants(cmd_, rcResolvePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rcpc), &rcpc);
         vkCmdDispatch(cmd_, (kRadianceCacheEntries + 255u) / 256u, 1u, 1u);
+        tsRecord("rc_reset", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
         VkMemoryBarrier rmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         rmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -496,15 +512,18 @@ void PathTracerEngine::renderPass(
             }
         }
 
+        tsRecord("wf_bounces", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         wfBarrier(false);
         // Stage 6: Per-Pixel Split-NRD Resolve, Temporal Reprojection & Radiance Cache Deposit
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfResolvePipeline_);
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wfResolvePipelineLayout_, 0, 1, &wfResolveSets_[parity], 0, nullptr);
         vkCmdDispatch(cmd_, gx, gy, 1u);
+        tsRecord("wf_resolve", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     } else {
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[parity], 0, nullptr);
         vkCmdDispatch(cmd_, gx, gy, 1u);
+        tsRecord("megakernel_trace", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
     // Pass 1.2: Resolve World-Space Spatiotemporal Radiance Hash-Grid Cache (EMA + eviction)
@@ -527,6 +546,7 @@ void PathTracerEngine::renderPass(
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rcResolvePipelineLayout_, 0, 1, &rcResolveSet_, 0, nullptr);
         vkCmdPushConstants(cmd_, rcResolvePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rcpc), &rcpc);
         vkCmdDispatch(cmd_, (kRadianceCacheEntries + 255u) / 256u, 1u, 1u);
+        tsRecord("rc_resolve", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
     // Pass 1.5: Spatiotemporal ReSTIR-GI Spatial Reuse (Jacobian + Visibility-Aware Pairwise MIS)
@@ -559,6 +579,7 @@ void PathTracerEngine::renderPass(
         vkCmdPushConstants(
             cmd_, giSpatialPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gpc), &gpc);
         vkCmdDispatch(cmd_, gx, gy, 1u);
+        tsRecord("restir_gi_spatial", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
     // Pass 1.6: Spatiotemporal Specular ReSTIR (Roughness-Adaptive GGX Glossy Reflection Reuse)
@@ -585,6 +606,7 @@ void PathTracerEngine::renderPass(
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, specResPipelineLayout_, 0, 1, &specResSets_[parity], 0, nullptr);
         vkCmdPushConstants(cmd_, specResPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
         vkCmdDispatch(cmd_, gx, gy, 1u);
+        tsRecord("restir_spec", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
     // Pass 2: Hybrid Cascaded Split-NRD Pre-Filter (5 passes: step=1,2,4,8,16 -> denoisePing/SpecPing;
@@ -633,6 +655,7 @@ void PathTracerEngine::renderPass(
                 cmd_, denoisePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             vkCmdDispatch(cmd_, gx, gy, 1u);
         }
+        tsRecord("svgf_atrous", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
     // Pass 2b: Vulkan GPU Real-Time Neural Denoiser (RDNA3/4 VK_KHR_cooperative_matrix WMMA or RDNA2 ALU)
@@ -668,6 +691,7 @@ void PathTracerEngine::renderPass(
         } else {
             vkCmdDispatch(cmd_, gx, gy, 1u);
         }
+        tsRecord(useNeuralWmma ? "neural_wmma" : "neural_alu", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         neuralHasPrev_ = true;
         neuralParity_ ^= 1u;
     }
@@ -744,6 +768,7 @@ void PathTracerEngine::renderPass(
         ppc.mode = 5u;
         vkCmdPushConstants(cmd_, postPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
         vkCmdDispatch(cmd_, gx, gy, 1u);
+        tsRecord("post_fx", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
         hdrSrcIdx = 3; // downstream TAAU / FXAA / readback consumes postOutBuf_
     }
@@ -780,6 +805,7 @@ void PathTracerEngine::renderPass(
         vkCmdPushConstants(
             cmd_, taauPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tpc), &tpc);
         vkCmdDispatch(cmd_, outGx, outGy, 1u);
+        tsRecord("taau", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         taauHasPrev_ = true;
         taauParity_ ^= 1u;
     } else if (useFxaa || usePostFx) {
@@ -808,6 +834,7 @@ void PathTracerEngine::renderPass(
         vkCmdPushConstants(
             cmd_, aaPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
         vkCmdDispatch(cmd_, outGx, outGy, 1u);
+        tsRecord("fxaa_upscale", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
     // Fast GPU-packed Float16Vec4 readback ONLY when CPU readback is requested
@@ -892,6 +919,7 @@ void PathTracerEngine::renderPass(
             VkBuffer dstGiBuf = (parity == 0u) ? spatialGiReservoirsBuf_.buffer : prevGiReservoirsBuf_.buffer;
             vkCmdCopyBuffer(cmd_, curGiReservoirsBuf_.buffer, dstGiBuf, 1, &giReg);
         }
+        tsRecord("readback_copy", VK_PIPELINE_STAGE_TRANSFER_BIT);
     }
 
     VkMemoryBarrier mbOut{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -903,6 +931,30 @@ void PathTracerEngine::renderPass(
         VK_PIPELINE_STAGE_HOST_BIT,
         0, 1, &mbOut, 0, nullptr, 0, nullptr);
     submitCmd();
+
+    if (doGpuProfile && tsCount >= 2u) {
+        std::array<uint64_t, kMaxTimestampQueries> ticks{};
+        const VkResult qrc = vkGetQueryPoolResults(
+            device_,
+            tsQueryPool_,
+            0u,
+            tsCount,
+            tsCount * sizeof(uint64_t),
+            ticks.data(),
+            sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        lastPassTimings_.clear();
+        if (qrc == VK_SUCCESS) {
+            const double nsToMs = static_cast<double>(timestampPeriodNs_) * 1e-6;
+            lastPassTimings_.reserve(tsCount - 1u);
+            for (uint32_t i = 1u; i < tsCount; ++i) {
+                const uint64_t dt = (ticks[i] >= ticks[i - 1u]) ? (ticks[i] - ticks[i - 1u]) : 0u;
+                lastPassTimings_.push_back(PassTiming{tsLabels[i], static_cast<double>(dt) * nsToMs});
+            }
+            const uint64_t totalDt = (ticks[tsCount - 1u] >= ticks[0]) ? (ticks[tsCount - 1u] - ticks[0]) : 0u;
+            lastGpuTotalMs_ = static_cast<double>(totalDt) * nsToMs;
+        }
+    }
 
     const size_t nPix = size_t(width) * size_t(height);
     const size_t nTracePix = size_t(traceW) * size_t(traceH);

@@ -211,6 +211,9 @@ int rpt_get_stats_v2(
     float* out_render_scale,
     int32_t* out_is_integrated_gpu);
 
+int rpt_set_profile_enabled(void* handle, int enabled);
+int rpt_get_pass_timings_json(void* handle, char* out_buf, uint32_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

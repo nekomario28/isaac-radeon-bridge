@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "updated": "2026-12-29",
+  "hardware": "AMD Radeon RX 7800 XT (16 GiB, RDNA3 gfx1101, Linux, Mesa RADV + ROCm)",
+  "receipts": {
+    "warehouse_full_fps": {
+      "value": "54.8 FPS",
+      "scene": "full_warehouse.usd (3,471 MDL, 131 tex)",
+      "preset": "realtime (0.67x, 2 SPP, 4 bounces, 1047x580)",
+      "isaac_sim": "6.2.0 GA"
+    },
+    "warehouse_digital_twin_fps": {
+      "value": "48.7 FPS",
+      "scene": "small_warehouse_digital_twin.usd (100 MDL, 125 tex)",
+      "preset": "realtime (0.67x, 2 SPP, 4 bounces, 1047x580)",
+      "isaac_sim": "6.2.0 GA"
+    },
+    "isaaclab_cartpole_steps_s": {
+      "value": "302,811 steps/s",
+      "envs": 8192,
+      "cuda_graph": true,
+      "isaac_lab": "v3.0.0 / v3.1.0"
+    },
+    "physx5_kernels": {
+      "value": "485 / 485 Kernels",
+      "modules": "61/61",
+      "regression_gates": "17/17"
+    },
+    "wmma_denoiser_v2": {
+      "value": "167.5 FPS (warehouse) / 209.6 FPS (robotics) @ 960x540 TAAU",
+      "params": 2128,
+      "bytes_fp16": 4256,
+      "noise_reduction_vs_1spp": "21.41x",
+      "lap_vs_atrous_pct": "-24.8%",
+      "flicker_vs_atrous_pct": "-17.3%",
+      "wmma_alu_rmse": "0.0601 / 255",
+      "hf_url": "https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser"
+    },
+    "franka_act_demo": {
+      "value": "16/16 = 100%",
+      "mean_lift_cm": 16.53,
+      "infer_ms_8env": 2.8,
+      "params": 749465,
+      "hf_url": "https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo"
+    },
+    "franka_smolvla_demo": {
+      "value": "16/16 = 100%",
+      "params_total": "450M",
+      "params_trainable": "99.9M",
+      "peak_vram_gb": 4.33,
+      "mean_lift_cm": 15.22,
+      "infer_ms_8env": 19.31,
+      "hf_url": "https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo"
+    }
+  },
+  "rendered_blocks": {
+    "hero_kpi_row": "| **54.8 FPS** | **302,811 steps/s** | **485 / 485 Kernels** | **~10 sec Setup** |",
+    "hf_models_inline": "[`isaac-radeon-franka-smolvla-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo) · [`isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo) · [`isaac-radeon-wmma-denoiser`](https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser)"
+  }
+}

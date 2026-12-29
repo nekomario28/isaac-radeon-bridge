@@ -188,3 +188,11 @@ def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
 
     # Neural denoiser modes never eagerly initialize or fall back to CPU OIDN
     assert 'denoiserMode_ == "neural"' in vk_src
+
+    # Hardware Vulkan per-pass GPU timestamp profiler (zero-overhead when disabled)
+    capi_h = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_capi.h").read_text(encoding="utf-8")
+    capi_cpp = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
+    assert "vkCmdWriteTimestamp(" in vk_src
+    assert "tsQueryPool_" in vk_src
+    assert "rpt_get_pass_timings_json" in capi_h and "rpt_get_pass_timings_json" in capi_cpp
+    assert "rpt_set_profile_enabled" in capi_h and "rpt_set_profile_enabled" in capi_cpp

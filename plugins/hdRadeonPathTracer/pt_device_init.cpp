@@ -382,6 +382,9 @@ void PathTracerEngine::init(
     stats_.isIntegratedGpu = isIntegratedApu_;
     vkGetPhysicalDeviceMemoryProperties(physical_, &memProps_);
 
+    VkPhysicalDeviceProperties devProps{};
+    vkGetPhysicalDeviceProperties(physical_, &devProps);
+
     uint32_t qc = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_, &qc, nullptr);
     std::vector<VkQueueFamilyProperties> qs(qc);
@@ -393,6 +396,9 @@ void PathTracerEngine::init(
         }
     }
     if (queueFamily_ == UINT32_MAX) throw std::runtime_error("no Vulkan compute queue");
+    if (qs[queueFamily_].timestampValidBits > 0u && devProps.limits.timestampPeriod > 0.0f) {
+        timestampPeriodNs_ = devProps.limits.timestampPeriod;
+    }
 
     std::vector<const char*> requiredExts = {
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
@@ -479,6 +485,15 @@ void PathTracerEngine::init(
 
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     check(vkCreateFence(device_, &fi, nullptr, &fence_), "vkCreateFence");
+
+    if (timestampPeriodNs_ > 0.0f) {
+        VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpi.queryCount = kMaxTimestampQueries;
+        if (vkCreateQueryPool(device_, &qpi, nullptr, &tsQueryPool_) != VK_SUCCESS) {
+            tsQueryPool_ = VK_NULL_HANDLE;
+        }
+    }
 
     // Descriptor layout: 0=TLAS, 1..9=SSBO, 10=UBO, 11=SSBO, 12=bindless sampler2D[1024], 13..41=SSBO
     std::array<VkDescriptorSetLayoutBinding, 42> bindings{};
@@ -744,6 +759,9 @@ void PathTracerEngine::init(
     stats_.renderScale = renderScale_;
     blasCompactionEnabled_ =
         isaac_radeon::envBool("ISAAC_RADEON_PT_BLAS_COMPACTION", blasCompactionEnabled_, "PT_VK");
+    gpuProfileEnabled_ =
+        isaac_radeon::envBool("HD_RADEON_PROFILE", false, "PT_VK") ||
+        isaac_radeon::envBool("ISAAC_RADEON_PT_PROFILE", false, "PT_VK");
     if (isaac_radeon_trace_path()) {
         char escDev[192], escBdf[48], extra[512];
         isaac_radeon_json_escape(deviceName_.c_str(), escDev, sizeof(escDev));
@@ -894,6 +912,7 @@ void PathTracerEngine::cleanup() {
     if (pipelineLayout_) vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
     if (descriptorPool_) vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
     if (descriptorLayout_) vkDestroyDescriptorSetLayout(device_, descriptorLayout_, nullptr);
+    if (tsQueryPool_) { vkDestroyQueryPool(device_, tsQueryPool_, nullptr); tsQueryPool_ = VK_NULL_HANDLE; }
     if (fence_) vkDestroyFence(device_, fence_, nullptr);
     if (commandPool_) vkDestroyCommandPool(device_, commandPool_, nullptr);
     vkDestroyDevice(device_, nullptr);

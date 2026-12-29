@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 from collections import defaultdict
@@ -546,6 +547,78 @@ def _cmd_env(args: argparse.Namespace) -> int:
     return 0
 
 
+def slice_symbol(
+    rel_file: str,
+    symbol_query: str,
+    root: Path = REPO_ROOT,
+    *,
+    context: int = 2,
+    max_lines: int = 220,
+) -> list[dict[str, Any]]:
+    """Extract exact line-bounded definitions for `symbol_query` in `rel_file` (zero full-file reads)."""
+    p = (root / rel_file) if not Path(rel_file).is_absolute() else Path(rel_file)
+    if not p.is_file():
+        raise FileNotFoundError(f"File not found: {rel_file}")
+    rel = str(p.resolve().relative_to(root.resolve())) if p.resolve().is_relative_to(root.resolve()) else str(p)
+    ext = p.suffix.lower()
+    lang = "py" if ext == ".py" else ("glsl" if ext in (".comp", ".glsl", ".vert", ".frag") else "cpp")
+    rows = index_symbols(symbol_query, root, lang=lang, subpath=rel, limit=20)
+    # Prefer exact name match if present
+    exact = [r for r in rows if r["name"].lower() == symbol_query.lower() or r["name"].lower().endswith(f".{symbol_query.lower()}")]
+    chosen = exact if exact else rows
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    out: list[dict[str, Any]] = []
+    for r in chosen[:5]:
+        s0 = max(1, int(r["start"]) - context)
+        e0 = min(len(lines), int(r["end"]) + context)
+        truncated = (e0 - s0 + 1) > max_lines
+        if truncated:
+            e0 = s0 + max_lines - 1
+        snippet = "\n".join(f"{i:5d} | {lines[i - 1]}" for i in range(s0, e0 + 1))
+        out.append(
+            {
+                "path": rel,
+                "name": r["name"],
+                "kind": r["kind"],
+                "start": s0,
+                "end": e0,
+                "total_symbol_lines": r["lines"],
+                "truncated": truncated,
+                "code": snippet,
+            }
+        )
+    return out
+
+
+def repo_map(subpath: str = "", root: Path = REPO_ROOT, *, top_n: int = 25) -> dict[str, Any]:
+    """Return a compact structural map (largest files + symbol counts) under `subpath`."""
+    exts = {".py", ".cpp", ".hpp", ".c", ".h", ".comp", ".glsl", ".sh"}
+    base = root / subpath if subpath else root
+    entries: list[dict[str, Any]] = []
+    skip_dirs = {".git", "_deps", ".dev-runs", "__pycache__", "build", "dist", "node_modules"}
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            if p.suffix.lower() not in exts:
+                continue
+            rel = str(p.relative_to(root))
+            n_lines = sum(1 for _ in p.open("rb"))
+            entries.append({"path": rel, "lines": n_lines, "ext": p.suffix.lower()})
+    entries.sort(key=lambda x: x["lines"], reverse=True)
+    by_dir: dict[str, int] = {}
+    for e in entries:
+        top_dir = e["path"].split("/", 1)[0] if "/" in e["path"] else "."
+        by_dir[top_dir] = by_dir.get(top_dir, 0) + e["lines"]
+    return {
+        "subpath": subpath or ".",
+        "total_files": len(entries),
+        "total_lines": sum(e["lines"] for e in entries),
+        "lines_by_dir": dict(sorted(by_dir.items(), key=lambda kv: kv[1], reverse=True)),
+        "largest_files": entries[:top_n],
+    }
+
+
 def _cmd_symbols(args: argparse.Namespace) -> int:
     rows = index_symbols(args.query, REPO_ROOT, lang=args.lang, subpath=args.path, limit=args.limit)
     if args.json:
@@ -554,6 +627,35 @@ def _cmd_symbols(args: argparse.Namespace) -> int:
         print(f"=== Symbols matching {args.query!r} ({len(rows)} hits) ===")
         for r in rows:
             print(f"  {r['kind']:7s} {r['name']:44s} {r['path']}:{r['start']}-{r['end']} ({r['lines']} ln)")
+    return 0
+
+
+def _cmd_slice(args: argparse.Namespace) -> int:
+    hits = slice_symbol(args.file, args.symbol, REPO_ROOT, context=args.context, max_lines=args.max_lines)
+    if args.json:
+        print(json.dumps(hits, indent=2))
+        return 0 if hits else 1
+    if not hits:
+        print(f"No symbol matching {args.symbol!r} in {args.file}", file=sys.stderr)
+        return 1
+    for h in hits:
+        trunc = " [TRUNCATED]" if h["truncated"] else ""
+        print(f"=== {h['path']}:{h['start']}-{h['end']} ({h['kind']} {h['name']}, {h['total_symbol_lines']} ln){trunc} ===")
+        print(h["code"])
+    return 0
+
+
+def _cmd_map(args: argparse.Namespace) -> int:
+    rep = repo_map(args.path, REPO_ROOT, top_n=args.top)
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return 0
+    print(f"=== Repo Map ({rep['subpath']}: {rep['total_files']} files, {rep['total_lines']:,} lines) ===")
+    dir_summary = "  ".join(f"{k}={v:,}" for k, v in list(rep["lines_by_dir"].items())[:8])
+    print(f"By dir: {dir_summary}")
+    print(f"Top {len(rep['largest_files'])} largest files:")
+    for e in rep["largest_files"]:
+        print(f"  {e['lines']:5d}  {e['path']}")
     return 0
 
 
@@ -601,6 +703,20 @@ def build_parser() -> argparse.ArgumentParser:
     py.add_argument("--limit", type=int, default=60)
     py.add_argument("--json", action="store_true")
     py.set_defaults(func=_cmd_symbols)
+
+    psl = sub.add_parser("slice", help="Extract exact line-bounded definition of a symbol without reading whole file")
+    psl.add_argument("file", help="Repo-relative path to Python/C++/GLSL file")
+    psl.add_argument("symbol", help="Symbol name or substring")
+    psl.add_argument("--context", type=int, default=2)
+    psl.add_argument("--max-lines", type=int, default=220)
+    psl.add_argument("--json", action="store_true")
+    psl.set_defaults(func=_cmd_slice)
+
+    pm = sub.add_parser("map", help="Compact 1-screen structural map of files & line counts")
+    pm.add_argument("path", nargs="?", default="")
+    pm.add_argument("--top", type=int, default=20)
+    pm.add_argument("--json", action="store_true")
+    pm.set_defaults(func=_cmd_map)
 
     pi = sub.add_parser("isaaclab-api", help="Audit Isaac Lab v3.0->v3.2 deprecated/removed API usage")
     pi.add_argument("-v", "--verbose", action="store_true")

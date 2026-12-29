@@ -592,4 +592,21 @@ int rpt_get_stats_v2(
     return 1;
 }
 
+int rpt_set_profile_enabled(void* handle, int enabled) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng) return 0;
+    eng->setGpuProfileEnabled(enabled != 0);
+    return 1;
+}
+
+int rpt_get_pass_timings_json(void* handle, char* out_buf, uint32_t out_cap) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng || !out_buf || out_cap == 0u) return 0;
+    const std::string j = eng->formatPassTimingsJson();
+    const size_t n = std::min<size_t>(j.size(), static_cast<size_t>(out_cap - 1u));
+    std::memcpy(out_buf, j.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int>(n);
+}
+
 } // extern "C"

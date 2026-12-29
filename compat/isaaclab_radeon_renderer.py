@@ -353,6 +353,12 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_int32),
         ]
         lib.rpt_get_stats_v2.restype = ctypes.c_int
+    if hasattr(lib, "rpt_set_profile_enabled"):
+        lib.rpt_set_profile_enabled.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.rpt_set_profile_enabled.restype = ctypes.c_int
+    if hasattr(lib, "rpt_get_pass_timings_json"):
+        lib.rpt_get_pass_timings_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        lib.rpt_get_pass_timings_json.restype = ctypes.c_int
     return lib
 
 

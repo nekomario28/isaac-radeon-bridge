@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
 import sys
 from pathlib import Path
@@ -82,11 +83,19 @@ def main() -> int:
     ap.add_argument("--save-dir", type=Path, default=None)
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
+    ap.add_argument("--profile", action="store_true", help="Enable Vulkan vkCmdWriteTimestamp per-pass GPU breakdown")
     args = ap.parse_args()
 
     so_path = args.plugin_dir / "libradeon_pathtracer_engine.so"
     lib = ctypes.CDLL(str(so_path))
     bound = bind_rpt_core_api(lib)
+    has_gpu_profile = hasattr(lib, "rpt_get_pass_timings_json") and hasattr(lib, "rpt_set_profile_enabled")
+    if has_gpu_profile:
+        lib.rpt_set_profile_enabled.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.rpt_set_profile_enabled.restype = ctypes.c_int
+        lib.rpt_get_pass_timings_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        lib.rpt_get_pass_timings_json.restype = ctypes.c_int
+    profile_results: dict[str, dict] = {}
     required = {
         "rpt_create", "rpt_destroy", "rpt_device_name", "rpt_upload_scene",
         "rpt_render_frame", "rpt_render_frame_aovs", "rpt_reset_accumulation", "rpt_get_stats",
@@ -167,6 +176,22 @@ def main() -> int:
             crop = rgb[args.height // 8 : args.height // 2, args.width // 6 : 5 * args.width // 6]
             lap = float(np.abs(4 * crop[1:-1, 1:-1] - crop[:-2, 1:-1] - crop[2:, 1:-1] - crop[1:-1, :-2] - crop[1:-1, 2:]).mean())
             print(f"{label:32s} | {dev} | {avg_ms:6.2f} ms ({1000.0/avg_ms:5.1f} FPS) | mean={rgb.mean():6.2f} | lap={lap:5.2f}", flush=True)
+            if args.profile and has_gpu_profile:
+                lib.rpt_set_profile_enabled(eng, 1)
+                lib.rpt_render_frame(
+                    eng, args.width, args.height,
+                    inv_v.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    inv_p.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    vp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    1, bounces, 1.0, denoise, 0, 0,
+                )
+                jbuf = ctypes.create_string_buffer(4096)
+                n = lib.rpt_get_pass_timings_json(eng, jbuf, 4096)
+                if n > 0:
+                    pdata = json.loads(jbuf.value.decode("utf-8"))
+                    profile_results[label] = pdata
+                    parts = "  ".join(f"{p['name']}={p['ms']:.2f}ms({p['pct']:.0f}%)" for p in pdata.get("passes", []))
+                    print(f"    [GPU {pdata.get('gpu_total_ms', 0.0):.2f} ms] {parts}", flush=True)
             if args.save_dir and png_name:
                 from PIL import Image
                 Image.fromarray(out[:, :, :3]).save(args.save_dir / png_name)
@@ -253,6 +278,8 @@ def main() -> int:
     assert wf_mk_psnr >= 28.0 and wf_img.mean() > 140.0 and wf_wmma_img.mean() > 140.0, (
         f"Wavefront physical parity regression: PSNR={wf_mk_psnr:.2f} dB, mean={wf_img.mean():.2f}"
     )
+    if args.profile and profile_results:
+        print(f"HD_RADEON_GPU_PROFILE={json.dumps(profile_results, sort_keys=True)}", flush=True)
     print("PATHTRACER_V8_RTXRT2=PASS")
     return 0
 

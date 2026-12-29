@@ -6,13 +6,17 @@
 # Usage:
 #   ./scripts/dev.sh build          # Incremental shader + C++ build (zero USD warning spam)
 #   ./scripts/dev.sh shaders [args] # Sub-second parallel GLSL->SPIR-V compile + spirv-val
+#   ./scripts/dev.sh check [args]   # Git-diff driven smart fast verification (~1-4s)
+#   ./scripts/dev.sh quiet <cmd...> # Noise-filtered runner -> full log in .dev-runs/logs/
+#   ./scripts/dev.sh brief          # Ultra-dense <=35-line cold-start repo briefing
+#   ./scripts/dev.sh sync-docs ...  # Check/apply benchmarks/receipts.json -> docs SSOT
 #   ./scripts/dev.sh test [args...] # Offline pytest + ruff (auto-cleans __pycache__)
-#   ./scripts/dev.sh audit          # Full offline suite: pytest + static-audit + ruff + ZLUDA verify
-#   ./scripts/dev.sh xray [args...] # Cross-language shader/env/symbol/IsaacLab API x-ray
+#   ./scripts/dev.sh audit          # Full offline suite: pytest + static-audit + ruff + ZLUDA + receipts
+#   ./scripts/dev.sh xray [args...] # Cross-language shader/env/symbol/slice/map/IsaacLab API x-ray
 #   ./scripts/dev.sh shader-lab ... # Cached-GT GPU bench, moving-cam flicker, and 4-panel A/B sheets
 #   ./scripts/dev.sh upstream ...   # Isaac Lab v3.2 / Isaac Sim 7.0 / ZLUDA PR drift watchdog
 #   ./scripts/dev.sh exp [args...]  # Local gitignored experiment ledger (record/list/diff/best)
-#   ./scripts/dev.sh gpu            # Fast (~4s) live RX GPU v8.0 RTX-RT 2.0 probe (no Kit boot!)
+#   ./scripts/dev.sh gpu [--profile]# Fast (~4s) live RX GPU v8.0 probe (+ Vulkan timestamp profile)
 #   ./scripts/dev.sh quality        # 256-SPP unbiased MC Ground-Truth PSNR + 1:1 region quality gate
 #   ./scripts/dev.sh kit            # Live Kit/Hydra regression probes (v73 + restir-gi + v7)
 #   ./scripts/dev.sh docker         # Ubuntu 24.04 portable plugin build (uses cached image)
@@ -44,6 +48,18 @@ case "$cmd" in
   shaders)
     python3 -B "$ROOT/scripts/devtools/shader_lab.py" compile "$@"
     ;;
+  check)
+    python3 -B "$ROOT/scripts/devtools/dev_ops.py" check "$@"
+    ;;
+  quiet)
+    python3 -B "$ROOT/scripts/devtools/dev_ops.py" quiet "$@"
+    ;;
+  brief)
+    python3 -B "$ROOT/scripts/devtools/dev_ops.py" brief "$@"
+    ;;
+  sync-docs)
+    python3 -B "$ROOT/scripts/devtools/sync_receipts.py" "$@"
+    ;;
   xray)
     python3 -B "$ROOT/scripts/devtools/code_xray.py" "$@"
     ;;
@@ -72,6 +88,7 @@ case "$cmd" in
     clean_pyc
     pytest -q tests/
     python3 -B "$ROOT/scripts/devtools/code_xray.py" shaders --check
+    python3 -B "$ROOT/scripts/devtools/sync_receipts.py" --check
     "$ROOT/scripts/static-audit.sh"
     "$ROOT/scripts/verify-zluda-upstream-patch-series.sh"
     if command -v ruff >/dev/null 2>&1; then
@@ -82,7 +99,12 @@ case "$cmd" in
     ;;
   gpu)
     "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" >/dev/null
-    python3 -B "$ROOT/scripts/probe-pathtracer-v8-rtxrt2.py" "$@"
+    if [[ "${1:-}" == "--profile" ]]; then
+      shift
+      HD_RADEON_PROFILE=1 python3 -B "$ROOT/scripts/probe-pathtracer-v8-rtxrt2.py" --profile "$@"
+    else
+      python3 -B "$ROOT/scripts/probe-pathtracer-v8-rtxrt2.py" "$@"
+    fi
     ;;
   quality)
     "$ROOT/scripts/ensure-hd-radeon-pathtracer.sh" >/dev/null
@@ -106,6 +128,6 @@ case "$cmd" in
     echo "PYCACHE_CLEAN=OK"
     ;;
   *)
-    sed -n '6,20p' "$0"
+    sed -n '6,24p' "$0"
     ;;
 esac
