@@ -172,21 +172,33 @@ cameras rendered by `RadeonPathTracerRendererCfg`:
     for batched views (the engine applies it to a single view only); without the denoiser the frames are not usable
     at these sample counts.
 
-## One-Command LeRobot Visuomotor Policy (ACT) Closed-Loop Demo
+## One-Command LeRobot Visuomotor Policy (ACT & Official SmolVLA 450M) Closed-Loop Demo
 
-To run an end-to-end vision-to-action manipulation pipeline (collection → LeRobot v2.1-compatible dataset → pure ROCm PyTorch ACT training → held-out RGB-only closed-loop evaluation → optional Hugging Face bundle export) on AMD Radeon Linux with zero NVIDIA GPU and zero Kit:
+To run an end-to-end vision-to-action manipulation pipeline (collection → `.npz` or official LeRobot `v3.0` Parquet+MP4 dataset → pure ROCm PyTorch ACT or official `lerobot/smolvla_base` fine-tuning → held-out closed-loop evaluation → optional Hugging Face bundle export) on AMD Radeon Linux with zero NVIDIA GPU and zero Kit:
 
 ```bash
-# Full end-to-end pipeline (collect -> train -> eval -> optional video/HF bundle):
+# Fast builtin ROCm ACT (749K params, no extra deps beyond --bootstrap):
 ./scripts/run-isaaclab-radeon.sh demo-vla all --save-video /tmp/isaaclab-lerobot-vla.mp4
 
-# Or evaluate the pre-trained RX 7800 XT checkpoint directly from Hugging Face:
-#   https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo
-./scripts/run-isaaclab-radeon.sh demo-vla eval --ckpt /path/to/model.pt --eval-batches 2
+# Official LeRobot v3.0 (Parquet + SVT-AV1 MP4) + Eye-in-Hand Wrist Cam + SmolVLA 450M fine-tuning:
+./scripts/run-isaaclab-radeon.sh --bootstrap-lerobot
+./scripts/run-isaaclab-radeon.sh demo-vla all --policy smolvla --wrist-cam --save-video /tmp/isaaclab-smolvla.mp4
+
+# Or evaluate a pre-trained RX 7800 XT checkpoint directly from Hugging Face:
+#   ACT:     https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo
+#   SmolVLA: https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo
+./scripts/run-isaaclab-radeon.sh demo-vla eval --ckpt /path/to/ckpt --eval-batches 2
 ```
 
-- **Zero privileged object pose:** the trained `VisuomotorACTPolicy` (`SpatialSoftmax2d` + 8×8 2D spatial-token Action-Chunking Transformer, `749,465` params) receives **only** the live Vulkan Path Tracer `128×128` RGB stream (`RadeonPathTracerRendererCfg` with `neural-wmma` + `taau` + `radiance_cache="on"`) and 9-DoF Franka joint positions.
-- **Measured RX 7800 XT receipt (`2026-12-28`, Isaac Lab `v3.1.0`, Newton CUDA Graphs ON, ACT Temporal Ensembling):**
-  - `collect`: `128/128` (`100.0%`) smooth cosine-interpolated Franka Panda cube lifts (`10,240` frames, `mean_final_z = 0.592 m`).
-  - `train`: `160` epochs (`bfloat16` AMP on `torch 2.11.0+rocm7.1`), `loss 1.1795 → 0.0181` in `280.84 s`.
-  - `eval`: **`16/16` (`100.0%`)** held-out closed-loop RGB-only lift success (`8/8` + `8/8`, `mean_lift_delta = +16.53 cm`, `2.80 ms` / 8-env batch = `0.35 ms/env`), visually verified in `docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png` and published (with 720p30 1.0x real-time MP4) at [`nekomario28/isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo).
+- **ROCm-safe optional installer (`--bootstrap-lerobot`):** pins the exact installed `torch==<ver>+rocm*` wheel via constraints before installing `lerobot[smolvla,dataset]` and `pyarrow`, keeping `--bootstrap` light and never overwriting ROCm PyTorch.
+- **Zero-extra-VRAM Eye-in-Hand Wrist Camera (`--wrist-cam`):** renders `observation.images.wrist` (`128×128`) rigidly attached to `panda_hand` by reusing the existing `RadeonPathTracerRenderer` batched Vulkan atlas (`rpt_render_batch`), with zero extra `TiledCameraCfg` or render-target allocation.
+- **Zero privileged object pose:** both policies receive **only** live Vulkan Path Tracer `128×128` RGB stream(s) (`RadeonPathTracerRendererCfg` with `neural-wmma` + `taau` + `radiance_cache="on"`), 9-DoF Franka joint positions, and (for SmolVLA) the natural-language task prompt.
+- **Measured RX 7800 XT receipts (Isaac Lab `v3.1.0`, Newton CUDA Graphs ON, `torch 2.11.0+rocm7.1`):**
+  - **Official LeRobot SmolVLA 450M + Wrist Cam (`2026-12-29`, `demo-vla all --policy smolvla --wrist-cam`):**
+    - `collect`: `128/128` (`100.0%`) lifts (`10,240` frames, `59.72 s`), exported via official `LeRobotDataset` `v3.0` (Parquet + SVT-AV1 MP4, `observation.images.top` + `observation.images.wrist`).
+    - `train`: fine-tuned official `lerobot/smolvla_base` (`450,046,176` total / `99,880,992` trainable expert params) for `2,000` steps (`bs=16`, `lr=2e-4`, `chunk_size=20`, `bfloat16` AMP + ROCm AOTriton Flash Attention): `loss 2.0749 → 0.0183` in `1,119.48 s` (`559.7 ms/step`, **`4.33 GB` peak VRAM**).
+    - `eval`: **`16/16` (`100.0%`)** held-out closed-loop vision+language lift success (`8/8` + `8/8`, `mean_lift_delta = +15.22 cm`, `19.31 ms` / 8-env step = `2.41 ms/env`), visually verified in `docs/assets/isaaclab-smolvla-closed-loop-rx7800xt.png` and published (with `model.safetensors`, processors, tokenizer, and 720p30 `replay.mp4`) at [`nekomario28/isaac-radeon-franka-smolvla-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo).
+  - **Builtin ROCm ACT (`2026-12-28`, `demo-vla all`, `749,465` params, ACT Temporal Ensembling):**
+    - `collect`: `128/128` (`100.0%`) lifts (`10,240` frames, `mean_final_z = 0.592 m`).
+    - `train`: `160` epochs (`bfloat16` AMP), `loss 1.1795 → 0.0181` in `280.84 s`.
+    - `eval`: **`16/16` (`100.0%`)** held-out closed-loop RGB-only lift success (`8/8` + `8/8`, `mean_lift_delta = +16.53 cm`, `2.80 ms` / 8-env batch = `0.35 ms/env`), published at [`nekomario28/isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo).

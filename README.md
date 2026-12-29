@@ -37,29 +37,33 @@ Run **NVIDIA Isaac Sim 6.2.0** (GUI Editor, **Vulkan Hardware Path Tracing**, **
 |---|---|
 | ![Anisotropic metal, backlit SSS, dual-lobe clearcoat, and Charlie sheen on RX 7800 XT](docs/assets/radeon-pathtracer-mdl-advanced-rx7800xt.png) | ![MaterialX multi-hop node graph, Multi-UV st0/st1 OpenPBR, and UDIM 4-tile lookup on RX 7800 XT](docs/assets/radeon-pathtracer-v72-materialx-udim-rx7800xt.png) |
 
-| Kitless Isaac Lab v3.1 + LeRobot ACT Policy (`16/16 = 100%` RGB-Only Closed-Loop Lift, [HF Model](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo)) | Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (4-AOV Zero-Copy) |
+| Kitless Isaac Lab v3.1 + Official SmolVLA 450M (`16/16 = 100%` Top+Wrist Closed-Loop Lift, [HF Model](https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo)) | Kitless Isaac Lab v3.1 + LeRobot ACT Policy (`16/16 = 100%` RGB-Only Closed-Loop Lift, [HF Model](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo)) |
 |---|---|
-| ![Kitless Isaac Lab v3.1 + LeRobot ACT closed-loop RGB-only Franka cube lift on RX 7800 XT](docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png) | ![Kitless Isaac Lab v3.0.0 RadeonPathTracerRenderer 4-AOV showcase on RX 7800 XT](docs/assets/isaaclab-radeon-pathtracer-renderer-rx7800xt.png) |
+| ![Kitless Isaac Lab v3.1 + Official SmolVLA 450M Top+Wrist closed-loop Franka cube lift on RX 7800 XT](docs/assets/isaaclab-smolvla-closed-loop-rx7800xt.png) | ![Kitless Isaac Lab v3.1 + LeRobot ACT closed-loop RGB-only Franka cube lift on RX 7800 XT](docs/assets/isaaclab-lerobot-vla-closed-loop-rx7800xt.png) |
 
-| Multi-Camera Zero-Copy Vision-RL (`4 cams × 5 AOVs`, ROCm CNN) | 16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`convexDecomposition` vs `triangleMesh`) |
+| Kitless Isaac Lab v3.0.0 `RadeonPathTracerRenderer` (4-AOV Zero-Copy) | Multi-Camera Zero-Copy Vision-RL (`4 cams × 5 AOVs`, ROCm CNN) |
 |---|---|
-| ![4-camera zero-copy Vision-RL over HdRadeonPathTracer v7.1 on RX 7800 XT](docs/assets/multicam-zerocopy-vision-rl-rx7800xt.png) | ![16-env PhysX 5 GPU complex-mesh manipulation RL on RX 7800 XT](docs/assets/physx-mesh-manipulation-rl-rx7800xt.png) |
+| ![Kitless Isaac Lab v3.0.0 RadeonPathTracerRenderer 4-AOV showcase on RX 7800 XT](docs/assets/isaaclab-radeon-pathtracer-renderer-rx7800xt.png) | ![4-camera zero-copy Vision-RL over HdRadeonPathTracer v7.1 on RX 7800 XT](docs/assets/multicam-zerocopy-vision-rl-rx7800xt.png) |
 
-| Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.94 s`) | 24-Light Animated Warehouse (`2 SPP` + ReSTIR-DI + Split SVGF) |
+| 16-Env PhysX 5 GPU Complex-Mesh Manipulation RL (`convexDecomposition` vs `triangleMesh`) | Textured + Normal-Mapped HDRI Lab (`128 SPP` + OIDN, `0.94 s`) |
 |---|---|
-| ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) | ![24-light animated warehouse with spatiotemporal ReSTIR-DI on RX 7800 XT](docs/assets/radeon-pathtracer-v5-warehouse-24lights-2spp.png) |
+| ![16-env PhysX 5 GPU complex-mesh manipulation RL on RX 7800 XT](docs/assets/physx-mesh-manipulation-rl-rx7800xt.png) | ![Textured normal-mapped HDRI showcase on RX 7800 XT](docs/assets/radeon-pathtracer-v2-textured-hdri-rx7800xt.png) |
 
-| Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) | Robotics Lab Manipulator (`1.12 s` — 128 SPP + OIDN) |
+| 24-Light Animated Warehouse (`2 SPP` + ReSTIR-DI + Split SVGF) | Studio Optics (`1.33 s` — Chrome, Glass, Gold + OIDN) |
 |---|---|
-| ![Studio optics showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) | ![Robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) |
+| ![24-light animated warehouse with spatiotemporal ReSTIR-DI on RX 7800 XT](docs/assets/radeon-pathtracer-v5-warehouse-24lights-2spp.png) | ![Studio optics showcase on RX 7800 XT](docs/assets/radeon-pathtracer-studio-rx7800xt.png) |
 
-| Multi-Physics `step 75` (Hydra Storm + Newton) | Storm `ShadowAPI` ON + Normal Map |
+| Robotics Lab Manipulator (`1.12 s` — 128 SPP + OIDN) | Multi-Physics `step 75` (Hydra Storm + Newton) |
 |---|---|
-| ![Step 75](docs/assets/showcase-multiphysics-step75.png) | ![Shadows ON](docs/assets/storm-shadows-on-normal-map.png) |
+| ![Robotics manipulator showcase on RX 7800 XT](docs/assets/radeon-pathtracer-robot-rx7800xt.png) | ![Step 75](docs/assets/showcase-multiphysics-step75.png) |
 
-| Storm `ShadowAPI` OFF | Sun Rotated (`+38° → -38°`) |
+| Storm `ShadowAPI` ON + Normal Map | Storm `ShadowAPI` OFF |
 |---|---|
-| ![Shadows OFF](docs/assets/storm-shadows-off.png) | ![Sun rotated](docs/assets/storm-shadows-sun-rotated.png) |
+| ![Shadows ON](docs/assets/storm-shadows-on-normal-map.png) | ![Shadows OFF](docs/assets/storm-shadows-off.png) |
+
+| Sun Rotated (`+38° → -38°`) | |
+|---|---|
+| ![Sun rotated](docs/assets/storm-shadows-sun-rotated.png) | |
 
 </details>
 
@@ -94,7 +98,7 @@ isaacsim
 isaac-python path/to/your_script.py
 ```
 
-For **official NVIDIA Isaac Lab v3.1.0** (or `ISAACLAB_TAG=v3.0.0`) kitless RL & visuomotor training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap`, then `./scripts/run-isaaclab-radeon.sh demo-vla all` for the 1-command LeRobot ACT closed-loop pick-and-lift demo (`16/16` RX 7800 XT; see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)). Pre-trained Radeon checkpoints on Hugging Face: [`isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo) · [`isaac-radeon-wmma-denoiser`](https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser).
+For **official NVIDIA Isaac Lab v3.1.0** (or `ISAACLAB_TAG=v3.0.0`) kitless RL & visuomotor/VLA training on Radeon, run `./scripts/run-isaaclab-radeon.sh --bootstrap`, then `./scripts/run-isaaclab-radeon.sh demo-vla all` for the 1-command LeRobot ACT demo or `--bootstrap-lerobot` + `demo-vla all --policy smolvla --wrist-cam` for official LeRobot `v3.0` Parquet+MP4 + **SmolVLA 450M** fine-tuning & closed-loop evaluation (**`16/16 = 100%`** RX 7800 XT, `4.33 GB` peak VRAM; see [`docs/ISAACLAB_ON_RADEON.md`](docs/ISAACLAB_ON_RADEON.md)). Pre-trained Radeon checkpoints on Hugging Face: [`isaac-radeon-franka-smolvla-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo) · [`isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo) · [`isaac-radeon-wmma-denoiser`](https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser).
 
 ---
 

@@ -70,6 +70,36 @@ class TestIsaacLabLeRobotVla(unittest.TestCase):
             out_eval = model(rgb, st)
         self.assertEqual(tuple(out_eval.shape), (4, 12, 8))
 
+    def test_visuomotor_act_policy_two_camera_wrist_fusion(self) -> None:
+        mod = _load_vla_module()
+        cfg = mod.PolicyConfig(
+            img_size=64, state_dim=9, action_dim=8, chunk_size=10, d_model=64, nhead=4, num_layers=1, use_wrist_cam=True
+        )
+        model = mod.VisuomotorACTPolicy(cfg)
+        top = torch.rand(3, 3, 64, 64)
+        wrist = torch.rand(3, 3, 64, 64)
+        st = torch.randn(3, 9)
+
+        model.train()
+        out = model(top, st, state_drop_prob=0.5, wrist_nchw=wrist)
+        self.assertEqual(tuple(out.shape), (3, 10, 8))
+        self.assertTrue(bool(torch.isfinite(out).all()))
+        out.pow(2).mean().backward()
+        self.assertIsNotNone(model.wrist_cam_emb.grad)
+        self.assertTrue(bool(torch.isfinite(model.wrist_cam_emb.grad).all()))
+
+    def test_look_at_glsl_batch_handles_degenerate_up_without_singular_matrix(self) -> None:
+        mod = _load_vla_module()
+        eyes = np.array([[0.5, 0.0, 0.6], [0.4, 0.1, 0.5]], dtype=np.float64)
+        targets = np.array([[0.5, 0.0, 0.4], [0.4, 0.1, 0.3]], dtype=np.float64)
+        ups = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        inv_vs, inv_ps, vps = mod._look_at_glsl_zup_batch(eyes, targets, ups, 128, 128)
+        self.assertEqual(inv_vs.shape, (2, 16))
+        self.assertEqual(inv_ps.shape, (2, 16))
+        self.assertEqual(vps.shape, (2, 16))
+        self.assertTrue(np.all(np.isfinite(inv_vs)))
+        self.assertTrue(np.all(np.isfinite(vps)))
+
     def test_lerobot_dataset_roundtrip_and_cpu_training(self) -> None:
         mod = _load_vla_module()
         rng = np.random.default_rng(7)
@@ -130,6 +160,95 @@ class TestIsaacLabLeRobotVla(unittest.TestCase):
             self.assertEqual(cfg_json["policy_type"], "visuomotor_act")
             self.assertIn("100.0%", (hf_dir / "README.md").read_text(encoding="utf-8"))
 
+    def test_wrist_cam_npz_and_parquet_dataset_roundtrip(self) -> None:
+        mod = _load_vla_module()
+        rng = np.random.default_rng(11)
+        episodes = []
+        for _ in range(2):
+            t_len = 6
+            episodes.append(
+                {
+                    "observation.images.top": rng.integers(0, 256, size=(t_len, 32, 32, 3), dtype=np.uint8),
+                    "observation.images.wrist": rng.integers(0, 256, size=(t_len, 32, 32, 3), dtype=np.uint8),
+                    "observation.state": rng.normal(size=(t_len, 9)).astype(np.float32),
+                    "action": rng.normal(size=(t_len, 8)).astype(np.float32),
+                    "cube_init_xy": np.array([0.45, -0.02], dtype=np.float32),
+                    "final_cube_z": 0.58,
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 1) NPZ with wrist cam
+            npz_dir = tmp_path / "ds_npz"
+            info_npz = mod.save_lerobot_dataset(npz_dir, episodes, fps=30, dataset_format="npz")
+            self.assertIn("observation.images.wrist", info_npz["features"])
+            loaded_npz, _, _ = mod.load_lerobot_dataset(npz_dir)
+            self.assertEqual(len(loaded_npz), 2)
+            self.assertEqual(loaded_npz[0]["observation.images.wrist"].shape, (6, 32, 32, 3))
+
+            # 2) Official LeRobot Parquet+MP4 (or pyarrow fallback if lerobot absent)
+            try:
+                import pyarrow  # noqa: F401
+                has_parquet = True
+            except ImportError:
+                has_parquet = False
+            if has_parquet:
+                lr_dir = tmp_path / "ds_lerobot"
+                info_lr = mod.save_lerobot_dataset(lr_dir, episodes, fps=30, dataset_format="lerobot")
+                self.assertEqual(info_lr["total_episodes"], 2)
+                self.assertEqual(info_lr["total_frames"], 12)
+                self.assertTrue(list((lr_dir / "data").rglob("*.parquet")))
+                loaded_lr, _, _ = mod.load_lerobot_dataset(lr_dir)
+                self.assertEqual(len(loaded_lr), 2)
+                self.assertEqual(loaded_lr[0]["observation.images.top"].shape, (6, 32, 32, 3))
+                self.assertEqual(loaded_lr[0]["observation.images.wrist"].shape, (6, 32, 32, 3))
+
+    def test_export_hf_bundle_smolvla_directory_layout(self) -> None:
+        mod = _load_vla_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sm_dir = tmp_path / "smolvla_ckpt"
+            (sm_dir / "tokenizer").mkdir(parents=True)
+            (sm_dir / "config.json").write_text(json.dumps({"type": "smolvla", "chunk_size": 20}), encoding="utf-8")
+            (sm_dir / "model.safetensors").write_bytes(b"stub")
+            (sm_dir / "policy_preprocessor.json").write_text("{}", encoding="utf-8")
+            (sm_dir / "policy_postprocessor.json").write_text("{}", encoding="utf-8")
+            (sm_dir / "tokenizer" / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (sm_dir / "train_metrics.json").write_text(
+                json.dumps(
+                    {
+                        "policy_type": "smolvla",
+                        "pretrained_base": "lerobot/smolvla_base",
+                        "total_params": 450046176,
+                        "trainable_params": 99880992,
+                        "train_steps": 1200,
+                        "batch_size": 16,
+                        "chunk_size": 20,
+                        "peak_vram_gb": 4.32,
+                        "use_wrist_cam": True,
+                        "first_loss": 0.8,
+                        "final_loss": 0.03,
+                        "train_s": 600.0,
+                        "device_name": "AMD Radeon RX 7800 XT",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            hf_dir = tmp_path / "hf_smolvla"
+            exp = mod.export_hf_bundle(
+                sm_dir,
+                hf_dir,
+                eval_metrics={"held_out_episodes": 16, "success_count": 15, "success_rate": 0.9375, "mean_lift_delta_m": 0.16, "policy_infer_ms": 42.0},
+                repo_id="nekomario28/isaac-radeon-franka-smolvla-demo",
+            )
+            self.assertIn("model.safetensors", exp["files"])
+            self.assertTrue((hf_dir / "tokenizer" / "tokenizer.json").is_file())
+            readme = (hf_dir / "README.md").read_text(encoding="utf-8")
+            self.assertIn("library_name: lerobot", readme)
+            self.assertIn("lerobot/smolvla_base", readme)
+            self.assertIn("93.8%", readme)
+
     def test_cli_arg_parser_subcommands_and_flags(self) -> None:
         mod = _load_vla_module()
         ap = mod._build_arg_parser()
@@ -141,6 +260,13 @@ class TestIsaacLabLeRobotVla(unittest.TestCase):
         self.assertTrue(a2.all)
         self.assertEqual(a2.export_hf_dir, Path("/tmp/hf"))
         self.assertTrue(a2.no_temporal_ensemble)
+        a3 = ap.parse_args(
+            ["all", "--policy", "smolvla", "--wrist-cam", "--format", "lerobot", "--train-steps", "800"]
+        )
+        self.assertEqual(a3.policy, "smolvla")
+        self.assertTrue(a3.wrist_cam)
+        self.assertEqual(a3.format, "lerobot")
+        self.assertEqual(a3.train_steps, 800)
 
 
 if __name__ == "__main__":

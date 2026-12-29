@@ -7,6 +7,14 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.2.0-rc.14+release.52805.02189a84.gl` (official 6.2.0 GA standalone) and Isaac Lab `v3.0.0` + `v3.1.0` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-29 — Official LeRobot `v3.0` Parquet+MP4, Eye-in-Hand Wrist Camera & Official `SmolVLA` 450M ROCm Fine-Tuning + Closed-Loop Eval)
+
+- **1-Command Official LeRobot SmolVLA 450M Pipeline (`./scripts/run-isaaclab-radeon.sh --bootstrap-lerobot` + `demo-vla all --policy smolvla --wrist-cam`)**: **`ISAACLAB_LEROBOT_VLA_VERIFY=PASS`** (zero NVIDIA GPU, zero Kit, zero privileged object pose):
+  - **ROCm-safe optional bootstrap (`--bootstrap-lerobot`)**: pins the exact installed `torch==2.11.0+rocm7.1` wheel via constraints while installing `lerobot[smolvla,dataset]==0.7.1` + `pyarrow==27.0.0` (matching `torchvision==0.26.0+rocm7.1`), keeping base `--bootstrap` light and ROCm PyTorch untouched.
+  - **Eye-in-Hand Wrist Camera (`--wrist-cam`) + Official LeRobot `v3.0` Dataset (`--format lerobot`)**: rigidly attached `panda_hand` wrist camera reusing the existing `RadeonPathTracerRenderer` batched Vulkan atlas (`rpt_render_batch`, zero extra VRAM), collecting **`128/128` (`100.0%`)** lifts (`10,240` frames, `59.72 s`) via official `LeRobotDataset.create` / `add_frame` / `save_episode` / `finalize` (Parquet + SVT-AV1 MP4 for `observation.images.top` & `observation.images.wrist`).
+  - **ROCm Fine-Tuning (`lerobot/smolvla_base`, `450,046,176` total / `99,880,992` trainable action-expert params)**: `2,000` steps (`bs=16`, `lr=2e-4`, `chunk_size=20`, `bfloat16` AMP + `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1`): **`loss 2.0749 → 0.0183`** in `1,119.48 s` (`559.7 ms/step`), **`peak_vram = 4.33 GB`** on RX 7800 XT.
+  - **Held-Out Closed-Loop Vision+Language Evaluation**: **`16/16 = 100.0%` lift success** (`8/8` + `8/8`, `mean_lift_delta = +15.22 cm`, `19.31 ms` / 8-env step = `2.41 ms/env`), visually verified with dual Top+Wrist PiP in 720p30 MP4 and `docs/assets/isaaclab-smolvla-closed-loop-rx7800xt.png`, published at [`nekomario28/isaac-radeon-franka-smolvla-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo).
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-29 — Developer Efficiency Toolkit, Isaac Lab `v3.2` Kitless Readiness & WMMA Neural Denoiser v2)
 
 - **Internal Developer Efficiency Toolkit (`scripts/devtools/` via `./scripts/dev.sh`)**:

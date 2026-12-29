@@ -12,7 +12,7 @@ dev.sh [build | shaders | test | audit | xray | shader-lab | upstream | exp | gp
 docker-isaac.sh [isaac-sim.sh | isaac-python ...]
 setup-radeon-env.sh [--doctor | --report | --install-deps | --bootstrap | --install-rocm-torch]
 run-radeon-regression-suite.sh [--offline | --quick | --full | --only G1,G2 | --list]
-run-isaaclab-radeon.sh [--bootstrap | --verify | --verify-vision | --verify-pathtracer | demo-vla | train ...]
+run-isaaclab-radeon.sh [--bootstrap | --bootstrap-lerobot | --verify | --verify-vision | --verify-pathtracer | demo-vla | train ...]
 run-isaac-radeon.sh [--with-cpu-provider] [--with-ros2]
 port/static_checks.py --isaac DIR --bridge .   # GPU-free Isaac Sim release porting suite (see scripts/port/README.md)
 ```

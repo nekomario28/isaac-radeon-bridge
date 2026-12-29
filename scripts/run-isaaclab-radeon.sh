@@ -31,6 +31,7 @@ usage() {
   cat <<'EOF'
 Usage:
   ./scripts/run-isaaclab-radeon.sh --bootstrap
+  ./scripts/run-isaaclab-radeon.sh --bootstrap-lerobot
   ./scripts/run-isaaclab-radeon.sh --verify
   ./scripts/run-isaaclab-radeon.sh --verify-vision
   ./scripts/run-isaaclab-radeon.sh --verify-pathtracer
@@ -149,6 +150,55 @@ bootstrap_isaaclab() {
   echo "ISAACLAB_BOOTSTRAP=PASS dir=$ISAACLAB_DIR venv=$ISAACLAB_VENV"
 }
 
+bootstrap_lerobot() {
+  if [[ ! -x "$ISAACLAB_VENV/bin/python" ]]; then
+    echo "Isaac Lab environment not bootstrapped yet. Run: $0 --bootstrap" >&2
+    exit 3
+  fi
+
+  # Pin the EXACT currently installed ROCm PyTorch wheel inside the venv so installing
+  # lerobot[smolvla,dataset] + pyarrow never overwrites ROCm torch with PyPI CUDA torch.
+  local installed_torch rocm_tag rocm_index
+  installed_torch="$("$ISAACLAB_VENV/bin/python" -c 'import torch; assert torch.version.hip, f"Expected ROCm PyTorch, got {torch.__version__}"; print(torch.__version__)')"
+  rocm_tag="${installed_torch#*+}"
+  if [[ "$rocm_tag" == rocm* ]]; then
+    rocm_index="https://download.pytorch.org/whl/$rocm_tag"
+  else
+    rocm_index="$PYTORCH_ROCM_INDEX"
+  fi
+
+  local lr_constraints
+  lr_constraints="$(mktemp "${TMPDIR:-/tmp}/isaaclab-lerobot-constraints.XXXXXX.txt")"
+  trap 'rm -f "$lr_constraints"' RETURN
+  printf 'torch==%s\nnumpy>=2\n' "$installed_torch" > "$lr_constraints"
+
+  local use_uv=0
+  command -v uv >/dev/null 2>&1 && use_uv=1
+
+  local -a lr_pkgs=("lerobot[smolvla,dataset]" "pyarrow")
+  if (( use_uv == 1 )); then
+    uv pip install --python "$ISAACLAB_VENV/bin/python" \
+      --index-url https://pypi.org/simple \
+      --extra-index-url "$rocm_index" \
+      --index-strategy unsafe-best-match \
+      --constraint "$lr_constraints" \
+      "${lr_pkgs[@]}"
+  else
+    "$ISAACLAB_VENV/bin/python" -m pip install \
+      --extra-index-url "$rocm_index" \
+      --constraint "$lr_constraints" \
+      "${lr_pkgs[@]}"
+  fi
+
+  "$ISAACLAB_VENV/bin/python" -c '
+import lerobot, pyarrow, torch
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+assert torch.version.hip, f"ROCm PyTorch was replaced: {torch.__version__}"
+print(f"ISAACLAB_LEROBOT_BOOTSTRAP=PASS torch={torch.__version__} lerobot={lerobot.__version__} pyarrow={pyarrow.__version__}")
+'
+}
+
 ensure_ready() {
   if [[ ! -x "$ISAACLAB_VENV/bin/python" || ! -d "$ISAACLAB_DIR/scripts" ]]; then
     echo "Isaac Lab environment not bootstrapped yet. Run: $0 --bootstrap" >&2
@@ -203,6 +253,9 @@ shift
 case "$cmd" in
   --bootstrap)
     bootstrap_isaaclab
+    ;;
+  --bootstrap-lerobot)
+    bootstrap_lerobot
     ;;
   --verify)
     ensure_ready
@@ -265,6 +318,7 @@ PY
     ;;
   demo-vla)
     ensure_ready
+    export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL="${TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL:-1}"
     exec "$ISAACLAB_VENV/bin/python" -B "$ROOT/scripts/demo-isaaclab-lerobot-vla.py" "$@"
     ;;
   train)
