@@ -239,6 +239,30 @@ def run_capi_adversarial() -> dict:
         lib.rpt_render_frame(eng, 320, 240, eye_p, eye_p, eye_p, 1, 1, ctypes.c_float(1.0), 1, 1, 0)
 
         def _vram_used_bytes() -> int:
+            # Prefer per-process amdgpu fdinfo VRAM (deduped by drm-client-id) so
+            # unrelated desktop compositor/browser allocations cannot cause false
+            # leak failures; fall back to global sysfs if fdinfo is unavailable.
+            clients: dict[str, int] = {}
+            fdinfo_dir = Path("/proc/self/fdinfo")
+            if fdinfo_dir.is_dir():
+                for f in fdinfo_dir.iterdir():
+                    try:
+                        txt = f.read_text(encoding="utf-8")
+                    except OSError:
+                        continue
+                    cid: str | None = None
+                    vram_kib: int | None = None
+                    for line in txt.splitlines():
+                        if line.startswith("drm-client-id:"):
+                            cid = line.split(":", 1)[1].strip()
+                        elif line.startswith("drm-memory-vram:"):
+                            parts = line.split()
+                            if len(parts) >= 2:
+                                vram_kib = int(parts[1])
+                    if cid is not None and vram_kib is not None:
+                        clients[cid] = max(clients.get(cid, 0), vram_kib)
+            if clients:
+                return sum(clients.values()) * 1024
             total = 0
             for p in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_used")):
                 try:

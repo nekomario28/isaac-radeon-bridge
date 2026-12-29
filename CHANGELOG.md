@@ -12,6 +12,47 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
+Minor architectural milestone release delivering **clean-room Vulkan WMMA Ray Reconstruction (`wmma-rr` / `alu-rr`)**, **WMMA Neural Denoiser v2 + `3×3` SVGF / `8×8` lockstep WMMA / `RL_FAST=1`**, **1-command kitless LeRobot ACT & SmolVLA 450M closed-loop visuomotor pipelines (`16/16 = 100%`, `5.83×` faster frozen-VLM cache, VA-API H.264)**, **generic Hydra `textureCoordinate` UV discovery + UE4 `AlphaSelection`**, **Isaac Sim 7.0 modular stack readiness (`ovstage 0.4.0` + `ovphysx 0.8.1` `488/488` + CUDA Graph `vosen/ZLUDA#731`)**, **GLSL `#include` modularization**, and the **`dev.sh` internal developer toolkit**.
+
+### Added
+- **Clean-Room Vulkan Ray Reconstruction (`wmma-rr` / `alu-rr`, opt-in for `v0.9.0`)**:
+  - 1× native primary-ray G-Buffer (`shaders/radeon-pathtracer-gbuf-primary.comp`, `0.24 ms` @ 1080p) + 0.5× path tracing with 4-cycle 2×2 Bayer quad subpixel offsets + 4-pass `3×3` Split-NRD pre-filter + 1-pass `8×8` FP16 `VK_KHR_cooperative_matrix` MLP (`shaders/radeon-pathtracer-wmma-rr.comp`, `2,128` FP16 params trained on `5.17M` RX 7800 XT pixels via `scripts/train-radeon-wmma-rr.py` → `plugins/hdRadeonPathTracer/rr_denoise_weights.hpp`) and bit-exact portable RDNA2 ALU mirror (`shaders/radeon-pathtracer-alu-rr.comp`, `0.05 / 255` RMSE).
+  - Controlled via `ISAAC_RADEON_PT_DENOISER={rr,wmma-rr,alu-rr}` (kept opt-in for `v0.9.0` due to 0.5× glass softening). Verified live on RX 7800 XT: `warehouse_like` **`92.1 FPS`** (`10.86 ms`, `3.24×` vs native WMMA, `PSNR 31.65 dB`), `robotics_table` **`161.6 FPS`** (`PSNR 36.06 dB`), and official Omniverse `full_warehouse.usd` in Kit **`80.7 FPS`** @ `1047×580` / **`36.2 FPS`** @ `1920×1080` (`+41.9%` vs `realtime` SVGF at `81.61` vs `57.49 FPS` pre-UV-fix; `small_warehouse_digital_twin.usd` **`71.95 FPS`**; `full_warehouse+Newton` **`79.9 FPS`**).
+- **1-Command Kitless LeRobot ACT & Official SmolVLA 450M Closed-Loop Visuomotor Demos (`compat/python/vla_demo/`, `scripts/demo-isaaclab-lerobot-vla.py`)**:
+  - **LeRobot ACT (`demo-vla all`)**: 8-env kitless Isaac Lab `v3.1.0` Franka tabletop pick-and-lift (Newton MJWarp CUDA Graphs + zero-copy Vulkan Path Tracer `128×128` RGB), smooth cosine trajectory + temporal ensembling: **`16/16 = 100%`** closed-loop lift success (`+16.53 cm`, `2.8 ms` / 8-env batch, `749K` params), published at [`nekomario28/isaac-radeon-franka-act-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo).
+  - **Official LeRobot `v3.0` Parquet/MP4 + Eye-in-Hand Wrist Cam + SmolVLA 450M (`--bootstrap-lerobot`, `demo-vla all --policy smolvla --wrist-cam`)**: **`16/16 = 100%`** closed-loop lift success (`+15.22 cm`, `19.31 ms` / 8-env batch, `450M` total / `99.9M` trainable params), published at [`nekomario28/isaac-radeon-franka-smolvla-demo`](https://huggingface.co/nekomario28/isaac-radeon-franka-smolvla-demo) (upstream fix submitted as `huggingface/lerobot#5922`).
+  - **Frozen-VLM Vision Cache, Global AOTriton & VA-API H.264**: lossless SigLIP embedding cache + `no_grad` VL-prefix KV + default `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1` speeds up SmolVLA training **`5.83×`** (`559.7 → 96.0 ms/step`) and cuts peak VRAM **`46.9%`** (`4.33 → 2.30 GB`, cache hit load `0.10 s`); AMD VCN4 `h264_vaapi` hardware encoding with `libx264` fallback (`ISAAC_RADEON_VIDEO_ENCODER`).
+  - Modularized `scripts/demo-isaaclab-lerobot-vla.py` (`2,278 → 278` lines) into `compat/python/vla_demo/{dataset_io,act_policy,smolvla_trainer,env_eval,video_io,hf_export}.py`.
+- **WMMA Neural Denoiser v2 (`16→32→32[res]→16`, `2,128` FP16 params, Temporal Stabilization)**:
+  - Trained on `5.17M` real RX 7800 XT path-traced pixels across 5 scenes with neighborhood-clamped motion-reprojected temporal stabilization (`neuralHistBuf_[2]`), delivering `21.41×` noise drop vs 1 SPP, `-24.8%` `Lap 1:1`, `-17.3%` flicker vs À-Trous, and `167.5 FPS` (`warehouse_like`) / `209.6 FPS` (`robotics_table`) @ `960×540` TAAU (`0.0601 / 255` WMMA↔ALU RMSE), published at [`nekomario28/isaac-radeon-wmma-denoiser`](https://huggingface.co/nekomario28/isaac-radeon-wmma-denoiser).
+- **Isaac Sim 7.0 Modular Stack Readiness & External-Event CUDA Graph Capture (`scripts/probe-isaac7-ovstage-ovphysx.py`, `compat/zluda-radv-uuid-shim.c`)**:
+  - Verified `ovstage 0.4.0` + `ovphysx 0.8.1` DirectGPU on RX 7800 XT: **`61/61` modules / `488/488` GPU kernels**, 16-env Ant Warp RL loop (`max_obs_err = 0.0`), and live kitless Vulkan Path Tracer rendering (`83.4–86.6 FPS` @ `1280×720`).
+  - Fixed unmodified official `ovphysx 0.8.1` `rl_step_capture.py` CUDA Graph capture crash (upstream `ROCm/rocm-systems#17133` / `#18491`) via spec-exact explicit HIP Graph `EventRecord`/`EventWait` nodes (`compat/zluda-upstream-patches/0011-...`, submitted as `vosen/ZLUDA#731`).
+- **Internal Developer Toolkit & SSOT Receipts (`scripts/devtools/`, `scripts/dev.sh`, `benchmarks/receipts.json`)**:
+  - Added `dev.sh shaders` (parallel `glslangValidator` + `spirv-val`), `xray` (GLSL↔C++ `PushConstants` & LDS parity), `shader-lab` (cached 256-SPP MC GT, moving-camera flicker, 4-panel A/B sheets), `upstream` (Isaac Lab / `ovstage` / `ovphysx` / ZLUDA drift watch), `exp` (local experiment ledger), `usd-audit` (USD/MDL UV & parameter audit; 0 UV misses across 1,852 warehouse USDs), `check`/`quiet`/`brief`, `sync-docs` (SSOT receipt drift guard), and Vulkan GPU timestamp profiler (`HD_RADEON_PROFILE=1`).
+- **README & Release Media**:
+  - Added live unedited RX 7800 XT demo preview GIF (`docs/assets/demo-preview-rx7800xt.gif`) and social preview banner (`docs/assets/social-preview-ogp.png`).
+
+### Changed & Optimized
+- **Path Tracer Speedups: `3×3` SVGF À-Trous, `8×8` Lockstep WMMA Tile & `ISAAC_RADEON_PT_RL_FAST=1`**:
+  - Replaced `5×5` (`25`-tap) SVGF À-Trous with canonical `3×3` (`kKernel3`, hoisted center tap, `pow64Fast()`): `svgf_atrous` @ 1080p **`15.97 → 6.44 ms` (`2.48×` faster)** while raising 720p Quality Gate PSNR `31.55 → 32.49 dB`.
+  - Upgraded `radeon-pathtracer-neural-wmma.comp` from `local_size_x = 32` to `64` (`8×8` lockstep tile, Wave32/Wave64-agnostic loop): `neural_wmma` @ 1080p **`8.24 → 5.44 ms` (`1.51×` faster)**, `WMMA↔ALU RMSE 0.0622 / 255`.
+  - Added 3-pass `atrous-fast` (`4.06 ms` @ 1080p) and 1-knob `ISAAC_RADEON_PT_RL_FAST=1` (`RadeonPathTracerRendererCfg.rl_fast`): **`36.2 FPS`** @ 1080p, kitless 4-env Cartpole **`32.2 → 44.6 env-steps/s` (`+38.5%`)**.
+- **GLSL `#include` Modularization & Dead-Code Cleanup (`shaders/include/pt_*.glsl`)**:
+  - Extracted canonical shared headers `pt_{common,bsdf,material,lights,restir,camera}.glsl`, cutting `shaders/radeon-pathtracer.comp` from **`3,695 → 1,424` lines (`-61.5%`)** and `radeon-pathtracer-gbuf-primary.comp` from `422 → 246` lines with zero behavioral drift; pruned dead `oidn-cpu` branch in `pt_device_init.cpp`.
+- **Isaac Lab `v3.2` Kitless Readiness (`compat/isaaclab_radeon_renderer.py`)**:
+  - Cached static camera projection matrices, extended dynamic USD material sync (`ior`, `opacity`, `coat_weight`, `coat_roughness`), and migrated `write_joint_state_to_sim` to `write_joint_state_to_sim_index` with `v3.0` fallback.
+
+### Fixed
+- **Generic Hydra `textureCoordinate` UV Discovery, Interpolation & Scale-Safe Auto-UV (`plugins/hdRadeonPathTracer/{hydra_prims,hydra_mdl_materialx,pt_scene_bvh}.cpp`, `compat/python/isaac_radeon_rtx_sdg.py`)**:
+  - Replaced hardcoded 6-name UV whitelists with `GetPrimvarDescriptors()` discovery (`st_0`/`st_1`, `uv_0`/`uv_1`, `UVMap`, `TEXCOORD_0/1`, and any `HdPrimvarRoleTokens->textureCoordinate` primvar), indexed primvar expansion, exact `HdInterpolation` preservation, and local-bbox-normalized fallback `computeAutoUv()` — eliminating `full_warehouse.usd` forklift grid artifacts and fixing 10 ambiguous `faceVarying` meshes in `small_warehouse_digital_twin.usd`.
+- **UE4 MDL `AlphaSelection` Cutout Mapping (`plugins/hdRadeonPathTracer/hydra_mdl_materialx.cpp`)**:
+  - Mapped generic UE4 MDL `AlphaSelection` grayscale masks to `opacityTexPath`, eliminating dark decal borders on `full_warehouse.usd` floor stripes.
+- **`wmma-rr` Real-World Kit Material & Render-Scale Bugs (`shaders/radeon-pathtracer-gbuf-primary.comp`, `plugins/hdRadeonPathTracer/{hdRadeonPathTracer,pt_pipelines}.cpp`)**:
+  - Fixed inverted `inst.flags & 8u` (`triMaterialIds`) check, missing `uv1`/`UDIM`/`boxProjectUv` bindings (17 → 19), tangent-flip parity, primary-ray area-light ceiling blowout, and `QUALITY=realtime` overwriting `wmma-rr`'s default `0.5×` trace scale with `0.67×`.
+
 ## [0.8.2] - 2026-12-25
 
 Patch release adding **full kitless official NVIDIA Isaac Lab `v3.1.0` support** (`warp-lang==1.20.1` / CUDA 13.4, `newton==1.9.0`, `mujoco-warp==4.1.0`), **CUDA 13.4 + hybrid PyTorch-ROCm ZLUDA interop guards**, **v8.1 `RadeonPathTracerRendererCfg` knobs**, **official Isaac Sim 6.2.0 GA 17/17 RX 7800 XT verification**, and refreshed **2027 project roadmap & repository hygiene**.
