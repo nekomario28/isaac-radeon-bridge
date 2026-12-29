@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _pathtracer_src import read_hydra_sources, read_vk_engine_sources
+from _pathtracer_src import read_hydra_sources, read_pathtracer_shader_sources, read_vk_engine_sources
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -1017,18 +1017,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
     def test_warehouse_mdl_bindless_blas_and_newton_compat_invariants(self) -> None:
         hydra_cpp = read_hydra_sources()
         vk_hpp = read_vk_engine_sources()
-        shader_src = "\n".join(
-            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
-            for rel in (
-                "radeon-pathtracer.comp",
-                "include/pt_common.glsl",
-                "include/pt_bsdf.glsl",
-                "include/pt_material.glsl",
-                "include/common_structs.glsl",
-                "include/pbr_ggx.glsl",
-                "include/color_math.glsl",
-            )
-        )
+        shader_src = read_pathtracer_shader_sources()
         cmake_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/CMakeLists.txt").read_text(encoding="utf-8")
         ubuntu_sh = (REPO_ROOT / "scripts/build-ubuntu-pathtracer-docker.sh").read_text(encoding="utf-8")
         newton_kit = (REPO_ROOT / "compat/apps/isaacsim.exp.full.newton.kit").read_text(encoding="utf-8")
@@ -1388,15 +1377,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         """Pin C ABI v5, GPU OpenCV distortion/clipping/spot-focus/leftHanded shader, and launcher parity."""
         capi_h = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h").read_text(encoding="utf-8")
         capi_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
-        shader = "\n".join(
-            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
-            for rel in (
-                "radeon-pathtracer.comp",
-                "include/pt_common.glsl",
-                "include/pt_bsdf.glsl",
-                "include/pt_material.glsl",
-            )
-        )
+        shader = read_pathtracer_shader_sources()
         renderer = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
         env_sh = (REPO_ROOT / "scripts/radeon-compat-env.sh").read_text(encoding="utf-8")
         dockerfile = (REPO_ROOT / "docker/Dockerfile.isaac-radeon-overlay").read_text(encoding="utf-8")
@@ -1526,15 +1507,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("stage.GetSessionLayer()", ext_src)
 
     def test_pathtracer_v0714_grain_and_upscale_aa_guards(self) -> None:
-        pt_src = "\n".join(
-            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
-            for rel in (
-                "radeon-pathtracer.comp",
-                "include/pt_common.glsl",
-                "include/pt_bsdf.glsl",
-                "include/pt_material.glsl",
-            )
-        )
+        pt_src = read_pathtracer_shader_sources()
         den_src = (
             (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
             + "\n"
@@ -1570,16 +1543,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
 
     def test_pathtracer_v0715_degrain_and_convergence_fixes(self) -> None:
         """Regression contract for v0.7.15 SVGF/ReSTIR/RCAS/scene-sync/OIDN de-graining fixes."""
-        pt_src = "\n".join(
-            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
-            for rel in (
-                "radeon-pathtracer.comp",
-                "include/pt_common.glsl",
-                "include/pt_bsdf.glsl",
-                "include/pt_material.glsl",
-                "include/pbr_ggx.glsl",
-            )
-        )
+        pt_src = read_pathtracer_shader_sources()
         den_src = (
             (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
             + "\n"

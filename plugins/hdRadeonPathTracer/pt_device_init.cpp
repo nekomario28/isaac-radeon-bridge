@@ -812,8 +812,7 @@ void PathTracerEngine::init(
     if (denoiserMode_ != "atrous" && denoiserMode_ != "atrous-fast" && denoiserMode_ != "off" &&
         denoiserMode_ != "neural" && denoiserMode_ != "neural-wmma" && denoiserMode_ != "neural-alu" &&
         denoiserMode_ != "rr" && denoiserMode_ != "wmma-rr" && denoiserMode_ != "alu-rr") {
-        const bool preferHip = (denoiserMode_ != "oidn-cpu");
-        oidn_.init(preferHip);
+        oidn_.init(/*preferHip=*/true);
     }
 }
 

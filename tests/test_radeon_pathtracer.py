@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from _pathtracer_src import read_hydra_sources, read_vk_engine_sources
+from _pathtracer_src import read_hydra_sources, read_pathtracer_shader_sources, read_vk_engine_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,18 +36,7 @@ def test_pathtracer_pluginfo_schema() -> None:
 
 def test_pathtracer_shader_compiles_with_glslang() -> None:
     shader = ROOT / "shaders" / "radeon-pathtracer.comp"
-    text = "\n".join(
-        (ROOT / "shaders" / rel).read_text(encoding="utf-8")
-        for rel in (
-            "radeon-pathtracer.comp",
-            "include/pt_common.glsl",
-            "include/pt_bsdf.glsl",
-            "include/pt_material.glsl",
-            "include/common_structs.glsl",
-            "include/pbr_ggx.glsl",
-            "include/color_math.glsl",
-        )
-    )
+    text = read_pathtracer_shader_sources()
     assert "#extension GL_EXT_ray_query : require" in text
     assert "sampleGGX_VNDF" in text
     assert "F_Dielectric" in text
@@ -232,18 +221,7 @@ def test_pathtracer_v2_engine_and_delegate_features() -> None:
     assert "qualityPreset" in cpp
     assert "UploadHalfRgba4ToGpu" in cpp
 
-    glsl = "\n".join(
-        (ROOT / "shaders" / rel).read_text(encoding="utf-8")
-        for rel in (
-            "radeon-pathtracer.comp",
-            "include/pt_common.glsl",
-            "include/pt_bsdf.glsl",
-            "include/pt_material.glsl",
-            "include/common_structs.glsl",
-            "include/pbr_ggx.glsl",
-            "include/color_math.glsl",
-        )
-    )
+    glsl = read_pathtracer_shader_sources()
     assert "D_GGX_Aniso" in glsl
     assert "G1_GGX_Aniso" in glsl
     assert "sampleGGX_Aniso_VNDF" in glsl
@@ -499,13 +477,7 @@ def test_pathtracer_v72_materialx_udim_pingpong_and_capi() -> None:
     assert "std::array<VkDescriptorSet, 4> denoiseSets_" in hdr
     assert "temporalParity_" in hdr
 
-    glsl = "\n".join(
-        (ROOT / "shaders" / rel).read_text(encoding="utf-8")
-        for rel in (
-            "radeon-pathtracer.comp",
-            "include/pt_material.glsl",
-        )
-    )
+    glsl = read_pathtracer_shader_sources()
     assert "Uv1Buf" in glsl
     assert "UdimTableBuf" in glsl
     assert "resolveTexId(" in glsl

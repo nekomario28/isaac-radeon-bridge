@@ -776,6 +776,17 @@ public:
                     } else if (k == "opacity_texture" || k == "cutout_opacity_texture" ||
                                k == "geometry_opacity_image") {
                         if (opacityTexPath.empty()) { opacityTexPath = p; slotUseOmni[4] = true; }
+                    } else if (k == "AlphaSelection") {
+                        if (opacityTexPath.empty()) {
+                            opacityTexPath = p;
+                            slotUseOmni[4] = true;
+                            if (!hasOmniEnableOpacity) {
+                                omniEnableOpacity = true;
+                                omniEnableOpacityTex = true;
+                                omniMonoMode = 1u; // UE4 ::greyscale_texture_lookup
+                                if (omniOpacityThreshold <= 0.0f) omniOpacityThreshold = 0.3333f;
+                            }
+                        }
                     } else if (k == "emissive_mask_texture" || k == "emissive_color_texture" ||
                                k == "emission_color_texture" || k == "emission_color_image" ||
                                k == "emissive_texture" || k == "Emission") {
@@ -939,6 +950,18 @@ public:
                            k == "geometry_opacity_image") {
                     const std::string p = resolvePathVal();
                     if (!p.empty()) { opacityTexPath = p; slotUseOmni[4] = true; }
+                } else if (k == "AlphaSelection") {
+                    const std::string p = resolvePathVal();
+                    if (!p.empty()) {
+                        opacityTexPath = p;
+                        slotUseOmni[4] = true;
+                        if (!hasOmniEnableOpacity) {
+                            omniEnableOpacity = true;
+                            omniEnableOpacityTex = true;
+                            omniMonoMode = 1u; // UE4 ::greyscale_texture_lookup
+                            if (omniOpacityThreshold <= 0.0f) omniOpacityThreshold = 0.3333f;
+                        }
+                    }
                 } else if (k == "emissive_mask_texture" || k == "emissive_color_texture" ||
                            k == "emission_color_texture" || k == "emission_color_image" ||
                            k == "emissive_texture" || k == "Emission") {

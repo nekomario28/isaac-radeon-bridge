@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _pathtracer_src import read_hydra_sources, read_vk_engine_sources
+from _pathtracer_src import read_hydra_sources, read_pathtracer_shader_sources, read_vk_engine_sources
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPAT_PY = REPO_ROOT / "compat" / "python"
@@ -22,15 +22,7 @@ if str(COMPAT_PY) not in sys.path:
 
 class TestHdRadeonPathTracerV4Contracts(unittest.TestCase):
     def test_shader_has_svgf_temporal_cdf_dof_and_bindless_textures(self) -> None:
-        pt = "\n".join(
-            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
-            for rel in (
-                "radeon-pathtracer.comp",
-                "include/pt_common.glsl",
-                "include/pt_bsdf.glsl",
-                "include/pt_material.glsl",
-            )
-        )
+        pt = read_pathtracer_shader_sources()
         den = (REPO_ROOT / "shaders" / "radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
 
         self.assertIn("GL_EXT_nonuniform_qualifier", pt)

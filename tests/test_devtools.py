@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.devtools import code_xray, dev_ops, exp_tracker, shader_lab, sync_receipts, upstream_diff_watch, wmma_export
+from scripts.devtools import code_xray, dev_ops, exp_tracker, shader_lab, sync_receipts, upstream_diff_watch, usd_audit, wmma_export
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -227,3 +227,46 @@ def test_wmma_export_fp16_header_and_guards(tmp_path: Path) -> None:
     assert "std::array<float, 32> kTestWeights" in txt
     assert "getTestWeights()" in txt
     assert "wmma-rr" in shader_lab.PRESETS and "alu-rr" in shader_lab.PRESETS
+
+
+def test_usd_audit_offline_mdl_and_usda(tmp_path: Path) -> None:
+    mdl = tmp_path / "MI_DemoMask.mdl"
+    mdl.write_text(
+        """
+        mdl 1.3;
+        export material MI_DemoMask(
+            uniform texture_2d AlbedoTexture = texture_2d("./d.png", ::tex::gamma_srgb)
+            [[sampler_color()]],
+            uniform texture_2d MaskSelection = texture_2d("./m.png", ::tex::gamma_linear)
+            [[sampler_masks()]],
+            float4 CustomTint = float4(1.0, 0.5, 0.0, 1.0)
+        ) = let {} in ::OmniUe4Base();
+        """,
+        encoding="utf-8",
+    )
+    usda = tmp_path / "scene.usda"
+    usda.write_text(
+        """
+        #usda 1.0
+        def Mesh "Box" {
+            texCoord2f[] primvars:st_0 = [(0, 0)] (interpolation = "faceVarying")
+            float2[] primvars:custom_uv = [(0, 0)] (interpolation = "vertex")
+            def GeomSubset "Sub0" {
+                rel material:binding = </World/Looks/Demo>
+            }
+        }
+        """,
+        encoding="utf-8",
+    )
+    rep = usd_audit.audit_target(str(tmp_path), use_pxr=False, repo_root=REPO_ROOT)
+    assert rep["backend"] == "offline-regex"
+    assert rep["mdl_files_scanned"] == 1
+    assert rep["unhandled_texture_2d"] == {"MaskSelection": ["MI_DemoMask"]}
+    assert "CustomTint" in rep["unhandled_params"]
+    assert "AlbedoTexture" not in rep["unhandled_texture_2d"]
+    assert rep["geom_subset_bindings_count"] == 1
+    flagged_names = [u["name"] for u in rep["flagged_uv_primvars"]]
+    assert "primvars:custom_uv" in flagged_names
+    assert "primvars:st_0" not in flagged_names
+    table = usd_audit.format_table(rep)
+    assert "MaskSelection" in table and "primvars:custom_uv" in table

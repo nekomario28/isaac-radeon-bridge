@@ -16,6 +16,7 @@
 #   ./scripts/dev.sh shader-lab ... # Cached-GT GPU bench, moving-cam flicker, and 4-panel A/B sheets
 #   ./scripts/dev.sh upstream ...   # Isaac Lab v3.2 / Isaac Sim 7.0 / ZLUDA PR drift watchdog
 #   ./scripts/dev.sh exp [args...]  # Local gitignored experiment ledger (record/list/diff/best)
+#   ./scripts/dev.sh usd-audit <p>  # Fast USD/MDL UV, GeomSubset & unhandled-param audit
 #   ./scripts/dev.sh gpu [--profile]# Fast (~4s) live RX GPU v8.0 probe (+ Vulkan timestamp profile)
 #   ./scripts/dev.sh quality        # 256-SPP unbiased MC Ground-Truth PSNR + 1:1 region quality gate
 #   ./scripts/dev.sh kit            # Live Kit/Hydra regression probes (v73 + restir-gi + v7)
@@ -71,6 +72,15 @@ case "$cmd" in
     ;;
   exp)
     python3 -B "$ROOT/scripts/devtools/exp_tracker.py" "$@"
+    ;;
+  usd-audit)
+    if [[ -x "$ROOT/_deps/isaaclab-venv/bin/python" ]]; then
+      "$ROOT/_deps/isaaclab-venv/bin/python" -B "$ROOT/scripts/devtools/usd_audit.py" "$@"
+    elif [[ -x "$ROOT/python.sh" ]]; then
+      "$ROOT/python.sh" -B "$ROOT/scripts/devtools/usd_audit.py" "$@"
+    else
+      python3 -B "$ROOT/scripts/devtools/usd_audit.py" "$@"
+    fi
     ;;
   test)
     clean_pyc

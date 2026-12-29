@@ -23,3 +23,11 @@ def read_hydra_sources() -> str:
     files.append(PT_DIR / "hdRadeonPathTracer.cpp")
     files.extend(sorted(PT_DIR.glob("hydra_*.cpp")))
     return "\n".join(p.read_text(encoding="utf-8") for p in files if p.is_file())
+
+
+def read_pathtracer_shader_sources() -> str:
+    """Return concatenated source text of radeon-pathtracer.comp + all shaders/include/*.glsl."""
+    sh_dir = REPO_ROOT / "shaders"
+    files = [sh_dir / "radeon-pathtracer.comp"]
+    files.extend(sorted((sh_dir / "include").glob("*.glsl")))
+    return "\n".join(p.read_text(encoding="utf-8") for p in files if p.is_file())

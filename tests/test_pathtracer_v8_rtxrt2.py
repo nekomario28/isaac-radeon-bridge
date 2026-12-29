@@ -146,7 +146,7 @@ def test_engine_wires_coop_matrix_wavefront_restir_spec_and_stats():
 
 
 def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
-    from _pathtracer_src import read_vk_engine_sources
+    from _pathtracer_src import read_pathtracer_shader_sources, read_vk_engine_sources
 
     vk_src = read_vk_engine_sources()
     common = (REPO_ROOT / "shaders" / "include" / "denoise_common.glsl").read_text(encoding="utf-8")
@@ -187,7 +187,7 @@ def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
     assert "vec3 exposedHdr = sanitizeHdr(" in post
 
     # SHaRC early termination + bounce-1 off-screen seeding + stochastic tangent jitter + primary R2 QMC
-    pt_src = (REPO_ROOT / "shaders" / "radeon-pathtracer.comp").read_text(encoding="utf-8")
+    pt_src = read_pathtracer_shader_sources()
     rc_hdr = (REPO_ROOT / "shaders" / "include" / "radiance_cache.glsl").read_text(encoding="utf-8")
     assert "void rcCellSlotTagJittered(" in rc_hdr
     assert "rcQueryJittered(" in pt_src
