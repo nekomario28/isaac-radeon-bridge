@@ -461,6 +461,12 @@ def main() -> int:
     parser.add_argument("--hero-out", type=Path, default=DEFAULT_HERO_PNG)
     parser.add_argument("--sheet-out", type=Path, default=DEFAULT_SHEET_PNG)
     parser.add_argument("--video-out", type=Path, default=DEFAULT_VIDEO_MP4)
+    parser.add_argument(
+        "--dynamic-gs-object",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Attach a compact cropped real-world mini-bonsai 3DGS object (group_id=1) to RedCube.",
+    )
     args = parser.parse_args()
 
     preset = SCENE_PRESETS[args.scene]
@@ -590,6 +596,7 @@ def main() -> int:
             prim_path="{ENV_REGEX_NS}/RedCube",
             spawn=sim_utils.CuboidCfg(
                 size=(CUBE_SIZE, CUBE_SIZE, CUBE_SIZE),
+                visible=not bool(args.dynamic_gs_object),
                 rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(),
                 collision_props=sim_utils.UsdPhysicsCollisionCfg(),
                 mass_props=sim_utils.MassCfg(mass=0.08),
@@ -632,6 +639,25 @@ def main() -> int:
                 gaussian_scale=float(args.scale),
                 gaussian_min_opacity=0.02,
                 gaussian_exposure_scale=float(args.exposure_scale),
+                gaussian_shadow_strength=0.60,
+                gaussian_ao_strength=0.45,
+                gaussian_ao_radius=0.22,
+                gaussian_objects=(
+                    (
+                        {
+                            "body_name": "RedCube",
+                            "ply_path": str(DEFAULT_SCAN_DIR / "bonsai_obj_10k.ply"),
+                            "scale": 1.0,
+                            "pos_offset": (0.0, 0.0, 0.025),
+                            "rot_deg": (0.0, 0.0, 0.0),
+                            "max_splats": 10000,
+                            "center_to_origin": False,
+                            "crop_bounds": None,
+                        },
+                    )
+                    if (args.dynamic_gs_object and (DEFAULT_SCAN_DIR / "bonsai_obj_10k.ply").is_file())
+                    else ()
+                ),
             ),
         )
 
@@ -817,11 +843,12 @@ def main() -> int:
 
     n_frames = max(int(args.frames), 32)
     rx, ry = red_init_xy
+    obj_lbl = "3DGS Bonsai" if args.dynamic_gs_object else "Crimson Cube"
     waypoints = [
-        (0.00, (rx, ry, CUBE_REST_Z + 0.16), 0.04, "Approach Crimson Cube"),
+        (0.00, (rx, ry, CUBE_REST_Z + 0.16), 0.04, f"Approach {obj_lbl}"),
         (0.26, (rx, ry, CUBE_REST_Z + 0.00), 0.04, "Lower to Grasp"),
         (0.42, (rx, ry, CUBE_REST_Z + 0.00), 0.00, "Close Gripper"),
-        (0.74, (rx - 0.01, ry + 0.05, CUBE_REST_Z + 0.20), 0.00, "Lift Crimson Cube"),
+        (0.74, (rx - 0.01, ry + 0.05, CUBE_REST_Z + 0.20), 0.00, f"Lift {obj_lbl} + Shadow Catcher" if args.dynamic_gs_object else f"Lift {obj_lbl}"),
         (1.00, (rx + 0.01, ry + 0.09, CUBE_REST_Z + 0.18), 0.00, "Hold Inside Full 3DGS Room"),
     ]
 
@@ -985,13 +1012,28 @@ def main() -> int:
     Image.fromarray(hero_frame).save(args.hero_out)
     _save_contact_sheet(
         [
-            ("1. Approach Crimson Cube", sheet_frames["approach"]),
+            (f"1. Approach {obj_lbl}", sheet_frames["approach"]),
             ("2. Grasp (Newton MJWarp)", sheet_frames["grasp"]),
-            ("3. Lift Inside Full 3DGS Room", sheet_frames["lift"]),
+            (f"3. Lift {obj_lbl} + Shadow Catcher" if args.dynamic_gs_object else "3. Lift Inside Full 3DGS Room", sheet_frames["lift"]),
             ("4. Batched Multi-View Top + Wrist", sheet_frames["multiview"]),
         ],
         args.sheet_out,
     )
+
+    # Report exact dynamic 3DGS group binding & world bbox at step 0 vs peak lift
+    g_bind = getattr(renderer, "_gs_object_bindings", [])
+    g_xf = getattr(renderer, "_gs_group_xforms", None)
+    if g_bind and g_xf is not None and len(g_xf) > 1:
+        peak_pos = np.asarray(g_xf[1, :3], dtype=np.float32)
+        obj_min = np.array([-0.0642, -0.0771, -0.0449 + 0.025], dtype=np.float32)
+        obj_max = np.array([0.0732, 0.0591, 0.0508 + 0.025], dtype=np.float32)
+        step0_pos = np.array([red_init_xy[0], red_init_xy[1], init_cube_z], dtype=np.float32)
+        print(
+            f"DYNAMIC_GS_BINDING={g_bind} "
+            f"step0_bbox=({(step0_pos + obj_min).round(3).tolist()}..{(step0_pos + obj_max).round(3).tolist()}) "
+            f"end_bbox=({(peak_pos + obj_min).round(3).tolist()}..{(peak_pos + obj_max).round(3).tolist()})",
+            flush=True,
+        )
 
     lift_delta_m = max_cube_z - init_cube_z
     print(

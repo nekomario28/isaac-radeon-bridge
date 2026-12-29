@@ -33,13 +33,16 @@ void PathTracerEngine::initGaussianSplat(
 
         uint32_t uboCount = 0u;
         uint32_t ssboCount = 0u;
+        uint32_t asCount = 0u;
         for (const auto& b : bindings) {
             if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) uboCount += setCount;
+            else if (b.descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) asCount += setCount;
             else ssboCount += setCount;
         }
         std::vector<VkDescriptorPoolSize> pss;
         if (uboCount > 0u) pss.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboCount});
         if (ssboCount > 0u) pss.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ssboCount});
+        if (asCount > 0u) pss.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, asCount});
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dp.maxSets = setCount;
         dp.poolSizeCount = static_cast<uint32_t>(pss.size());
@@ -87,6 +90,7 @@ void PathTracerEngine::initGaussianSplat(
                 {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                 {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                 {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             },
             1u,
             sizeof(GsProjectPushConstants),
@@ -130,6 +134,9 @@ void PathTracerEngine::initGaussianSplat(
                 {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                 {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                 {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {8, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             },
             3u,
             sizeof(GsRasterPushConstants),
@@ -172,9 +179,11 @@ void PathTracerEngine::clearGaussians() {
     freeBuffer(gsTileOffsetsBuf_);
     freeBuffer(gsTileCountsBuf_);
     freeBuffer(gsProjBuf_);
+    freeBuffer(gsGroupXformsBuf_);
     freeBuffer(gsSh1Buf_);
     freeBuffer(gsDataBuf_);
     gaussianCount_ = 0u;
+    gsGroupCount_ = 0u;
     gsHasSh1_ = false;
     gsAllocatedGaussians_ = 0u;
     gsAllocatedTiles_ = 0u;
@@ -253,6 +262,18 @@ void PathTracerEngine::uploadGaussians(
 
     gaussianCount_ = count;
     stats_.gaussianCount = count;
+    if (gsGroupXformsBuf_.buffer == VK_NULL_HANDLE) {
+        gsGroupXformsBuf_ = makeBuffer(
+            sizeof(GpuGaussianGroupXform),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            true,
+            false);
+        GpuGaussianGroupXform id{};
+        std::memcpy(gsGroupXformsBuf_.mapped, &id, sizeof(id));
+        gsGroupCount_ = 1u;
+    }
     if (outWidth_ > 0u && outHeight_ > 0u) {
         ensureGsTargets(outWidth_, outHeight_, gaussianCount_);
     }
@@ -260,9 +281,43 @@ void PathTracerEngine::uploadGaussians(
     resetAccumulation(/*invalidateHistory=*/false);
 }
 
+bool PathTracerEngine::updateGaussianGroupTransforms(uint32_t groupCount, const float* posScale4Quat4) {
+    if (groupCount == 0u) {
+        gsGroupCount_ = 0u;
+        return true;
+    }
+    if (!posScale4Quat4) return false;
+    const VkDeviceSize needBytes = VkDeviceSize(groupCount) * sizeof(GpuGaussianGroupXform);
+    bool reallocated = false;
+    if (gsGroupXformsBuf_.buffer == VK_NULL_HANDLE || gsGroupXformsBuf_.size < needBytes) {
+        freeBuffer(gsGroupXformsBuf_);
+        gsGroupXformsBuf_ = makeBuffer(
+            needBytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            true,
+            false);
+        reallocated = true;
+    }
+    std::memcpy(gsGroupXformsBuf_.mapped, posScale4Quat4, static_cast<size_t>(needBytes));
+    gsGroupCount_ = groupCount;
+    if (reallocated) {
+        updateGsDescriptors();
+    }
+    return true;
+}
+
+void PathTracerEngine::setGaussianShadowCatcher(float shadowStrength, float aoStrength, float aoRadius) {
+    gsShadowStrength_ = std::clamp(shadowStrength, 0.0f, 1.0f);
+    gsAoStrength_ = std::clamp(aoStrength, 0.0f, 1.0f);
+    gsAoRadius_ = std::max(aoRadius, 0.02f);
+}
+
 void PathTracerEngine::updateGsDescriptors() {
     if (!gsReady_ || gaussianCount_ == 0u) return;
     if (gsDataBuf_.buffer == VK_NULL_HANDLE || gsSh1Buf_.buffer == VK_NULL_HANDLE ||
+        gsGroupXformsBuf_.buffer == VK_NULL_HANDLE ||
         gsProjBuf_.buffer == VK_NULL_HANDLE || gsTileCountsBuf_.buffer == VK_NULL_HANDLE ||
         gsTileOffsetsBuf_.buffer == VK_NULL_HANDLE || gsTileCursorsBuf_.buffer == VK_NULL_HANDLE ||
         gsBlockSumsBuf_.buffer == VK_NULL_HANDLE || gsTileEntriesBuf_.buffer == VK_NULL_HANDLE ||
@@ -273,16 +328,17 @@ void PathTracerEngine::updateGsDescriptors() {
 
     // 1. gs-project
     {
-        std::array<VkDescriptorBufferInfo, 6> bis{{
+        std::array<VkDescriptorBufferInfo, 7> bis{{
             {camUbo_.buffer, 0, camUbo_.size},
             {gsDataBuf_.buffer, 0, gsDataBuf_.size},
             {gsSh1Buf_.buffer, 0, gsSh1Buf_.size},
             {gsProjBuf_.buffer, 0, gsProjBuf_.size},
             {gsTileCountsBuf_.buffer, 0, gsTileCountsBuf_.size},
             {viewCamerasBuf_.buffer, 0, viewCamerasBuf_.size},
+            {gsGroupXformsBuf_.buffer, 0, gsGroupXformsBuf_.size},
         }};
-        std::array<VkWriteDescriptorSet, 6> ws{};
-        for (uint32_t b = 0u; b < 6u; ++b) {
+        std::array<VkWriteDescriptorSet, 7> ws{};
+        for (uint32_t b = 0u; b < 7u; ++b) {
             ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[b].dstSet = gsProjectSet_;
             ws[b].dstBinding = b;
@@ -339,24 +395,41 @@ void PathTracerEngine::updateGsDescriptors() {
         const Buffer* depthBuf = &gbufNormalDepthBuf_;
         if (s == 1u && rrGbufNDBuf_[0].buffer != VK_NULL_HANDLE) depthBuf = &rrGbufNDBuf_[0];
         if (s == 2u && rrGbufNDBuf_[1].buffer != VK_NULL_HANDLE) depthBuf = &rrGbufNDBuf_[1];
-        std::array<VkDescriptorBufferInfo, 6> bis{{
+        std::array<VkDescriptorBufferInfo, 8> bis{{
             {gsProjBuf_.buffer, 0, gsProjBuf_.size},
             {gsTileOffsetsBuf_.buffer, 0, gsTileOffsetsBuf_.size},
             {gsTileCursorsBuf_.buffer, 0, gsTileCursorsBuf_.size},
             {gsTileEntriesBuf_.buffer, 0, gsTileEntriesBuf_.size},
             {depthBuf->buffer, 0, depthBuf->size},
             {outColorBuf_.buffer, 0, outColorBuf_.size},
+            {camUbo_.buffer, 0, camUbo_.size},
+            {viewCamerasBuf_.buffer, 0, viewCamerasBuf_.size},
         }};
-        std::array<VkWriteDescriptorSet, 6> ws{};
-        for (uint32_t b = 0u; b < 6u; ++b) {
+        std::array<VkWriteDescriptorSet, 9> ws{};
+        for (uint32_t b = 0u; b < 8u; ++b) {
             ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[b].dstSet = gsRasterSets_[s];
             ws[b].dstBinding = b;
             ws[b].descriptorCount = 1;
-            ws[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ws[b].descriptorType = (b == 6u)
+                ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             ws[b].pBufferInfo = &bis[b];
         }
-        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(ws.size()), ws.data(), 0, nullptr);
+        uint32_t writeCount = 8u;
+        VkWriteDescriptorSetAccelerationStructureKHR asInfo{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        if (tlas_.handle != VK_NULL_HANDLE) {
+            asInfo.accelerationStructureCount = 1u;
+            asInfo.pAccelerationStructures = &tlas_.handle;
+            ws[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[8].pNext = &asInfo;
+            ws[8].dstSet = gsRasterSets_[s];
+            ws[8].dstBinding = 8u;
+            ws[8].descriptorCount = 1u;
+            ws[8].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            writeCount = 9u;
+        }
+        vkUpdateDescriptorSets(device_, writeCount, ws.data(), 0, nullptr);
     }
 }
 
@@ -437,6 +510,7 @@ void PathTracerEngine::recordGaussianSplatPass(
             pc.maxRadiusPx = 256.0f;
             pc.hasSh1 = gsHasSh1_ ? 1u : 0u;
             pc.viewIdx = viewIdx;
+            pc.numGroups = gsGroupCount_;
             vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsProjectPipeline_);
             vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsProjectPipelineLayout_, 0, 1, &gsProjectSet_, 0, nullptr);
             vkCmdPushConstants(cmd_, gsProjectPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -495,11 +569,35 @@ void PathTracerEngine::recordGaussianSplatPass(
             pc.tilesX = tilesX;
             pc.exposure = exposure;
             pc.maxEntries = gsMaxEntries_;
-            pc.flags = 0u;
+            pc.flags = (tlas_.handle != VK_NULL_HANDLE) ? 1u : 0u;
             pc.atlasWidth = outW;
             pc.atlasHeight = outH;
             pc.vpOffX = vpOffX;
             pc.vpOffY = vpOffY;
+            pc.viewIdx = viewIdx;
+            pc.shadowStrength = gsShadowStrength_;
+            pc.aoStrength = gsAoStrength_;
+            pc.aoRadius = gsAoRadius_;
+            float sx = 0.45f, sy = -0.35f, sz = 0.82f;
+            for (const auto& lt : lastLights_) {
+                if (lt.sizeParams[3] > 0.5f && lt.posDirType[3] == 0.0f) {
+                    const float len = std::sqrt(
+                        lt.posDirType[0] * lt.posDirType[0] +
+                        lt.posDirType[1] * lt.posDirType[1] +
+                        lt.posDirType[2] * lt.posDirType[2]);
+                    if (len > 1e-4f) {
+                        sx = lt.posDirType[0] / len;
+                        sy = lt.posDirType[1] / len;
+                        sz = lt.posDirType[2] / len;
+                        break;
+                    }
+                }
+            }
+            const float slen = std::sqrt(sx * sx + sy * sy + sz * sz);
+            pc.sunDirX = sx / slen;
+            pc.sunDirY = sy / slen;
+            pc.sunDirZ = sz / slen;
+            pc.shadowBias = 0.025f;
             vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsRasterPipeline_);
             vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsRasterPipelineLayout_, 0, 1, &gsRasterSets_[safeSetIdx], 0, nullptr);
             vkCmdPushConstants(cmd_, gsRasterPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);

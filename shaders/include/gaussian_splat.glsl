@@ -11,11 +11,18 @@
 #include "color_math.glsl"
 
 // 64 bytes per Gaussian (matches `GpuGaussianData` & `RptGaussianDesc`)
+// colorPad.w stores float(group_id): 0 = static background, >= 1 = dynamic rigid body.
 struct GaussianData {
-    vec4 posOpacity; // xyz = world position, w = opacity [0..1]
+    vec4 posOpacity; // xyz = world/local position, w = opacity [0..1]
     vec4 quatXyzw;   // unit quaternion (x, y, z, w)
-    vec4 scaleSh;    // xyz = positive world scales, w = sh_degree (0 or 1)
-    vec4 colorPad;   // rgb = linear base color (DC / SH0)
+    vec4 scaleSh;    // xyz = positive scales, w = sh_degree (0 or 1)
+    vec4 colorPad;   // rgb = linear base color (DC / SH0), w = float(group_id)
+};
+
+// 32 bytes per rigid-body dynamic 3DGS group transform
+struct GaussianGroupXform {
+    vec4 posScale;   // xyz = world position, w = uniform scale
+    vec4 quatXyzw;   // unit quaternion (x, y, z, w)
 };
 
 // 48 bytes per projected screen-space splat

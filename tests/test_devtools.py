@@ -31,10 +31,10 @@ def test_code_xray_shader_push_constant_parity() -> None:
     rr = by_name["radeon-pathtracer-wmma-rr.comp"]
     assert rr["push_constant_bytes"] == 32 and rr["cpp_push_bytes"] == 32 and rr["push_parity_ok"] is True
     for name, sz in (
-        ("radeon-pathtracer-gs-project.comp", 32),
+        ("radeon-pathtracer-gs-project.comp", 36),
         ("radeon-pathtracer-gs-prefix.comp", 16),
         ("radeon-pathtracer-gs-bin.comp", 16),
-        ("radeon-pathtracer-gs-raster.comp", 48),
+        ("radeon-pathtracer-gs-raster.comp", 80),
     ):
         assert by_name[name]["push_constant_bytes"] == sz and by_name[name]["push_parity_ok"] is True
 

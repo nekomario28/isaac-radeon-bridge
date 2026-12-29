@@ -251,6 +251,8 @@ public:
     void uploadGaussians(
         const std::vector<GpuGaussianData>& gaussians,
         const std::vector<float>& sh1Coeffs12 = {});
+    bool updateGaussianGroupTransforms(uint32_t groupCount, const float* posScale4Quat4);
+    void setGaussianShadowCatcher(float shadowStrength, float aoStrength, float aoRadius);
     void clearGaussians();
     uint32_t gaussianCount() const { return gaussianCount_; }
     void resetAccumulation(bool invalidateHistory = false);
@@ -551,6 +553,11 @@ private:
 
     Buffer gsDataBuf_;
     Buffer gsSh1Buf_;
+    Buffer gsGroupXformsBuf_;
+    uint32_t gsGroupCount_ = 0u;
+    float gsShadowStrength_ = 0.0f;
+    float gsAoStrength_ = 0.0f;
+    float gsAoRadius_ = 0.22f;
     Buffer gsProjBuf_;
     Buffer gsTileCountsBuf_;
     Buffer gsTileOffsetsBuf_;

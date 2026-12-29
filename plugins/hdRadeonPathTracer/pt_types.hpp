@@ -295,6 +295,12 @@ struct alignas(16) GpuGaussianData {
 };
 static_assert(sizeof(GpuGaussianData) == 64);
 
+struct alignas(16) GpuGaussianGroupXform {
+    float posScale[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // xyz = world pos, w = uniform scale
+    float quatXyzw[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // unit quaternion (x, y, z, w)
+};
+static_assert(sizeof(GpuGaussianGroupXform) == 32);
+
 struct GsProjectPushConstants {
     uint32_t numGaussians = 0;
     uint32_t outWidth = 0;
@@ -304,8 +310,9 @@ struct GsProjectPushConstants {
     float maxRadiusPx = 256.0f;
     uint32_t hasSh1 = 0;
     uint32_t viewIdx = 0xFFFFFFFFu;
+    uint32_t numGroups = 0;
 };
-static_assert(sizeof(GsProjectPushConstants) == 32);
+static_assert(sizeof(GsProjectPushConstants) == 36);
 
 struct GsPrefixPushConstants {
     uint32_t numTiles = 0;
@@ -336,8 +343,16 @@ struct GsRasterPushConstants {
     uint32_t atlasHeight = 0;
     uint32_t vpOffX = 0;
     uint32_t vpOffY = 0;
+    uint32_t viewIdx = 0xFFFFFFFFu;
+    float shadowStrength = 0.0f;
+    float aoStrength = 0.0f;
+    float aoRadius = 0.22f;
+    float sunDirX = 0.45f;
+    float sunDirY = -0.35f;
+    float sunDirZ = 0.82f;
+    float shadowBias = 0.025f;
 };
-static_assert(sizeof(GsRasterPushConstants) == 48);
+static_assert(sizeof(GsRasterPushConstants) == 80);
 
 struct TextureInput {
     uint32_t width = 1;

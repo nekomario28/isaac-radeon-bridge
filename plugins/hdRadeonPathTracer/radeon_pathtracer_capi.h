@@ -230,6 +230,15 @@ int rpt_upload_gaussians(
     const RptGaussianDesc* gaussians_in,
     const float* sh1_coeffs12);
 uint32_t rpt_get_gaussian_count(void* handle);
+int rpt_update_gaussian_group_transforms(
+    void* handle,
+    uint32_t group_count,
+    const float* pos_scale4_quat4);
+int rpt_set_gaussian_shadow_catcher(
+    void* handle,
+    float shadow_strength,
+    float ao_strength,
+    float ao_radius);
 
 #ifdef __cplusplus
 }

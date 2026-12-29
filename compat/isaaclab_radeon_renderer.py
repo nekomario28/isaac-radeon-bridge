@@ -365,6 +365,21 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
     if hasattr(lib, "rpt_get_gaussian_count"):
         lib.rpt_get_gaussian_count.argtypes = [ctypes.c_void_p]
         lib.rpt_get_gaussian_count.restype = ctypes.c_uint32
+    if hasattr(lib, "rpt_update_gaussian_group_transforms"):
+        lib.rpt_update_gaussian_group_transforms.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.rpt_update_gaussian_group_transforms.restype = ctypes.c_int
+    if hasattr(lib, "rpt_set_gaussian_shadow_catcher"):
+        lib.rpt_set_gaussian_shadow_catcher.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+        ]
+        lib.rpt_set_gaussian_shadow_catcher.restype = ctypes.c_int
     return lib
 
 
@@ -557,6 +572,18 @@ if _ISAACLAB_AVAILABLE:
         gaussian_exposure_scale: float = 1.0
         """Linear RGB multiplier applied to loaded 3DGS colors to harmonize with USD scene lighting."""
 
+        gaussian_shadow_strength: float = 0.0
+        """Hardware ray_query soft sun shadow darkening onto static background 3DGS [0..1]."""
+
+        gaussian_ao_strength: float = 0.0
+        """Hardware ray_query contact ambient occlusion darkening onto static background 3DGS [0..1]."""
+
+        gaussian_ao_radius: float = 0.22
+        """Contact AO ray distance [m] onto static background 3DGS."""
+
+        gaussian_objects: tuple[dict[str, Any], ...] = ()
+        """Dynamic rigid-body 3DGS objects bound to Newton bodies (assigned group_id=1..K)."""
+
         def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
             out = {
                 RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
@@ -641,6 +668,8 @@ if _ISAACLAB_AVAILABLE:
             self._semantic_class_lut_gpu: Any = None
             self._gpu_xform_cache: dict[str, Any] = {}
             self._gaussian_count: int = 0
+            self._gs_object_bindings: list[dict[str, Any]] = []
+            self._gs_group_xforms: np.ndarray | None = None
 
             from isaaclab_newton.physics import NewtonBackendCfg
 
@@ -710,31 +739,157 @@ if _ISAACLAB_AVAILABLE:
             self._vk_pci_bus_id = vk_bdf
             if hasattr(self._lib, "rpt_set_render_scale"):
                 self._lib.rpt_set_render_scale(self._engine, ctypes.c_float(float(self.cfg.render_scale)))
-            if str(getattr(self.cfg, "gaussian_ply_path", "") or "").strip():
+            if str(getattr(self.cfg, "gaussian_ply_path", "") or "").strip() or bool(
+                getattr(self.cfg, "gaussian_objects", ())
+            ):
                 self._load_gaussians_from_cfg()
+            sh_s = float(getattr(self.cfg, "gaussian_shadow_strength", 0.0) or 0.0)
+            ao_s = float(getattr(self.cfg, "gaussian_ao_strength", 0.0) or 0.0)
+            ao_r = float(getattr(self.cfg, "gaussian_ao_radius", 0.22) or 0.22)
+            if (sh_s > 0.0 or ao_s > 0.0) and hasattr(self._lib, "rpt_set_gaussian_shadow_catcher"):
+                self._lib.rpt_set_gaussian_shadow_catcher(
+                    self._engine, ctypes.c_float(sh_s), ctypes.c_float(ao_s), ctypes.c_float(ao_r)
+                )
 
         @property
         def gaussian_count(self) -> int:
             return int(self._gaussian_count)
 
         def _load_gaussians_from_cfg(self) -> int:
+            from radeon_3dgs import load_3dgs_file, transform_gaussians, upload_gaussians
+
             ply_path = str(getattr(self.cfg, "gaussian_ply_path", "") or "").strip()
-            if not ply_path:
+            gs_objs = tuple(getattr(self.cfg, "gaussian_objects", ()) or ())
+            if not ply_path and not gs_objs:
                 return 0
-            max_s = int(getattr(self.cfg, "gaussian_max_splats", 0) or 0)
-            max_sc = float(getattr(self.cfg, "gaussian_max_scale", 0.0) or 0.0)
-            return self.set_gaussians_from_file(
-                ply_path,
-                pos=tuple(float(v) for v in getattr(self.cfg, "gaussian_pos", (0.0, 0.0, 0.0))),
-                rot_deg=tuple(float(v) for v in getattr(self.cfg, "gaussian_rot_deg", (0.0, 0.0, 0.0))),
-                scale=float(getattr(self.cfg, "gaussian_scale", 1.0)),
-                max_gaussians=max_s if max_s > 0 else None,
-                min_opacity=float(getattr(self.cfg, "gaussian_min_opacity", 0.02)),
-                max_scale=max_sc if max_sc > 0.0 else None,
-                crop_bounds=getattr(self.cfg, "gaussian_crop_bounds", None),
-                exclude_boxes=getattr(self.cfg, "gaussian_exclude_boxes", ()),
-                exposure_scale=float(getattr(self.cfg, "gaussian_exposure_scale", 1.0)),
+            if not gs_objs:
+                max_s = int(getattr(self.cfg, "gaussian_max_splats", 0) or 0)
+                max_sc = float(getattr(self.cfg, "gaussian_max_scale", 0.0) or 0.0)
+                return self.set_gaussians_from_file(
+                    ply_path,
+                    pos=tuple(float(v) for v in getattr(self.cfg, "gaussian_pos", (0.0, 0.0, 0.0))),
+                    rot_deg=tuple(float(v) for v in getattr(self.cfg, "gaussian_rot_deg", (0.0, 0.0, 0.0))),
+                    scale=float(getattr(self.cfg, "gaussian_scale", 1.0)),
+                    max_gaussians=max_s if max_s > 0 else None,
+                    min_opacity=float(getattr(self.cfg, "gaussian_min_opacity", 0.02)),
+                    max_scale=max_sc if max_sc > 0.0 else None,
+                    crop_bounds=getattr(self.cfg, "gaussian_crop_bounds", None),
+                    exclude_boxes=getattr(self.cfg, "gaussian_exclude_boxes", ()),
+                    exposure_scale=float(getattr(self.cfg, "gaussian_exposure_scale", 1.0)),
+                )
+
+            all_pos: list[np.ndarray] = []
+            all_op: list[np.ndarray] = []
+            all_quat: list[np.ndarray] = []
+            all_sc: list[np.ndarray] = []
+            all_col: list[np.ndarray] = []
+            all_sh1: list[np.ndarray | None] = []
+            all_gid: list[np.ndarray] = []
+            any_sh1 = False
+
+            if ply_path:
+                max_s = int(getattr(self.cfg, "gaussian_max_splats", 0) or 0)
+                max_sc = float(getattr(self.cfg, "gaussian_max_scale", 0.0) or 0.0)
+                raw = load_3dgs_file(
+                    ply_path,
+                    max_gaussians=max_s if max_s > 0 else None,
+                    min_opacity=float(getattr(self.cfg, "gaussian_min_opacity", 0.02)),
+                )
+                bg = transform_gaussians(
+                    raw,
+                    pos=tuple(float(v) for v in getattr(self.cfg, "gaussian_pos", (0.0, 0.0, 0.0))),
+                    rot_deg=tuple(float(v) for v in getattr(self.cfg, "gaussian_rot_deg", (0.0, 0.0, 0.0))),
+                    scale=float(getattr(self.cfg, "gaussian_scale", 1.0)),
+                    max_scale=max_sc if max_sc > 0.0 else None,
+                    crop_bounds=getattr(self.cfg, "gaussian_crop_bounds", None),
+                    exclude_boxes=getattr(self.cfg, "gaussian_exclude_boxes", ()),
+                    exposure_scale=float(getattr(self.cfg, "gaussian_exposure_scale", 1.0)),
+                )
+                n_bg = int(bg["count"])
+                all_pos.append(bg["positions"])
+                all_op.append(bg["opacities"])
+                all_quat.append(bg["quats_xyzw"])
+                all_sc.append(bg["scales"])
+                all_col.append(bg["colors_linear"])
+                all_sh1.append(bg["sh1_coeffs"])
+                all_gid.append(np.zeros(n_bg, dtype=np.float32))
+                any_sh1 = any_sh1 or (bg["sh1_coeffs"] is not None)
+
+            bindings: list[dict[str, Any]] = []
+            for idx, spec in enumerate(gs_objs, start=1):
+                obj_ply = str(spec.get("ply_path", "") or "").strip()
+                if not obj_ply:
+                    continue
+                obj_max = int(spec.get("max_splats", 15000) or 15000)
+                raw_o = load_3dgs_file(
+                    obj_ply,
+                    max_gaussians=obj_max if obj_max > 0 else None,
+                    min_opacity=float(spec.get("min_opacity", 0.04)),
+                )
+                crop_b = spec.get("crop_bounds")
+                pos_off = tuple(float(v) for v in spec.get("pos_offset", (0.0, 0.0, 0.0)))
+                rot_d = tuple(float(v) for v in spec.get("rot_deg", (0.0, 0.0, 0.0)))
+                sc_o = float(spec.get("scale", 1.0))
+                obj_d = transform_gaussians(
+                    raw_o,
+                    pos=(0.0, 0.0, 0.0),
+                    rot_deg=rot_d,
+                    scale=sc_o,
+                    crop_bounds=crop_b,
+                    exposure_scale=float(spec.get("exposure_scale", getattr(self.cfg, "gaussian_exposure_scale", 1.0))),
+                )
+                if bool(spec.get("center_to_origin", True)) and obj_d["count"] > 0:
+                    ctr = np.median(obj_d["positions"], axis=0)
+                    obj_d["positions"] = (obj_d["positions"] - ctr[None, :]).astype(np.float32)
+                if pos_off != (0.0, 0.0, 0.0) and obj_d["count"] > 0:
+                    obj_d["positions"] = (obj_d["positions"] + np.array(pos_off, dtype=np.float32)[None, :]).astype(np.float32)
+                n_o = int(obj_d["count"])
+                all_pos.append(obj_d["positions"])
+                all_op.append(obj_d["opacities"])
+                all_quat.append(obj_d["quats_xyzw"])
+                all_sc.append(obj_d["scales"])
+                all_col.append(obj_d["colors_linear"])
+                all_sh1.append(obj_d["sh1_coeffs"])
+                all_gid.append(np.full(n_o, float(idx), dtype=np.float32))
+                any_sh1 = any_sh1 or (obj_d["sh1_coeffs"] is not None)
+                bindings.append({"group_id": idx, "body_name": str(spec.get("body_name", "")), "body_idx": -1})
+
+            if not all_pos:
+                return 0
+            cat_pos = np.concatenate(all_pos, axis=0)
+            cat_op = np.concatenate(all_op, axis=0)
+            cat_q = np.concatenate(all_quat, axis=0)
+            cat_sc = np.concatenate(all_sc, axis=0)
+            cat_col = np.concatenate(all_col, axis=0)
+            cat_gid = np.concatenate(all_gid, axis=0)
+            cat_sh1: np.ndarray | None = None
+            if any_sh1:
+                sh_parts = [
+                    s if s is not None else np.zeros((p.shape[0], 3, 3), dtype=np.float32)
+                    for s, p in zip(all_sh1, all_pos)
+                ]
+                cat_sh1 = np.concatenate(sh_parts, axis=0)
+
+            upload_gaussians(
+                self._lib, self._engine, cat_pos, cat_op, cat_q, cat_sc, cat_col, cat_sh1, group_ids=cat_gid
             )
+            self._gaussian_count = int(self._lib.rpt_get_gaussian_count(self._engine))
+            self._gs_object_bindings = bindings
+            num_groups = 1 + (max((b["group_id"] for b in bindings), default=0))
+            gxf = np.zeros((num_groups, 8), dtype=np.float32)
+            gxf[:, 3] = 1.0
+            gxf[:, 7] = 1.0
+            self._gs_group_xforms = gxf
+            if hasattr(self._lib, "rpt_update_gaussian_group_transforms"):
+                self._lib.rpt_update_gaussian_group_transforms(
+                    self._engine, num_groups, gxf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                )
+            logger.info(
+                "[RadeonPathTracerRenderer] Loaded %d 3DGS splats (%d dynamic object group(s))",
+                self._gaussian_count,
+                len(bindings),
+            )
+            return self._gaussian_count
 
         def set_gaussians_from_file(
             self,
@@ -1891,6 +2046,8 @@ if _ISAACLAB_AVAILABLE:
                         )
                         if ok != 1:
                             raise RuntimeError("rpt_update_transforms() failed")
+                        if self._gs_object_bindings and self._gs_group_xforms is not None:
+                            self._sync_gaussian_group_transforms(backend, bq_t.detach().cpu().numpy())
                         return
                 except Exception:
                     pass
@@ -1929,6 +2086,42 @@ if _ISAACLAB_AVAILABLE:
             )
             if ok != 1:
                 raise RuntimeError("rpt_update_transforms() failed")
+            if self._gs_object_bindings and self._gs_group_xforms is not None and body_q is not None:
+                self._sync_gaussian_group_transforms(backend, body_q)
+
+        def _sync_gaussian_group_transforms(self, backend: Any, body_q: np.ndarray) -> None:
+            if not hasattr(self._lib, "rpt_update_gaussian_group_transforms"):
+                return
+            gxf = self._gs_group_xforms
+            if gxf is None:
+                return
+            body_labels = list(
+                getattr(backend.model, "body_label", None)
+                or getattr(backend.model, "body_key", ())
+                or ()
+            )
+            dirty = False
+            for b in self._gs_object_bindings:
+                bidx = int(b.get("body_idx", -1))
+                if bidx < 0 and body_labels:
+                    needle = str(b.get("body_name", ""))
+                    if needle:
+                        for i, k in enumerate(body_labels):
+                            if needle in str(k):
+                                bidx = i
+                                b["body_idx"] = i
+                                break
+                if 0 <= bidx < len(body_q):
+                    gid = int(b["group_id"])
+                    pose = body_q[bidx]
+                    gxf[gid, 0:3] = pose[0:3]
+                    gxf[gid, 3] = 1.0
+                    gxf[gid, 4:8] = pose[3:7]
+                    dirty = True
+            if dirty:
+                self._lib.rpt_update_gaussian_group_transforms(
+                    self._engine, int(gxf.shape[0]), gxf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                )
 
         def _get_mapped_aov(self, width: int, height: int, aov_name: str) -> MappedAovHandle:
             gen_fn = getattr(self._lib, "rpt_aov_generation", None)

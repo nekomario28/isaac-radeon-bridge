@@ -642,4 +642,29 @@ uint32_t rpt_get_gaussian_count(void* handle) {
     return eng ? eng->gaussianCount() : 0u;
 }
 
+int rpt_update_gaussian_group_transforms(
+    void* handle,
+    uint32_t group_count,
+    const float* pos_scale4_quat4) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng || (group_count > 0u && !pos_scale4_quat4)) return 0;
+    try {
+        return eng->updateGaussianGroupTransforms(group_count, pos_scale4_quat4) ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[radeon_pathtracer_engine] rpt_update_gaussian_group_transforms failed: " << e.what() << "\n";
+        return 0;
+    }
+}
+
+int rpt_set_gaussian_shadow_catcher(
+    void* handle,
+    float shadow_strength,
+    float ao_strength,
+    float ao_radius) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng) return 0;
+    eng->setGaussianShadowCatcher(shadow_strength, ao_strength, ao_radius);
+    return 1;
+}
+
 } // extern "C"

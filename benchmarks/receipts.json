@@ -91,7 +91,12 @@
       "real2sim_bonsai_room_240k_720p_fps": 371.5,
       "real2sim_bonsai_room_240k_720p_ms": 2.692,
       "real2sim_bonsai_room_gs_ms": 1.012,
-      "real2sim_franka_lift_cm": 19.14
+      "real2sim_franka_lift_cm": 19.14,
+      "200k_720p_shadow_catcher_fps": 282.8,
+      "200k_720p_shadow_catcher_overhead_ms": 0.13,
+      "shadow_catcher_delta_srgb": -13.62,
+      "dynamic_gs_group_move_l1_srgb": 39.85,
+      "real2sim_dynamic_bonsai_shadow_250k_fps": 347.5
     },
     "smolvla_vcache_opt_b": {
       "value": "96.0 ms/step (5.83x faster vs 559.7 ms), peak VRAM 2.30 GB (-47% vs 4.33 GB), h264_vaapi VCN4",

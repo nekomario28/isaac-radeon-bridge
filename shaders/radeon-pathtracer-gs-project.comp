@@ -45,6 +45,7 @@ layout(std430, binding = 2, set = 0) readonly buffer GaussianSh1Buf { vec4 gauss
 layout(std430, binding = 3, set = 0) writeonly buffer ProjectedBuf { ProjectedSplat projected[]; };
 layout(std430, binding = 4, set = 0) buffer TileCountsBuf { uint tileCounts[]; };
 layout(std430, binding = 5, set = 0) readonly buffer ViewCamerasBuf { ViewCameraData viewCameras[]; };
+layout(std430, binding = 6, set = 0) readonly buffer GroupXformsBuf { GaussianGroupXform groupXforms[]; };
 
 layout(push_constant) uniform GsProjectPush {
     uint numGaussians;
@@ -55,6 +56,7 @@ layout(push_constant) uniform GsProjectPush {
     float maxRadiusPx;
     uint hasSh1;
     uint viewIdx;
+    uint numGroups;
 } uPush;
 
 void cullSplat(uint gid) {
@@ -75,6 +77,17 @@ void main() {
 
     mat4 vInvView = (uPush.viewIdx != 0xFFFFFFFFu) ? viewCameras[uPush.viewIdx].invView : uCam.invView;
     mat4 vViewProj = (uPush.viewIdx != 0xFFFFFFFFu) ? viewCameras[uPush.viewIdx].viewProj : uCam.viewProj;
+
+    uint grp = uint(max(g.colorPad.w, 0.0) + 0.5);
+    bool isDynamic = (uPush.numGroups > 0u && grp > 0u && grp < uPush.numGroups);
+    mat3 Rg = mat3(1.0);
+    float gScale = 1.0;
+    if (isDynamic) {
+        GaussianGroupXform gx = groupXforms[grp];
+        Rg = gsQuatToMat3(gx.quatXyzw);
+        gScale = max(gx.posScale.w, 1e-4);
+        pos = gx.posScale.xyz + Rg * (pos * gScale);
+    }
 
     vec4 c = vViewProj * vec4(pos, 1.0);
     bool isOrtho = ((uCam.counts.w & 8u) != 0u);
@@ -110,8 +123,8 @@ void main() {
     vec3 Jy = sy * (c.w * row1 - c.y * row3) * invW2;
 
     // Exact 2D EWA covariance without intermediate 3x3 matrix
-    mat3 R = gsQuatToMat3(g.quatXyzw);
-    vec3 sc = max(g.scaleSh.xyz, vec3(1e-4));
+    mat3 R = Rg * gsQuatToMat3(g.quatXyzw);
+    vec3 sc = max(g.scaleSh.xyz * gScale, vec3(1e-4));
     vec3 a0 = R[0] * sc.x;
     vec3 a1 = R[1] * sc.y;
     vec3 a2 = R[2] * sc.z;
@@ -149,6 +162,7 @@ void main() {
 
     bool hasSh1 = (uPush.hasSh1 != 0u);
     vec3 viewDir = (camDist > 1e-6) ? (toPos / length(toPos)) : vec3(0.0, 0.0, -1.0);
+    vec3 shViewDir = isDynamic ? (transpose(Rg) * viewDir) : viewDir;
     vec3 sh1Y = vec3(0.0);
     vec3 sh1Z = vec3(0.0);
     vec3 sh1X = vec3(0.0);
@@ -158,10 +172,10 @@ void main() {
         sh1Z = gaussianSh1[shBase + 1u].xyz;
         sh1X = gaussianSh1[shBase + 2u].xyz;
     }
-    vec3 rgb = gsEvalColor(g.colorPad.rgb, g.scaleSh.w, viewDir, sh1Y, sh1Z, sh1X, hasSh1);
+    vec3 rgb = gsEvalColor(g.colorPad.rgb, g.scaleSh.w, shViewDir, sh1Y, sh1Z, sh1X, hasSh1);
 
     uint tileMinPacked = uint(txMin) | (uint(tyMin) << 16u);
-    uint tileMaxPacked = uint(txMax) | (uint(tyMax) << 16u);
+    uint tileMaxPacked = uint(txMax) | (uint(tyMax) << 15u) | (isDynamic ? 0x80000000u : 0u);
     ProjectedSplat outSplat;
     outSplat.xyDepthOp = vec4(centerPx.x, centerPx.y, camDist, opacity);
     outSplat.conicTileMin = vec4(conic.x, conic.y, conic.z, uintBitsToFloat(tileMinPacked));

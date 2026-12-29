@@ -8,6 +8,7 @@
 
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
 
 #include "include/gaussian_splat.glsl"
 
@@ -19,6 +20,38 @@ layout(std430, binding = 2, set = 0) readonly buffer TileCursorsBuf { uint tileC
 layout(std430, binding = 3, set = 0) readonly buffer TileEntriesBuf { uvec2 tileEntries[]; };
 layout(std430, binding = 4, set = 0) readonly buffer UsdDepthBuf { vec4 usdNormalDepth[]; };
 layout(std430, binding = 5, set = 0) buffer OutColorBuf { uvec2 outHalfRgba4[]; };
+
+layout(std140, binding = 6, set = 0) uniform CameraParams {
+    mat4 invView;
+    mat4 invProj;
+    mat4 viewProj;
+    uvec4 dims;
+    uvec4 counts;
+    vec4 envParams;
+    ivec4 hdriParams;
+    vec4 domeEnvX;
+    vec4 domeEnvY;
+    vec4 domeEnvZ;
+    mat4 prevViewProj;
+    vec4 dofParams;
+    uvec4 tileParams;
+    vec4 lensIntrinsics;
+    vec4 lensDist0;
+    vec4 lensDist1;
+    vec4 lensMeta;
+    vec4 clipRange;
+} uCam;
+
+struct ViewCameraData {
+    mat4 invView;
+    mat4 invProj;
+    mat4 viewProj;
+    mat4 prevViewProj;
+    vec4 prevCamPos;
+};
+
+layout(std430, binding = 7, set = 0) readonly buffer ViewCamerasBuf { ViewCameraData viewCameras[]; };
+layout(binding = 8, set = 0) uniform accelerationStructureEXT uTlas;
 
 layout(push_constant) uniform GsRasterPush {
     uint outWidth;
@@ -33,6 +66,14 @@ layout(push_constant) uniform GsRasterPush {
     uint atlasHeight;
     uint vpOffX;
     uint vpOffY;
+    uint viewIdx;
+    float shadowStrength;
+    float aoStrength;
+    float aoRadius;
+    float sunDirX;
+    float sunDirY;
+    float sunDirZ;
+    float shadowBias;
 } uPush;
 
 const uint MAX_TILE_SPLATS = 2048u;
@@ -228,6 +269,9 @@ void main() {
     vec2 pxCenter = vec2(float(gid.x) + 0.5, float(gid.y) + 0.5);
     vec3 gsAccum = vec3(0.0);
     float T = 1.0;
+    float gsDepthSum = 0.0;
+    float gsWeightSum = 0.0;
+    float staticWeightSum = 0.0;
     bool done = !inBounds;
 
     for (uint base = 0u; base < visCount; base += BATCH_SIZE) {
@@ -260,7 +304,12 @@ void main() {
                 if (power > 0.0 || power < -12.0) continue;
                 float alpha = min(0.99, p0.w * exp(power));
                 if (alpha < (1.0 / 255.0)) continue;
-                gsAccum += T * alpha * sP2[k].xyz;
+                float w_k = T * alpha;
+                gsAccum += w_k * sP2[k].xyz;
+                gsDepthSum += w_k * p0.z;
+                gsWeightSum += w_k;
+                bool spDyn = ((floatBitsToUint(sP2[k].w) & 0x80000000u) != 0u);
+                if (!spDyn) staticWeightSum += w_k;
                 T *= (1.0 - alpha);
                 if (T < 0.004) {
                     done = true;
@@ -273,6 +322,107 @@ void main() {
 
     // Preserve unoccluded USD pixels bit-identically
     if (!inBounds || T > 0.9999) return;
+
+    // Hardware VK_KHR_ray_query shadow catcher + contact AO onto static background 3DGS
+    if ((uPush.flags & 1u) != 0u &&
+        (uPush.shadowStrength > 0.001 || uPush.aoStrength > 0.001) &&
+        staticWeightSum > 0.15) {
+        mat4 vInvView = (uPush.viewIdx != 0xFFFFFFFFu) ? viewCameras[uPush.viewIdx].invView : uCam.invView;
+        mat4 vInvProj = (uPush.viewIdx != 0xFFFFFFFFu) ? viewCameras[uPush.viewIdx].invProj : uCam.invProj;
+        vec2 ndc;
+        ndc.x = (pxCenter.x / float(uPush.outWidth)) * 2.0 - 1.0;
+        ndc.y = (uCam.counts.z != 0u) ? ((pxCenter.y / float(uPush.outHeight)) * 2.0 - 1.0)
+                                      : (1.0 - (pxCenter.y / float(uPush.outHeight)) * 2.0);
+        vec3 rayCam = normalize((vInvProj * vec4(ndc, -1.0, 1.0)).xyz);
+        vec3 rd = normalize(mat3(vInvView) * rayCam);
+        vec3 ro = vInvView[3].xyz;
+        float gsDepth = gsDepthSum / max(gsWeightSum, 1e-4);
+        vec3 P = ro + rd * gsDepth;
+
+        float ignAngle = 6.2831853 * fract(52.9829189 * fract(dot(vec2(gid), vec2(0.06711056, 0.00583715))));
+        float ca = cos(ignAngle);
+        float sa = sin(ignAngle);
+
+        // 4-tap deterministic soft sun shadow
+        float sunVis = 1.0;
+        if (uPush.shadowStrength > 0.001) {
+            vec3 sunDirRaw = vec3(uPush.sunDirX, uPush.sunDirY, uPush.sunDirZ);
+            float sunLen = length(sunDirRaw);
+            vec3 sunDir = (sunLen > 1e-4) ? (sunDirRaw / sunLen) : normalize(vec3(0.45, -0.35, 0.82));
+            vec3 sRef = (abs(sunDir.z) < 0.9) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            vec3 sX = normalize(cross(sRef, sunDir));
+            vec3 sY = cross(sunDir, sX);
+            const float sunRadius = 0.055;
+            const vec2 diskOffsets[4] = vec2[4](
+                vec2( 0.35,  0.20),
+                vec2(-0.45,  0.55),
+                vec2(-0.25, -0.75),
+                vec2( 0.78, -0.38)
+            );
+            float tMinShadow = max(uPush.shadowBias, 0.02);
+            float hits = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                vec2 o = diskOffsets[i];
+                vec2 rotO = vec2(o.x * ca - o.y * sa, o.x * sa + o.y * ca) * sunRadius;
+                vec3 sDir = normalize(sunDir + sX * rotO.x + sY * rotO.y);
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(
+                    rq,
+                    uTlas,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                    0xFFu,
+                    P,
+                    tMinShadow,
+                    sDir,
+                    25.0);
+                rayQueryProceedEXT(rq);
+                if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    hits += 1.0;
+                }
+            }
+            sunVis = 1.0 - hits * 0.25;
+        }
+
+        // 6-tap deterministic cosine-weighted hemisphere contact AO
+        float aoVis = 1.0;
+        if (uPush.aoStrength > 0.001) {
+            vec3 upAxis = ((uCam.counts.w & 1u) != 0u) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+            vec3 uRef = (abs(upAxis.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+            vec3 uX = normalize(cross(uRef, upAxis));
+            vec3 uY = cross(upAxis, uX);
+            float aoTMax = max(uPush.aoRadius, 0.05);
+            float aoHits = 0.0;
+            for (int i = 0; i < 6; ++i) {
+                float u1 = (float(i) + 0.5) / 6.0;
+                float phi = ignAngle + float(i) * 2.39996323;
+                float sinT = sqrt(clamp(u1, 0.0, 1.0));
+                float cosT = sqrt(clamp(1.0 - u1, 0.0, 1.0));
+                vec3 aoDir = normalize(uX * (sinT * cos(phi)) + uY * (sinT * sin(phi)) + upAxis * cosT);
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(
+                    rq,
+                    uTlas,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                    0xFFu,
+                    P,
+                    0.015,
+                    aoDir,
+                    aoTMax);
+                rayQueryProceedEXT(rq);
+                if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    aoHits += 1.0;
+                }
+            }
+            aoVis = 1.0 - aoHits / 6.0;
+        }
+
+        float staticFrac = clamp(staticWeightSum / max(gsWeightSum, 1e-4), 0.0, 1.0);
+        float shade = mix(
+            1.0,
+            (1.0 - uPush.shadowStrength * (1.0 - sunVis)) * (1.0 - uPush.aoStrength * (1.0 - aoVis)),
+            staticFrac);
+        gsAccum *= shade;
+    }
 
     uint outIdx = gy * uPush.atlasWidth + gx;
     float effExp = max(uPush.exposure, 0.01);

@@ -30,6 +30,8 @@ def test_3dgs_capi_struct_abi_parity() -> None:
     assert "typedef struct RptGaussianDesc" in capi_h
     assert "rpt_upload_gaussians(" in capi_h
     assert "rpt_get_gaussian_count(" in capi_h
+    assert "rpt_update_gaussian_group_transforms(" in capi_h
+    assert "rpt_set_gaussian_shadow_catcher(" in capi_h
     assert "#define RPT_ABI_VERSION 5u" in capi_h
 
 
@@ -62,6 +64,7 @@ def test_3dgs_ply_roundtrip_sh0_and_sh1(tmp_path: Path) -> None:
     assert loaded0["count"] == n
     assert loaded0["sh1_coeffs"] is None
 
+    gids = np.arange(n, dtype=np.float32) % 3.0
     arr, sh1_flat = radeon_3dgs.pack_gaussians_to_ctypes(
         loaded["positions"],
         loaded["opacities"],
@@ -69,8 +72,10 @@ def test_3dgs_ply_roundtrip_sh0_and_sh1(tmp_path: Path) -> None:
         loaded["scales"],
         loaded["colors_linear"],
         loaded["sh1_coeffs"],
+        group_ids=gids,
     )
     assert len(arr) == n and sh1_flat is not None and sh1_flat.shape == (n * 12,)
+    assert np.allclose([arr[i].pad for i in range(n)], gids, atol=1e-6)
 
 
 def test_3dgs_shaders_header_push_parity_and_lds_budget() -> None:
@@ -92,10 +97,10 @@ def test_3dgs_shaders_header_push_parity_and_lds_budget() -> None:
     assert rep["lds_warnings"] == []
     by_name = {s["name"]: s for s in rep["shaders"]}
     for name, exp_bytes in (
-        ("radeon-pathtracer-gs-project.comp", 32),
+        ("radeon-pathtracer-gs-project.comp", 36),
         ("radeon-pathtracer-gs-prefix.comp", 16),
         ("radeon-pathtracer-gs-bin.comp", 16),
-        ("radeon-pathtracer-gs-raster.comp", 48),
+        ("radeon-pathtracer-gs-raster.comp", 80),
     ):
         row = by_name[name]
         assert row["push_constant_bytes"] == exp_bytes
@@ -233,7 +238,10 @@ def test_3dgs_splat_roundtrip_and_colmap_zup_alignment(tmp_path: Path) -> None:
 
 def test_3dgs_renderer_cfg_defaults_zero_overhead() -> None:
     src = (REPO_ROOT / "compat" / "isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
-    assert 'gaussian_ply_path: str = ""' in src
+    assert "gaussian_ply_path: str = \"\"" in src or 'gaussian_ply_path: str = ""' in src
+    assert "gaussian_shadow_strength: float = 0.0" in src
+    assert "gaussian_ao_strength: float = 0.0" in src
+    assert "gaussian_objects: tuple[dict[str, Any], ...] = ()" in src
     assert "self._gaussian_count == 0" in src
     assert "def set_gaussians_from_file(" in src
     assert "def clear_gaussians(" in src

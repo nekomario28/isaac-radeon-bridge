@@ -45,7 +45,7 @@ assert ctypes.sizeof(RptGaussianDesc) == 64
 
 
 def bind_3dgs_api(lib: ctypes.CDLL) -> None:
-    """Attach ctypes signatures for `rpt_upload_gaussians` and `rpt_get_gaussian_count`."""
+    """Attach ctypes signatures for 3DGS C ABI functions."""
     lib.rpt_upload_gaussians.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint32,
@@ -55,6 +55,21 @@ def bind_3dgs_api(lib: ctypes.CDLL) -> None:
     lib.rpt_upload_gaussians.restype = ctypes.c_int
     lib.rpt_get_gaussian_count.argtypes = [ctypes.c_void_p]
     lib.rpt_get_gaussian_count.restype = ctypes.c_uint32
+    if hasattr(lib, "rpt_update_gaussian_group_transforms"):
+        lib.rpt_update_gaussian_group_transforms.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.rpt_update_gaussian_group_transforms.restype = ctypes.c_int
+    if hasattr(lib, "rpt_set_gaussian_shadow_catcher"):
+        lib.rpt_set_gaussian_shadow_catcher.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+        ]
+        lib.rpt_set_gaussian_shadow_catcher.restype = ctypes.c_int
 
 
 def _srgb_to_linear(x: np.ndarray) -> np.ndarray:
@@ -74,6 +89,7 @@ def pack_gaussians_to_ctypes(
     scales: np.ndarray,
     colors_linear: np.ndarray,
     sh1_coeffs: np.ndarray | None = None,
+    group_ids: np.ndarray | None = None,
 ) -> tuple[ctypes.Array, np.ndarray | None]:
     """Pack numpy arrays (N,3)/(N,)/(N,4)/(N,3)/(N,3) into contiguous `RptGaussianDesc[N]`."""
     pos = np.ascontiguousarray(positions, dtype=np.float32)
@@ -105,7 +121,7 @@ def pack_gaussians_to_ctypes(
     raw[:, 8:11] = sc
     raw[:, 11] = 1.0 if has_sh1 else 0.0
     raw[:, 12:15] = col
-    raw[:, 15] = 0.0
+    raw[:, 15] = np.ascontiguousarray(group_ids, dtype=np.float32).reshape(n) if group_ids is not None else 0.0
     raw = np.ascontiguousarray(raw)
     arr_t = RptGaussianDesc * n
     buf = arr_t.from_buffer_copy(raw.tobytes())
@@ -121,6 +137,7 @@ def upload_gaussians(
     scales: np.ndarray,
     colors_linear: np.ndarray,
     sh1_coeffs: np.ndarray | None = None,
+    group_ids: np.ndarray | None = None,
 ) -> int:
     """Upload Gaussian splats into a live `PathTracerEngine` instance via C ABI."""
     bind_3dgs_api(lib)
@@ -128,10 +145,43 @@ def upload_gaussians(
     if n == 0:
         return int(lib.rpt_upload_gaussians(eng, 0, None, None))
     arr, sh1_flat = pack_gaussians_to_ctypes(
-        positions, opacities, quats_xyzw, scales, colors_linear, sh1_coeffs
+        positions, opacities, quats_xyzw, scales, colors_linear, sh1_coeffs, group_ids=group_ids
     )
     sh1_ptr = sh1_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if sh1_flat is not None else None
     return int(lib.rpt_upload_gaussians(eng, n, arr, sh1_ptr))
+
+
+def update_gaussian_group_transforms(
+    lib: ctypes.CDLL,
+    eng: ctypes.c_void_p,
+    pos_scale_quat: np.ndarray,
+) -> int:
+    """Push (G, 8) float32 rigid-body 3DGS group transforms (px,py,pz,scale,qx,qy,qz,qw)."""
+    bind_3dgs_api(lib)
+    if not hasattr(lib, "rpt_update_gaussian_group_transforms"):
+        return 0
+    arr = np.ascontiguousarray(pos_scale_quat, dtype=np.float32).reshape(-1, 8)
+    g = int(arr.shape[0])
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if g > 0 else None
+    return int(lib.rpt_update_gaussian_group_transforms(eng, g, ptr))
+
+
+def set_gaussian_shadow_catcher(
+    lib: ctypes.CDLL,
+    eng: ctypes.c_void_p,
+    shadow_strength: float,
+    ao_strength: float,
+    ao_radius: float = 0.22,
+) -> int:
+    """Configure hardware ray_query shadow catcher + contact AO onto static background 3DGS."""
+    bind_3dgs_api(lib)
+    if not hasattr(lib, "rpt_set_gaussian_shadow_catcher"):
+        return 0
+    return int(
+        lib.rpt_set_gaussian_shadow_catcher(
+            eng, float(shadow_strength), float(ao_strength), float(ao_radius)
+        )
+    )
 
 
 def upload_3dgs_ply(

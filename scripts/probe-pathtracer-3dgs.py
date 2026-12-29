@@ -507,6 +507,114 @@ def main() -> int:
         clear_rmse = float(np.sqrt(np.mean((cleared_720.astype(np.float32) - usd_720.astype(np.float32)) ** 2)))
         print(f"CLEAR_VERIFY rmse={clear_rmse:.4f}")
         assert clear_rmse < 0.5, f"Clear gaussians failed to restore USD-only output: RMSE={clear_rmse:.4f}"
+
+        # === Quantitative Check A: Dynamic rigid-body 3DGS (group_id=1, zero re-upload) ===
+        n_dyn = 512
+        rng_d = np.random.default_rng(42)
+        d_pos = rng_d.normal(0.0, 0.09, (n_dyn, 3)).astype(np.float32)
+        d_op = np.full(n_dyn, 0.92, dtype=np.float32)
+        d_q = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (n_dyn, 1))
+        d_sc = np.full((n_dyn, 3), 0.032, dtype=np.float32)
+        d_col = np.tile(np.array([1.0, 0.38, 0.04], dtype=np.float32), (n_dyn, 1))
+        d_sh1 = np.zeros((n_dyn, 3, 3), dtype=np.float32)
+        cat_pos = np.concatenate([gs50["positions"], d_pos], axis=0)
+        cat_op = np.concatenate([gs50["opacities"], d_op], axis=0)
+        cat_q = np.concatenate([gs50["quats_xyzw"], d_q], axis=0)
+        cat_sc = np.concatenate([gs50["scales"], d_sc], axis=0)
+        cat_col = np.concatenate([gs50["colors_linear"], d_col], axis=0)
+        cat_sh1 = np.concatenate([gs50["sh1_coeffs"], d_sh1], axis=0)
+        cat_gid = np.concatenate(
+            [np.zeros(50000, dtype=np.float32), np.ones(n_dyn, dtype=np.float32)], axis=0
+        )
+        arr_dyn, sh1_dyn = pack_gaussians_to_ctypes(
+            cat_pos, cat_op, cat_q, cat_sc, cat_col, cat_sh1, group_ids=cat_gid
+        )
+        eng_dyn = _create_engine(lib, args.plugin_dir, "neural-wmma", render_scale=1.0)
+        try:
+            _upload_scene(lib, eng_dyn, mats, geoms, lights)
+            assert lib.rpt_upload_gaussians(
+                eng_dyn, 50000 + n_dyn, arr_dyn, sh1_dyn.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            ) != 0
+            gxf = np.array(
+                [
+                    [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    [-0.85, 1.45, 0.65, 1.0, 0.0, 0.0, 0.0, 1.0],
+                ],
+                dtype=np.float32,
+            )
+            assert lib.rpt_update_gaussian_group_transforms(
+                eng_dyn, 2, gxf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            ) != 0
+            dyn_a, _, _ = _render_aovs(lib, eng_dyn, 1280, 720, inv_v720, inv_p720, vp720, frames=4)
+            # Move group_id=1 to the right side WITHOUT re-uploading splats
+            gxf[1, 0] = 0.85
+            assert lib.rpt_update_gaussian_group_transforms(
+                eng_dyn, 2, gxf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            ) != 0
+            dyn_b, _, _ = _render_aovs(lib, eng_dyn, 1280, 720, inv_v720, inv_p720, vp720, frames=4)
+        finally:
+            lib.rpt_destroy(eng_dyn)
+
+        bx0, bx1, by0, by1 = _project_world_box(vp720, 1280, 720, 0.68, 1.02, 1.28, 1.62, 0.65)
+        dyn_roi_diff = np.abs(dyn_b[by0:by1, bx0:bx1].astype(np.float32) - dyn_a[by0:by1, bx0:bx1].astype(np.float32))
+        dyn_l1 = float(dyn_roi_diff.mean())
+        print(f"DYNAMIC_GS_GROUP_MOVE roi_l1={dyn_l1:.2f} roi=({bx0}:{bx1},{by0}:{by1})")
+        assert dyn_l1 >= 15.0, f"Dynamic group_id=1 3DGS failed to translate cleanly: L1={dyn_l1:.2f}"
+
+        # === Quantitative Check B: Hardware VK_KHR_ray_query Shadow Catcher ===
+        # Place a dense bright static 3DGS catcher slab right beneath/behind the robot
+        gx_c, gz_c = np.meshgrid(np.linspace(-2.2, 2.2, 56), np.linspace(-1.6, 1.6, 42))
+        n_slab = gx_c.size
+        s_pos = np.stack([gx_c.ravel(), np.full(n_slab, 0.03, dtype=np.float32), gz_c.ravel()], axis=-1).astype(np.float32)
+        s_op = np.full(n_slab, 0.96, dtype=np.float32)
+        s_q = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (n_slab, 1))
+        s_sc = np.tile(np.array([0.065, 0.015, 0.065], dtype=np.float32), (n_slab, 1))
+        s_col = np.full((n_slab, 3), 0.72, dtype=np.float32)
+        # Also a bright far sky patch unaffected by robot shadow/AO
+        k_pos = np.array([[0.0, 2.55, -3.2], [-1.2, 2.55, -3.2], [1.2, 2.55, -3.2]], dtype=np.float32)
+        k_op = np.full(3, 0.96, dtype=np.float32)
+        k_q = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (3, 1))
+        k_sc = np.tile(np.array([0.35, 0.25, 0.08], dtype=np.float32), (3, 1))
+        k_col = np.full((3, 3), 0.70, dtype=np.float32)
+        sc_pos = np.concatenate([s_pos, k_pos], axis=0)
+        sc_op = np.concatenate([s_op, k_op], axis=0)
+        sc_q = np.concatenate([s_q, k_q], axis=0)
+        sc_sc = np.concatenate([s_sc, k_sc], axis=0)
+        sc_col = np.concatenate([s_col, k_col], axis=0)
+        arr_sc, _ = pack_gaussians_to_ctypes(sc_pos, sc_op, sc_q, sc_sc, sc_col, None)
+        # Distant directional sun light so shadow catcher traces sun shadow rays
+        sun_lt = RptLightDesc()
+        sun_lt.pos_dir[:] = [0.55, 0.65, 0.52]
+        sun_lt.type = 0.0
+        sun_lt.color[:] = [1.0, 0.97, 0.92]
+        sun_lt.intensity = 3.0
+        sun_lt.size_params[:] = [0.02, 1.0, 0.0, 1.0]
+        sun_lt.right_vec[:] = [1, 0, 0, 0]
+        sun_lt.up_vec[:] = [0, 1, 0, 0]
+
+        eng_sc = _create_engine(lib, args.plugin_dir, "neural-wmma", render_scale=1.0)
+        try:
+            _upload_scene(lib, eng_sc, mats, geoms, [sun_lt] + lights)
+            assert lib.rpt_upload_gaussians(eng_sc, sc_pos.shape[0], arr_sc, None) != 0
+            assert lib.rpt_set_gaussian_shadow_catcher(eng_sc, 0.0, 0.0, 0.35) != 0
+            sc_off, _, _ = _render_aovs(lib, eng_sc, 1280, 720, inv_v720, inv_p720, vp720, frames=3)
+            assert lib.rpt_set_gaussian_shadow_catcher(eng_sc, 0.75, 0.55, 0.45) != 0
+            sc_on, _, _ = _render_aovs(lib, eng_sc, 1280, 720, inv_v720, inv_p720, vp720, frames=3)
+        finally:
+            lib.rpt_destroy(eng_sc)
+
+        # Shadow lands on slab opposite sun (+x,+z) -> (-x,-z) side next to pedestal
+        sh_x0, sh_x1, sh_y0, sh_y1 = _project_world_box(vp720, 1280, 720, -1.65, -0.60, 0.01, 0.06, -0.40)
+        sh_delta = float(
+            (sc_on[sh_y0:sh_y1, sh_x0:sh_x1].astype(np.float32) - sc_off[sh_y0:sh_y1, sh_x0:sh_x1].astype(np.float32)).mean()
+        )
+        sky_x0, sky_x1, sky_y0, sky_y1 = _project_world_box(vp720, 1280, 720, -0.35, 0.35, 2.35, 2.75, -3.2)
+        sky_delta = float(
+            (sc_on[sky_y0:sky_y1, sky_x0:sky_x1].astype(np.float32) - sc_off[sky_y0:sky_y1, sky_x0:sky_x1].astype(np.float32)).mean()
+        )
+        print(f"SHADOW_CATCHER shadow_delta={sh_delta:.2f} sky_delta={sky_delta:.2f}")
+        assert sh_delta < -4.0, f"Shadow catcher did not darken under USD robot: delta={sh_delta:.2f}"
+        assert abs(sky_delta) < 1.0, f"Shadow catcher darkened unshadowed sky: delta={sky_delta:.2f}"
     finally:
         lib.rpt_destroy(eng)
 
@@ -521,11 +629,15 @@ def main() -> int:
         ) != 0
         b_50_rr_720 = _bench(lib, eng_rr, 1280, 720, inv_v720, inv_p720, vp720, profile=args.profile, has_profile=has_profile)
 
-        # 200k @ 720p (wmma-rr)
+        # 200k @ 720p (wmma-rr) — without and with shadow catcher
         assert lib.rpt_upload_gaussians(
             eng_rr, 200000, arr200, sh1_200.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         ) != 0
+        assert lib.rpt_set_gaussian_shadow_catcher(eng_rr, 0.0, 0.0, 0.22) != 0
         b_200_rr_720 = _bench(lib, eng_rr, 1280, 720, inv_v720, inv_p720, vp720, profile=args.profile, has_profile=has_profile)
+        assert lib.rpt_set_gaussian_shadow_catcher(eng_rr, 0.60, 0.45, 0.22) != 0
+        b_200_rr_720_sc = _bench(lib, eng_rr, 1280, 720, inv_v720, inv_p720, vp720, profile=args.profile, has_profile=has_profile)
+        assert lib.rpt_set_gaussian_shadow_catcher(eng_rr, 0.0, 0.0, 0.22) != 0
 
         # 50k @ 1080p (wmma-rr)
         assert lib.rpt_upload_gaussians(
@@ -577,6 +689,7 @@ def main() -> int:
         ("200k_720p_neural_wmma", b_200_wmma),
         ("50k_720p_wmma_rr", b_50_rr_720),
         ("200k_720p_wmma_rr", b_200_rr_720),
+        ("200k_720p_wmma_rr_sc", b_200_rr_720_sc),
         ("50k_1080p_wmma_rr", b_50_rr_1080),
         ("200k_1080p_wmma_rr", b_200_rr_1080),
     ]
