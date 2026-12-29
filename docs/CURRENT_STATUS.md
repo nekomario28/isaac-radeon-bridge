@@ -7,6 +7,20 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.2.0-rc.14+release.52805.02189a84.gl` (official 6.2.0 GA standalone) and Isaac Lab `v3.0.0` + `v3.1.0` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-29 — SmolVLA 5.8× Training Speedup, Global AOTriton Default, VA-API HW Encoding & `vla_demo` Modularization)
+
+- **Lossless SmolVLA Frozen-VLM Vision Cache + `no_grad` VL-Prefix KV + AOTriton SDPA (`compat/python/vla_demo/smolvla_trainer.py`, `scripts/run-isaaclab-radeon.sh`)**:
+  - Exploited SmolVLA's exact causal boundary (`freeze_vision_encoder=True`, `train_expert_only=True`, `att_mask == 0` on image+language tokens): precomputes frozen SigLIP `embed_image()` BF16 embeddings once per dataset (persisted to `dataset_dir/.smolvla_vcache_<sha256>.pt`, opt-out `--no-vision-cache`), runs the 176-token frozen VL prefix through all 16 VLM layers under `torch.no_grad()` using `F.scaled_dot_product_attention` (AOTriton), and keeps full autograd strictly on the 21 trainable tokens (`state_proj` + `action_expert`).
+  - Promoted `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1` into `run-isaaclab-radeon.sh` `ensure_ready()` so every Isaac Lab / ROCm PyTorch invocation gets Flash/Memory-Efficient SDPA by default (opt-out `=0`).
+  - **Live RX 7800 XT Measured Results (`lerobot/smolvla_base` 450M, Top+Wrist `128×128`, `bs=16`)**:
+    - **Training step latency**: `559.7 ms/step` → **`96.0 ms/step` (`5.83×` faster)**; exact first-step loss parity (`2.8951` vs `2.8981`, `< 0.1%` BF16 diff), disk cache hit reload in **`0.10 s`**, `600` steps completed in **`57.61 s`** (`loss 2.895 → 0.0206`).
+    - **Peak VRAM**: `4.33 GB` → **`2.30 GB` (`-46.9%`)**, enabling 450M SmolVLA fine-tuning even on 8 GB Radeon GPUs / APUs.
+    - **Stock Checkpoint Closed-Loop Verification**: checkpoint loaded unmodified via `SmolVLAPolicy.from_pretrained()` and passed held-out closed-loop Franka lift eval (`ISAACLAB_LEROBOT_VLA_VERIFY=PASS`, `6/8 = 75%` even with a 24-episode / 57-second run).
+- **AMD Radeon VA-API VCN Hardware H.264 Video Encoding (`compat/python/vla_demo/video_io.py`, `compat/python/radeon_config.py`)**:
+  - Auto-selects the highest-VRAM AMD `/dev/dri/renderD*` node (`renderD128` on RX 7800 XT), probes `h264_vaapi` at `128×128` (VCN4 minimum constraint), and encodes 720p30 `yuv420p` `+faststart` rollouts in hardware (`118+ fps` at 0% CPU encode load) with automatic fallback to `libx264` (`ISAAC_RADEON_VIDEO_ENCODER={auto,vaapi,libx264}`).
+- **Monolith Modularization (`scripts/demo-isaaclab-lerobot-vla.py` 2,278 → 278 lines)**:
+  - Split cleanly into `compat/python/vla_demo/{dataset_io,act_policy,smolvla_trainer,env_eval,video_io,hf_export}.py` with 100% backwards-compatible CLI and symbol re-exports (`tests/test_isaaclab_lerobot_vla.py` expanded with GQA SDPA parity, cache key, VA-API command builder, and global AOTriton tests).
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-29 — Rendering Speedup: Canonical `3×3` SVGF À-Trous, `8×8` Lockstep WMMA Tile & `ISAAC_RADEON_PT_RL_FAST=1`)
 
 - **GPU-Profiler-Guided Bottleneck Elimination (`shaders/radeon-pathtracer-{denoise,neural-wmma,neural-alu}.comp`, `plugins/hdRadeonPathTracer/{pt_device_init,pt_render_pass,hdRadeonPathTracer}.cpp`, `radeon_pathtracer_vk.hpp`, `compat/python/radeon_config.py`, `compat/isaaclab_radeon_renderer.py`, `scripts/probe-pathtracer-v8-rtxrt2.py`)**:

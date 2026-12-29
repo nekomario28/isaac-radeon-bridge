@@ -227,6 +227,9 @@ ensure_ready() {
     done
   fi
   export PYTHONDONTWRITEBYTECODE=1
+  # Enable ROCm AOTriton Flash / Memory-Efficient SDPA by default across all Isaac Lab / VLA workloads
+  # (~2x faster Transformer/ViT attention on RDNA3/4; opt out via TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=0).
+  export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL="${TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL:-1}"
   # Transparently force MuJoCo-Warp non-conditional CUDA Graph lowering on ROCm HIP
   # (eliminates CUDA 12.4 conditional WHILE requirement; works with ZLUDA patch 0012
   # for full hardware CUDA Graph capture & replay at ~11x eager speedup).
@@ -318,7 +321,6 @@ PY
     ;;
   demo-vla)
     ensure_ready
-    export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL="${TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL:-1}"
     exec "$ISAACLAB_VENV/bin/python" -B "$ROOT/scripts/demo-isaaclab-lerobot-vla.py" "$@"
     ;;
   train)

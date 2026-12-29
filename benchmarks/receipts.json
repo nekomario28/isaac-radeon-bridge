@@ -56,6 +56,16 @@
       "wmma_alu_rmse": "0.0622 / 255",
       "kitless_4env_rl_fast_env_steps_s": "44.6 (was 32.2, +38.5%)"
     },
+    "smolvla_vcache_opt_b": {
+      "value": "96.0 ms/step (5.83x faster vs 559.7 ms), peak VRAM 2.30 GB (-47% vs 4.33 GB), h264_vaapi VCN4",
+      "step_ms_cached": 96.0,
+      "step_ms_uncached": 559.7,
+      "speedup_per_step": "5.83x",
+      "peak_vram_gb_cached": 2.3,
+      "peak_vram_gb_uncached": 4.33,
+      "cache_hit_load_s": 0.1,
+      "video_encoder": "h264_vaapi (/dev/dri/renderD128)"
+    },
     "franka_smolvla_demo": {
       "value": "16/16 = 100%",
       "params_total": "450M",

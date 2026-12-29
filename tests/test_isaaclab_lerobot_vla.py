@@ -261,12 +261,59 @@ class TestIsaacLabLeRobotVla(unittest.TestCase):
         self.assertEqual(a2.export_hf_dir, Path("/tmp/hf"))
         self.assertTrue(a2.no_temporal_ensemble)
         a3 = ap.parse_args(
-            ["all", "--policy", "smolvla", "--wrist-cam", "--format", "lerobot", "--train-steps", "800"]
+            ["all", "--policy", "smolvla", "--wrist-cam", "--format", "lerobot", "--train-steps", "800", "--no-vision-cache"]
         )
         self.assertEqual(a3.policy, "smolvla")
         self.assertTrue(a3.wrist_cam)
         self.assertEqual(a3.format, "lerobot")
         self.assertEqual(a3.train_steps, 800)
+        self.assertTrue(a3.no_vision_cache)
+
+    def test_video_io_vaapi_and_libx264_command_builder(self) -> None:
+        from vla_demo.video_io import build_ffmpeg_video_cmd
+
+        cmd_sw, label_sw = build_ffmpeg_video_cmd(Path("/tmp/out.mp4"), 1280, 720, fps=30, encoder="libx264")
+        self.assertEqual(label_sw, "libx264")
+        self.assertIn("libx264", cmd_sw)
+        self.assertIn("+faststart", cmd_sw)
+
+        cmd_auto, label_auto = build_ffmpeg_video_cmd(Path("/tmp/out.mp4"), 1280, 720, fps=30, encoder="auto")
+        self.assertTrue(label_auto == "libx264" or label_auto.startswith("h264_vaapi ("))
+        self.assertIn("+faststart", cmd_auto)
+
+    def test_sdpa_gqa_matches_eager_attention_and_aotriton_default(self) -> None:
+        from types import SimpleNamespace
+        from vla_demo.smolvla_trainer import _vision_cache_key, sdpa_attention_forward
+
+        torch.manual_seed(0)
+        bsz, seq_q, seq_k, nh, nkv, hd = 2, 5, 9, 15, 5, 64
+        vwe = SimpleNamespace(num_attention_heads=nh, num_key_value_heads=nkv)
+        q = torch.randn(bsz, seq_q, nh, hd)
+        k = torch.randn(bsz, seq_k, nkv, hd)
+        v = torch.randn(bsz, seq_k, nkv, hd)
+        mask = torch.ones(bsz, seq_q, seq_k, dtype=torch.bool)
+        mask[:, :, -2:] = False
+
+        out_sdpa = sdpa_attention_forward(vwe, mask, bsz, hd, q, k, v)
+        # Reference eager GQA attention
+        k_exp = k[:, :, :, None, :].expand(bsz, seq_k, nkv, nh // nkv, hd).reshape(bsz, seq_k, nh, hd)
+        v_exp = v[:, :, :, None, :].expand(bsz, seq_k, nkv, nh // nkv, hd).reshape(bsz, seq_k, nh, hd)
+        att = torch.matmul(q.transpose(1, 2), k_exp.transpose(1, 2).transpose(2, 3)) * (hd**-0.5)
+        att = torch.where(mask[:, None, :, :], att, torch.finfo(att.dtype).min)
+        out_ref = torch.matmul(torch.softmax(att, dim=-1), v_exp.permute(0, 2, 1, 3)).permute(0, 2, 1, 3).reshape(bsz, seq_q, nh * hd)
+        self.assertLess(float((out_sdpa - out_ref).abs().max()), 1e-5)
+
+        # Deterministic vision cache key
+        cams = {"observation.images.top": torch.zeros((4, 3, 16, 16), dtype=torch.uint8)}
+        k1 = _vision_cache_key("lerobot/smolvla_base", cams, (512, 512))
+        k2 = _vision_cache_key("lerobot/smolvla_base", cams, (512, 512))
+        self.assertEqual(k1, k2)
+        self.assertEqual(len(k1), 16)
+
+        # Global AOTriton default in run-isaaclab-radeon.sh ensure_ready()
+        sh_src = (REPO_ROOT / "scripts" / "run-isaaclab-radeon.sh").read_text(encoding="utf-8")
+        ensure_block = sh_src.split("ensure_ready()", 1)[1].split("cmd=", 1)[0]
+        self.assertIn("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", ensure_block)
 
 
 if __name__ == "__main__":

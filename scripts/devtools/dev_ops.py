@@ -151,7 +151,9 @@ def plan_checks_for_files(changed: list[str], root: Path = REPO_ROOT) -> list[tu
                 pytest_targets.add("tests/test_pathtracer_v73_and_sdg.py")
         if f.startswith("scripts/devtools/"):
             pytest_targets.add("tests/test_devtools.py")
-        if f in ("scripts/demo-isaaclab-lerobot-vla.py", "tests/test_isaaclab_lerobot_vla.py"):
+        if f in ("scripts/demo-isaaclab-lerobot-vla.py", "tests/test_isaaclab_lerobot_vla.py") or f.startswith(
+            "compat/python/vla_demo/"
+        ):
             pytest_targets.add("tests/test_isaaclab_lerobot_vla.py")
         if f.startswith("compat/"):
             pytest_targets.add("tests/test_pathtracer_v73_and_sdg.py")

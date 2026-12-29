@@ -232,6 +232,8 @@ ENV_CATALOG: dict[str, dict[str, Any]] = {
     "ISAAC_RADEON_OG_PATHTRACER_RGB": {"type": "bool", "default": False, "layer": "ROS2_ROUTER", "desc": "Use Vulkan PathTracer for ROS2CameraHelper RGB/normals instead of fast P17 shading."},
     "ISAAC_RADEON_NEWTON_SANITIZE_COLLIDERS": {"type": "bool", "default": True, "layer": "NEWTON", "desc": "Auto-sanitize zero-extent non-plane colliders in USD Session Layer for Newton Play."},
     "ISAAC_RADEON_DISABLE_GLINTEROP_SEMAPHORE_FIX": {"type": "bool", "default": False, "layer": "STORM_SHIM", "desc": "Kill switch for OpenGL semaphore interop guard in pxr-storm-shadow-shim."},
+    "ISAAC_RADEON_VIDEO_ENCODER": {"type": "choice", "default": "auto", "choices": ("auto", "vaapi", "libx264"), "layer": "VLA_DEMO", "desc": "Video encoder for demo rollouts (`auto` uses AMD Radeon VA-API VCN H.264 with safe libx264 fallback)."},
+    "ISAAC_RADEON_VAAPI_DEVICE": {"type": "path", "default": "", "layer": "VLA_DEMO", "desc": "Optional explicit `/dev/dri/renderD*` node override for VA-API hardware video encoding."},
 }
 
 
