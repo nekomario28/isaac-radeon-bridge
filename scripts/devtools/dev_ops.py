@@ -147,14 +147,21 @@ def plan_checks_for_files(changed: list[str], root: Path = REPO_ROOT) -> list[tu
         if f.startswith("plugins/hdRadeonPathTracer/"):
             need_shader_xray = True
             pytest_targets.add("tests/test_pathtracer_v8_rtxrt2.py")
+            if f.endswith("pt_gaussian_splat.cpp"):
+                pytest_targets.add("tests/test_pathtracer_3dgs.py")
             if f.endswith("radeon_pathtracer_capi.h"):
                 pytest_targets.add("tests/test_pathtracer_v73_and_sdg.py")
+                pytest_targets.add("tests/test_pathtracer_3dgs.py")
+        if f.startswith("shaders/radeon-pathtracer-gs-") or f.endswith("gaussian_splat.glsl"):
+            pytest_targets.add("tests/test_pathtracer_3dgs.py")
         if f.startswith("scripts/devtools/"):
             pytest_targets.add("tests/test_devtools.py")
         if f in ("scripts/demo-isaaclab-lerobot-vla.py", "tests/test_isaaclab_lerobot_vla.py") or f.startswith(
             "compat/python/vla_demo/"
         ):
             pytest_targets.add("tests/test_isaaclab_lerobot_vla.py")
+        if f.endswith("radeon_3dgs.py") or f.endswith("probe-pathtracer-3dgs.py"):
+            pytest_targets.add("tests/test_pathtracer_3dgs.py")
         if f.startswith("compat/"):
             pytest_targets.add("tests/test_pathtracer_v73_and_sdg.py")
             pytest_targets.add("tests/test_strix_halo_rocm10_and_lab_kit.py")

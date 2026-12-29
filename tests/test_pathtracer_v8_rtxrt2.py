@@ -39,6 +39,10 @@ EXPECTED_V8_SHADERS = (
     "radeon-pathtracer-wf-shade.comp",
     "radeon-pathtracer-wf-shadow.comp",
     "radeon-pathtracer-wf-resolve.comp",
+    "radeon-pathtracer-gs-project.comp",
+    "radeon-pathtracer-gs-prefix.comp",
+    "radeon-pathtracer-gs-bin.comp",
+    "radeon-pathtracer-gs-raster.comp",
 )
 
 

@@ -609,4 +609,37 @@ int rpt_get_pass_timings_json(void* handle, char* out_buf, uint32_t out_cap) {
     return static_cast<int>(n);
 }
 
+static_assert(sizeof(RptGaussianDesc) == 64, "RptGaussianDesc must stay 64 bytes");
+
+int rpt_upload_gaussians(
+    void* handle,
+    uint32_t count,
+    const RptGaussianDesc* gaussians_in,
+    const float* sh1_coeffs12) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    if (!eng || (count > 0u && !gaussians_in)) return 0;
+    try {
+        if (count == 0u) {
+            eng->clearGaussians();
+            return 1;
+        }
+        std::vector<radeon_pt::GpuGaussianData> data(count);
+        std::memcpy(data.data(), gaussians_in, size_t(count) * sizeof(radeon_pt::GpuGaussianData));
+        std::vector<float> sh1;
+        if (sh1_coeffs12) {
+            sh1.assign(sh1_coeffs12, sh1_coeffs12 + size_t(count) * 12u);
+        }
+        eng->uploadGaussians(data, sh1);
+        return 1;
+    } catch (const std::exception& e) {
+        std::cerr << "[radeon_pathtracer_engine] rpt_upload_gaussians failed: " << e.what() << "\n";
+        return 0;
+    }
+}
+
+uint32_t rpt_get_gaussian_count(void* handle) {
+    auto* eng = static_cast<radeon_pt::PathTracerEngine*>(handle);
+    return eng ? eng->gaussianCount() : 0u;
+}
+
 } // extern "C"

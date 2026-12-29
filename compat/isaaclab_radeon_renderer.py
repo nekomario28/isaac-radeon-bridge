@@ -359,6 +359,12 @@ def _load_engine_library(lib_path: Path) -> ctypes.CDLL:
     if hasattr(lib, "rpt_get_pass_timings_json"):
         lib.rpt_get_pass_timings_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
         lib.rpt_get_pass_timings_json.restype = ctypes.c_int
+    if hasattr(lib, "rpt_upload_gaussians"):
+        lib.rpt_upload_gaussians.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
+        lib.rpt_upload_gaussians.restype = ctypes.c_int
+    if hasattr(lib, "rpt_get_gaussian_count"):
+        lib.rpt_get_gaussian_count.argtypes = [ctypes.c_void_p]
+        lib.rpt_get_gaussian_count.restype = ctypes.c_uint32
     return lib
 
 

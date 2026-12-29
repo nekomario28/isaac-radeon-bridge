@@ -72,6 +72,23 @@
       "wmma_alu_rr_rmse": "0.05 / 255",
       "params_fp16": 2128
     },
+    "hybrid_3dgs_vulkan": {
+      "value": "332.1 FPS (50k) / 272.4 FPS (200k) @ 720p wmma-rr; 161.6 FPS (50k) / 149.6 FPS (200k) @ 1080p wmma-rr (3DGS 0.695-1.682 ms, USD occlusion RMSE 0.0000)",
+      "50k_720p_wmma_rr_fps": 332.1,
+      "50k_720p_wmma_rr_gs_ms": 0.695,
+      "200k_720p_wmma_rr_fps": 272.4,
+      "200k_720p_wmma_rr_gs_ms": 1.181,
+      "50k_1080p_wmma_rr_fps": 161.6,
+      "50k_1080p_wmma_rr_gs_ms": 1.128,
+      "200k_1080p_wmma_rr_fps": 149.6,
+      "200k_1080p_wmma_rr_gs_ms": 1.682,
+      "50k_720p_neural_wmma_fps": 138.4,
+      "200k_720p_neural_wmma_fps": 126.6,
+      "usd_occlusion_rmse_srgb": 0.0,
+      "bg_visible_l1_srgb": 128.51,
+      "fg_translucent_l1_srgb": 49.16,
+      "clear_roundtrip_rmse_srgb": 0.008
+    },
     "smolvla_vcache_opt_b": {
       "value": "96.0 ms/step (5.83x faster vs 559.7 ms), peak VRAM 2.30 GB (-47% vs 4.33 GB), h264_vaapi VCN4",
       "step_ms_cached": 96.0,

@@ -7,6 +7,19 @@ Forward-reconciled on 2026-12-08 (repository hygiene, branch/PR/docs inventory; 
 - Active default branch: `main` (Radeon daily-use lane, native OpenUSD 25.11 Hydra Storm dynamic shadow-map bridge, PCI-scoped ZLUDA/RADV UUID shim, Newton 1.2.1 GPU physics/cloth/fluid/RL proofs, interactive multi-physics showcase, P6–P22 local primitives, and Apache-2.0 public release).
 - Local runtime status: Isaac Sim `6.2.0-rc.14+release.52805.02189a84.gl` (official 6.2.0 GA standalone) and Isaac Lab `v3.0.0` + `v3.1.0` verified live on RX 7800 XT.
 
+### Fresh RX 7800 XT receipts on `main` (2026-12-29 — `v0.10.0`: Native Vulkan Compute Tile-Based 3DGS + USD Path-Traced Hybrid Compositing — 150–332 FPS @ 50k–200k Splats)
+
+- **Native Vulkan 4-Pass Tile-Based EWA 3D Gaussian Splatting + Exact Bidirectional USD Z-Occlusion (`shaders/include/gaussian_splat.glsl`, `shaders/radeon-pathtracer-gs-{project,prefix,bin,raster}.comp`, `plugins/hdRadeonPathTracer/pt_gaussian_splat.cpp`, `compat/python/radeon_3dgs.py`, `scripts/probe-pathtracer-3dgs.py`, `./scripts/dev.sh 3dgs`)**:
+  - **Zero-Regression Additive Architecture**: zero edits to `radeon-pathtracer.comp` or the 19 existing shaders; strictly lazy VRAM allocation (**0 bytes** VRAM and **0 dispatches** when `gaussianCount == 0`, freed cleanly on `rpt_upload_gaussians(handle, 0, ...)`). Additive C ABI `rpt_upload_gaussians` / `rpt_get_gaussian_count` (`RptGaussianDesc` 64 B) with Inria/gsplat binary `.ply` SH0+SH1 loader/writer (`compat/python/radeon_3dgs.py`).
+  - **Exact Optics & Performance**: exact 2×3 world-to-pixel Jacobian from `uCam.viewProj` (`flipY` / perspective / ortho / Y-up / Z-up exact match), opacity-aware tight axis-aligned ellipse bounds, 2-level Blelloch prefix sum (up to 65,536 `16×16` tiles), tile-wide USD depth occlusion culling before LDS `2048`-entry parallel Bitonic Sort + 32-bin overflow nearest-K retention (`22,680 B` LDS), and closed-form analytical `invAcesToneMap()` linear-HDR compositing directly against 1× native `rrGbufNDBuf_` (under `wmma-rr`) or `gbufNormalDepthBuf_` (under `neural-wmma`/SVGF/TAAU).
+  - **Live RX 7800 XT Measured Results (`./scripts/dev.sh 3dgs --profile`, `PATHTRACER_3DGS_HYBRID=PASS`)**:
+    - **`50,000` splats @ `1280×720` (`wmma-rr`)**: **`332.1 FPS`** (`3.01 ms` total, 3DGS = **`0.695 ms`**: `proj=0.042, pref=0.007, bin=0.055, rast=0.591 ms`).
+    - **`200,000` splats @ `1280×720` (`wmma-rr`)**: **`272.4 FPS`** (`3.67 ms` total, 3DGS = **`1.181 ms`**: `proj=0.090, pref=0.009, bin=0.096, rast=0.986 ms`).
+    - **`50,000` splats @ `1920×1080` (`wmma-rr`)**: **`161.6 FPS`** (`6.19 ms` total, 3DGS = **`1.128 ms`**: `proj=0.119, pref=0.007, bin=0.104, rast=0.898 ms`).
+    - **`200,000` splats @ `1920×1080` (`wmma-rr`)**: **`149.6 FPS`** (`6.69 ms` total, 3DGS = **`1.682 ms`**: `proj=0.164, pref=0.010, bin=0.164, rast=1.343 ms`).
+    - **`50k / 200k` @ `1280×720` (`neural-wmma`)**: **`138.4 FPS`** (`7.23 ms`) / **`126.6 FPS`** (`7.90 ms`).
+    - **Strict Optical Occlusion Proofs**: background 3DGS visible `L1 = 128.51` sRGB; physical USD robot occludes background 3DGS with **`RMSE = 0.0000` sRGB** (both 720p `neural-wmma` and 1080p `wmma-rr`); foreground translucent 3DGS ribbon blends smoothly in front of USD robot (`L1 = 49.16`, `blend_frac = 0.712`); `clearGaussians()` restores USD-only output (`RMSE = 0.0080` sRGB).
+
 ### Fresh RX 7800 XT receipts on `main` (2026-12-29 — Phase 1: Vulkan WMMA Ray Reconstruction `wmma-rr` / `alu-rr` — 92–162 FPS @ Native 1080p)
 
 - **Clean-Room 1× Native Primary G-Buffer + 0.5× Ray-Traced Illumination → 1-Pass Vulkan WMMA Ray Reconstruction (`shaders/radeon-pathtracer-{gbuf-primary,wmma-rr,alu-rr}.comp`, `plugins/hdRadeonPathTracer/rr_denoise_weights.hpp`, `scripts/train-radeon-wmma-rr.py`, `scripts/devtools/wmma_export.py`)**:

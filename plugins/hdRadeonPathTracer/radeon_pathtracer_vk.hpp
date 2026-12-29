@@ -248,6 +248,11 @@ public:
             0.0f, 0.0f, 1.0f, 0.0f,
         },
         bool domeHasExplicitOffset = false);
+    void uploadGaussians(
+        const std::vector<GpuGaussianData>& gaussians,
+        const std::vector<float>& sh1Coeffs12 = {});
+    void clearGaussians();
+    uint32_t gaussianCount() const { return gaussianCount_; }
     void resetAccumulation(bool invalidateHistory = false);
     bool renderMultiViewPass(
         uint32_t tileW,
@@ -507,6 +512,51 @@ private:
     VkPipelineLayout wfResolvePipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule wfResolveShader_ = VK_NULL_HANDLE;
     VkPipeline wfResolvePipeline_ = VK_NULL_HANDLE;
+
+    // Tile-based 3D Gaussian Splatting (3DGS) hybrid compositing pipelines (lazy VRAM: 0 B when count == 0)
+    bool gsReady_ = false;
+    bool gsHasSh1_ = false;
+    uint32_t gaussianCount_ = 0u;
+    uint32_t gsAllocatedGaussians_ = 0u;
+    uint32_t gsAllocatedTiles_ = 0u;
+    uint32_t gsMaxEntries_ = 0u;
+
+    VkDescriptorSetLayout gsProjectLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool gsProjectPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet gsProjectSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout gsProjectPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule gsProjectShader_ = VK_NULL_HANDLE;
+    VkPipeline gsProjectPipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout gsPrefixLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool gsPrefixPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet gsPrefixSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout gsPrefixPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule gsPrefixShader_ = VK_NULL_HANDLE;
+    VkPipeline gsPrefixPipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout gsBinLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool gsBinPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet gsBinSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout gsBinPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule gsBinShader_ = VK_NULL_HANDLE;
+    VkPipeline gsBinPipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout gsRasterLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool gsRasterPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 3> gsRasterSets_{};
+    VkPipelineLayout gsRasterPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule gsRasterShader_ = VK_NULL_HANDLE;
+    VkPipeline gsRasterPipeline_ = VK_NULL_HANDLE;
+
+    Buffer gsDataBuf_;
+    Buffer gsSh1Buf_;
+    Buffer gsProjBuf_;
+    Buffer gsTileCountsBuf_;
+    Buffer gsTileOffsetsBuf_;
+    Buffer gsTileCursorsBuf_;
+    Buffer gsBlockSumsBuf_;
+    Buffer gsTileEntriesBuf_;
 
     std::vector<BlasEntry> blases_;
     std::vector<CachedInstLayout> cachedInstLayout_;
@@ -798,6 +848,22 @@ private:
         const std::string& shdPath,
         const std::string& shwPath,
         const std::string& resPath);
+    void initGaussianSplat(
+        const std::string& projectPath,
+        const std::string& prefixPath,
+        const std::string& binPath,
+        const std::string& rasterPath);
+    void cleanupGaussianSplat();
+    bool ensureGsTargets(uint32_t outW, uint32_t outH, uint32_t numGaussians);
+    void updateGsDescriptors();
+    void recordGaussianSplatPass(
+        uint32_t outW,
+        uint32_t outH,
+        uint32_t depthW,
+        uint32_t depthH,
+        float exposure,
+        uint32_t depthSetIdx,
+        const std::function<void(const char*, VkPipelineStageFlagBits)>& tsRecord);
 };
 
 } // namespace radeon_pt

@@ -63,6 +63,16 @@ typedef struct RptLightDesc {
     float up_vec[4];
 } RptLightDesc;
 
+typedef struct RptGaussianDesc {
+    float pos[3];
+    float opacity;
+    float quat[4];               // unit xyzw
+    float scale[3];              // positive world scales
+    float sh_degree;             // 0 or 1
+    float color[3];              // linear base RGB (SH0 / DC)
+    float pad;
+} RptGaussianDesc;
+
 uint32_t rpt_abi_version(void);
 int rpt_struct_sizes(uint64_t* out_mesh_bytes, uint64_t* out_material_bytes, uint64_t* out_light_bytes);
 uint64_t rpt_aov_generation(void* handle);
@@ -213,6 +223,13 @@ int rpt_get_stats_v2(
 
 int rpt_set_profile_enabled(void* handle, int enabled);
 int rpt_get_pass_timings_json(void* handle, char* out_buf, uint32_t out_cap);
+
+int rpt_upload_gaussians(
+    void* handle,
+    uint32_t count,
+    const RptGaussianDesc* gaussians_in,
+    const float* sh1_coeffs12);
+uint32_t rpt_get_gaussian_count(void* handle);
 
 #ifdef __cplusplus
 }

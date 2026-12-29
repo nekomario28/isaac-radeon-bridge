@@ -263,6 +263,11 @@ void PathTracerEngine::renderPass(
     if (useRayRecon) {
         ensureRrTargets(width, height);
     }
+    if (gaussianCount_ > 0u && gsReady_ && !useOidn && activeNumViews_ <= 1u) {
+        if (ensureGsTargets(width, height, gaussianCount_)) {
+            updateGsDescriptors();
+        }
+    }
 
     const bool useTaau = !useOidn && !useRayRecon && (upscalerMode_ == "taau") &&
         (taauPipeline_ != VK_NULL_HANDLE) && (activeNumViews_ <= 1u) && (outLinearRgba4 == nullptr) &&
@@ -941,6 +946,14 @@ void PathTracerEngine::renderPass(
         tsRecord("fxaa_upscale", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
+    // Pass 4 (Optional, 0 overhead when gaussianCount_ == 0): Native Tile-Based 3DGS Hybrid Compositing
+    if (gaussianCount_ > 0u && gsReady_ && !useOidn && activeNumViews_ <= 1u) {
+        const uint32_t gsDepthSetIdx = useRayRecon ? (1u + rrPar) : 0u;
+        const uint32_t gsDepthW = useRayRecon ? width : traceW;
+        const uint32_t gsDepthH = useRayRecon ? height : traceH;
+        recordGaussianSplatPass(width, height, gsDepthW, gsDepthH, exposure, gsDepthSetIdx, tsRecord);
+    }
+
     // Fast GPU-packed Float16Vec4 readback ONLY when CPU readback is requested
     // (skipped completely on interactive Vulkan<->OpenGL zero-copy frames!).
     const bool needHalfCopy = !useOidn && !skipCpuColorReadback &&
@@ -1371,6 +1384,7 @@ void PathTracerEngine::renderPass(
     stats_.restirSpecActive = restirSpecActive;
     stats_.neuralWmmaSupported = coopMatrixSupported_;
     stats_.neuralDenoiseActive = useNeural || useRayRecon;
+    stats_.gaussianCount = gaussianCount_;
     const double estRays = double(width) * double(height) * double(std::max<uint32_t>(sppPerFrame, 1u)) * 3.5;
     stats_.mraysPerSec = (ms > 1e-4) ? (estRays / (ms * 1000.0)) : 0.0;
 }

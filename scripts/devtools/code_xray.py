@@ -73,6 +73,10 @@ SHADER_TO_CPP_PUSH: dict[str, str] = {
     "radeon-pathtracer-wf-intersect": "WfPushConstants",
     "radeon-pathtracer-wf-sort": "WfPushConstants",
     "radeon-pathtracer-wf-shade": "WfPushConstants",
+    "radeon-pathtracer-gs-project": "GsProjectPushConstants",
+    "radeon-pathtracer-gs-prefix": "GsPrefixPushConstants",
+    "radeon-pathtracer-gs-bin": "GsBinPushConstants",
+    "radeon-pathtracer-gs-raster": "GsRasterPushConstants",
 }
 
 ISAACLAB_DEPRECATION_PATTERNS: list[tuple[str, str, str]] = [
@@ -242,7 +246,10 @@ def inspect_shader(path: Path, cpp_sizes: dict[str, int]) -> ShaderSummary:
     if cpp_struct is not None and cpp_bytes is not None:
         parity_ok = pc_bytes == cpp_bytes
 
-    # Shared memory (LDS) budget
+    # Shared memory (LDS) budget (resolve `const uint/int` dimensions as well as numeric literals)
+    glsl_consts: dict[str, int] = {}
+    for cm in re.finditer(r"\bconst\s+(?:u?int)\s+(\w+)\s*=\s*(\d+)u?\s*;", cleaned):
+        glsl_consts[cm.group(1)] = int(cm.group(2))
     shared_vars: list[dict[str, Any]] = []
     shared_bytes = 0
     for sm in re.finditer(r"\bshared\s+(\w+)\s+(\w+)\s*(?:\[\s*([^\]]+)\s*\])?\s*;", cleaned):
@@ -250,9 +257,14 @@ def inspect_shader(path: Path, cpp_sizes: dict[str, int]) -> ShaderSummary:
         base_sz, _ = GLSL_TYPE_SIZE_ALIGN.get(tname, (4, 4))
         count = 1
         if dim_expr:
+            resolved_expr = re.sub(
+                r"\b([A-Za-z_]\w*)\b",
+                lambda m: str(glsl_consts[m.group(1)]) if m.group(1) in glsl_consts else m.group(0),
+                dim_expr,
+            )
             # Handle simple constant expressions like 16*16 or 256
-            nums = [int(x) for x in re.findall(r"\d+", dim_expr)]
-            if "*" in dim_expr and len(nums) >= 2:
+            nums = [int(x) for x in re.findall(r"\d+", resolved_expr)]
+            if "*" in resolved_expr and len(nums) >= 2:
                 count = 1
                 for n in nums:
                     count *= n

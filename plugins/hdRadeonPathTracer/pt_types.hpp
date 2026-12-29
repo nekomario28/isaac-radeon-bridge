@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -286,6 +287,54 @@ struct WfPushConstants {
 };
 static_assert(sizeof(WfPushConstants) == 16);
 
+struct alignas(16) GpuGaussianData {
+    float posOpacity[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float quatXyzw[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float scaleSh[4] = {0.01f, 0.01f, 0.01f, 0.0f};
+    float colorPad[4] = {0.5f, 0.5f, 0.5f, 0.0f};
+};
+static_assert(sizeof(GpuGaussianData) == 64);
+
+struct GsProjectPushConstants {
+    uint32_t numGaussians = 0;
+    uint32_t outWidth = 0;
+    uint32_t outHeight = 0;
+    uint32_t tilesX = 0;
+    uint32_t tilesY = 0;
+    float maxRadiusPx = 256.0f;
+    uint32_t hasSh1 = 0;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(GsProjectPushConstants) == 32);
+
+struct GsPrefixPushConstants {
+    uint32_t numTiles = 0;
+    uint32_t mode = 0;
+    uint32_t maxEntries = 0;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(GsPrefixPushConstants) == 16);
+
+struct GsBinPushConstants {
+    uint32_t numGaussians = 0;
+    uint32_t tilesX = 0;
+    uint32_t tilesY = 0;
+    uint32_t maxEntries = 0;
+};
+static_assert(sizeof(GsBinPushConstants) == 16);
+
+struct GsRasterPushConstants {
+    uint32_t outWidth = 0;
+    uint32_t outHeight = 0;
+    uint32_t depthWidth = 0;
+    uint32_t depthHeight = 0;
+    uint32_t tilesX = 0;
+    float exposure = 1.0f;
+    uint32_t maxEntries = 0;
+    uint32_t flags = 0;
+};
+static_assert(sizeof(GsRasterPushConstants) == 32);
+
 struct TextureInput {
     uint32_t width = 1;
     uint32_t height = 1;
@@ -334,6 +383,7 @@ struct RenderStats {
     bool restirSpecActive = false;
     bool neuralWmmaSupported = false;
     bool neuralDenoiseActive = false;
+    uint32_t gaussianCount = 0;
 };
 
 } // namespace radeon_pt

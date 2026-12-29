@@ -1,0 +1,284 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// 3DGS Pass 4: Tile-based front-to-back EWA Gaussian rasterizer with
+// tile-wide USD depth occlusion culling, 32-bin nearest-K overflow handling,
+// parallel LDS bitonic sort, and exact linear-HDR ACES round-trip compositing.
+// Total LDS: 16384 + 3*2048 + 128 + 24 = 22,680 B (~22.15 KB <= 24 KB).
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/gaussian_splat.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0, set = 0) readonly buffer ProjectedBuf { ProjectedSplat projected[]; };
+layout(std430, binding = 1, set = 0) readonly buffer TileOffsetsBuf { uint tileOffsets[]; };
+layout(std430, binding = 2, set = 0) readonly buffer TileCursorsBuf { uint tileCursors[]; };
+layout(std430, binding = 3, set = 0) readonly buffer TileEntriesBuf { uvec2 tileEntries[]; };
+layout(std430, binding = 4, set = 0) readonly buffer UsdDepthBuf { vec4 usdNormalDepth[]; };
+layout(std430, binding = 5, set = 0) buffer OutColorBuf { uvec2 outHalfRgba4[]; };
+
+layout(push_constant) uniform GsRasterPush {
+    uint outWidth;
+    uint outHeight;
+    uint depthWidth;
+    uint depthHeight;
+    uint tilesX;
+    float exposure;
+    uint maxEntries;
+    uint flags;
+} uPush;
+
+const uint MAX_TILE_SPLATS = 2048u;
+const uint BATCH_SIZE = 128u;
+const uint HIST_BINS = 32u;
+
+shared uvec2 sEntries[MAX_TILE_SPLATS];
+shared vec4 sP0[BATCH_SIZE];
+shared vec4 sP1[BATCH_SIZE];
+shared vec4 sP2[BATCH_SIZE];
+shared uint sHist[HIST_BINS];
+shared uint sMaxUsdDistBits;
+shared uint sVisCount;
+shared uint sMinDepthBits;
+shared uint sMaxDepthBits;
+shared uint sCutBin;
+shared uint sActiveThreads;
+
+uint depthBin(uint keyBits, uint minBits, float invSpan) {
+    float t = clamp(float(keyBits - minBits) * invSpan, 0.0, 0.999999);
+    return min(HIST_BINS - 1u, uint(t * float(HIST_BINS)));
+}
+
+void main() {
+    uint tileIdx = gl_WorkGroupID.y * uPush.tilesX + gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationIndex;
+    uvec2 gid = gl_GlobalInvocationID.xy;
+
+    uint start = min(tileOffsets[tileIdx], uPush.maxEntries);
+    uint end = min(tileCursors[tileIdx], uPush.maxEntries);
+    if (end <= start) return;
+
+    bool inBounds = (gid.x < uPush.outWidth && gid.y < uPush.outHeight);
+    float usdDist = 0.0;
+    if (inBounds) {
+        uint dx = min((gid.x * uPush.depthWidth) / uPush.outWidth, uPush.depthWidth - 1u);
+        uint dy = min((gid.y * uPush.depthHeight) / uPush.outHeight, uPush.depthHeight - 1u);
+        usdDist = usdNormalDepth[dy * uPush.depthWidth + dx].w;
+        if (isnan(usdDist) || isinf(usdDist) || usdDist <= 0.0) {
+            usdDist = 1e5;
+        }
+    }
+
+    if (lid == 0u) {
+        sMaxUsdDistBits = 0u;
+        sVisCount = 0u;
+        sMinDepthBits = 0xFFFFFFFFu;
+        sMaxDepthBits = 0u;
+        sCutBin = HIST_BINS;
+    }
+    if (lid < HIST_BINS) {
+        sHist[lid] = 0u;
+    }
+    barrier();
+
+    if (inBounds) {
+        atomicMax(sMaxUsdDistBits, floatBitsToUint(usdDist));
+    }
+    barrier();
+
+    uint maxUsdBits = sMaxUsdDistBits;
+    if (maxUsdBits == 0u) return;
+
+    uint tileCount = end - start;
+    if (tileCount <= MAX_TILE_SPLATS) {
+        for (uint i = lid; i < tileCount; i += 256u) {
+            uvec2 e = tileEntries[start + i];
+            if (e.x < maxUsdBits) {
+                uint slot = atomicAdd(sVisCount, 1u);
+                sEntries[slot] = e;
+            }
+        }
+        barrier();
+    } else {
+        // Overflow path: count visible entries and find depth range
+        for (uint i = lid; i < tileCount; i += 256u) {
+            uvec2 e = tileEntries[start + i];
+            if (e.x < maxUsdBits) {
+                atomicAdd(sVisCount, 1u);
+                atomicMin(sMinDepthBits, e.x);
+                atomicMax(sMaxDepthBits, e.x);
+            }
+        }
+        barrier();
+
+        uint visTotal = sVisCount;
+        if (visTotal == 0u) return;
+
+        if (visTotal <= MAX_TILE_SPLATS) {
+            if (lid == 0u) sVisCount = 0u;
+            barrier();
+            for (uint i = lid; i < tileCount; i += 256u) {
+                uvec2 e = tileEntries[start + i];
+                if (e.x < maxUsdBits) {
+                    uint slot = atomicAdd(sVisCount, 1u);
+                    if (slot < MAX_TILE_SPLATS) {
+                        sEntries[slot] = e;
+                    }
+                }
+            }
+            barrier();
+        } else {
+            // 32-bin histogram over positive IEEE-754 float bit order so foreground splats are never dropped
+            uint minD = sMinDepthBits;
+            uint maxD = sMaxDepthBits;
+            float invSpan = 1.0 / float(max(maxD - minD, 1u));
+            for (uint i = lid; i < tileCount; i += 256u) {
+                uvec2 e = tileEntries[start + i];
+                if (e.x < maxUsdBits) {
+                    atomicAdd(sHist[depthBin(e.x, minD, invSpan)], 1u);
+                }
+            }
+            barrier();
+
+            if (lid == 0u) {
+                uint cum = 0u;
+                uint cut = HIST_BINS - 1u;
+                for (uint b = 0u; b < HIST_BINS; ++b) {
+                    if (cum + sHist[b] > MAX_TILE_SPLATS) {
+                        cut = b;
+                        break;
+                    }
+                    cum += sHist[b];
+                }
+                sCutBin = cut;
+                sVisCount = 0u;
+            }
+            barrier();
+
+            uint cutBin = sCutBin;
+            // Compact strictly closer bins first
+            if (cutBin > 0u) {
+                for (uint i = lid; i < tileCount; i += 256u) {
+                    uvec2 e = tileEntries[start + i];
+                    if (e.x < maxUsdBits && depthBin(e.x, minD, invSpan) < cutBin) {
+                        uint slot = atomicAdd(sVisCount, 1u);
+                        if (slot < MAX_TILE_SPLATS) {
+                            sEntries[slot] = e;
+                        }
+                    }
+                }
+                barrier();
+            }
+            // Fill remaining slots up to MAX_TILE_SPLATS from boundary bin
+            for (uint i = lid; i < tileCount; i += 256u) {
+                uvec2 e = tileEntries[start + i];
+                if (e.x < maxUsdBits && depthBin(e.x, minD, invSpan) == cutBin) {
+                    uint slot = atomicAdd(sVisCount, 1u);
+                    if (slot < MAX_TILE_SPLATS) {
+                        sEntries[slot] = e;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    uint visCount = min(sVisCount, MAX_TILE_SPLATS);
+    if (visCount == 0u) return;
+
+    // Parallel LDS bitonic sort ascending on depthKey (uvec2.x)
+    uint sortN = 2u;
+    while (sortN < visCount) {
+        sortN <<= 1u;
+    }
+    for (uint i = visCount + lid; i < sortN; i += 256u) {
+        sEntries[i] = uvec2(0xFFFFFFFFu, 0xFFFFFFFFu);
+    }
+    barrier();
+
+    uint halfSortN = sortN >> 1u;
+    for (uint k = 2u; k <= sortN; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = lid; i < halfSortN; i += 256u) {
+                uint pos = ((i & ~(j - 1u)) << 1u) | (i & (j - 1u));
+                uint partner = pos ^ j;
+                bool asc = ((pos & k) == 0u);
+                uvec2 a = sEntries[pos];
+                uvec2 b = sEntries[partner];
+                if (asc ? (a.x > b.x) : (a.x < b.x)) {
+                    sEntries[pos] = b;
+                    sEntries[partner] = a;
+                }
+            }
+            barrier();
+        }
+    }
+
+    // Batched front-to-back EWA alpha compositing
+    vec2 pxCenter = vec2(float(gid.x) + 0.5, float(gid.y) + 0.5);
+    vec3 gsAccum = vec3(0.0);
+    float T = 1.0;
+    bool done = !inBounds;
+
+    for (uint base = 0u; base < visCount; base += BATCH_SIZE) {
+        if (lid == 0u) sActiveThreads = 0u;
+        barrier();
+        if (!done) atomicAdd(sActiveThreads, 1u);
+        barrier();
+        if (sActiveThreads == 0u) break;
+
+        uint batchCount = min(BATCH_SIZE, visCount - base);
+        if (lid < batchCount) {
+            uint sIdx = sEntries[base + lid].y;
+            ProjectedSplat sp = projected[sIdx];
+            sP0[lid] = sp.xyDepthOp;
+            sP1[lid] = sp.conicTileMin;
+            sP2[lid] = sp.rgbTileMax;
+        }
+        barrier();
+
+        if (!done) {
+            for (uint k = 0u; k < batchCount; ++k) {
+                vec4 p0 = sP0[k];
+                if (p0.z >= usdDist) {
+                    done = true;
+                    break;
+                }
+                vec2 d = pxCenter - p0.xy;
+                vec3 conic = sP1[k].xyz;
+                float power = -0.5 * (conic.x * d.x * d.x + 2.0 * conic.y * d.x * d.y + conic.z * d.y * d.y);
+                if (power > 0.0 || power < -12.0) continue;
+                float alpha = min(0.99, p0.w * exp(power));
+                if (alpha < (1.0 / 255.0)) continue;
+                gsAccum += T * alpha * sP2[k].xyz;
+                T *= (1.0 - alpha);
+                if (T < 0.004) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Preserve unoccluded USD pixels bit-identically
+    if (!inBounds || T > 0.9999) return;
+
+    uint outIdx = gid.y * uPush.outWidth + gid.x;
+    float effExp = max(uPush.exposure, 0.01);
+    vec3 finalTm;
+    if (T < 0.004) {
+        finalTm = acesToneMap(gsAccum * effExp);
+    } else {
+        uvec2 packedUsd = outHalfRgba4[outIdx];
+        vec2 rg = unpackHalf2x16(packedUsd.x);
+        vec2 ba = unpackHalf2x16(packedUsd.y);
+        vec3 usdLin = invAcesToneMap(vec3(rg.x, rg.y, ba.x)) / effExp;
+        finalTm = acesToneMap((gsAccum + T * usdLin) * effExp);
+    }
+    vec4 outRgba = vec4(clamp(finalTm, vec3(0.0), vec3(1.0)), 1.0);
+    outHalfRgba4[outIdx] = uvec2(packHalf2x16(outRgba.rg), packHalf2x16(outRgba.ba));
+}

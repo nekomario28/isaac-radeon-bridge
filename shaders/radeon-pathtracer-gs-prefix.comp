@@ -1,0 +1,87 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// 3DGS Pass 2: 2-level Blelloch exclusive prefix sum over per-tile splat counts.
+// Supports up to 256 * 256 = 65,536 tiles (well beyond 4K @ 16x16 tiles).
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0, set = 0) readonly buffer TileCountsBuf { uint tileCounts[]; };
+layout(std430, binding = 1, set = 0) buffer TileOffsetsBuf { uint tileOffsets[]; };
+layout(std430, binding = 2, set = 0) buffer TileCursorsBuf { uint tileCursors[]; };
+layout(std430, binding = 3, set = 0) buffer BlockSumsBuf { uint blockSums[]; };
+
+layout(push_constant) uniform GsPrefixPush {
+    uint numTiles;
+    uint mode;
+    uint maxEntries;
+    uint pad0;
+} uPush;
+
+shared uint sScan[256];
+
+uint blellochScan256(uint lid, uint val) {
+    sScan[lid] = val;
+    barrier();
+
+    for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+        uint idx = (lid + 1u) * (stride << 1u) - 1u;
+        if (idx < 256u) {
+            sScan[idx] += sScan[idx - stride];
+        }
+        barrier();
+    }
+
+    uint total = sScan[255];
+    if (lid == 0u) {
+        sScan[255] = 0u;
+    }
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        uint idx = (lid + 1u) * (stride << 1u) - 1u;
+        if (idx < 256u) {
+            uint left = sScan[idx - stride];
+            sScan[idx - stride] = sScan[idx];
+            sScan[idx] += left;
+        }
+        barrier();
+    }
+    return total;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint tid = gl_GlobalInvocationID.x;
+
+    if (uPush.mode == 0u) {
+        uint v = (tid < uPush.numTiles) ? tileCounts[tid] : 0u;
+        uint blockTotal = blellochScan256(lid, v);
+        if (lid == 0u) {
+            blockSums[wg] = blockTotal;
+        }
+        if (tid < uPush.numTiles) {
+            tileOffsets[tid] = sScan[lid];
+        }
+    } else if (uPush.mode == 1u) {
+        uint numBlocks = (uPush.numTiles + 255u) / 256u;
+        uint v = (lid < numBlocks) ? blockSums[lid] : 0u;
+        uint totalEntries = blellochScan256(lid, v);
+        if (lid == 0u) {
+            tileOffsets[uPush.numTiles] = totalEntries;
+        }
+        if (lid < numBlocks) {
+            blockSums[lid] = sScan[lid];
+        }
+    } else {
+        if (tid < uPush.numTiles) {
+            uint off = tileOffsets[tid] + blockSums[wg];
+            tileOffsets[tid] = off;
+            tileCursors[tid] = off;
+        }
+    }
+}

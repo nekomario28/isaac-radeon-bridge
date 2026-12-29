@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def test_code_xray_shader_push_constant_parity() -> None:
     report = code_xray.analyze_shaders(REPO_ROOT)
-    assert report["shader_count"] >= 19
+    assert report["shader_count"] >= 23
     assert report["ok"] is True, f"Shader push-constant / binding mismatch: {report['mismatches']}"
     assert report["lds_warnings"] == []
     by_name = {s["name"]: s for s in report["shaders"]}
@@ -30,6 +30,13 @@ def test_code_xray_shader_push_constant_parity() -> None:
     assert gbuf["push_constant_bytes"] == 16 and gbuf["cpp_push_bytes"] == 16 and gbuf["push_parity_ok"] is True
     rr = by_name["radeon-pathtracer-wmma-rr.comp"]
     assert rr["push_constant_bytes"] == 32 and rr["cpp_push_bytes"] == 32 and rr["push_parity_ok"] is True
+    for name, sz in (
+        ("radeon-pathtracer-gs-project.comp", 32),
+        ("radeon-pathtracer-gs-prefix.comp", 16),
+        ("radeon-pathtracer-gs-bin.comp", 16),
+        ("radeon-pathtracer-gs-raster.comp", 32),
+    ):
+        assert by_name[name]["push_constant_bytes"] == sz and by_name[name]["push_parity_ok"] is True
 
 
 def test_code_xray_env_symbols_and_isaaclab_api() -> None:

@@ -1,0 +1,486 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Native Vulkan compute tile-based 3D Gaussian Splatting (3DGS) hybrid
+// compositing alongside USD path tracing. Strictly lazy VRAM allocation:
+// 0 bytes allocated and 0 dispatches recorded when gaussianCount_ == 0.
+
+#include "radeon_pathtracer_vk.hpp"
+
+namespace radeon_pt {
+
+void PathTracerEngine::initGaussianSplat(
+    const std::string& projectPath,
+    const std::string& prefixPath,
+    const std::string& binPath,
+    const std::string& rasterPath) {
+    auto createPipe = [&](
+        const std::string& spvPath,
+        const std::vector<VkDescriptorSetLayoutBinding>& bindings,
+        uint32_t setCount,
+        uint32_t pushBytes,
+        const char* tag,
+        VkDescriptorSetLayout& outLayout,
+        VkDescriptorPool& outPool,
+        VkDescriptorSet* outSets,
+        VkPipelineLayout& outPipeLayout,
+        VkShaderModule& outShader,
+        VkPipeline& outPipe) {
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = static_cast<uint32_t>(bindings.size());
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &outLayout), tag);
+
+        uint32_t uboCount = 0u;
+        uint32_t ssboCount = 0u;
+        for (const auto& b : bindings) {
+            if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) uboCount += setCount;
+            else ssboCount += setCount;
+        }
+        std::vector<VkDescriptorPoolSize> pss;
+        if (uboCount > 0u) pss.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uboCount});
+        if (ssboCount > 0u) pss.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ssboCount});
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = setCount;
+        dp.poolSizeCount = static_cast<uint32_t>(pss.size());
+        dp.pPoolSizes = pss.data();
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &outPool), tag);
+
+        std::vector<VkDescriptorSetLayout> lays(setCount, outLayout);
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = outPool;
+        da.descriptorSetCount = setCount;
+        da.pSetLayouts = lays.data();
+        check(vkAllocateDescriptorSets(device_, &da, outSets), tag);
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &outLayout;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &outPipeLayout), tag);
+
+        auto words = readSpv(spvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &outShader), tag);
+
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = outShader;
+        st.pName = "main";
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = outPipeLayout;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &outPipe), tag);
+    };
+
+    try {
+        createPipe(
+            projectPath,
+            {
+                {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            },
+            1u,
+            sizeof(GsProjectPushConstants),
+            "gs-project pipeline",
+            gsProjectLayout_, gsProjectPool_, &gsProjectSet_,
+            gsProjectPipelineLayout_, gsProjectShader_, gsProjectPipeline_);
+
+        createPipe(
+            prefixPath,
+            {
+                {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            },
+            1u,
+            sizeof(GsPrefixPushConstants),
+            "gs-prefix pipeline",
+            gsPrefixLayout_, gsPrefixPool_, &gsPrefixSet_,
+            gsPrefixPipelineLayout_, gsPrefixShader_, gsPrefixPipeline_);
+
+        createPipe(
+            binPath,
+            {
+                {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            },
+            1u,
+            sizeof(GsBinPushConstants),
+            "gs-bin pipeline",
+            gsBinLayout_, gsBinPool_, &gsBinSet_,
+            gsBinPipelineLayout_, gsBinShader_, gsBinPipeline_);
+
+        createPipe(
+            rasterPath,
+            {
+                {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            },
+            3u,
+            sizeof(GsRasterPushConstants),
+            "gs-raster pipeline",
+            gsRasterLayout_, gsRasterPool_, gsRasterSets_.data(),
+            gsRasterPipelineLayout_, gsRasterShader_, gsRasterPipeline_);
+
+        gsReady_ = true;
+    } catch (...) {
+        cleanupGaussianSplat();
+        gsReady_ = false;
+        throw;
+    }
+}
+
+void PathTracerEngine::cleanupGaussianSplat() {
+    clearGaussians();
+    auto destroyPipe = [&](VkPipeline& p, VkShaderModule& s, VkPipelineLayout& pl, VkDescriptorPool& dp, VkDescriptorSetLayout& dl) {
+        if (p) { vkDestroyPipeline(device_, p, nullptr); p = VK_NULL_HANDLE; }
+        if (s) { vkDestroyShaderModule(device_, s, nullptr); s = VK_NULL_HANDLE; }
+        if (pl) { vkDestroyPipelineLayout(device_, pl, nullptr); pl = VK_NULL_HANDLE; }
+        if (dp) { vkDestroyDescriptorPool(device_, dp, nullptr); dp = VK_NULL_HANDLE; }
+        if (dl) { vkDestroyDescriptorSetLayout(device_, dl, nullptr); dl = VK_NULL_HANDLE; }
+    };
+    destroyPipe(gsRasterPipeline_, gsRasterShader_, gsRasterPipelineLayout_, gsRasterPool_, gsRasterLayout_);
+    destroyPipe(gsBinPipeline_, gsBinShader_, gsBinPipelineLayout_, gsBinPool_, gsBinLayout_);
+    destroyPipe(gsPrefixPipeline_, gsPrefixShader_, gsPrefixPipelineLayout_, gsPrefixPool_, gsPrefixLayout_);
+    destroyPipe(gsProjectPipeline_, gsProjectShader_, gsProjectPipelineLayout_, gsProjectPool_, gsProjectLayout_);
+    gsRasterSets_ = {};
+    gsProjectSet_ = VK_NULL_HANDLE;
+    gsPrefixSet_ = VK_NULL_HANDLE;
+    gsBinSet_ = VK_NULL_HANDLE;
+    gsReady_ = false;
+}
+
+void PathTracerEngine::clearGaussians() {
+    freeBuffer(gsTileEntriesBuf_);
+    freeBuffer(gsBlockSumsBuf_);
+    freeBuffer(gsTileCursorsBuf_);
+    freeBuffer(gsTileOffsetsBuf_);
+    freeBuffer(gsTileCountsBuf_);
+    freeBuffer(gsProjBuf_);
+    freeBuffer(gsSh1Buf_);
+    freeBuffer(gsDataBuf_);
+    gaussianCount_ = 0u;
+    gsHasSh1_ = false;
+    gsAllocatedGaussians_ = 0u;
+    gsAllocatedTiles_ = 0u;
+    gsMaxEntries_ = 0u;
+    stats_.gaussianCount = 0u;
+    resetAccumulation(/*invalidateHistory=*/false);
+}
+
+bool PathTracerEngine::ensureGsTargets(uint32_t outW, uint32_t outH, uint32_t numGaussians) {
+    if (numGaussians == 0u || outW == 0u || outH == 0u) return false;
+    const uint32_t tilesX = (outW + 15u) / 16u;
+    const uint32_t tilesY = (outH + 15u) / 16u;
+    const uint32_t numTiles = tilesX * tilesY;
+    const uint32_t numBlocks = (numTiles + 255u) / 256u;
+    const uint32_t wantMaxEntries = std::clamp<uint32_t>(numGaussians * 24u, 262144u, 8388608u);
+
+    auto makeDevSsbo = [&](VkDeviceSize bytes) {
+        return makeBuffer(
+            bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            false,
+            false);
+    };
+
+    bool reallocated = false;
+    if (numGaussians > gsAllocatedGaussians_ || gsProjBuf_.buffer == VK_NULL_HANDLE) {
+        freeBuffer(gsProjBuf_);
+        gsProjBuf_ = makeDevSsbo(VkDeviceSize(numGaussians) * 48u);
+        gsAllocatedGaussians_ = numGaussians;
+        reallocated = true;
+    }
+    if (numTiles > gsAllocatedTiles_ || gsTileCountsBuf_.buffer == VK_NULL_HANDLE) {
+        freeBuffer(gsTileCountsBuf_);
+        freeBuffer(gsTileOffsetsBuf_);
+        freeBuffer(gsTileCursorsBuf_);
+        freeBuffer(gsBlockSumsBuf_);
+        gsTileCountsBuf_ = makeDevSsbo(VkDeviceSize(numTiles) * sizeof(uint32_t));
+        gsTileOffsetsBuf_ = makeDevSsbo(VkDeviceSize(numTiles + 1u) * sizeof(uint32_t));
+        gsTileCursorsBuf_ = makeDevSsbo(VkDeviceSize(numTiles) * sizeof(uint32_t));
+        gsBlockSumsBuf_ = makeDevSsbo(VkDeviceSize(std::max<uint32_t>(256u, numBlocks)) * sizeof(uint32_t));
+        gsAllocatedTiles_ = numTiles;
+        reallocated = true;
+    }
+    if (wantMaxEntries > gsMaxEntries_ || gsTileEntriesBuf_.buffer == VK_NULL_HANDLE) {
+        freeBuffer(gsTileEntriesBuf_);
+        gsTileEntriesBuf_ = makeDevSsbo(VkDeviceSize(wantMaxEntries) * 8u);
+        gsMaxEntries_ = wantMaxEntries;
+        reallocated = true;
+    }
+    return reallocated;
+}
+
+void PathTracerEngine::uploadGaussians(
+    const std::vector<GpuGaussianData>& gaussians,
+    const std::vector<float>& sh1Coeffs12) {
+    if (gaussians.empty()) {
+        clearGaussians();
+        return;
+    }
+
+    const uint32_t count = static_cast<uint32_t>(gaussians.size());
+    freeBuffer(gsDataBuf_);
+    freeBuffer(gsSh1Buf_);
+
+    gsDataBuf_ = makeUploadSsbo(gaussians.data(), VkDeviceSize(count) * sizeof(GpuGaussianData));
+    if (sh1Coeffs12.size() >= size_t(count) * 12u) {
+        gsSh1Buf_ = makeUploadSsbo(sh1Coeffs12.data(), VkDeviceSize(count) * 12u * sizeof(float));
+        gsHasSh1_ = true;
+    } else {
+        const std::array<float, 12> dummy{};
+        gsSh1Buf_ = makeUploadSsbo(dummy.data(), sizeof(dummy)); // 48B dummy buffer
+        gsHasSh1_ = false;
+    }
+
+    gaussianCount_ = count;
+    stats_.gaussianCount = count;
+    if (outWidth_ > 0u && outHeight_ > 0u) {
+        ensureGsTargets(outWidth_, outHeight_, gaussianCount_);
+    }
+    updateGsDescriptors();
+    resetAccumulation(/*invalidateHistory=*/false);
+}
+
+void PathTracerEngine::updateGsDescriptors() {
+    if (!gsReady_ || gaussianCount_ == 0u) return;
+    if (gsDataBuf_.buffer == VK_NULL_HANDLE || gsSh1Buf_.buffer == VK_NULL_HANDLE ||
+        gsProjBuf_.buffer == VK_NULL_HANDLE || gsTileCountsBuf_.buffer == VK_NULL_HANDLE ||
+        gsTileOffsetsBuf_.buffer == VK_NULL_HANDLE || gsTileCursorsBuf_.buffer == VK_NULL_HANDLE ||
+        gsBlockSumsBuf_.buffer == VK_NULL_HANDLE || gsTileEntriesBuf_.buffer == VK_NULL_HANDLE ||
+        camUbo_.buffer == VK_NULL_HANDLE || gbufNormalDepthBuf_.buffer == VK_NULL_HANDLE ||
+        outColorBuf_.buffer == VK_NULL_HANDLE) {
+        return;
+    }
+
+    // 1. gs-project
+    {
+        std::array<VkDescriptorBufferInfo, 5> bis{{
+            {camUbo_.buffer, 0, camUbo_.size},
+            {gsDataBuf_.buffer, 0, gsDataBuf_.size},
+            {gsSh1Buf_.buffer, 0, gsSh1Buf_.size},
+            {gsProjBuf_.buffer, 0, gsProjBuf_.size},
+            {gsTileCountsBuf_.buffer, 0, gsTileCountsBuf_.size},
+        }};
+        std::array<VkWriteDescriptorSet, 5> ws{};
+        for (uint32_t b = 0u; b < 5u; ++b) {
+            ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[b].dstSet = gsProjectSet_;
+            ws[b].dstBinding = b;
+            ws[b].descriptorCount = 1;
+            ws[b].descriptorType = (b == 0u)
+                ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ws[b].pBufferInfo = &bis[b];
+        }
+        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(ws.size()), ws.data(), 0, nullptr);
+    }
+
+    // 2. gs-prefix
+    {
+        std::array<VkDescriptorBufferInfo, 4> bis{{
+            {gsTileCountsBuf_.buffer, 0, gsTileCountsBuf_.size},
+            {gsTileOffsetsBuf_.buffer, 0, gsTileOffsetsBuf_.size},
+            {gsTileCursorsBuf_.buffer, 0, gsTileCursorsBuf_.size},
+            {gsBlockSumsBuf_.buffer, 0, gsBlockSumsBuf_.size},
+        }};
+        std::array<VkWriteDescriptorSet, 4> ws{};
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[b].dstSet = gsPrefixSet_;
+            ws[b].dstBinding = b;
+            ws[b].descriptorCount = 1;
+            ws[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ws[b].pBufferInfo = &bis[b];
+        }
+        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(ws.size()), ws.data(), 0, nullptr);
+    }
+
+    // 3. gs-bin
+    {
+        std::array<VkDescriptorBufferInfo, 3> bis{{
+            {gsProjBuf_.buffer, 0, gsProjBuf_.size},
+            {gsTileCursorsBuf_.buffer, 0, gsTileCursorsBuf_.size},
+            {gsTileEntriesBuf_.buffer, 0, gsTileEntriesBuf_.size},
+        }};
+        std::array<VkWriteDescriptorSet, 3> ws{};
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[b].dstSet = gsBinSet_;
+            ws[b].dstBinding = b;
+            ws[b].descriptorCount = 1;
+            ws[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ws[b].pBufferInfo = &bis[b];
+        }
+        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(ws.size()), ws.data(), 0, nullptr);
+    }
+
+    // 4. gs-raster (set 0 = trace gbufNormalDepthBuf_, set 1 = rrGbufNDBuf_[0], set 2 = rrGbufNDBuf_[1])
+    for (uint32_t s = 0u; s < 3u; ++s) {
+        const Buffer* depthBuf = &gbufNormalDepthBuf_;
+        if (s == 1u && rrGbufNDBuf_[0].buffer != VK_NULL_HANDLE) depthBuf = &rrGbufNDBuf_[0];
+        if (s == 2u && rrGbufNDBuf_[1].buffer != VK_NULL_HANDLE) depthBuf = &rrGbufNDBuf_[1];
+        std::array<VkDescriptorBufferInfo, 6> bis{{
+            {gsProjBuf_.buffer, 0, gsProjBuf_.size},
+            {gsTileOffsetsBuf_.buffer, 0, gsTileOffsetsBuf_.size},
+            {gsTileCursorsBuf_.buffer, 0, gsTileCursorsBuf_.size},
+            {gsTileEntriesBuf_.buffer, 0, gsTileEntriesBuf_.size},
+            {depthBuf->buffer, 0, depthBuf->size},
+            {outColorBuf_.buffer, 0, outColorBuf_.size},
+        }};
+        std::array<VkWriteDescriptorSet, 6> ws{};
+        for (uint32_t b = 0u; b < 6u; ++b) {
+            ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[b].dstSet = gsRasterSets_[s];
+            ws[b].dstBinding = b;
+            ws[b].descriptorCount = 1;
+            ws[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ws[b].pBufferInfo = &bis[b];
+        }
+        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(ws.size()), ws.data(), 0, nullptr);
+    }
+}
+
+void PathTracerEngine::recordGaussianSplatPass(
+    uint32_t outW,
+    uint32_t outH,
+    uint32_t depthW,
+    uint32_t depthH,
+    float exposure,
+    uint32_t depthSetIdx,
+    const std::function<void(const char*, VkPipelineStageFlagBits)>& tsRecord) {
+    if (!gsReady_ || gaussianCount_ == 0u || outW == 0u || outH == 0u ||
+        gsProjBuf_.buffer == VK_NULL_HANDLE || gsTileCountsBuf_.buffer == VK_NULL_HANDLE) {
+        return;
+    }
+
+    const uint32_t tilesX = (outW + 15u) / 16u;
+    const uint32_t tilesY = (outH + 15u) / 16u;
+    const uint32_t numTiles = tilesX * tilesY;
+    const uint32_t numBlocks = (numTiles + 255u) / 256u;
+    const uint32_t splatGroups = (gaussianCount_ + 255u) / 256u;
+
+    auto computeBarrier = [&]() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd_,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &mb, 0, nullptr, 0, nullptr);
+    };
+
+    // Wait for upstream USD path-tracing / denoise / RR / TAAU / FXAA writes
+    computeBarrier();
+
+    // Clear per-tile counts
+    vkCmdFillBuffer(cmd_, gsTileCountsBuf_.buffer, 0, VkDeviceSize(numTiles) * sizeof(uint32_t), 0u);
+    {
+        VkMemoryBarrier tb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        tb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        tb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd_,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &tb, 0, nullptr, 0, nullptr);
+    }
+
+    // Pass 1: Project & count tile overlaps
+    {
+        GsProjectPushConstants pc{};
+        pc.numGaussians = gaussianCount_;
+        pc.outWidth = outW;
+        pc.outHeight = outH;
+        pc.tilesX = tilesX;
+        pc.tilesY = tilesY;
+        pc.maxRadiusPx = 256.0f;
+        pc.hasSh1 = gsHasSh1_ ? 1u : 0u;
+        pc.pad0 = 0u;
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsProjectPipeline_);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsProjectPipelineLayout_, 0, 1, &gsProjectSet_, 0, nullptr);
+        vkCmdPushConstants(cmd_, gsProjectPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_, splatGroups, 1u, 1u);
+        tsRecord("gs_project", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
+    // Pass 2: 2-level Blelloch exclusive prefix sum
+    {
+        GsPrefixPushConstants pc{};
+        pc.numTiles = numTiles;
+        pc.maxEntries = gsMaxEntries_;
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsPrefixPipeline_);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsPrefixPipelineLayout_, 0, 1, &gsPrefixSet_, 0, nullptr);
+
+        computeBarrier();
+        pc.mode = 0u;
+        vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_, numBlocks, 1u, 1u);
+
+        computeBarrier();
+        pc.mode = 1u;
+        vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_, 1u, 1u, 1u);
+
+        computeBarrier();
+        pc.mode = 2u;
+        vkCmdPushConstants(cmd_, gsPrefixPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_, numBlocks, 1u, 1u);
+        tsRecord("gs_prefix", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
+    // Pass 3: Bin (depthKey, splatIdx) into contiguous per-tile lists
+    {
+        computeBarrier();
+        GsBinPushConstants pc{};
+        pc.numGaussians = gaussianCount_;
+        pc.tilesX = tilesX;
+        pc.tilesY = tilesY;
+        pc.maxEntries = gsMaxEntries_;
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsBinPipeline_);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsBinPipelineLayout_, 0, 1, &gsBinSet_, 0, nullptr);
+        vkCmdPushConstants(cmd_, gsBinPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_, splatGroups, 1u, 1u);
+        tsRecord("gs_bin", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
+    // Pass 4: Tile-based front-to-back EWA rasterize & hybrid linear-HDR composite
+    {
+        computeBarrier();
+        const uint32_t safeSetIdx = std::min<uint32_t>(depthSetIdx, 2u);
+        GsRasterPushConstants pc{};
+        pc.outWidth = outW;
+        pc.outHeight = outH;
+        pc.depthWidth = std::max<uint32_t>(depthW, 1u);
+        pc.depthHeight = std::max<uint32_t>(depthH, 1u);
+        pc.tilesX = tilesX;
+        pc.exposure = exposure;
+        pc.maxEntries = gsMaxEntries_;
+        pc.flags = 0u;
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsRasterPipeline_);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gsRasterPipelineLayout_, 0, 1, &gsRasterSets_[safeSetIdx], 0, nullptr);
+        vkCmdPushConstants(cmd_, gsRasterPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_, tilesX, tilesY, 1u);
+        tsRecord("gs_raster", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+}
+
+} // namespace radeon_pt

@@ -1,0 +1,165 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// 3DGS Pass 1: Frustum cull, exact 2D EWA Jacobian projection, SH1 color eval,
+// opacity-aware ellipse bounds, and per-16x16-tile count atomics.
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/gaussian_splat.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std140, binding = 0, set = 0) uniform CameraParams {
+    mat4 invView;
+    mat4 invProj;
+    mat4 viewProj;
+    uvec4 dims;
+    uvec4 counts;
+    vec4 envParams;
+    ivec4 hdriParams;
+    vec4 domeEnvX;
+    vec4 domeEnvY;
+    vec4 domeEnvZ;
+    mat4 prevViewProj;
+    vec4 dofParams;
+    uvec4 tileParams;
+    vec4 lensIntrinsics;
+    vec4 lensDist0;
+    vec4 lensDist1;
+    vec4 lensMeta;
+    vec4 clipRange;
+} uCam;
+
+layout(std430, binding = 1, set = 0) readonly buffer GaussiansBuf { GaussianData gaussians[]; };
+layout(std430, binding = 2, set = 0) readonly buffer GaussianSh1Buf { vec4 gaussianSh1[]; };
+layout(std430, binding = 3, set = 0) writeonly buffer ProjectedBuf { ProjectedSplat projected[]; };
+layout(std430, binding = 4, set = 0) buffer TileCountsBuf { uint tileCounts[]; };
+
+layout(push_constant) uniform GsProjectPush {
+    uint numGaussians;
+    uint outWidth;
+    uint outHeight;
+    uint tilesX;
+    uint tilesY;
+    float maxRadiusPx;
+    uint hasSh1;
+    uint pad0;
+} uPush;
+
+void cullSplat(uint gid) {
+    projected[gid].xyDepthOp = vec4(0.0, 0.0, 0.0, 0.0);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uPush.numGaussians) return;
+
+    GaussianData g = gaussians[gid];
+    vec3 pos = g.posOpacity.xyz;
+    float opacity = clamp(g.posOpacity.w, 0.0, 1.0);
+    if (opacity < (1.0 / 255.0)) {
+        cullSplat(gid);
+        return;
+    }
+
+    vec4 c = uCam.viewProj * vec4(pos, 1.0);
+    bool isOrtho = ((uCam.counts.w & 8u) != 0u);
+    if ((!isOrtho && c.w <= max(uCam.clipRange.x, 0.05)) || (isOrtho && abs(c.w) <= 1e-6)) {
+        cullSplat(gid);
+        return;
+    }
+
+    vec3 camWorldPos = uCam.invView[3].xyz;
+    vec3 toPos = pos - camWorldPos;
+    float camDist = isOrtho ? dot(toPos, normalize(-uCam.invView[2].xyz)) : length(toPos);
+    if (isnan(camDist) || isinf(camDist) ||
+        camDist < max(uCam.clipRange.x, 0.01) || camDist > min(uCam.clipRange.y, 9.9e4)) {
+        cullSplat(gid);
+        return;
+    }
+
+    vec2 ndc = c.xy / c.w;
+    float u = ndc.x * 0.5 + 0.5;
+    float v = 0.5 - ndc.y * 0.5;
+    if (uCam.counts.z != 0u) v = 1.0 - v;
+    vec2 centerPx = vec2(u * float(uPush.outWidth), v * float(uPush.outHeight));
+
+    // Exact 2x3 world-to-pixel Jacobian from rows 0, 1, 3 of viewProj
+    mat4 M = uCam.viewProj;
+    vec3 row0 = vec3(M[0][0], M[1][0], M[2][0]);
+    vec3 row1 = vec3(M[0][1], M[1][1], M[2][1]);
+    vec3 row3 = vec3(M[0][3], M[1][3], M[2][3]);
+    float invW2 = 1.0 / (c.w * c.w);
+    float sx = 0.5 * float(uPush.outWidth);
+    float sy = ((uCam.counts.z != 0u) ? 0.5 : -0.5) * float(uPush.outHeight);
+    vec3 Jx = sx * (c.w * row0 - c.x * row3) * invW2;
+    vec3 Jy = sy * (c.w * row1 - c.y * row3) * invW2;
+
+    // Exact 2D EWA covariance without intermediate 3x3 matrix
+    mat3 R = gsQuatToMat3(g.quatXyzw);
+    vec3 sc = max(g.scaleSh.xyz, vec3(1e-4));
+    vec3 a0 = R[0] * sc.x;
+    vec3 a1 = R[1] * sc.y;
+    vec3 a2 = R[2] * sc.z;
+    vec2 t0 = vec2(dot(Jx, a0), dot(Jy, a0));
+    vec2 t1 = vec2(dot(Jx, a1), dot(Jy, a1));
+    vec2 t2 = vec2(dot(Jx, a2), dot(Jy, a2));
+    float covXX = t0.x * t0.x + t1.x * t1.x + t2.x * t2.x + 0.3;
+    float covXY = t0.x * t0.y + t1.x * t1.y + t2.x * t2.y;
+    float covYY = t0.y * t0.y + t1.y * t1.y + t2.y * t2.y + 0.3;
+    float det = covXX * covYY - covXY * covXY;
+    if (det <= 1e-6 || isnan(det) || isinf(det)) {
+        cullSplat(gid);
+        return;
+    }
+    vec3 conic = vec3(covYY, -covXY, covXX) / det;
+
+    // Tight opacity-aware axis-aligned ellipse bounds
+    float sigmaMax = sqrt(max(0.0, 2.0 * log(max(opacity * 255.0, 1.0))));
+    float rx = min(ceil(sigmaMax * sqrt(covXX)), uPush.maxRadiusPx);
+    float ry = min(ceil(sigmaMax * sqrt(covYY)), uPush.maxRadiusPx);
+    if (centerPx.x + rx < 0.0 || centerPx.x - rx >= float(uPush.outWidth) ||
+        centerPx.y + ry < 0.0 || centerPx.y - ry >= float(uPush.outHeight)) {
+        cullSplat(gid);
+        return;
+    }
+
+    int txMin = max(0, int(floor((centerPx.x - rx) / 16.0)));
+    int txMax = min(int(uPush.tilesX) - 1, int(floor((centerPx.x + rx) / 16.0)));
+    int tyMin = max(0, int(floor((centerPx.y - ry) / 16.0)));
+    int tyMax = min(int(uPush.tilesY) - 1, int(floor((centerPx.y + ry) / 16.0)));
+    if (txMin > txMax || tyMin > tyMax) {
+        cullSplat(gid);
+        return;
+    }
+
+    bool hasSh1 = (uPush.hasSh1 != 0u);
+    vec3 viewDir = (camDist > 1e-6) ? (toPos / length(toPos)) : vec3(0.0, 0.0, -1.0);
+    vec3 sh1Y = vec3(0.0);
+    vec3 sh1Z = vec3(0.0);
+    vec3 sh1X = vec3(0.0);
+    if (hasSh1 && g.scaleSh.w >= 0.5) {
+        uint shBase = gid * 3u;
+        sh1Y = gaussianSh1[shBase + 0u].xyz;
+        sh1Z = gaussianSh1[shBase + 1u].xyz;
+        sh1X = gaussianSh1[shBase + 2u].xyz;
+    }
+    vec3 rgb = gsEvalColor(g.colorPad.rgb, g.scaleSh.w, viewDir, sh1Y, sh1Z, sh1X, hasSh1);
+
+    uint tileMinPacked = uint(txMin) | (uint(tyMin) << 16u);
+    uint tileMaxPacked = uint(txMax) | (uint(tyMax) << 16u);
+    ProjectedSplat outSplat;
+    outSplat.xyDepthOp = vec4(centerPx.x, centerPx.y, camDist, opacity);
+    outSplat.conicTileMin = vec4(conic.x, conic.y, conic.z, uintBitsToFloat(tileMinPacked));
+    outSplat.rgbTileMax = vec4(rgb.r, rgb.g, rgb.b, uintBitsToFloat(tileMaxPacked));
+    projected[gid] = outSplat;
+
+    for (int ty = tyMin; ty <= tyMax; ++ty) {
+        uint rowOff = uint(ty) * uPush.tilesX;
+        for (int tx = txMin; tx <= txMax; ++tx) {
+            atomicAdd(tileCounts[rowOff + uint(tx)], 1u);
+        }
+    }
+}

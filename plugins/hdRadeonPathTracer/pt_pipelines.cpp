@@ -721,6 +721,7 @@ void PathTracerEngine::updateDescriptors() {
     }
 
     updateRrDescriptors();
+    updateGsDescriptors();
 }
 
 void PathTracerEngine::initDenoiser(const std::string& denoiseSpvPath) {
@@ -1314,6 +1315,7 @@ void PathTracerEngine::updateRrDescriptors() {
             }
         }
     }
+    updateGsDescriptors();
 }
 
 void PathTracerEngine::initRayRecon(

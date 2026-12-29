@@ -1,0 +1,51 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// 3DGS Pass 3: Scatter projected splat (depthKey, splatIdx) pairs into
+// contiguous per-tile entry lists using exclusive prefix-sum cursors.
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/gaussian_splat.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0, set = 0) readonly buffer ProjectedBuf { ProjectedSplat projected[]; };
+layout(std430, binding = 1, set = 0) buffer TileCursorsBuf { uint tileCursors[]; };
+layout(std430, binding = 2, set = 0) writeonly buffer TileEntriesBuf { uvec2 tileEntries[]; };
+
+layout(push_constant) uniform GsBinPush {
+    uint numGaussians;
+    uint tilesX;
+    uint tilesY;
+    uint maxEntries;
+} uPush;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uPush.numGaussians) return;
+
+    ProjectedSplat p = projected[gid];
+    if (p.xyDepthOp.w <= 0.0) return;
+
+    uint tileMin = floatBitsToUint(p.conicTileMin.w);
+    uint tileMax = floatBitsToUint(p.rgbTileMax.w);
+    uint txMin = tileMin & 0xFFFFu;
+    uint tyMin = tileMin >> 16u;
+    uint txMax = min(tileMax & 0xFFFFu, uPush.tilesX - 1u);
+    uint tyMax = min(tileMax >> 16u, uPush.tilesY - 1u);
+
+    uint depthKey = floatBitsToUint(max(p.xyDepthOp.z, 0.0));
+    uvec2 entry = uvec2(depthKey, gid);
+
+    for (uint ty = tyMin; ty <= tyMax; ++ty) {
+        uint rowOff = ty * uPush.tilesX;
+        for (uint tx = txMin; tx <= txMax; ++tx) {
+            uint slot = atomicAdd(tileCursors[rowOff + tx], 1u);
+            if (slot < uPush.maxEntries) {
+                tileEntries[slot] = entry;
+            }
+        }
+    }
+}

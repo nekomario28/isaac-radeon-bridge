@@ -729,6 +729,16 @@ void PathTracerEngine::init(
             std::ifstream(wfRes, std::ios::binary).good()) {
             initWavefront(wfRay, wfInt, wfSrt, wfShd, wfShw, wfRes);
         }
+        const std::string gsProj = siblingSpv("radeon-pathtracer-gs-project.comp.spv");
+        const std::string gsPref = siblingSpv("radeon-pathtracer-gs-prefix.comp.spv");
+        const std::string gsBin = siblingSpv("radeon-pathtracer-gs-bin.comp.spv");
+        const std::string gsRast = siblingSpv("radeon-pathtracer-gs-raster.comp.spv");
+        if (std::ifstream(gsProj, std::ios::binary).good() &&
+            std::ifstream(gsPref, std::ios::binary).good() &&
+            std::ifstream(gsBin, std::ios::binary).good() &&
+            std::ifstream(gsRast, std::ios::binary).good()) {
+            initGaussianSplat(gsProj, gsPref, gsBin, gsRast);
+        }
     }
 
     // High-FPS RL / VLA vision preset (set defaults first so explicit ISAAC_RADEON_PT_* vars still override)
@@ -823,6 +833,7 @@ void PathTracerEngine::cleanup() {
         return;
     }
     vkDeviceWaitIdle(device_);
+    cleanupGaussianSplat();
     clearScene();
     clearTextures();
     destroyGpuTexture(defaultTexture_);
