@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install test & lint dependencies
-        run: python3 -m pip install --quiet pytest numpy ruff pyyaml
+        run: python3 -m pip install --quiet pytest numpy pillow ruff pyyaml
       - name: Check root shell scripts & workflow YAML syntax
         run: |
           set -euo pipefail

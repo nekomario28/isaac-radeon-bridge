@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -69,16 +70,17 @@ def test_shader_lab_scenes_metrics_and_ab_sheet(tmp_path: Path) -> None:
     assert stab["temporal_l1"] > 0.0
     assert stab["temporal_hf_delta"] > 0.0
 
-    sheet = shader_lab.build_ab_comparison_sheet(
-        noisy_a,
-        clean_b,
-        label_a="noisy",
-        label_b="clean",
-        zoom_roi=(0.25, 0.75, 0.25, 0.75),
-        summary_lines=["Unit test A/B sheet"],
-        out_path=tmp_path / "ab.png",
-    )
-    assert sheet.is_file() and sheet.stat().st_size > 1000
+    if importlib.util.find_spec("PIL") is not None:
+        sheet = shader_lab.build_ab_comparison_sheet(
+            noisy_a,
+            clean_b,
+            label_a="noisy",
+            label_b="clean",
+            zoom_roi=(0.25, 0.75, 0.25, 0.75),
+            summary_lines=["Unit test A/B sheet"],
+            out_path=tmp_path / "ab.png",
+        )
+        assert sheet.is_file() and sheet.stat().st_size > 1000
 
     # Stale shader detection with synthetic include mtime bump
     sh_dir = tmp_path / "shaders"
