@@ -96,10 +96,11 @@ def test_env_catalog_registers_all_v8_pathtracer_controls():
         "ISAAC_RADEON_PT_BLOOM_THRESHOLD",
         "ISAAC_RADEON_PT_AUTO_EXPOSURE",
         "ISAAC_RADEON_PT_MOTION_BLUR",
+        "ISAAC_RADEON_PT_RL_FAST",
     ):
         assert key in cat, f"{key} missing from ENV_CATALOG"
     denoise_choices = set(cat["ISAAC_RADEON_PT_DENOISER"]["choices"])
-    assert {"neural", "neural-wmma", "neural-alu"}.issubset(denoise_choices)
+    assert {"atrous-fast", "neural", "neural-wmma", "neural-alu"}.issubset(denoise_choices)
 
 
 def test_engine_wires_coop_matrix_wavefront_restir_spec_and_stats():
@@ -196,3 +197,9 @@ def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
     assert "tsQueryPool_" in vk_src
     assert "rpt_get_pass_timings_json" in capi_h and "rpt_get_pass_timings_json" in capi_cpp
     assert "rpt_set_profile_enabled" in capi_h and "rpt_set_profile_enabled" in capi_cpp
+
+    # High-FPS fast paths: canonical 3x3 SVGF Atrous, 8x8 (64-lane) WMMA tile, atrous-fast & RL-fast preset
+    assert "const float kKernel3[2]" in den
+    assert "local_size_x = 64" in wmma
+    assert "rlFastEnabled_" in vk_src
+    assert 'denoiserMode_ == "atrous-fast"' in vk_src

@@ -715,11 +715,21 @@ void PathTracerEngine::init(
         }
     }
 
+    // High-FPS RL / VLA vision preset (set defaults first so explicit ISAAC_RADEON_PT_* vars still override)
+    rlFastEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RL_FAST", rlFastEnabled_, "PT_VK");
+    if (rlFastEnabled_) {
+        denoiserMode_ = "atrous-fast";
+        restirGiSpatialEnabled_ = false;
+        restirSpecEnabled_ = false;
+        radianceCacheMode_ = "on";
+        bloomStrength_ = 0.0f;
+    }
+
     // Optional Intel OIDN 2.x AI Denoiser (dlopen -> native AMD HIP GPU or CPU)
     denoiserMode_ = isaac_radeon::envChoice(
         "ISAAC_RADEON_PT_DENOISER",
         denoiserMode_.c_str(),
-        {"auto", "atrous", "neural", "neural-wmma", "neural-alu", "oidn", "oidn-always", "off"},
+        {"auto", "atrous", "atrous-fast", "neural", "neural-wmma", "neural-alu", "oidn", "oidn-always", "off"},
         "PT_VK");
     temporalEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_TEMPORAL", temporalEnabled_, "PT_VK");
     restirEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR", restirEnabled_, "PT_VK");
@@ -777,7 +787,7 @@ void PathTracerEngine::init(
             static_cast<double>(renderScale_));
         isaac_radeon_trace_event("PT_VK", "device_selected", extra);
     }
-    if (denoiserMode_ != "atrous" && denoiserMode_ != "off" &&
+    if (denoiserMode_ != "atrous" && denoiserMode_ != "atrous-fast" && denoiserMode_ != "off" &&
         denoiserMode_ != "neural" && denoiserMode_ != "neural-wmma" && denoiserMode_ != "neural-alu") {
         const bool preferHip = (denoiserMode_ != "oidn-cpu");
         oidn_.init(preferHip);

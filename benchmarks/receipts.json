@@ -43,6 +43,19 @@
       "params": 749465,
       "hf_url": "https://huggingface.co/nekomario28/isaac-radeon-franka-act-demo"
     },
+    "pathtracer_v8_opt_a": {
+      "value": "SVGF 2.48x (15.97->6.44 ms), WMMA 1.51x (8.24->5.44 ms), RL-Fast 36.2 FPS @ 1080p",
+      "svgf_5p_1080p_ms": "6.44 (was 15.97)",
+      "svgf_3p_rlfast_1080p_ms": 4.06,
+      "neural_wmma_1080p_ms": "5.44 (was 8.24)",
+      "wavefront_atrous_1080p_fps": "35.6 (was 26.5)",
+      "wavefront_wmma_1080p_fps": "29.7 (was 22.0)",
+      "taau_067_wmma_1080p_fps": "45.0 (was 36.3)",
+      "rl_fast_1080p_fps": 36.2,
+      "quality_gate_720p_psnr_db": "32.49 (was 31.55)",
+      "wmma_alu_rmse": "0.0622 / 255",
+      "kitless_4env_rl_fast_env_steps_s": "44.6 (was 32.2, +38.5%)"
+    },
     "franka_smolvla_demo": {
       "value": "16/16 = 100%",
       "params_total": "450M",

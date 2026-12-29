@@ -86,44 +86,72 @@ float readWeight(uint idx) {
     return sWeights[idx];
 }
 
+float pow28Fast(float x) {
+    float x2 = x * x;
+    float x4 = x2 * x2;
+    float x8 = x4 * x4;
+    float x16 = x8 * x8;
+    return x16 * x8 * x4;
+}
+
 void computeBilateralDisk(
     ivec2 p,
     int minX, int minY, int maxX, int maxY,
     int scaleMode,
-    vec3 n0, float z0, float r0, bool isGlass,
+    vec3 n0, float z0, float r0, bool isGlass, bool hasDiff,
+    vec3 cD0, vec3 cS0, float cDLum, float cSLum,
     out vec3 outD, out vec3 outS) {
-    vec3 dSum = vec3(0.0);
-    vec3 sSum = vec3(0.0);
-    float dW = 0.0;
-    float sW = 0.0;
+    vec3 dSum = hasDiff ? cD0 : vec3(0.0);
+    float dW = hasDiff ? 1.0 : 0.0;
+    float specScale = (scaleMode == 0) ? 1.0 : neuralSpecScale(r0, isGlass);
+    bool allowSpecAtScale = isGlass || (r0 >= 0.14) || (scaleMode <= 1);
+    vec3 sSum = allowSpecAtScale ? cS0 : vec3(0.0);
+    float sW = allowSpecAtScale ? 1.0 : 0.0;
+
+    if (!hasDiff && !allowSpecAtScale) {
+        outD = cD0;
+        outS = cS0;
+        return;
+    }
+
     float invZ0 = 1.0 / max(z0, 1e-3);
     float sigmaInvZ = max(0.04 * invZ0, 1e-4);
     float specNormPow = specNormalPower(r0, isGlass);
-    uint cIdx = uint(p.y) * uPush.width + uint(p.x);
-    vec3 cD0 = sanitizeHdr(inDiff[cIdx].rgb);
-    vec3 cS0 = sanitizeHdr(inSpec[cIdx].rgb);
-    float cDLum = luma(cD0);
-    float cSLum = luma(cS0);
 
     const ivec2 kOff1[9] = ivec2[9](
         ivec2(0,0), ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1),
         ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1));
+    const float kW1[9] = float[9](
+        1.0, 0.60653066, 0.60653066, 0.60653066, 0.60653066,
+        0.36787944, 0.36787944, 0.36787944, 0.36787944);
+
     const ivec2 kOff3[13] = ivec2[13](
         ivec2(0,0), ivec2(-2,0), ivec2(2,0), ivec2(0,-2), ivec2(0,2),
         ivec2(-2,-2), ivec2(2,-2), ivec2(-2,2), ivec2(2,2),
         ivec2(-3,-1), ivec2(3,1), ivec2(-1,3), ivec2(1,-3));
+    const float kW3[13] = float[13](
+        1.0, 0.71653131, 0.71653131, 0.71653131, 0.71653131,
+        0.51341712, 0.51341712, 0.51341712, 0.51341712,
+        0.43459821, 0.43459821, 0.43459821, 0.43459821);
+
     const ivec2 kOff7[17] = ivec2[17](
         ivec2(0,0), ivec2(-4,0), ivec2(4,0), ivec2(0,-4), ivec2(0,4),
         ivec2(-3,-3), ivec2(3,-3), ivec2(-3,3), ivec2(3,3),
         ivec2(-6,-2), ivec2(6,2), ivec2(-2,6), ivec2(2,-6),
         ivec2(-7,2), ivec2(7,-2), ivec2(2,7), ivec2(-2,-7));
+    const float kW7[17] = float[17](
+        1.0, 0.71653131, 0.71653131, 0.71653131, 0.71653131,
+        0.68728928, 0.68728928, 0.68728928, 0.68728928,
+        0.43459821, 0.43459821, 0.43459821, 0.43459821,
+        0.33008914, 0.33008914, 0.33008914, 0.33008914);
 
     int count = (scaleMode == 0) ? 9 : ((scaleMode == 1) ? 13 : 17);
-    float specScale = (scaleMode == 0) ? 1.0 : neuralSpecScale(r0, isGlass);
-    bool allowSpecAtScale = isGlass || (r0 >= 0.14) || (scaleMode <= 1);
+    float invDiffLumDen = 0.65 / max(cDLum + 0.35, 0.35);
+    float invSpecLumDen = (1.2 / max(specScale, 0.25)) / max(cSLum + 0.25, 0.25);
 
-    for (int i = 0; i < count; ++i) {
+    for (int i = 1; i < count; ++i) {
         ivec2 off = (scaleMode == 0) ? kOff1[i] : ((scaleMode == 1) ? kOff3[i] : kOff7[i]);
+        float wSpatial = (scaleMode == 0) ? kW1[i] : ((scaleMode == 1) ? kW3[i] : kW7[i]);
         int sx = clamp(p.x + off.x, minX, maxX);
         int sy = clamp(p.y + off.y, minY, maxY);
         uint sIdx = uint(sy) * uPush.width + uint(sx);
@@ -134,35 +162,33 @@ void computeBilateralDisk(
         float nDot = max(dot(n0, sn), 0.0);
         if (nDot < 0.5) continue;
         float dInvZ = abs((1.0 / max(sND.w, 1e-3)) - invZ0) / sigmaInvZ;
-        float wZ = exp(-dInvZ * dInvZ);
-        float dist2 = float(off.x * off.x + off.y * off.y);
-        float sigmaR2 = (scaleMode == 0) ? 2.0 : ((scaleMode == 1) ? 12.0 : 48.0);
-        float wSpatial = exp(-dist2 / sigmaR2);
-        vec3 sD = sanitizeHdr(inDiff[sIdx].rgb);
-        vec3 sAlbRgb = gbufAlbedo[sIdx].rgb;
-        if (max(sAlbRgb.r, max(sAlbRgb.g, sAlbRgb.b)) > 1e-4) {
-            float dLumDiff = abs(luma(sD) - cDLum) / max(cDLum + 0.35, 0.35);
-            float wD = wSpatial * wZ * pow(nDot, 28.0) * exp(-dLumDiff * 0.65);
+        float wSZ = wSpatial * exp(-dInvZ * dInvZ);
+        if (wSZ < 1e-5) continue;
+
+        vec4 sAR = gbufAlbedo[sIdx];
+        if (hasDiff && max(sAR.r, max(sAR.g, sAR.b)) > 1e-4) {
+            vec3 sD = sanitizeHdr(inDiff[sIdx].rgb);
+            float wD = wSZ * pow28Fast(nDot) * exp(-abs(luma(sD) - cDLum) * invDiffLumDen);
             dSum += sD * wD;
             dW += wD;
         }
 
-        float sr = gbufAlbedo[sIdx].a;
-        bool sGlass = isGlassSurface(gbufSpecAlbedo[sIdx].a);
-        if (allowSpecAtScale && (sGlass == isGlass)) {
-            vec3 sS = sanitizeHdr(inSpec[sIdx].rgb);
-            float dr = abs(r0 - sr);
-            float wS;
-            if (isGlass && r0 < 0.06) {
-                wS = wSpatial * wZ * pow(nDot, specNormPow) * glassChromaWeight(sS, cS0, cSLum, 2.6);
-            } else if (!isGlass && r0 < 0.14) {
-                wS = wSpatial * wZ * pow(nDot, specNormPow) * exp(-dr * dr * 40.0) * glassChromaWeight(sS, cS0, cSLum, 2.1);
-            } else {
-                float sLumDiff = abs(luma(sS) - cSLum) / max(cSLum + 0.25, 0.25);
-                wS = wSpatial * wZ * pow(nDot, specNormPow) * exp(-dr * dr * 40.0 - sLumDiff * (1.2 / max(specScale, 0.25)));
+        if (allowSpecAtScale) {
+            bool sGlass = isGlassSurface(gbufSpecAlbedo[sIdx].a);
+            if (sGlass == isGlass) {
+                vec3 sS = sanitizeHdr(inSpec[sIdx].rgb);
+                float dr = abs(r0 - sAR.a);
+                float wS;
+                if (isGlass && r0 < 0.06) {
+                    wS = wSZ * pow(nDot, specNormPow) * glassChromaWeight(sS, cS0, cSLum, 2.6);
+                } else if (!isGlass && r0 < 0.14) {
+                    wS = wSZ * pow(nDot, specNormPow) * exp(-dr * dr * 40.0) * glassChromaWeight(sS, cS0, cSLum, 2.1);
+                } else {
+                    wS = wSZ * pow(nDot, specNormPow) * exp(-dr * dr * 40.0 - abs(luma(sS) - cSLum) * invSpecLumDen);
+                }
+                sSum += sS * wS;
+                sW += wS;
             }
-            sSum += sS * wS;
-            sW += wS;
         }
     }
     outD = (dW > 1e-5) ? (dSum / dW) : cD0;
@@ -294,10 +320,14 @@ void main() {
 
         vec3 d0 = sanitizeHdr(cD.rgb);
         vec3 s0 = sanitizeHdr(cS.rgb);
+        bool hasDiff = max(cAR.r, max(cAR.g, cAR.b)) > 1e-4;
+        float cDLum = luma(d0);
+        float cSLum = luma(s0);
         vec3 d1, s1, d3, s3, d7, s7;
-        computeBilateralDisk(ivec2(int(gid.x), int(gid.y)), minX, minY, maxX, maxY, 0, n0, cND.w, r0, isGlass, d1, s1);
-        computeBilateralDisk(ivec2(int(gid.x), int(gid.y)), minX, minY, maxX, maxY, 1, n0, cND.w, r0, isGlass, d3, s3);
-        computeBilateralDisk(ivec2(int(gid.x), int(gid.y)), minX, minY, maxX, maxY, 2, n0, cND.w, r0, isGlass, d7, s7);
+        ivec2 ip = ivec2(int(gid.x), int(gid.y));
+        computeBilateralDisk(ip, minX, minY, maxX, maxY, 0, n0, cND.w, r0, isGlass, hasDiff, d0, s0, cDLum, cSLum, d1, s1);
+        computeBilateralDisk(ip, minX, minY, maxX, maxY, 1, n0, cND.w, r0, isGlass, hasDiff, d0, s0, cDLum, cSLum, d3, s3);
+        computeBilateralDisk(ip, minX, minY, maxX, maxY, 2, n0, cND.w, r0, isGlass, hasDiff, d0, s0, cDLum, cSLum, d7, s7);
 
         vec3 prevHdr;
         float hValid;

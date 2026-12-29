@@ -417,6 +417,9 @@ def _engine_env_overrides(cfg: Any):
         if val:
             saved[env_key] = os.environ.get(env_key)
             os.environ[env_key] = val
+    if bool(getattr(cfg, "rl_fast", False)):
+        saved["ISAAC_RADEON_PT_RL_FAST"] = os.environ.get("ISAAC_RADEON_PT_RL_FAST")
+        os.environ["ISAAC_RADEON_PT_RL_FAST"] = "1"
     try:
         yield
     finally:
@@ -504,7 +507,10 @@ if _ISAACLAB_AVAILABLE:
         at the price of more noise at the same sample count."""
 
         denoiser_mode: str = ""
-        """Optional v8.1 denoiser override (`""`=env/auto, `"neural-wmma"`, `"neural-alu"`, `"atrous"`, `"oidn"`, `"off"`)."""
+        """Optional v8.1 denoiser override (`""`=env/auto, `"neural-wmma"`, `"neural-alu"`, `"atrous"`, `"atrous-fast"`, `"oidn"`, `"off"`)."""
+
+        rl_fast: bool = False
+        """High-FPS RL/VLA preset (`ISAAC_RADEON_PT_RL_FAST=1`: 3-pass 3x3 SVGF, 2-bounce SHaRC cache, skips secondary ReSTIR/bloom)."""
 
         upscaler: str = ""
         """Optional v8.1 upscaler/AA override (`""`=env/default, `"taau"`, `"spatial"`)."""

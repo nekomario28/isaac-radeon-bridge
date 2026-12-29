@@ -223,7 +223,8 @@ void PathTracerEngine::renderPass(
     const bool useNeuralWmma = wantNeural && (denoiserMode_ != "neural-alu") &&
         coopMatrixSupported_ && (neuralWmmaPipeline_ != VK_NULL_HANDLE);
     const bool useNeural = wantNeural && (useNeuralWmma || neuralAluPipeline_ != VK_NULL_HANDLE);
-    const bool allowOidn = enableDenoise && !useNeural && oidn_.available() && denoiserMode_ != "atrous" && denoiserMode_ != "off";
+    const bool allowOidn = enableDenoise && !useNeural && oidn_.available() &&
+        denoiserMode_ != "atrous" && denoiserMode_ != "atrous-fast" && denoiserMode_ != "off";
     // Run Intel OIDN AI Denoiser on converged final frames with >= 64 accumulated samples
     // (avoiding both 32-SPP realtime CPU stalls/blotches and mid-convergence 64-SPP popping).
     const bool isConvergedFrame = (targetMaxSamples > 0u && nextAccumSamples >= targetMaxSamples);
@@ -272,13 +273,14 @@ void PathTracerEngine::renderPass(
     const float camJitterY = useCameraWideJitter ? (halton(jitterSeq + 1u, 3u) - 0.5f) : 0.0f;
     const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ &&
         (apertureRadius <= 1e-6f) && (cameraDistortion_.model == 0);
+    const uint32_t effectiveBounces = rlFastEnabled_ ? std::min<uint32_t>(maxBounces, 2u) : maxBounces;
     const bool useLightCdf = (lightCount_ > 8u) && lightCdfReady_;
     const bool restirActive = restirEnabled_ && (lightCount_ > 1u) && lightCdfReady_;
     const bool restirHasPrev = restirActive && hasPrevReservoirs_ && hasPrevFrame_;
-    const bool restirGiActive = restirGiEnabled_ && (maxBounces >= 2u);
+    const bool restirGiActive = restirGiEnabled_ && (effectiveBounces >= 2u);
     const bool restirGiHasPrev = restirGiActive && hasPrevGiReservoirs_ && hasPrevFrame_;
     const bool radianceCacheActive = (rcResolvePipeline_ != VK_NULL_HANDLE) && (activeNumViews_ <= 1u) &&
-        (maxBounces >= 2u) &&
+        (effectiveBounces >= 2u) &&
         ((radianceCacheMode_ == "on") || (radianceCacheMode_ == "auto" && enableDenoise));
     const float effBloom = (enableDenoise || bloomExplicit_) ? bloomStrength_ : 0.0f;
     const bool wantBloom = (effBloom > 1e-4f);
@@ -288,7 +290,7 @@ void PathTracerEngine::renderPass(
         ((wavefrontMode_ == "1" || wavefrontMode_ == "on") ||
          (wavefrontMode_ == "auto" && (traceW * traceH >= 921600u) && (sppPerFrame <= 4u)));
     const bool restirSpecActive = restirSpecEnabled_ && !useWavefront && (activeNumViews_ <= 1u) &&
-        (maxBounces >= 2u) && (specResPipeline_ != VK_NULL_HANDLE);
+        (effectiveBounces >= 2u) && (specResPipeline_ != VK_NULL_HANDLE);
     const bool usePostFx = (postPipeline_ != VK_NULL_HANDLE) && !useOidn &&
         (wantBloom || wantAutoExp || wantMotionBlur);
 
@@ -303,7 +305,7 @@ void PathTracerEngine::renderPass(
     cam.dims[3] = std::max<uint32_t>(sppPerFrame, 1u);
     const bool domeLocalZUp = domeHasExplicitOffset_ ? false : zUp;
     cam.counts[0] = lightCount_;
-    cam.counts[1] = std::clamp<uint32_t>(maxBounces, 1u, 10u);
+    cam.counts[1] = std::clamp<uint32_t>(effectiveBounces, 1u, 10u);
     cam.counts[2] = flipY ? 1u : 0u;
     cam.counts[3] = (zUp ? 1u : 0u)
         | (sceneHasCutout_ ? 2u : 0u)
@@ -443,7 +445,7 @@ void PathTracerEngine::renderPass(
         const uint32_t maxRays = basePixels + (basePixels >> 1u);
         const uint32_t maxShadows = maxRays * 3u;
         const uint32_t wfSpp = std::max<uint32_t>(sppPerFrame, 1u);
-        const uint32_t wfBounces = std::clamp<uint32_t>(maxBounces + 6u, 1u, 12u);
+        const uint32_t wfBounces = std::clamp<uint32_t>(effectiveBounces + 6u, 1u, 12u);
         // Offsets inside WfCountersBuf: 4 uints + 3*16 uints = 52 uints = 208 bytes
         constexpr VkDeviceSize kOffIndirectIntersect = 52u * sizeof(uint32_t);
         constexpr VkDeviceSize kOffIndirectShade = 56u * sizeof(uint32_t);
@@ -617,7 +619,9 @@ void PathTracerEngine::renderPass(
     if (useAtrous || neuralPreFilter) {
         atrousPasses = neuralPreFilter
             ? 5
-            : ((nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3));
+            : ((denoiserMode_ == "atrous-fast")
+                ? 3
+                : ((nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3)));
         const float blend = (nextAccumSamples < 64u)
             ? 1.0f
             : ((nextAccumSamples < 192u)
@@ -685,12 +689,8 @@ void PathTracerEngine::renderPass(
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, np);
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, neuralPipelineLayout_, 0, 1, &neuralSets_[neuralSetIdx], 0, nullptr);
         vkCmdPushConstants(cmd_, neuralPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(npc), &npc);
-        if (useNeuralWmma) {
-            // 4x4 pixel tiles per Wave32 cooperative-matrix workgroup
-            vkCmdDispatch(cmd_, (traceW + 3u) / 4u, (traceH + 3u) / 4u, 1u);
-        } else {
-            vkCmdDispatch(cmd_, gx, gy, 1u);
-        }
+        // Both neural-wmma (2x Wave32 = 64 pixels) and neural-alu operate on coherent 8x8 pixel tiles
+        vkCmdDispatch(cmd_, gx, gy, 1u);
         tsRecord(useNeuralWmma ? "neural_wmma" : "neural_alu", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         neuralHasPrev_ = true;
         neuralParity_ ^= 1u;

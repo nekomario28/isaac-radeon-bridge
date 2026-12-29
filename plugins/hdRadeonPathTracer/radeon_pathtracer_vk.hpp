@@ -29,7 +29,8 @@ public:
     bool extMemFdSupported() const { return extMemFdSupported_; }
     uint64_t renderTargetGeneration() const { return renderTargetGen_; }
     bool willRunOidn(uint32_t sppPerFrame, bool enableDenoise, uint32_t targetMaxSamples) const {
-        if (!enableDenoise || !oidn_.available() || denoiserMode_ == "atrous" || denoiserMode_ == "off" ||
+        if (!enableDenoise || !oidn_.available() || denoiserMode_ == "atrous" ||
+            denoiserMode_ == "atrous-fast" || denoiserMode_ == "off" ||
             denoiserMode_ == "neural" || denoiserMode_ == "neural-wmma" || denoiserMode_ == "neural-alu") {
             return false;
         }
@@ -128,7 +129,8 @@ public:
 
     void setDenoiserMode(const std::string& mode) {
         if (mode == "auto" || mode == "oidn" || mode == "oidn-always" || mode == "atrous" ||
-            mode == "neural" || mode == "neural-wmma" || mode == "neural-alu" || mode == "off") {
+            mode == "atrous-fast" || mode == "neural" || mode == "neural-wmma" || mode == "neural-alu" ||
+            mode == "off") {
             if (denoiserMode_ != mode) {
                 denoiserMode_ = mode;
                 neuralHasPrev_ = false;
@@ -136,6 +138,8 @@ public:
             }
         }
     }
+
+    void setRlFastEnabled(bool enabled) { rlFastEnabled_ = enabled; }
 
     void setOidnQuality(const std::string& quality) {
         oidn_.setQuality(quality);
@@ -627,6 +631,7 @@ private:
     uint32_t neuralParity_ = 0u;
     bool exposureNeedsReset_ = true;
     bool restirSpecEnabled_ = true;
+    bool rlFastEnabled_ = false;
     std::string wavefrontMode_ = "0";
     CameraDistortion cameraDistortion_{};
     float cameraNearClip_ = 0.001f;

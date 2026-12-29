@@ -179,6 +179,8 @@ def load_pathtracer_env_overrides(env: Mapping[str, str] | None = None) -> dict[
     )
     if scale is not None:
         kwargs["render_scale"] = scale
+    if "ISAAC_RADEON_PT_RL_FAST" in src and src["ISAAC_RADEON_PT_RL_FAST"].strip() != "":
+        kwargs["rl_fast"] = parse_env_bool("ISAAC_RADEON_PT_RL_FAST", False, env=src, trace_layer="PT_ENV")
     return kwargs
 
 
@@ -192,7 +194,8 @@ ENV_CATALOG: dict[str, dict[str, Any]] = {
     "ISAAC_RADEON_PT_BOUNCES": {"type": "int", "default": 4, "min": 1, "max": 10, "layer": "PT_ENV", "desc": "Kitless PathTracer max path bounces."},
     "ISAAC_RADEON_PT_MAX_BOUNCES": {"type": "int", "default": 4, "min": 1, "max": 10, "layer": "PT_HYDRA", "desc": "Hydra PathTracer max path bounces."},
     "ISAAC_RADEON_PT_DENOISE": {"type": "bool", "default": True, "layer": "PT_ENV", "desc": "Enable AI/spatial denoising."},
-    "ISAAC_RADEON_PT_DENOISER": {"type": "choice", "default": "auto", "choices": ("auto", "atrous", "neural", "neural-wmma", "neural-alu", "oidn", "oidn-always", "off"), "layer": "PT_VK", "desc": "PathTracer denoiser mode (including Vulkan VK_KHR_cooperative_matrix WMMA neural denoiser & RDNA2 ALU fallback)."},
+    "ISAAC_RADEON_PT_DENOISER": {"type": "choice", "default": "auto", "choices": ("auto", "atrous", "atrous-fast", "neural", "neural-wmma", "neural-alu", "oidn", "oidn-always", "off"), "layer": "PT_VK", "desc": "PathTracer denoiser mode (including 3-pass 3x3 atrous-fast, Vulkan VK_KHR_cooperative_matrix WMMA neural denoiser & RDNA2 ALU fallback)."},
+    "ISAAC_RADEON_PT_RL_FAST": {"type": "bool", "default": False, "layer": "PT_VK", "desc": "High-FPS RL/VLA vision preset (atrous-fast 3-pass 3x3 SVGF, 2-bounce SHaRC cache, skips ReSTIR-GI spatial / ReSTIR-Spec / default bloom unless explicitly overridden)."},
     "ISAAC_RADEON_PT_QUALITY": {"type": "choice", "default": "balanced", "choices": ("realtime", "60fps", "upscale", "interactive", "fast", "low", "balanced", "default", "medium", "high", "quality", "production", "cinematic", "ultra", "reference"), "layer": "PT_HYDRA", "desc": "Hydra PathTracer quality preset."},
     "ISAAC_RADEON_PT_UP_AXIS": {"type": "choice", "default": "auto", "choices": ("y", "z", "auto"), "layer": "PT_HYDRA", "desc": "Hydra PathTracer stage up-axis override."},
     "ISAAC_RADEON_PT_TEMPORAL": {"type": "bool", "default": True, "layer": "PT_VK", "desc": "Enable temporal reprojection."},

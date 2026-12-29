@@ -1559,8 +1559,9 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("max(sMom.w - sMom.z * sMom.z, 0.0) / max(sTap.a, 1.0)", den_src)
         self.assertIn("float invZ0 = 1.0 / max(z0, 1e-3);", den_src)
         self.assertIn("float invZExp = invZ0 + dInvZdx * float(ox) + dInvZdy * float(oy);", den_src)
-        self.assertIn("vec3 dCol = (isFirstPass && !isCenterTap && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;", den_src)
-        self.assertIn("vec3 sCol = (isFirstPass && !isCenterTap && hasSpecNbClamp) ? min(sTap.rgb, hiSpecNb) : sTap.rgb;", den_src)
+        self.assertIn("if (dx == 0 && dy == 0) continue;", den_src)
+        self.assertIn("vec3 dCol = (isFirstPass && hasDiffNbClamp) ? min(dTap.rgb, hiDiffNb) : dTap.rgb;", den_src)
+        self.assertIn("vec3 sCol = (isFirstPass && hasSpecNbClamp) ? min(sTap.rgb, hiSpecNb) : sTap.rgb;", den_src)
         self.assertIn("if (rough < 0.04) return 4.0;", den_src)
         self.assertIn("glassChromaWeight(", den_src)
 

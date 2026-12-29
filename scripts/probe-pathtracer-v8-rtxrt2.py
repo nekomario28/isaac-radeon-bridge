@@ -147,9 +147,13 @@ def main() -> int:
             ms = ctypes.c_double()
             bb, tu_, tc = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint32()
             ts = []
+            pdata = None
             for f in range(frames - 1):
                 if f == 0:
                     lib.rpt_reset_accumulation(eng, 1)
+                # Enable hardware GPU timestamps on the final warmed loop frame so clocks are at full boost P-state
+                if args.profile and has_gpu_profile and f == frames - 2:
+                    lib.rpt_set_profile_enabled(eng, 1)
                 rc = lib.rpt_render_frame(
                     eng, args.width, args.height,
                     inv_v.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -161,6 +165,13 @@ def main() -> int:
                 lib.rpt_get_stats(eng, ctypes.byref(ms), ctypes.byref(bb), ctypes.byref(tu_), ctypes.byref(tc))
                 if f >= 3:
                     ts.append(ms.value)
+            if args.profile and has_gpu_profile:
+                jbuf = ctypes.create_string_buffer(4096)
+                n = lib.rpt_get_pass_timings_json(eng, jbuf, 4096)
+                if n > 0:
+                    pdata = json.loads(jbuf.value.decode("utf-8"))
+                    profile_results[label] = pdata
+                lib.rpt_set_profile_enabled(eng, 0)
             out = np.zeros((args.height, args.width, 4), np.uint8)
             assert lib.rpt_render_frame_aovs(
                 eng, args.width, args.height,
@@ -176,22 +187,9 @@ def main() -> int:
             crop = rgb[args.height // 8 : args.height // 2, args.width // 6 : 5 * args.width // 6]
             lap = float(np.abs(4 * crop[1:-1, 1:-1] - crop[:-2, 1:-1] - crop[2:, 1:-1] - crop[1:-1, :-2] - crop[1:-1, 2:]).mean())
             print(f"{label:32s} | {dev} | {avg_ms:6.2f} ms ({1000.0/avg_ms:5.1f} FPS) | mean={rgb.mean():6.2f} | lap={lap:5.2f}", flush=True)
-            if args.profile and has_gpu_profile:
-                lib.rpt_set_profile_enabled(eng, 1)
-                lib.rpt_render_frame(
-                    eng, args.width, args.height,
-                    inv_v.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    inv_p.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    vp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    1, bounces, 1.0, denoise, 0, 0,
-                )
-                jbuf = ctypes.create_string_buffer(4096)
-                n = lib.rpt_get_pass_timings_json(eng, jbuf, 4096)
-                if n > 0:
-                    pdata = json.loads(jbuf.value.decode("utf-8"))
-                    profile_results[label] = pdata
-                    parts = "  ".join(f"{p['name']}={p['ms']:.2f}ms({p['pct']:.0f}%)" for p in pdata.get("passes", []))
-                    print(f"    [GPU {pdata.get('gpu_total_ms', 0.0):.2f} ms] {parts}", flush=True)
+            if pdata is not None:
+                parts = "  ".join(f"{p['name']}={p['ms']:.2f}ms({p['pct']:.0f}%)" for p in pdata.get("passes", []))
+                print(f"    [GPU {pdata.get('gpu_total_ms', 0.0):.2f} ms] {parts}", flush=True)
             if args.save_dir and png_name:
                 from PIL import Image
                 Image.fromarray(out[:, :, :3]).save(args.save_dir / png_name)
@@ -241,6 +239,11 @@ def main() -> int:
         bounces=4, png_name="t2_taau_wmma.png",
     )
 
+    # Track 5: High-FPS RL / VLA Vision Preset (3-pass 3x3 atrous-fast + SHaRC 2b, no secondary ReSTIR/bloom)
+    rl_env = {k: v for k, v in base.items() if k not in ("ISAAC_RADEON_PT_RESTIR_SPEC", "ISAAC_RADEON_PT_BLOOM")}
+    rl_env["ISAAC_RADEON_PT_RL_FAST"] = "1"
+    rl_img, rl_ms, rl_lap = run_cfg("T5: RL-Fast (atrous-fast+2b)", rl_env, bounces=4)
+
     def _roi_lap(img: np.ndarray, fy0: float, fy1: float, fx0: float, fx1: float) -> tuple[float, float]:
         h, w, _ = img.shape
         sub = img[int(h * fy0) : int(h * fy1), int(w * fx0) : int(w * fx1)]
@@ -250,6 +253,7 @@ def main() -> int:
     rc_gain = float(rc_on_img.mean() - rc_off_img.mean())
     wmma_alu_rmse = float(np.sqrt(np.mean((wmma_img - alu_img) ** 2)))
     taau_speedup = atr_ms / max(taau_ms, 1e-3)
+    rl_speedup = atr_ms / max(rl_ms, 1e-3)
     taau_mean_diff = abs(float(taau_img.mean() - wmma_img.mean()))
     wmma_noise_ratio = raw_lap / max(wmma_lap, 1e-3)
     wf_speedup = atr_ms / max(wf_ms, 1e-3)
@@ -266,6 +270,7 @@ def main() -> int:
     print(f"T3 Wavefront SER parity/speed : {wf_mk_psnr:.2f} dB vs MK ({wf_speedup:.2f}x, {wf_ms:.2f} ms vs MK {atr_ms:.2f} ms; WF+WMMA={wf_wmma_ms:.2f} ms, glass lap={wf_glass_lap:.2f})")
     print(f"T4 WMMA vs ALU RMSE           : {wmma_alu_rmse:.4f} / 255")
     print(f"T4 Trained WMMA noise drop    : {wmma_noise_ratio:.2f}x (raw lap={raw_lap:.2f} -> WMMA lap={wmma_lap:.2f}, glass lap={wmma_glass_lap:.2f} p95={wmma_glass_p95:.1f}; {wmma_ms:.2f} ms vs Atrous {atr_ms:.2f} ms)")
+    print(f"T5 RL-Fast (3p 3x3 + SHaRC 2b): {rl_speedup:.2f}x vs Atrous ({rl_ms:.2f} ms = {1000.0/rl_ms:.1f} FPS, mean={rl_img.mean():.2f}, lap={rl_lap:.2f})")
 
     assert rc_gain >= 0.8, f"Expected positive Radiance Cache GI gain, got {rc_gain}"
     assert np.isfinite(post_img).all() and post_img.mean() > 20.0, "PostFX output invalid"
@@ -277,6 +282,9 @@ def main() -> int:
     assert taau_speedup >= 1.5 and taau_mean_diff < 5.0, f"TAAU failed speedup/parity: {taau_speedup}x, diff={taau_mean_diff}"
     assert wf_mk_psnr >= 28.0 and wf_img.mean() > 140.0 and wf_wmma_img.mean() > 140.0, (
         f"Wavefront physical parity regression: PSNR={wf_mk_psnr:.2f} dB, mean={wf_img.mean():.2f}"
+    )
+    assert rl_speedup >= 1.25 and rl_img.mean() > 140.0, (
+        f"RL-Fast preset failed speedup/brightness check: {rl_speedup:.2f}x, mean={rl_img.mean():.2f}"
     )
     if args.profile and profile_results:
         print(f"HD_RADEON_GPU_PROFILE={json.dumps(profile_results, sort_keys=True)}", flush=True)
