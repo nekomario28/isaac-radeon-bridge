@@ -643,6 +643,14 @@ void PathTracerEngine::init(
         }
         neuralWeightsBuf_ = makeUploadSsbo(weightsF16.data(), weightsF16.size() * sizeof(uint16_t));
     }
+    {
+        const auto rrWeightsF32 = buildDefaultRrDenoiseWeights();
+        std::vector<uint16_t> rrWeightsF16(rrWeightsF32.size());
+        for (size_t i = 0; i < rrWeightsF32.size(); ++i) {
+            rrWeightsF16[i] = encodeHalfBits(rrWeightsF32[i]);
+        }
+        rrWeightsBuf_ = makeUploadSsbo(rrWeightsF16.data(), rrWeightsF16.size() * sizeof(uint16_t));
+    }
 
     // Helper to discover sibling v8.0 SPIR-V shaders alongside spirvPath without breaking C ABI signatures
     auto siblingSpv = [&](const char* filename) -> std::string {
@@ -699,6 +707,14 @@ void PathTracerEngine::init(
             std::ifstream(nAluPath, std::ios::binary).good()) {
             initNeuralDenoiser(coopMatrixSupported_ ? nWmmaPath : std::string(), nAluPath);
         }
+        const std::string rrGbufPath = siblingSpv("radeon-pathtracer-gbuf-primary.comp.spv");
+        const std::string rrWmmaPath = siblingSpv("radeon-pathtracer-wmma-rr.comp.spv");
+        const std::string rrAluPath = siblingSpv("radeon-pathtracer-alu-rr.comp.spv");
+        if (std::ifstream(rrGbufPath, std::ios::binary).good() &&
+            ((coopMatrixSupported_ && std::ifstream(rrWmmaPath, std::ios::binary).good()) ||
+             std::ifstream(rrAluPath, std::ios::binary).good())) {
+            initRayRecon(rrGbufPath, coopMatrixSupported_ ? rrWmmaPath : std::string(), rrAluPath);
+        }
         const std::string wfRay = siblingSpv("radeon-pathtracer-wf-raygen.comp.spv");
         const std::string wfInt = siblingSpv("radeon-pathtracer-wf-intersect.comp.spv");
         const std::string wfSrt = siblingSpv("radeon-pathtracer-wf-sort.comp.spv");
@@ -729,7 +745,7 @@ void PathTracerEngine::init(
     denoiserMode_ = isaac_radeon::envChoice(
         "ISAAC_RADEON_PT_DENOISER",
         denoiserMode_.c_str(),
-        {"auto", "atrous", "atrous-fast", "neural", "neural-wmma", "neural-alu", "oidn", "oidn-always", "off"},
+        {"auto", "atrous", "atrous-fast", "neural", "neural-wmma", "neural-alu", "rr", "wmma-rr", "alu-rr", "oidn", "oidn-always", "off"},
         "PT_VK");
     temporalEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_TEMPORAL", temporalEnabled_, "PT_VK");
     restirEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_RESTIR", restirEnabled_, "PT_VK");
@@ -765,7 +781,13 @@ void PathTracerEngine::init(
     bloomThreshold_ = isaac_radeon::envFloat("ISAAC_RADEON_PT_BLOOM_THRESHOLD", bloomThreshold_, 0.5f, 20.0f, "PT_VK");
     autoExposureEnabled_ = isaac_radeon::envBool("ISAAC_RADEON_PT_AUTO_EXPOSURE", autoExposureEnabled_, "PT_VK");
     motionBlurScale_ = isaac_radeon::envFloat("ISAAC_RADEON_PT_MOTION_BLUR", motionBlurScale_, 0.0f, 1.0f, "PT_VK");
-    renderScale_ = isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE", renderScale_, 0.5f, 1.0f, "PT_VK");
+    const float parsedScale = isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE", -1.0f, 0.5f, 1.0f, "PT_VK");
+    if (parsedScale >= 0.0f) {
+        renderScaleExplicit_ = true;
+        renderScale_ = parsedScale;
+    } else if (denoiserMode_ == "rr" || denoiserMode_ == "wmma-rr" || denoiserMode_ == "alu-rr") {
+        renderScale_ = 0.5f;
+    }
     stats_.renderScale = renderScale_;
     blasCompactionEnabled_ =
         isaac_radeon::envBool("ISAAC_RADEON_PT_BLAS_COMPACTION", blasCompactionEnabled_, "PT_VK");
@@ -788,7 +810,8 @@ void PathTracerEngine::init(
         isaac_radeon_trace_event("PT_VK", "device_selected", extra);
     }
     if (denoiserMode_ != "atrous" && denoiserMode_ != "atrous-fast" && denoiserMode_ != "off" &&
-        denoiserMode_ != "neural" && denoiserMode_ != "neural-wmma" && denoiserMode_ != "neural-alu") {
+        denoiserMode_ != "neural" && denoiserMode_ != "neural-wmma" && denoiserMode_ != "neural-alu" &&
+        denoiserMode_ != "rr" && denoiserMode_ != "wmma-rr" && denoiserMode_ != "alu-rr") {
         const bool preferHip = (denoiserMode_ != "oidn-cpu");
         oidn_.init(preferHip);
     }
@@ -822,6 +845,17 @@ void PathTracerEngine::cleanup() {
     freeBuffer(wfCountersBuf_);
     freeBuffer(spatialSpecResBuf_);
     freeBuffer(curSpecResBuf_);
+    freeBuffer(rrHistSpecBuf_[1]);
+    freeBuffer(rrHistSpecBuf_[0]);
+    freeBuffer(rrHistDiffBuf_[1]);
+    freeBuffer(rrHistDiffBuf_[0]);
+    freeBuffer(rrMotionBuf_);
+    freeBuffer(rrGbufEmitBuf_);
+    freeBuffer(rrGbufSpecAlbBuf_);
+    freeBuffer(rrGbufAlbedoBuf_);
+    freeBuffer(rrGbufNDBuf_[1]);
+    freeBuffer(rrGbufNDBuf_[0]);
+    freeBuffer(rrWeightsBuf_);
     freeBuffer(neuralWeightsBuf_);
     freeBuffer(rcTagsBuf_);
     freeBuffer(rcAccumBuf_);
@@ -879,6 +913,14 @@ void PathTracerEngine::cleanup() {
     destroyPipe(wfSortPipeline_, wfSortShader_, wfSortPipelineLayout_, wfSortPool_, wfSortLayout_);
     destroyPipe(wfIntersectPipeline_, wfIntersectShader_, wfIntersectPipelineLayout_, wfIntersectPool_, wfIntersectLayout_);
     destroyPipe(wfRaygenPipeline_, wfRaygenShader_, wfRaygenPipelineLayout_, wfRaygenPool_, wfRaygenLayout_);
+    if (rrAluPipeline_) vkDestroyPipeline(device_, rrAluPipeline_, nullptr);
+    if (rrAluShader_) vkDestroyShaderModule(device_, rrAluShader_, nullptr);
+    if (rrWmmaPipeline_) vkDestroyPipeline(device_, rrWmmaPipeline_, nullptr);
+    if (rrWmmaShader_) vkDestroyShaderModule(device_, rrWmmaShader_, nullptr);
+    if (rrDenoisePipelineLayout_) vkDestroyPipelineLayout(device_, rrDenoisePipelineLayout_, nullptr);
+    if (rrDenoisePool_) vkDestroyDescriptorPool(device_, rrDenoisePool_, nullptr);
+    if (rrDenoiseLayout_) vkDestroyDescriptorSetLayout(device_, rrDenoiseLayout_, nullptr);
+    destroyPipe(rrGbufPipeline_, rrGbufShader_, rrGbufPipelineLayout_, rrGbufPool_, rrGbufLayout_);
     if (neuralWmmaPipeline_) vkDestroyPipeline(device_, neuralWmmaPipeline_, nullptr);
     if (neuralWmmaShader_) vkDestroyShaderModule(device_, neuralWmmaShader_, nullptr);
     if (neuralAluPipeline_) vkDestroyPipeline(device_, neuralAluPipeline_, nullptr);

@@ -31,7 +31,8 @@ public:
     bool willRunOidn(uint32_t sppPerFrame, bool enableDenoise, uint32_t targetMaxSamples) const {
         if (!enableDenoise || !oidn_.available() || denoiserMode_ == "atrous" ||
             denoiserMode_ == "atrous-fast" || denoiserMode_ == "off" ||
-            denoiserMode_ == "neural" || denoiserMode_ == "neural-wmma" || denoiserMode_ == "neural-alu") {
+            denoiserMode_ == "neural" || denoiserMode_ == "neural-wmma" || denoiserMode_ == "neural-alu" ||
+            denoiserMode_ == "rr" || denoiserMode_ == "wmma-rr" || denoiserMode_ == "alu-rr") {
             return false;
         }
         const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
@@ -100,6 +101,7 @@ public:
     void setRenderScale(float scale) {
         if (!std::isfinite(scale)) return;
         renderScale_ = std::clamp(scale, 0.5f, 1.0f);
+        renderScaleExplicit_ = true;
         stats_.renderScale = renderScale_;
     }
 
@@ -130,10 +132,15 @@ public:
     void setDenoiserMode(const std::string& mode) {
         if (mode == "auto" || mode == "oidn" || mode == "oidn-always" || mode == "atrous" ||
             mode == "atrous-fast" || mode == "neural" || mode == "neural-wmma" || mode == "neural-alu" ||
-            mode == "off") {
+            mode == "rr" || mode == "wmma-rr" || mode == "alu-rr" || mode == "off") {
             if (denoiserMode_ != mode) {
                 denoiserMode_ = mode;
                 neuralHasPrev_ = false;
+                rrHasPrev_ = false;
+                if (!renderScaleExplicit_ && (mode == "rr" || mode == "wmma-rr" || mode == "alu-rr")) {
+                    renderScale_ = 0.5f;
+                    stats_.renderScale = renderScale_;
+                }
                 resetAccumulation(/*invalidateHistory=*/false);
             }
         }
@@ -378,10 +385,10 @@ private:
     VkShaderModule denoiseShader_ = VK_NULL_HANDLE;
     VkPipeline denoisePipeline_ = VK_NULL_HANDLE;
 
-    // Optional Post-Tonemap FXAA 3.11 Edge Anti-Aliasing pipeline (0=accum, 1=ping, 2=pong, 3=postOut)
+    // Optional Post-Tonemap FXAA 3.11 Edge Anti-Aliasing pipeline (0=accum, 1=ping, 2=pong, 3=postOut, 4=rrOutHdr)
     VkDescriptorSetLayout aaLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool aaPool_ = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, 4> aaSets_{};
+    std::array<VkDescriptorSet, 5> aaSets_{};
     VkPipelineLayout aaPipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule aaShader_ = VK_NULL_HANDLE;
     VkPipeline aaPipeline_ = VK_NULL_HANDLE;
@@ -437,6 +444,24 @@ private:
     VkShaderModule neuralAluShader_ = VK_NULL_HANDLE;
     VkPipeline neuralAluPipeline_ = VK_NULL_HANDLE;
     Buffer neuralWeightsBuf_;
+
+    // Phase 1 Ray Reconstruction (1x Native Primary G-Buffer + 0.5x Trace -> 1-Pass WMMA/ALU RR)
+    VkDescriptorSetLayout rrGbufLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool rrGbufPool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> rrGbufSets_{};
+    VkPipelineLayout rrGbufPipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule rrGbufShader_ = VK_NULL_HANDLE;
+    VkPipeline rrGbufPipeline_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout rrDenoiseLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool rrDenoisePool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 4> rrDenoiseSets_{};
+    VkPipelineLayout rrDenoisePipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule rrWmmaShader_ = VK_NULL_HANDLE;
+    VkPipeline rrWmmaPipeline_ = VK_NULL_HANDLE;
+    VkShaderModule rrAluShader_ = VK_NULL_HANDLE;
+    VkPipeline rrAluPipeline_ = VK_NULL_HANDLE;
+    Buffer rrWeightsBuf_;
 
     // Wavefront Path Tracing (6 lean compute stages with 16-bucket Material/Direction sorting = AMD SER!)
     bool wavefrontReady_ = false;
@@ -562,6 +587,15 @@ private:
     Buffer exposureBuf_;
     std::array<Buffer, 2> taauHistBuf_{};
     std::array<Buffer, 2> neuralHistBuf_{};
+    std::array<Buffer, 2> rrGbufNDBuf_{};
+    Buffer rrGbufAlbedoBuf_;
+    Buffer rrGbufSpecAlbBuf_;
+    Buffer rrGbufEmitBuf_;
+    Buffer rrMotionBuf_;
+    std::array<Buffer, 2> rrHistDiffBuf_{};
+    std::array<Buffer, 2> rrHistSpecBuf_{};
+    uint32_t rrOutWidth_ = 0u;
+    uint32_t rrOutHeight_ = 0u;
     Buffer rcReadBuf_;
     Buffer rcAccumBuf_;
     Buffer rcTagsBuf_;
@@ -629,6 +663,9 @@ private:
     uint32_t taauParity_ = 0u;
     bool neuralHasPrev_ = false;
     uint32_t neuralParity_ = 0u;
+    bool rrHasPrev_ = false;
+    uint32_t rrParity_ = 0u;
+    bool renderScaleExplicit_ = false;
     bool exposureNeedsReset_ = true;
     bool restirSpecEnabled_ = true;
     bool rlFastEnabled_ = false;
@@ -746,6 +783,12 @@ private:
     void initTaau(const std::string& taauSpvPath);
     void initRestirSpec(const std::string& specSpvPath);
     void initNeuralDenoiser(const std::string& wmmaSpvPath, const std::string& aluSpvPath);
+    void initRayRecon(
+        const std::string& gbufSpvPath,
+        const std::string& wmmaRrSpvPath,
+        const std::string& aluRrSpvPath);
+    void ensureRrTargets(uint32_t outW, uint32_t outH);
+    void updateRrDescriptors();
     void initWavefront(
         const std::string& rayPath,
         const std::string& intPath,

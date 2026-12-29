@@ -9,14 +9,14 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.devtools import code_xray, dev_ops, exp_tracker, shader_lab, sync_receipts, upstream_diff_watch
+from scripts.devtools import code_xray, dev_ops, exp_tracker, shader_lab, sync_receipts, upstream_diff_watch, wmma_export
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_code_xray_shader_push_constant_parity() -> None:
     report = code_xray.analyze_shaders(REPO_ROOT)
-    assert report["shader_count"] >= 16
+    assert report["shader_count"] >= 19
     assert report["ok"] is True, f"Shader push-constant / binding mismatch: {report['mismatches']}"
     assert report["lds_warnings"] == []
     by_name = {s["name"]: s for s in report["shaders"]}
@@ -25,6 +25,10 @@ def test_code_xray_shader_push_constant_parity() -> None:
     assert wmma["cpp_push_bytes"] == 24
     assert wmma["push_parity_ok"] is True
     assert wmma["shared_bytes"] > 0
+    gbuf = by_name["radeon-pathtracer-gbuf-primary.comp"]
+    assert gbuf["push_constant_bytes"] == 16 and gbuf["cpp_push_bytes"] == 16 and gbuf["push_parity_ok"] is True
+    rr = by_name["radeon-pathtracer-wmma-rr.comp"]
+    assert rr["push_constant_bytes"] == 32 and rr["cpp_push_bytes"] == 32 and rr["push_parity_ok"] is True
 
 
 def test_code_xray_env_symbols_and_isaaclab_api() -> None:
@@ -204,3 +208,22 @@ def test_sync_receipts_check_and_apply_roundtrip(tmp_path: Path) -> None:
     assert r_apply["drift_count"] == 1
     assert "<!-- RECEIPT:b -->NEW<!-- /RECEIPT -->" in doc.read_text(encoding="utf-8")
     assert sync_receipts.run_sync(tmp_path, files=["README.md"], apply=False)["drift_count"] == 0
+
+
+def test_wmma_export_fp16_header_and_guards(tmp_path: Path) -> None:
+    out_hpp = tmp_path / "weights.hpp"
+    w = np.linspace(-1.5, 1.5, 32, dtype=np.float32)
+    info = wmma_export.export_wmma_weights_header(
+        w,
+        out_hpp,
+        array_name="kTestWeights",
+        count_name="kTestCount",
+        func_name="getTestWeights",
+        description="Unit test weights",
+    )
+    assert info["count"] == 32 and info["bytes_fp16"] == 64
+    txt = out_hpp.read_text(encoding="utf-8")
+    assert "kTestCount = 32" in txt
+    assert "std::array<float, 32> kTestWeights" in txt
+    assert "getTestWeights()" in txt
+    assert "wmma-rr" in shader_lab.PRESETS and "alu-rr" in shader_lab.PRESETS

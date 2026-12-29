@@ -1,0 +1,431 @@
+// Copyright 2026 isaac-radeon-bridge contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Portable RDNA2 / Generic Vulkan ALU Mirror of WMMA Ray Reconstruction (bit-parity fallback).
+// Identical 1x Native G-Buffer + 0.5x 4-scale bilateral gather + 16->32->32(res)->16 FP16-weight MLP
+// and packed FP16 1x temporal super-resolution without requiring VK_KHR_cooperative_matrix.
+
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "include/color_math.glsl"
+#include "include/denoise_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0, set = 0) readonly buffer InHalfDiffBuf { vec4 inHalfDiff[]; };
+layout(std430, binding = 1, set = 0) readonly buffer InHalfSpecBuf { vec4 inHalfSpec[]; };
+layout(std430, binding = 2, set = 0) readonly buffer HalfGbufNDBuf { vec4 halfND[]; };
+layout(std430, binding = 3, set = 0) readonly buffer HalfGbufSpecAlbBuf { vec4 halfSpecAlb[]; };
+
+layout(std430, binding = 4, set = 0) readonly buffer FullGbufNDBuf { vec4 fullND[]; };
+layout(std430, binding = 5, set = 0) readonly buffer FullGbufAlbedoBuf { vec4 fullAlbedo[]; };
+layout(std430, binding = 6, set = 0) readonly buffer FullGbufSpecAlbBuf { vec4 fullSpecAlb[]; };
+layout(std430, binding = 7, set = 0) readonly buffer FullGbufEmitBuf { vec4 fullEmit[]; };
+layout(std430, binding = 8, set = 0) readonly buffer FullMotionBuf { vec2 fullMotion[]; };
+layout(std430, binding = 9, set = 0) readonly buffer PrevFullNDBuf { vec4 prevFullND[]; };
+
+layout(std430, binding = 10, set = 0) readonly buffer PrevRrHistDiffBuf { uvec2 prevHistDiff[]; };
+layout(std430, binding = 11, set = 0) readonly buffer PrevRrHistSpecBuf { uvec2 prevHistSpec[]; };
+layout(std430, binding = 12, set = 0) writeonly buffer CurRrHistDiffBuf { uvec2 curHistDiff[]; };
+layout(std430, binding = 13, set = 0) writeonly buffer CurRrHistSpecBuf { uvec2 curHistSpec[]; };
+
+layout(std430, binding = 14, set = 0) readonly buffer RrWeightsBuf { float16_t weights[]; };
+layout(std430, binding = 15, set = 0) writeonly buffer OutColorBuf { uvec2 outHalfRgba4[]; };
+layout(std430, binding = 16, set = 0) writeonly buffer OutLinearHdrBuf { vec4 outLinearHdr[]; };
+
+layout(push_constant) uniform RrDenoisePush {
+    uint outWidth;
+    uint outHeight;
+    uint traceWidth;
+    uint traceHeight;
+    float exposure;
+    uint flags;
+    float subOffsetX;
+    float subOffsetY;
+} uPush;
+
+vec4 unpackFp16Rgba(uvec2 p) {
+    vec2 rg = unpackHalf2x16(p.x);
+    vec2 ba = unpackHalf2x16(p.y);
+    return vec4(rg.x, rg.y, ba.x, ba.y);
+}
+
+uvec2 packFp16Rgba(vec4 v) {
+    v = clamp(v, vec4(0.0), vec4(65504.0));
+    return uvec2(packHalf2x16(v.rg), packHalf2x16(v.ba));
+}
+
+float pow24Fast(float x) {
+    float x2 = x * x;
+    float x4 = x2 * x2;
+    float x8 = x4 * x4;
+    return x8 * x8 * x8;
+}
+
+void gatherHalfScale0(
+    vec2 hPos,
+    vec3 n0, float z0, float r0, bool isGlass, bool hasDiff,
+    out vec3 d0, out vec3 s0, out float dVar0, out float sVar0) {
+    int maxX = int(uPush.traceWidth) - 1;
+    int maxY = int(uPush.traceHeight) - 1;
+    vec2 p = clamp(hPos, vec2(0.0), vec2(float(maxX), float(maxY)));
+    ivec2 i0 = ivec2(floor(p));
+    ivec2 i1 = min(i0 + ivec2(1, 1), ivec2(maxX, maxY));
+    vec2 f = clamp(p - vec2(i0), vec2(0.0), vec2(1.0));
+
+    float invZ0 = 1.0 / max(z0, 1e-3);
+    float sigmaInvZ = max(0.065 * invZ0, 1e-4);
+    float specNormPow = min(specNormalPower(r0, isGlass), 28.0);
+
+    ivec2 cs[4] = ivec2[4](i0, ivec2(i1.x, i0.y), ivec2(i0.x, i1.y), i1);
+    float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+
+    vec3 dSum = vec3(0.0), sSum = vec3(0.0);
+    float dWSum = 0.0, sWSum = 0.0;
+    float dVSum = 0.0, sVSum = 0.0;
+    vec3 fbD = vec3(0.0), fbS = vec3(0.0);
+    float fbW = -1.0;
+
+    for (int k = 0; k < 4; ++k) {
+        uint hIdx = uint(cs[k].y) * uPush.traceWidth + uint(cs[k].x);
+        vec4 hND = halfND[hIdx];
+        if (hND.w > 5e4) continue;
+        vec4 hd = inHalfDiff[hIdx];
+        vec4 hs = inHalfSpec[hIdx];
+        vec3 dc = sanitizeHdr(hd.rgb);
+        vec3 sc = sanitizeHdr(hs.rgb);
+
+        float hnLen = length(hND.xyz);
+        vec3 hn = (hnLen > 1e-4) ? (hND.xyz / hnLen) : n0;
+        float nDot = max(dot(n0, hn), 0.0);
+        float invZS = 1.0 / max(hND.w, 1e-3);
+        float dz = abs(invZS - invZ0) / sigmaInvZ;
+        float wZ = exp(-dz * dz);
+        bool hGlass = isGlassSurface(halfSpecAlb[hIdx].a);
+        float wClass = (hGlass == isGlass) ? 1.0 : 0.01;
+        float wGeo = max(bw[k], 0.02) * wZ * wClass;
+
+        if (wGeo > fbW) {
+            fbW = wGeo;
+            fbD = dc;
+            fbS = sc;
+        }
+        if (hasDiff && !hGlass) {
+            float wd = wGeo * pow24Fast(nDot);
+            dSum += dc * wd;
+            dVSum += max(hd.a, 0.0) * wd;
+            dWSum += wd;
+        }
+        float ws = wGeo * pow(max(nDot, 1e-4), specNormPow);
+        sSum += sc * ws;
+        sVSum += max(hs.a, 0.0) * ws;
+        sWSum += ws;
+    }
+
+    d0 = (dWSum > 1e-5) ? (dSum / dWSum) : (hasDiff ? fbD : vec3(0.0));
+    s0 = (sWSum > 1e-5) ? (sSum / sWSum) : fbS;
+    dVar0 = (dWSum > 1e-5) ? (dVSum / dWSum) : 0.0;
+    sVar0 = (sWSum > 1e-5) ? (sVSum / sWSum) : 0.0;
+}
+
+void gatherHalfRing(
+    ivec2 hCenter, int radius,
+    vec3 n0, float z0, float r0, bool isGlass, bool hasDiff,
+    vec3 cD0, vec3 cS0, float cDLum, float cSLum,
+    out vec3 outD, out vec3 outS) {
+    int maxX = int(uPush.traceWidth) - 1;
+    int maxY = int(uPush.traceHeight) - 1;
+    vec3 dSum = hasDiff ? cD0 : vec3(0.0);
+    float dW = hasDiff ? 1.0 : 0.0;
+    bool allowSpec = isGlass || (r0 >= 0.10) || (radius <= 1);
+    vec3 sSum = allowSpec ? cS0 : vec3(0.0);
+    float sW = allowSpec ? 1.0 : 0.0;
+
+    if (!hasDiff && !allowSpec) {
+        outD = cD0;
+        outS = cS0;
+        return;
+    }
+
+    float invZ0 = 1.0 / max(z0, 1e-3);
+    float sigmaInvZ = max((0.045 + 0.008 * float(radius)) * invZ0, 1e-4);
+    float specNormPow = specNormalPower(r0, isGlass);
+    float specScale = (radius <= 1) ? 1.0 : neuralSpecScale(r0, isGlass);
+
+    ivec2 offs[8] = ivec2[8](
+        ivec2(-radius, 0), ivec2(radius, 0), ivec2(0, -radius), ivec2(0, radius),
+        ivec2(-radius, -radius), ivec2(radius, -radius), ivec2(-radius, radius), ivec2(radius, radius));
+    float spW[8] = float[8](0.82, 0.82, 0.82, 0.82, 0.58, 0.58, 0.58, 0.58);
+
+    for (int k = 0; k < 8; ++k) {
+        ivec2 sc = clamp(hCenter + offs[k], ivec2(0, 0), ivec2(maxX, maxY));
+        uint sIdx = uint(sc.y) * uPush.traceWidth + uint(sc.x);
+        vec4 sND = halfND[sIdx];
+        if (sND.w > 5e4) continue;
+        float snLen = length(sND.xyz);
+        vec3 sn = (snLen > 1e-4) ? (sND.xyz / snLen) : n0;
+        float nDot = max(dot(n0, sn), 0.0);
+        if (nDot < 1e-3) continue;
+
+        float invZS = 1.0 / max(sND.w, 1e-3);
+        float dz = abs(invZS - invZ0) / sigmaInvZ;
+        float wZ = exp(-dz * dz);
+        float wBase = spW[k] * wZ;
+        if (wBase < 1e-5) continue;
+
+        bool sGlass = isGlassSurface(halfSpecAlb[sIdx].a);
+        if (hasDiff && !sGlass) {
+            vec3 dc = sanitizeHdr(inHalfDiff[sIdx].rgb);
+            float dL = abs(luma(dc) - cDLum) / max(0.38 + 0.35 * cDLum, 0.18);
+            float wd = wBase * pow24Fast(nDot) * exp(-dL);
+            dSum += dc * wd;
+            dW += wd;
+        }
+        if (allowSpec && (sGlass == isGlass)) {
+            vec3 scCol = sanitizeHdr(inHalfSpec[sIdx].rgb);
+            float wNS = pow(nDot, specNormPow);
+            float wLS = isGlass
+                ? glassChromaWeight(scCol, cS0, cSLum, 3.0)
+                : ((r0 < 0.14)
+                    ? glassChromaWeight(scCol, cS0, cSLum, 2.2)
+                    : exp(-abs(luma(scCol) - cSLum) / max(0.28 + 0.30 * cSLum, 0.14)));
+            float ws = wBase * wNS * wLS * specScale;
+            sSum += scCol * ws;
+            sW += ws;
+        }
+    }
+
+    outD = (dW > 1e-5) ? (dSum / dW) : cD0;
+    outS = (sW > 1e-5) ? (sSum / sW) : cS0;
+}
+
+void fetchFullTemporalHistory(
+    uint px, uint py, uint idx,
+    vec3 n0, float z0,
+    out vec3 prevD, out vec3 prevS, out float histLenD, out float histLenS, out float hValid) {
+    prevD = vec3(0.0);
+    prevS = vec3(0.0);
+    histLenD = 0.0;
+    histLenS = 0.0;
+    hValid = 0.0;
+    if ((uPush.flags & 1u) == 0u) return;
+
+    vec2 mv = fullMotion[idx];
+    vec2 prevCoord = vec2(float(px) + 0.5, float(py) + 0.5) + mv;
+    if (prevCoord.x < 0.5 || prevCoord.y < 0.5 ||
+        prevCoord.x > float(uPush.outWidth) - 0.5 || prevCoord.y > float(uPush.outHeight) - 0.5) {
+        return;
+    }
+
+    ivec2 pI = clamp(ivec2(floor(prevCoord)), ivec2(0), ivec2(int(uPush.outWidth) - 1, int(uPush.outHeight) - 1));
+    vec4 pND = prevFullND[uint(pI.y) * uPush.outWidth + uint(pI.x)];
+    if (pND.w > 5e4) return;
+    float pnLen = length(pND.xyz);
+    vec3 pn = (pnLen > 1e-4) ? (pND.xyz / pnLen) : n0;
+    float nDot = dot(n0, pn);
+    float relZ = abs(pND.w - z0) / max(z0, 0.1);
+    if (nDot < 0.85 || relZ > 0.12) return;
+
+    vec2 p = clamp(prevCoord - 0.5, vec2(0.0), vec2(float(uPush.outWidth) - 1.001, float(uPush.outHeight) - 1.001));
+    ivec2 i0 = ivec2(floor(p));
+    ivec2 i1 = min(i0 + ivec2(1, 1), ivec2(int(uPush.outWidth) - 1, int(uPush.outHeight) - 1));
+    vec2 f = p - vec2(i0);
+
+    uint idx00 = uint(i0.y) * uPush.outWidth + uint(i0.x);
+    uint idx10 = uint(i0.y) * uPush.outWidth + uint(i1.x);
+    uint idx01 = uint(i1.y) * uPush.outWidth + uint(i0.x);
+    uint idx11 = uint(i1.y) * uPush.outWidth + uint(i1.x);
+
+    vec4 hd = mix(
+        mix(unpackFp16Rgba(prevHistDiff[idx00]), unpackFp16Rgba(prevHistDiff[idx10]), f.x),
+        mix(unpackFp16Rgba(prevHistDiff[idx01]), unpackFp16Rgba(prevHistDiff[idx11]), f.x),
+        f.y);
+    vec4 hs = mix(
+        mix(unpackFp16Rgba(prevHistSpec[idx00]), unpackFp16Rgba(prevHistSpec[idx10]), f.x),
+        mix(unpackFp16Rgba(prevHistSpec[idx01]), unpackFp16Rgba(prevHistSpec[idx11]), f.x),
+        f.y);
+    if (hd.a < 0.5 && hs.a < 0.5) return;
+
+    prevD = sanitizeHdr(hd.rgb);
+    prevS = sanitizeHdr(hs.rgb);
+    histLenD = clamp(hd.a, 0.0, 64.0);
+    histLenS = clamp(hs.a, 0.0, 64.0);
+    float zConf = clamp(1.0 - relZ / 0.12, 0.0, 1.0);
+    float nConf = clamp((nDot - 0.85) / 0.15, 0.0, 1.0);
+    hValid = min(zConf, nConf);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uPush.outWidth || gid.y >= uPush.outHeight) return;
+    uint px = gid.x;
+    uint py = gid.y;
+    uint idx = py * uPush.outWidth + px;
+
+    vec4 cND = fullND[idx];
+    vec4 cAR = fullAlbedo[idx];
+    vec4 cSA = fullSpecAlb[idx];
+    vec4 cEm = fullEmit[idx];
+
+    bool isSky = (cND.w > 5e4) || (cEm.a < 0.5);
+    bool isGlass = isGlassSurface(cSA.a);
+    float r0 = cAR.a;
+    bool isMirror = isMirrorSurface(isGlass, r0);
+    bool hasDiff = max(cAR.r, max(cAR.g, cAR.b)) > 1e-4;
+    float nLen = length(cND.xyz);
+    vec3 n0 = (nLen > 1e-4) ? (cND.xyz / nLen) : vec3(0.0, 0.0, 1.0);
+    vec3 emitRgb = sanitizeHdr(cEm.rgb);
+
+    if (isSky) {
+        curHistDiff[idx] = packFp16Rgba(vec4(0.0));
+        curHistSpec[idx] = packFp16Rgba(vec4(0.0));
+        if ((uPush.flags & 16u) != 0u) {
+            outLinearHdr[idx] = vec4(emitRgb, 1.0);
+        } else {
+            vec3 tm = acesToneMap(emitRgb * max(uPush.exposure, 0.01));
+            outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
+        }
+        return;
+    }
+
+    vec2 hPos = (vec2(float(px) + 0.5, float(py) + 0.5) * vec2(float(uPush.traceWidth), float(uPush.traceHeight)))
+        / vec2(float(uPush.outWidth), float(uPush.outHeight))
+        - vec2(0.5 + uPush.subOffsetX, 0.5 + uPush.subOffsetY);
+    vec3 d0, s0, d1, s1, d2, s2, d3, s3;
+    float dVar0, sVar0;
+    gatherHalfScale0(hPos, n0, cND.w, r0, isGlass, hasDiff, d0, s0, dVar0, sVar0);
+    ivec2 hCenter = clamp(ivec2(round(hPos)), ivec2(0), ivec2(int(uPush.traceWidth) - 1, int(uPush.traceHeight) - 1));
+    float cDLum = luma(d0);
+    float cSLum = luma(s0);
+    gatherHalfRing(hCenter, 1, n0, cND.w, r0, isGlass, hasDiff, d0, s0, cDLum, cSLum, d1, s1);
+    gatherHalfRing(hCenter, 2, n0, cND.w, r0, isGlass, hasDiff, d0, s0, cDLum, cSLum, d2, s2);
+    gatherHalfRing(hCenter, 4, n0, cND.w, r0, isGlass, hasDiff, d0, s0, cDLum, cSLum, d3, s3);
+
+    vec3 prevD, prevS;
+    float histLenD, histLenS, hValid;
+    fetchFullTemporalHistory(px, py, idx, n0, cND.w, prevD, prevS, histLenD, histLenS, hValid);
+
+    float dStd = sqrt(max(dVar0, 0.0));
+    vec3 ld0 = log(vec3(1.0) + d0);
+    vec3 ls0 = log(vec3(1.0) + s0);
+    vec3 ld2 = log(vec3(1.0) + d2);
+    vec3 ls2 = log(vec3(1.0) + s2);
+    vec3 ld3 = log(vec3(1.0) + d3);
+    vec3 curProxy = sanitizeHdr(emitRgb + d0 * cAR.rgb + s0 * cSA.rgb);
+    vec3 prevProxy = sanitizeHdr(emitRgb + prevD * cAR.rgb + prevS * cSA.rgb);
+    float tempDelta = (hValid > 0.0)
+        ? clamp(luma(log(vec3(1.0) + prevProxy) - log(vec3(1.0) + curProxy)), -2.0, 2.0)
+        : 0.0;
+
+    float x[16];
+    x[0] = ld0.r; x[1] = ld0.g; x[2] = ld0.b;
+    x[3] = ls0.r; x[4] = ls0.g; x[5] = ls0.b;
+    x[6] = ld2.r - ld0.r; x[7] = ld2.g - ld0.g; x[8] = ld2.b - ld0.b;
+    x[9] = ls2.r - ls0.r; x[10] = ls2.g - ls0.g; x[11] = ls2.b - ls0.b;
+    x[12] = luma(ld3 - ld0);
+    x[13] = clamp(dStd, 0.0, 4.0);
+    x[14] = isGlass ? -1.0 : r0;
+    x[15] = tempDelta;
+
+    float h1_0[16], h1_1[16];
+    for (uint o = 0u; o < 16u; ++o) {
+        float acc0 = float(weights[256u + o]);
+        float acc1 = float(weights[528u + o]);
+        for (uint k = 0u; k < 16u; ++k) {
+            acc0 += x[k] * float(weights[k * 16u + o]);
+            acc1 += x[k] * float(weights[272u + k * 16u + o]);
+        }
+        h1_0[o] = clamp((acc0 >= 0.0) ? acc0 : (0.1 * acc0), -16.0, 16.0);
+        h1_1[o] = clamp((acc1 >= 0.0) ? acc1 : (0.1 * acc1), -16.0, 16.0);
+    }
+
+    float h2_0[16], h2_1[16];
+    for (uint o = 0u; o < 16u; ++o) {
+        float acc0 = float(weights[1056u + o]);
+        float acc1 = float(weights[1584u + o]);
+        for (uint k = 0u; k < 16u; ++k) {
+            acc0 += h1_0[k] * float(weights[544u + k * 16u + o]) + h1_1[k] * float(weights[800u + k * 16u + o]);
+            acc1 += h1_0[k] * float(weights[1072u + k * 16u + o]) + h1_1[k] * float(weights[1328u + k * 16u + o]);
+        }
+        acc0 += h1_0[o];
+        acc1 += h1_1[o];
+        h2_0[o] = clamp((acc0 >= 0.0) ? acc0 : (0.1 * acc0), -16.0, 16.0);
+        h2_1[o] = clamp((acc1 >= 0.0) ? acc1 : (0.1 * acc1), -16.0, 16.0);
+    }
+
+    float y[16];
+    for (uint o = 0u; o < 16u; ++o) {
+        float acc = float(weights[2112u + o]);
+        for (uint k = 0u; k < 16u; ++k) {
+            acc += h2_0[k] * float(weights[1600u + k * 16u + o]) + h2_1[k] * float(weights[1856u + k * 16u + o]);
+        }
+        y[o] = acc;
+    }
+
+    vec4 dLogits = vec4(clamp(y[0], -16.0, 16.0), clamp(y[1], -16.0, 16.0), clamp(y[2], -16.0, 16.0), clamp(y[3], -16.0, 16.0));
+    dLogits -= max(max(dLogits.x, dLogits.y), max(dLogits.z, dLogits.w));
+    vec4 dW = exp(dLogits);
+    dW /= max(dW.x + dW.y + dW.z + dW.w, 1e-5);
+
+    vec4 sLogits = vec4(clamp(y[4], -16.0, 16.0), clamp(y[5], -16.0, 16.0), clamp(y[6], -16.0, 16.0), clamp(y[7], -16.0, 16.0));
+    sLogits -= max(max(sLogits.x, sLogits.y), max(sLogits.z, sLogits.w));
+    vec4 sW = exp(sLogits);
+    sW /= max(sW.x + sW.y + sW.z + sW.w, 1e-5);
+
+    vec3 dResid = clamp(vec3(y[8], y[9], y[10]) * 0.03, vec3(-0.04), vec3(0.04));
+    vec3 sResid = clamp(vec3(y[11], y[12], y[13]) * 0.03, vec3(-0.04), vec3(0.04));
+
+    vec3 spatialD = max((d0 * dW.x + d1 * dW.y + d2 * dW.z + d3 * dW.w) * (vec3(1.0) + dResid), vec3(0.0));
+    vec3 spatialS = isMirror
+        ? s0
+        : max((s0 * sW.x + s1 * sW.y + s2 * sW.z + s3 * sW.w) * (vec3(1.0) + sResid), vec3(0.0));
+
+    bool moving = ((uPush.flags & 4u) != 0u);
+    vec3 outD, outS;
+    float newLenD, newLenS;
+    if (hValid > 0.0) {
+        vec3 dMin = min(min(d0, d1), min(d2, d3));
+        vec3 dMax = max(max(d0, d1), max(d2, d3));
+        vec3 dPad = moving
+            ? ((dMax - dMin) * 0.30 + vec3(0.02))
+            : ((dMax - dMin) * 1.25 + spatialD * 0.15 + vec3(0.05));
+        vec3 clampedPrevD = clamp(prevD, max(dMin - dPad, vec3(0.0)), dMax + dPad);
+
+        vec3 sMin = min(min(s0, s1), min(s2, s3));
+        vec3 sMax = max(max(s0, s1), max(s2, s3));
+        vec3 sPad = moving
+            ? ((sMax - sMin) * 0.30 + vec3(0.02))
+            : ((sMax - sMin) * 1.50 + spatialS * 0.25 + vec3(0.05));
+        vec3 clampedPrevS = clamp(prevS, max(sMin - sPad, vec3(0.0)), sMax + sPad);
+
+        float mlGateD = clamp(1.0 / (1.0 + exp(-clamp(y[14], -16.0, 16.0))), 0.0, 1.0);
+        float mlGateS = clamp(1.0 / (1.0 + exp(-clamp(y[15], -16.0, 16.0))), 0.0, 1.0);
+
+        float maxAlphaD = moving ? 0.72 : (histLenD / (histLenD + 1.0));
+        float maxAlphaS = moving ? (isMirror ? 0.50 : 0.68) : (histLenS / (histLenS + 1.0));
+        float alphaD = hValid * clamp(maxAlphaD * mix(0.82, 1.0, mlGateD), 0.0, moving ? 0.72 : 0.94);
+        float alphaS = hValid * clamp(maxAlphaS * mix(0.82, 1.0, mlGateS), 0.0, moving ? 0.68 : 0.94);
+
+        outD = mix(spatialD, clampedPrevD, alphaD);
+        outS = mix(spatialS, clampedPrevS, alphaS);
+        newLenD = min(histLenD + 1.0, moving ? 6.0 : 24.0);
+        newLenS = min(histLenS + 1.0, moving ? 6.0 : 24.0);
+    } else {
+        outD = spatialD;
+        outS = spatialS;
+        newLenD = 1.0;
+        newLenS = 1.0;
+    }
+
+    vec3 finalHdr = sanitizeHdr(emitRgb + outD * cAR.rgb + outS * cSA.rgb);
+    curHistDiff[idx] = packFp16Rgba(vec4(outD, newLenD));
+    curHistSpec[idx] = packFp16Rgba(vec4(outS, newLenS));
+    if ((uPush.flags & 16u) != 0u) {
+        outLinearHdr[idx] = vec4(finalHdr, 1.0);
+    } else {
+        vec3 tm = acesToneMap(finalHdr * max(uPush.exposure, 0.01));
+        outHalfRgba4[idx] = uvec2(packHalf2x16(tm.rg), packHalf2x16(vec2(tm.b, 1.0)));
+    }
+}

@@ -56,6 +56,18 @@
       "wmma_alu_rmse": "0.0622 / 255",
       "kitless_4env_rl_fast_env_steps_s": "44.6 (was 32.2, +38.5%)"
     },
+    "wmma_ray_reconstruction": {
+      "value": "92.1 FPS warehouse / 161.6 FPS robotics @ native 1080p (3.24x vs native WMMA, +0.47 dB vs TAAU)",
+      "warehouse_1080p_fps": 92.1,
+      "warehouse_1080p_ms": 10.86,
+      "warehouse_1080p_psnr_db": "31.65 (vs TAAU 31.18, native WMMA 32.07)",
+      "warehouse_1080p_gbuf_primary_ms": 0.24,
+      "robotics_1080p_fps": 161.6,
+      "robotics_1080p_psnr_db": 36.06,
+      "cornell_720p_psnr_db": "31.61 (vs TAAU 31.18)",
+      "wmma_alu_rr_rmse": "0.05 / 255",
+      "params_fp16": 2128
+    },
     "smolvla_vcache_opt_b": {
       "value": "96.0 ms/step (5.83x faster vs 559.7 ms), peak VRAM 2.30 GB (-47% vs 4.33 GB), h264_vaapi VCN4",
       "step_ms_cached": 96.0,

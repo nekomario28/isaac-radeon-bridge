@@ -507,7 +507,7 @@ if _ISAACLAB_AVAILABLE:
         at the price of more noise at the same sample count."""
 
         denoiser_mode: str = ""
-        """Optional v8.1 denoiser override (`""`=env/auto, `"neural-wmma"`, `"neural-alu"`, `"atrous"`, `"atrous-fast"`, `"oidn"`, `"off"`)."""
+        """Optional v8.1 denoiser override (`""`=env/auto, `"wmma-rr"`, `"alu-rr"`, `"rr"`, `"neural-wmma"`, `"neural-alu"`, `"atrous"`, `"atrous-fast"`, `"oidn"`, `"off"`)."""
 
         rl_fast: bool = False
         """High-FPS RL/VLA preset (`ISAAC_RADEON_PT_RL_FAST=1`: 3-pass 3x3 SVGF, 2-bounce SHaRC cache, skips secondary ReSTIR/bloom)."""

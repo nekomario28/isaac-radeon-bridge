@@ -30,6 +30,9 @@ EXPECTED_V8_SHADERS = (
     "radeon-pathtracer-taau.comp",
     "radeon-pathtracer-neural-wmma.comp",
     "radeon-pathtracer-neural-alu.comp",
+    "radeon-pathtracer-gbuf-primary.comp",
+    "radeon-pathtracer-wmma-rr.comp",
+    "radeon-pathtracer-alu-rr.comp",
     "radeon-pathtracer-wf-raygen.comp",
     "radeon-pathtracer-wf-intersect.comp",
     "radeon-pathtracer-wf-sort.comp",
@@ -66,12 +69,13 @@ def test_build_and_packaging_scripts_cover_all_v8_shaders():
 
 
 def test_neural_denoiser_weight_table_exact_2128_finite_fp16_values():
-    hdr = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / "neural_denoise_weights.hpp").read_text(encoding="utf-8")
-    assert "std::array<float, 2128>" in hdr
-    floats = re.findall(r"[+-]\d+\.\d+f", hdr)
-    assert len(floats) == 2128, f"Expected 2128 trained FP16 v2 weights, found {len(floats)}"
-    vals = [float(x[:-1]) for x in floats]
-    assert all(-64.0 < v < 64.0 for v in vals), "Weight magnitude out of safe FP16 range"
+    for fname in ("neural_denoise_weights.hpp", "rr_denoise_weights.hpp"):
+        hdr = (REPO_ROOT / "plugins" / "hdRadeonPathTracer" / fname).read_text(encoding="utf-8")
+        assert "std::array<float, 2128>" in hdr
+        floats = re.findall(r"[+-]\d+\.\d+f", hdr)
+        assert len(floats) == 2128, f"Expected 2128 trained FP16 weights in {fname}, found {len(floats)}"
+        vals = [float(x[:-1]) for x in floats]
+        assert all(-64.0 < v < 64.0 for v in vals), f"Weight magnitude out of safe FP16 range in {fname}"
 
 
 def test_wmma_and_alu_neural_shaders_share_4scale_architecture():
@@ -83,6 +87,17 @@ def test_wmma_and_alu_neural_shaders_share_4scale_architecture():
     for token in ("computeBilateralDisk", "kOff7", "dLogits", "sLogits", "fetchReprojectedHistory", "curNeuralHist"):
         assert token in wmma, f"{token} missing in neural-wmma.comp"
         assert token in alu, f"{token} missing in neural-alu.comp"
+
+    # Phase 1 Ray Reconstruction (1x native G-Buffer + 0.5x trace -> 1-pass WMMA / ALU RR parity)
+    gbuf = (REPO_ROOT / "shaders" / "radeon-pathtracer-gbuf-primary.comp").read_text(encoding="utf-8")
+    wmma_rr = (REPO_ROOT / "shaders" / "radeon-pathtracer-wmma-rr.comp").read_text(encoding="utf-8")
+    alu_rr = (REPO_ROOT / "shaders" / "radeon-pathtracer-alu-rr.comp").read_text(encoding="utf-8")
+    assert "rayQueryInitializeEXT" in gbuf and "rrGbufND" in gbuf
+    assert "GL_KHR_cooperative_matrix" in wmma_rr and "coopMatMulAdd" in wmma_rr
+    assert "GL_KHR_cooperative_matrix" not in alu_rr
+    for token in ("gatherHalfScale0", "gatherHalfRing", "fetchFullTemporalHistory", "outLinearHdr", "packFp16Rgba"):
+        assert token in wmma_rr, f"{token} missing in wmma-rr.comp"
+        assert token in alu_rr, f"{token} missing in alu-rr.comp"
 
 
 def test_env_catalog_registers_all_v8_pathtracer_controls():
@@ -100,7 +115,7 @@ def test_env_catalog_registers_all_v8_pathtracer_controls():
     ):
         assert key in cat, f"{key} missing from ENV_CATALOG"
     denoise_choices = set(cat["ISAAC_RADEON_PT_DENOISER"]["choices"])
-    assert {"atrous-fast", "neural", "neural-wmma", "neural-alu"}.issubset(denoise_choices)
+    assert {"atrous-fast", "neural", "neural-wmma", "neural-alu", "rr", "wmma-rr", "alu-rr"}.issubset(denoise_choices)
 
 
 def test_engine_wires_coop_matrix_wavefront_restir_spec_and_stats():
@@ -181,9 +196,10 @@ def test_hybrid_cascaded_wmma_and_clear_glass_denoising_guards():
     assert "sampleGGX_Aniso_VNDF_U2(" in pt_src
     assert "bool rcWantEarly =" in wf_shd
 
-    # Post-denoise Halton(2,3) camera-wide jitter + 1:1 native DLAA + pure single-surface silhouette G-buffer
+    # Post-denoise Halton(2,3) camera-wide jitter + 1:1 native DLAA + 0.5x Bayer-quad Ray Reconstruction
     taau_src = (REPO_ROOT / "shaders" / "radeon-pathtracer-taau.comp").read_text(encoding="utf-8")
-    assert "const bool useCameraWideJitter = useTaau;" in vk_src
+    assert "const bool useCameraWideJitter = useTaau || rrSubpixel;" in vk_src
+    assert "initRayRecon(" in vk_src and "ensureRrTargets(" in vk_src
     assert "if (useCameraWideJitter && !sameSurf)" in pt_src
     assert "bool isNativeDlaa = (uPush.srcWidth == uPush.dstWidth) && (uPush.srcHeight == uPush.dstHeight);" in taau_src
 

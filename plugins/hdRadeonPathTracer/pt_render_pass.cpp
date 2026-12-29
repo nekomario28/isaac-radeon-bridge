@@ -16,6 +16,7 @@ void PathTracerEngine::resetAccumulation(bool invalidateHistory) {
         rcNeedsReset_ = true;
         taauHasPrev_ = false;
         neuralHasPrev_ = false;
+        rrHasPrev_ = false;
         exposureNeedsReset_ = true;
         prevMultiViewProjs_.clear();
         prevMultiCamPos_.clear();
@@ -206,24 +207,34 @@ void PathTracerEngine::renderPass(
 
     // Direct renderPass callers (C ABI / standalone) may move the camera without calling resetAccumulation():
     // detect float viewProj drift > 1e-5f and switch to temporal reprojection instead of ghosting static accum.
+    bool camMoved = false;
     if (frameIndex_ > 0u && hasPrevFrame_ && activeNumViews_ <= 1u) {
         float vpDiff = 0.0f;
         for (int i = 0; i < 16; ++i) {
             vpDiff = std::max(vpDiff, std::abs(viewProj16[i] - prevViewProj_[i]));
         }
         if (vpDiff > 1e-5f) {
+            camMoved = true;
             resetAccumulation(/*invalidateHistory=*/false);
         }
     }
 
     const uint32_t nextAccumSamples = stats_.accumulatedSamples + std::max<uint32_t>(sppPerFrame, 1u);
-    const bool wantNeural = enableDenoise &&
+    const bool wantRayRecon = enableDenoise &&
+        (denoiserMode_ == "rr" || denoiserMode_ == "wmma-rr" || denoiserMode_ == "alu-rr") &&
+        (rrGbufPipeline_ != VK_NULL_HANDLE) &&
+        (rrWmmaPipeline_ != VK_NULL_HANDLE || rrAluPipeline_ != VK_NULL_HANDLE) &&
+        (activeNumViews_ <= 1u) && (outLinearRgba4 == nullptr);
+    const bool useWmmaRr = wantRayRecon && (denoiserMode_ != "alu-rr") &&
+        coopMatrixSupported_ && (rrWmmaPipeline_ != VK_NULL_HANDLE);
+    const bool useRayRecon = wantRayRecon && (useWmmaRr || rrAluPipeline_ != VK_NULL_HANDLE);
+    const bool wantNeural = enableDenoise && !useRayRecon &&
         (denoiserMode_ == "neural" || denoiserMode_ == "neural-wmma" || denoiserMode_ == "neural-alu") &&
         (neuralWmmaPipeline_ != VK_NULL_HANDLE || neuralAluPipeline_ != VK_NULL_HANDLE);
     const bool useNeuralWmma = wantNeural && (denoiserMode_ != "neural-alu") &&
         coopMatrixSupported_ && (neuralWmmaPipeline_ != VK_NULL_HANDLE);
     const bool useNeural = wantNeural && (useNeuralWmma || neuralAluPipeline_ != VK_NULL_HANDLE);
-    const bool allowOidn = enableDenoise && !useNeural && oidn_.available() &&
+    const bool allowOidn = enableDenoise && !useNeural && !useRayRecon && oidn_.available() &&
         denoiserMode_ != "atrous" && denoiserMode_ != "atrous-fast" && denoiserMode_ != "off";
     // Run Intel OIDN AI Denoiser on converged final frames with >= 64 accumulated samples
     // (avoiding both 32-SPP realtime CPU stalls/blotches and mid-convergence 64-SPP popping).
@@ -233,14 +244,14 @@ void PathTracerEngine::renderPass(
     const bool hasCpuColorDst = (outHalfRgba4 != nullptr) || (outRgba8 != nullptr) || (outLinearRgba4 != nullptr);
     const bool useOidn = allowOidn && hasCpuColorDst &&
         (denoiserMode_ == "oidn" || denoiserMode_ == "oidn-always" || isOidnCheckpoint);
-    const bool useAtrous = enableDenoise && !useOidn && !useNeural && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
+    const bool useAtrous = enableDenoise && !useOidn && !useNeural && !useRayRecon && denoiserMode_ != "off" && denoisePipeline_ != VK_NULL_HANDLE;
 
     // Catmull-Rom + RCAS upscaler outputs full-res FP16 color into halfOutBuf_.
     // Keep trace resolution stable across OIDN checkpoints (run OIDN at traceW x traceH
     // and smoothly upsample into CPU color outputs) so hitting 64 SPP never wipes accumulated
     // samples or thrashes renderTargetGen_!
     const bool scalingActive = (renderScale_ < 0.999f) && (activeNumViews_ <= 1u) &&
-        (aaPipeline_ != VK_NULL_HANDLE) && (outLinearRgba4 == nullptr);
+        ((aaPipeline_ != VK_NULL_HANDLE) || useRayRecon) && (outLinearRgba4 == nullptr);
     const uint32_t traceW = scalingActive
         ? std::max<uint32_t>(16u, static_cast<uint32_t>(std::lround(float(width) * renderScale_)) & ~1u)
         : width;
@@ -249,15 +260,23 @@ void PathTracerEngine::renderPass(
         : height;
 
     ensureRenderTargets(traceW, traceH, width, height);
+    if (useRayRecon) {
+        ensureRrTargets(width, height);
+    }
 
-    const bool useTaau = !useOidn && (upscalerMode_ == "taau") &&
+    const bool useTaau = !useOidn && !useRayRecon && (upscalerMode_ == "taau") &&
         (taauPipeline_ != VK_NULL_HANDLE) && (activeNumViews_ <= 1u) && (outLinearRgba4 == nullptr) &&
         (scalingActive || ((useAtrous || useNeural) && fxaaEnabled_));
-    const bool useFxaa = (!useOidn && !useTaau && scalingActive) ||
-        (fxaaEnabled_ && !useOidn && !useTaau && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u));
-    // Camera-wide Halton(2,3) subpixel jitter when post-denoise TAAU/DLAA resolves AA cleanly AFTER denoising:
-    // ensures every pixel entering SVGF/WMMA is 100% pure single-surface (zero foreground+background silhouette halo!).
-    const bool useCameraWideJitter = useTaau;
+    const bool useFxaa = !useRayRecon && ((!useOidn && !useTaau && scalingActive) ||
+        (fxaaEnabled_ && !useOidn && !useTaau && aaPipeline_ != VK_NULL_HANDLE && (nextAccumSamples < 64u)));
+    // Camera-wide Halton(2,3) subpixel jitter for TAAU/DLAA, or exact 2x2 Bayer quad offsets for 0.5x Ray Reconstruction.
+    const bool rrSubpixel = useRayRecon && (traceW < width || traceH < height);
+    static constexpr float kQuadOffX[4] = {-0.25f, +0.25f, +0.25f, -0.25f};
+    static constexpr float kQuadOffY[4] = {-0.25f, +0.25f, -0.25f, +0.25f};
+    const uint32_t quadSlot = totalFrameCounter_ & 3u;
+    const float rrSubX = rrSubpixel ? kQuadOffX[quadSlot] : 0.0f;
+    const float rrSubY = rrSubpixel ? kQuadOffY[quadSlot] : 0.0f;
+    const bool useCameraWideJitter = useTaau || rrSubpixel;
     auto halton = [](uint32_t idx, uint32_t base) -> float {
         float f = 1.0f;
         float r = 0.0f;
@@ -269,8 +288,10 @@ void PathTracerEngine::renderPass(
         return r;
     };
     const uint32_t jitterSeq = ((frameIndex_ > 0u) ? frameIndex_ : totalFrameCounter_) % 16u;
-    const float camJitterX = useCameraWideJitter ? (halton(jitterSeq + 1u, 2u) - 0.5f) : 0.0f;
-    const float camJitterY = useCameraWideJitter ? (halton(jitterSeq + 1u, 3u) - 0.5f) : 0.0f;
+    const float camJitterX = rrSubpixel ? rrSubX : (useCameraWideJitter ? (halton(jitterSeq + 1u, 2u) - 0.5f) : 0.0f);
+    const float camJitterY = rrSubpixel ? rrSubY : (useCameraWideJitter ? (halton(jitterSeq + 1u, 3u) - 0.5f) : 0.0f);
+    // Keep Pass-1 temporal reprojection & ReSTIR-DI/GI temporal reuse active for 0.5x Ray Reconstruction
+    // (matching TAAU's camera-wide jitter + sameSurf guard, eliminating 1-SPP firefly-clamp bias).
     const bool temporalActive = (frameIndex_ == 0u) && hasPrevFrame_ && temporalEnabled_ &&
         (apertureRadius <= 1e-6f) && (cameraDistortion_.model == 0);
     const uint32_t effectiveBounces = rlFastEnabled_ ? std::min<uint32_t>(maxBounces, 2u) : maxBounces;
@@ -291,7 +312,7 @@ void PathTracerEngine::renderPass(
          (wavefrontMode_ == "auto" && (traceW * traceH >= 921600u) && (sppPerFrame <= 4u)));
     const bool restirSpecActive = restirSpecEnabled_ && !useWavefront && (activeNumViews_ <= 1u) &&
         (effectiveBounces >= 2u) && (specResPipeline_ != VK_NULL_HANDLE);
-    const bool usePostFx = (postPipeline_ != VK_NULL_HANDLE) && !useOidn &&
+    const bool usePostFx = (postPipeline_ != VK_NULL_HANDLE) && !useOidn && !useRayRecon &&
         (wantBloom || wantAutoExp || wantMotionBlur);
 
     GpuCameraParams cam{};
@@ -327,7 +348,7 @@ void PathTracerEngine::renderPass(
     cam.envParams[3] = exposure;
     cam.hdriParams[0] = envTexId_;
     cam.hdriParams[1] = textureCount_;
-    cam.hdriParams[2] = (useAtrous || useNeural) ? 1 : (useOidn ? 2 : ((useFxaa || useTaau || usePostFx) ? 3 : 0));
+    cam.hdriParams[2] = (useAtrous || useNeural || useRayRecon) ? 1 : (useOidn ? 2 : ((useFxaa || useTaau || usePostFx) ? 3 : 0));
     cam.hdriParams[3] = envHasCdf_ ? 1 : 0;
     std::memcpy(cam.domeEnvX, domeEnvToWorld_.data() + 0, sizeof(float) * 4);
     std::memcpy(cam.domeEnvY, domeEnvToWorld_.data() + 4, sizeof(float) * 4);
@@ -422,6 +443,21 @@ void PathTracerEngine::renderPass(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 1, &rmb, 0, nullptr, 0, nullptr);
         rcNeedsReset_ = false;
+    }
+
+    // Pass 0 (Ray Reconstruction): 1x Native Full-Resolution Primary-Ray G-Buffer
+    const uint32_t rrPar = rrParity_ & 1u;
+    if (useRayRecon) {
+        RrGbufPushConstants gpc{};
+        gpc.outWidth = width;
+        gpc.outHeight = height;
+        gpc.jitterX = 0.0f;
+        gpc.jitterY = 0.0f;
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rrGbufPipeline_);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rrGbufPipelineLayout_, 0, 1, &rrGbufSets_[rrPar], 0, nullptr);
+        vkCmdPushConstants(cmd_, rrGbufPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gpc), &gpc);
+        vkCmdDispatch(cmd_, outGx, outGy, 1u);
+        tsRecord("rr_gbuf_primary", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
     // Pass 1: Hardware Vulkan VK_KHR_ray_query Monte Carlo Path Tracing
@@ -611,17 +647,20 @@ void PathTracerEngine::renderPass(
         tsRecord("restir_spec", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
 
-    // Pass 2: Hybrid Cascaded Split-NRD Pre-Filter (5 passes: step=1,2,4,8,16 -> denoisePing/SpecPing;
-    // specular self-caps at step<=4 so passes 4&5 ONLY expand diffuse GI radius to +/-65px, eliminating
-    // low-frequency ceiling/wall blotches!) followed by Vulkan GPU Real-Time WMMA/ALU Neural Reconstruction.
+    // Pass 2: Hybrid Cascaded Split-NRD Pre-Filter (5 passes for 1x Neural, 4 passes step=1,2,4,8 at 0.5x for
+    // WMMA Ray Reconstruction -> denoisePong/SpecPong [+/-30px native diffuse radius, crisp specular],
+    // or 3/4/5 passes for standalone SVGF Atrous).
     const bool neuralPreFilter = useNeural && (denoisePipeline_ != VK_NULL_HANDLE);
+    const bool rrPreFilter = useRayRecon && (denoisePipeline_ != VK_NULL_HANDLE);
     int atrousPasses = 0;
-    if (useAtrous || neuralPreFilter) {
-        atrousPasses = neuralPreFilter
-            ? 5
-            : ((denoiserMode_ == "atrous-fast")
-                ? 3
-                : ((nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3)));
+    if (useAtrous || neuralPreFilter || rrPreFilter) {
+        atrousPasses = rrPreFilter
+            ? 4
+            : (neuralPreFilter
+                ? 5
+                : ((denoiserMode_ == "atrous-fast")
+                    ? 3
+                    : ((nextAccumSamples < 64u) ? 5 : ((nextAccumSamples < 128u) ? 4 : 3))));
         const float blend = (nextAccumSamples < 64u)
             ? 1.0f
             : ((nextAccumSamples < 192u)
@@ -642,9 +681,9 @@ void PathTracerEngine::renderPass(
             pc.width = traceW;
             pc.height = traceH;
             pc.stepSize = steps[p];
-            // When feeding Pass 2b Neural WMMA/ALU, keep demodulated diffuse/specular + propagated variance
-            // (do NOT set isLastPass bit0) so WMMA performs multi-scale neural fusion + remodulation!
-            const bool isFinalAtrous = (!neuralPreFilter) && (p == atrousPasses - 1);
+            // When feeding Pass 2b Neural WMMA/ALU or Pass 2c Ray Reconstruction, keep demodulated diffuse/specular
+            // + propagated variance (do NOT set isLastPass bit0) so WMMA performs multi-scale neural fusion + remodulation!
+            const bool isFinalAtrous = (!neuralPreFilter) && (!rrPreFilter) && (p == atrousPasses - 1);
             pc.writeRgba = (isFinalAtrous ? (1u | ((useFxaa || useTaau || usePostFx) ? 4u : 0u)) : 0u) | ((p == 0) ? 2u : 0u);
             pc.exposure = exposure;
             pc.blendFactor = blend;
@@ -660,6 +699,71 @@ void PathTracerEngine::renderPass(
             vkCmdDispatch(cmd_, gx, gy, 1u);
         }
         tsRecord("svgf_atrous", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+
+    // Pass 2c: 1-Pass Vulkan WMMA / ALU Ray Reconstruction (1x Native G-Buffer + 0.5x Illumination -> 1x Output)
+    if (useRayRecon) {
+        VkMemoryBarrier rmb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        rmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        rmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd_,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &rmb, 0, nullptr, 0, nullptr);
+
+        RrDenoisePushConstants rpc{};
+        rpc.outWidth = width;
+        rpc.outHeight = height;
+        rpc.traceWidth = traceW;
+        rpc.traceHeight = traceH;
+        rpc.exposure = exposure;
+        const bool useRrFxaa = fxaaEnabled_ && (aaPipeline_ != VK_NULL_HANDLE);
+        const bool rrTemporal = rrHasPrev_ && hasPrevFrame_;
+        rpc.flags = (rrTemporal ? 1u : 0u)
+            | (rrPreFilter ? 2u : 0u)
+            | ((camMoved || hasMotionPrevTransforms_) ? 4u : 0u)
+            | (rrSubpixel ? 8u : 0u)
+            | (useRrFxaa ? 16u : 0u);
+        rpc.subOffsetX = rrSubX;
+        rpc.subOffsetY = rrSubY;
+
+        const uint32_t rrSetIdx = parity * 2u + rrPar;
+        VkPipeline rp = useWmmaRr ? rrWmmaPipeline_ : rrAluPipeline_;
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rp);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rrDenoisePipelineLayout_, 0, 1, &rrDenoiseSets_[rrSetIdx], 0, nullptr);
+        vkCmdPushConstants(cmd_, rrDenoisePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
+        vkCmdDispatch(cmd_, outGx, outGy, 1u);
+        tsRecord(useWmmaRr ? "wmma_rr" : "alu_rr", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        rrHasPrev_ = true;
+        rrParity_ ^= 1u;
+
+        if (useRrFxaa) {
+            VkMemoryBarrier amb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            amb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            amb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(
+                cmd_,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &amb, 0, nullptr, 0, nullptr);
+
+            FxaaPushConstants fpc{};
+            fpc.width = width;
+            fpc.height = height;
+            fpc.exposure = exposure;
+            fpc.enableAa = 1u;
+            fpc.tileW = activeTileW_;
+            fpc.tileH = activeTileH_;
+            fpc.dstWidth = width;
+            fpc.dstHeight = height;
+
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipeline_);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, aaPipelineLayout_, 0, 1, &aaSets_[4], 0, nullptr);
+            vkCmdPushConstants(cmd_, aaPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+            vkCmdDispatch(cmd_, outGx, outGy, 1u);
+            tsRecord("rr_fxaa", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
     }
 
     // Pass 2b: Vulkan GPU Real-Time Neural Denoiser (RDNA3/4 VK_KHR_cooperative_matrix WMMA or RDNA2 ALU)
@@ -1255,16 +1359,18 @@ void PathTracerEngine::renderPass(
     stats_.lastRenderMs = ms;
     stats_.denoiserBackend = oidnRan
         ? ("OIDN " + oidn_.backendName())
-        : (useNeural
-            ? (useNeuralWmma ? "Vulkan WMMA Cooperative-Matrix Neural" : "Vulkan ALU Neural")
-            : (useAtrous ? (temporalEnabled_ ? "Vulkan Split-NRD SVGF" : "Vulkan Split-NRD A-Trous") : "None"));
+        : (useRayRecon
+            ? (useWmmaRr ? "Vulkan WMMA Ray Reconstruction" : "Vulkan ALU Ray Reconstruction")
+            : (useNeural
+                ? (useNeuralWmma ? "Vulkan WMMA Cooperative-Matrix Neural" : "Vulkan ALU Neural")
+                : (useAtrous ? (temporalEnabled_ ? "Vulkan Split-NRD SVGF" : "Vulkan Split-NRD A-Trous") : "None")));
     stats_.radianceCacheActive = radianceCacheActive;
     stats_.taauActive = useTaau;
     stats_.postFxActive = usePostFx;
     stats_.wavefrontActive = useWavefront;
     stats_.restirSpecActive = restirSpecActive;
     stats_.neuralWmmaSupported = coopMatrixSupported_;
-    stats_.neuralDenoiseActive = useNeural;
+    stats_.neuralDenoiseActive = useNeural || useRayRecon;
     const double estRays = double(width) * double(height) * double(std::max<uint32_t>(sppPerFrame, 1u)) * 3.5;
     stats_.mraysPerSec = (ms > 1e-4) ? (estRays / (ms * 1000.0)) : 0.0;
 }

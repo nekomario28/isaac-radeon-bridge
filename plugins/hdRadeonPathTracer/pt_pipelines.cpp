@@ -50,6 +50,20 @@ void PathTracerEngine::ensureRenderTargets(uint32_t w, uint32_t h, uint32_t outW
     freeBuffer(neuralHistBuf_[0]);
     freeBuffer(neuralHistBuf_[1]);
     neuralHasPrev_ = false;
+    freeBuffer(rrGbufNDBuf_[0]);
+    freeBuffer(rrGbufNDBuf_[1]);
+    freeBuffer(rrGbufAlbedoBuf_);
+    freeBuffer(rrGbufSpecAlbBuf_);
+    freeBuffer(rrGbufEmitBuf_);
+    freeBuffer(rrMotionBuf_);
+    freeBuffer(rrHistDiffBuf_[0]);
+    freeBuffer(rrHistDiffBuf_[1]);
+    freeBuffer(rrHistSpecBuf_[0]);
+    freeBuffer(rrHistSpecBuf_[1]);
+    rrOutWidth_ = 0u;
+    rrOutHeight_ = 0u;
+    rrHasPrev_ = false;
+    rrParity_ = 0u;
     freeBuffer(curSpecResBuf_);
     freeBuffer(spatialSpecResBuf_);
     freeBuffer(wfCountersBuf_);
@@ -303,10 +317,10 @@ void PathTracerEngine::updateDescriptors() {
         }
     }
 
-    // Update 4 input-source descriptor sets for FXAA 3.11 edge AA (0=accum, 1=ping, 2=pong, 3=postOut -> outColor)
+    // Update 5 input-source descriptor sets for FXAA 3.11 edge AA (0=accum, 1=ping, 2=pong, 3=postOut, 4=rrOutHdr -> outColor)
     if (aaPipeline_ != VK_NULL_HANDLE) {
-        const std::array<const Buffer*, 4> srcs{{&accumBuf_, &denoisePingBuf_, &denoisePongBuf_, &postOutBuf_}};
-        for (int s = 0; s < 4; ++s) {
+        const std::array<const Buffer*, 5> srcs{{&accumBuf_, &denoisePingBuf_, &denoisePongBuf_, &postOutBuf_, &taauHistBuf_[0]}};
+        for (int s = 0; s < 5; ++s) {
             std::array<VkDescriptorBufferInfo, 2> abis{{
                 {srcs[s]->buffer, 0, srcs[s]->size},
                 {outColorBuf_.buffer, 0, outColorBuf_.size},
@@ -705,6 +719,8 @@ void PathTracerEngine::updateDescriptors() {
             vkUpdateDescriptorSets(device_, 21, ws.data(), 0, nullptr);
         }
     }
+
+    updateRrDescriptors();
 }
 
 void PathTracerEngine::initDenoiser(const std::string& denoiseSpvPath) {
@@ -770,17 +786,17 @@ void PathTracerEngine::initFxaa(const std::string& aaSpvPath) {
     dl.pBindings = bindings.data();
     check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &aaLayout_), "aa layout");
 
-    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
+    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.maxSets = 4;
+    dp.maxSets = 5;
     dp.poolSizeCount = 1;
     dp.pPoolSizes = &dps;
     check(vkCreateDescriptorPool(device_, &dp, nullptr, &aaPool_), "aa pool");
 
-    std::array<VkDescriptorSetLayout, 4> layouts{aaLayout_, aaLayout_, aaLayout_, aaLayout_};
+    std::array<VkDescriptorSetLayout, 5> layouts{aaLayout_, aaLayout_, aaLayout_, aaLayout_, aaLayout_};
     VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     da.descriptorPool = aaPool_;
-    da.descriptorSetCount = 4;
+    da.descriptorSetCount = 5;
     da.pSetLayouts = layouts.data();
     check(vkAllocateDescriptorSets(device_, &da, aaSets_.data()), "aa sets");
 
@@ -1139,6 +1155,287 @@ void PathTracerEngine::initNeuralDenoiser(const std::string& wmmaSpvPath, const 
     };
     buildPipe(wmmaSpvPath, neuralWmmaShader_, neuralWmmaPipeline_, "neural-wmma");
     buildPipe(aluSpvPath, neuralAluShader_, neuralAluPipeline_, "neural-alu");
+}
+
+void PathTracerEngine::ensureRrTargets(uint32_t outW, uint32_t outH) {
+    if (outW == rrOutWidth_ && outH == rrOutHeight_ && rrGbufNDBuf_[0].buffer != VK_NULL_HANDLE) return;
+    vkDeviceWaitIdle(device_);
+    freeBuffer(rrGbufNDBuf_[0]);
+    freeBuffer(rrGbufNDBuf_[1]);
+    freeBuffer(rrGbufAlbedoBuf_);
+    freeBuffer(rrGbufSpecAlbBuf_);
+    freeBuffer(rrGbufEmitBuf_);
+    freeBuffer(rrMotionBuf_);
+    freeBuffer(rrHistDiffBuf_[0]);
+    freeBuffer(rrHistDiffBuf_[1]);
+    freeBuffer(rrHistSpecBuf_[0]);
+    freeBuffer(rrHistSpecBuf_[1]);
+
+    const VkDeviceSize outPixels = VkDeviceSize(outW) * VkDeviceSize(outH);
+    const VkDeviceSize vec4Bytes = outPixels * 4u * sizeof(float);
+    const VkDeviceSize vec2Bytes = outPixels * 2u * sizeof(float);
+    const VkDeviceSize fp16RgbaBytes = outPixels * 2u * sizeof(uint32_t);
+    auto makeDevSsbo = [&](VkDeviceSize bytes) {
+        return makeBuffer(
+            bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            false, false);
+    };
+    rrGbufNDBuf_[0] = makeDevSsbo(vec4Bytes);
+    rrGbufNDBuf_[1] = makeDevSsbo(vec4Bytes);
+    rrGbufAlbedoBuf_ = makeDevSsbo(vec4Bytes);
+    rrGbufSpecAlbBuf_ = makeDevSsbo(vec4Bytes);
+    rrGbufEmitBuf_ = makeDevSsbo(vec4Bytes);
+    rrMotionBuf_ = makeDevSsbo(vec2Bytes);
+    rrHistDiffBuf_[0] = makeDevSsbo(fp16RgbaBytes);
+    rrHistDiffBuf_[1] = makeDevSsbo(fp16RgbaBytes);
+    rrHistSpecBuf_[0] = makeDevSsbo(fp16RgbaBytes);
+    rrHistSpecBuf_[1] = makeDevSsbo(fp16RgbaBytes);
+
+    rrOutWidth_ = outW;
+    rrOutHeight_ = outH;
+    rrHasPrev_ = false;
+    rrParity_ = 0u;
+    updateRrDescriptors();
+}
+
+void PathTracerEngine::updateRrDescriptors() {
+    if (!sceneReady_ || !accumBuf_.buffer || rrGbufNDBuf_[0].buffer == VK_NULL_HANDLE) return;
+
+    if (rrGbufPipeline_ != VK_NULL_HANDLE) {
+        VkWriteDescriptorSetAccelerationStructureKHR aw{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        aw.accelerationStructureCount = 1;
+        aw.pAccelerationStructures = &tlas_.handle;
+
+        std::vector<VkDescriptorImageInfo> imgInfos(kMaxTextures);
+        for (uint32_t i = 0; i < kMaxTextures; ++i) {
+            if (i < textures_.size() && textures_[i].view != VK_NULL_HANDLE) {
+                imgInfos[i].sampler = textures_[i].isHdri ? texSamplerHdri_ : texSamplerRepeat_;
+                imgInfos[i].imageView = textures_[i].view;
+            } else {
+                imgInfos[i].sampler = texSamplerRepeat_;
+                imgInfos[i].imageView = defaultTexture_.view;
+            }
+            imgInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+
+        for (uint32_t rrPar = 0u; rrPar < 2u; ++rrPar) {
+            std::array<VkDescriptorBufferInfo, 17> bis{{
+                {VK_NULL_HANDLE, 0, 0},                                       // 0: TLAS
+                {camUbo_.buffer, 0, camUbo_.size},                            // 1: UBO
+                {verticesBuf_.buffer, 0, verticesBuf_.size},                  // 2
+                {normalsBuf_.buffer, 0, normalsBuf_.size},                    // 3
+                {indicesBuf_.buffer, 0, indicesBuf_.size},                    // 4
+                {instancesBuf_.buffer, 0, instancesBuf_.size},                // 5
+                {materialsBuf_.buffer, 0, materialsBuf_.size},                // 6
+                {triMaterialsBuf_.buffer, 0, triMaterialsBuf_.size},          // 7
+                {displayColorsBuf_.buffer, 0, displayColorsBuf_.size},        // 8
+                {texMetaBuf_.buffer, 0, texMetaBuf_.size},                    // 9
+                {VK_NULL_HANDLE, 0, 0},                                       // 10: uTextures[1024]
+                {lightsBuf_.buffer, 0, lightsBuf_.size},                      // 11
+                {rrGbufNDBuf_[rrPar].buffer, 0, rrGbufNDBuf_[rrPar].size},    // 12
+                {rrGbufAlbedoBuf_.buffer, 0, rrGbufAlbedoBuf_.size},          // 13
+                {rrGbufSpecAlbBuf_.buffer, 0, rrGbufSpecAlbBuf_.size},        // 14
+                {rrGbufEmitBuf_.buffer, 0, rrGbufEmitBuf_.size},              // 15
+                {rrMotionBuf_.buffer, 0, rrMotionBuf_.size},                  // 16
+            }};
+            std::array<VkWriteDescriptorSet, 17> ws{};
+            ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[0].pNext = &aw;
+            ws[0].dstSet = rrGbufSets_[rrPar];
+            ws[0].dstBinding = 0;
+            ws[0].descriptorCount = 1;
+            ws[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            for (uint32_t b = 1u; b < 17u; ++b) {
+                ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                ws[b].dstSet = rrGbufSets_[rrPar];
+                ws[b].dstBinding = b;
+                if (b == 10u) {
+                    ws[b].descriptorCount = kMaxTextures;
+                    ws[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    ws[b].pImageInfo = imgInfos.data();
+                } else {
+                    ws[b].descriptorCount = 1;
+                    ws[b].descriptorType = (b == 1u)
+                        ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                        : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    ws[b].pBufferInfo = &bis[b];
+                }
+            }
+            vkUpdateDescriptorSets(device_, static_cast<uint32_t>(ws.size()), ws.data(), 0, nullptr);
+        }
+    }
+
+    if (rrWmmaPipeline_ != VK_NULL_HANDLE || rrAluPipeline_ != VK_NULL_HANDLE) {
+        const bool hasPreFilter = (denoisePipeline_ != VK_NULL_HANDLE);
+        for (uint32_t parity = 0u; parity < 2u; ++parity) {
+            const Buffer& inDiff = hasPreFilter
+                ? denoisePongBuf_
+                : ((parity == 0u) ? diffAccumBuf_ : prevDiffAccumBuf_);
+            const Buffer& inSpec = hasPreFilter
+                ? denoiseSpecPongBuf_
+                : ((parity == 0u) ? specAccumBuf_ : prevSpecAccumBuf_);
+            for (uint32_t rrPar = 0u; rrPar < 2u; ++rrPar) {
+                const uint32_t prevRrPar = rrPar ^ 1u;
+                std::array<VkDescriptorBufferInfo, 17> rbis{{
+                    {inDiff.buffer, 0, inDiff.size},                                           // 0: inHalfDiff
+                    {inSpec.buffer, 0, inSpec.size},                                           // 1: inHalfSpec
+                    {gbufNormalDepthBuf_.buffer, 0, gbufNormalDepthBuf_.size},                 // 2: halfND
+                    {gbufSpecAlbedoBuf_.buffer, 0, gbufSpecAlbedoBuf_.size},                   // 3: halfSpecAlb
+                    {rrGbufNDBuf_[rrPar].buffer, 0, rrGbufNDBuf_[rrPar].size},                 // 4: fullND
+                    {rrGbufAlbedoBuf_.buffer, 0, rrGbufAlbedoBuf_.size},                       // 5: fullAlbedo
+                    {rrGbufSpecAlbBuf_.buffer, 0, rrGbufSpecAlbBuf_.size},                     // 6: fullSpecAlb
+                    {rrGbufEmitBuf_.buffer, 0, rrGbufEmitBuf_.size},                           // 7: fullEmit
+                    {rrMotionBuf_.buffer, 0, rrMotionBuf_.size},                               // 8: fullMotion
+                    {rrGbufNDBuf_[prevRrPar].buffer, 0, rrGbufNDBuf_[prevRrPar].size},         // 9: prevFullND
+                    {rrHistDiffBuf_[prevRrPar].buffer, 0, rrHistDiffBuf_[prevRrPar].size},     // 10: prevHistDiff
+                    {rrHistSpecBuf_[prevRrPar].buffer, 0, rrHistSpecBuf_[prevRrPar].size},     // 11: prevHistSpec
+                    {rrHistDiffBuf_[rrPar].buffer, 0, rrHistDiffBuf_[rrPar].size},             // 12: curHistDiff
+                    {rrHistSpecBuf_[rrPar].buffer, 0, rrHistSpecBuf_[rrPar].size},             // 13: curHistSpec
+                    {rrWeightsBuf_.buffer, 0, rrWeightsBuf_.size},                             // 14: rrWeights
+                    {outColorBuf_.buffer, 0, outColorBuf_.size},                               // 15: outHalfRgba4
+                    {taauHistBuf_[0].buffer, 0, taauHistBuf_[0].size},                         // 16: outLinearHdr (1x FXAA handoff)
+                }};
+                std::array<VkWriteDescriptorSet, 17> rw{};
+                for (uint32_t b = 0u; b < 17u; ++b) {
+                    rw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    rw[b].dstSet = rrDenoiseSets_[parity * 2u + rrPar];
+                    rw[b].dstBinding = b;
+                    rw[b].descriptorCount = 1;
+                    rw[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    rw[b].pBufferInfo = &rbis[b];
+                }
+                vkUpdateDescriptorSets(device_, static_cast<uint32_t>(rw.size()), rw.data(), 0, nullptr);
+            }
+        }
+    }
+}
+
+void PathTracerEngine::initRayRecon(
+    const std::string& gbufSpvPath,
+    const std::string& wmmaRrSpvPath,
+    const std::string& aluRrSpvPath) {
+    // 1. Full-resolution primary G-buffer pipeline (17 bindings: 0=TLAS, 1=UBO, 2..9=SSBO, 10=textures[1024], 11..16=SSBO)
+    {
+        std::array<VkDescriptorSetLayoutBinding, 17> bds{};
+        std::array<VkDescriptorBindingFlags, 17> bflags{};
+        bds[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bds[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 2u; i < 17u; ++i) {
+            if (i == 10u) {
+                bds[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                bflags[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+            } else {
+                bds[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            }
+        }
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+        bfci.bindingCount = static_cast<uint32_t>(bflags.size());
+        bfci.pBindingFlags = bflags.data();
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.pNext = &bfci;
+        dl.bindingCount = static_cast<uint32_t>(bds.size());
+        dl.pBindings = bds.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &rrGbufLayout_), "rr-gbuf layout");
+
+        std::array<VkDescriptorPoolSize, 4> pss{{
+            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures * 2},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 28},
+        }};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 2;
+        dp.poolSizeCount = static_cast<uint32_t>(pss.size());
+        dp.pPoolSizes = pss.data();
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &rrGbufPool_), "rr-gbuf pool");
+
+        std::array<VkDescriptorSetLayout, 2> lays{rrGbufLayout_, rrGbufLayout_};
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = rrGbufPool_;
+        da.descriptorSetCount = 2;
+        da.pSetLayouts = lays.data();
+        check(vkAllocateDescriptorSets(device_, &da, rrGbufSets_.data()), "rr-gbuf sets");
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RrGbufPushConstants)};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &rrGbufLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &rrGbufPipelineLayout_), "rr-gbuf pipeline layout");
+
+        auto words = readSpv(gbufSpvPath);
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize = words.size() * 4;
+        sm.pCode = words.data();
+        check(vkCreateShaderModule(device_, &sm, nullptr, &rrGbufShader_), "rr-gbuf shader");
+        VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        st.module = rrGbufShader_;
+        st.pName = "main";
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = st;
+        pi.layout = rrGbufPipelineLayout_;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &rrGbufPipeline_), "rr-gbuf pipeline");
+    }
+
+    // 2. 1-Pass WMMA / ALU Ray Reconstruction pipeline (17 SSBO bindings, 32B push constants)
+    {
+        std::array<VkDescriptorSetLayoutBinding, 17> bindings{};
+        for (uint32_t i = 0u; i < 17u; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dl.bindingCount = 17u;
+        dl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &dl, nullptr, &rrDenoiseLayout_), "rr-denoise layout");
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 68u};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dp.maxSets = 4u;
+        dp.poolSizeCount = 1;
+        dp.pPoolSizes = &dps;
+        check(vkCreateDescriptorPool(device_, &dp, nullptr, &rrDenoisePool_), "rr-denoise pool");
+
+        std::array<VkDescriptorSetLayout, 4> lays{rrDenoiseLayout_, rrDenoiseLayout_, rrDenoiseLayout_, rrDenoiseLayout_};
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = rrDenoisePool_;
+        da.descriptorSetCount = 4u;
+        da.pSetLayouts = lays.data();
+        check(vkAllocateDescriptorSets(device_, &da, rrDenoiseSets_.data()), "rr-denoise sets");
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RrDenoisePushConstants)};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &rrDenoiseLayout_;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pcr;
+        check(vkCreatePipelineLayout(device_, &pl, nullptr, &rrDenoisePipelineLayout_), "rr-denoise pipeline layout");
+
+        auto buildRrPipe = [&](const std::string& path, VkShaderModule& mod, VkPipeline& pipe, const char* tag) {
+            if (path.empty() || !std::ifstream(path, std::ios::binary).good()) return;
+            auto words = readSpv(path);
+            VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            sm.codeSize = words.size() * 4;
+            sm.pCode = words.data();
+            check(vkCreateShaderModule(device_, &sm, nullptr, &mod), tag);
+            VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            st.module = mod;
+            st.pName = "main";
+            VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pi.stage = st;
+            pi.layout = rrDenoisePipelineLayout_;
+            check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe), tag);
+        };
+        buildRrPipe(wmmaRrSpvPath, rrWmmaShader_, rrWmmaPipeline_, "wmma-rr");
+        buildRrPipe(aluRrSpvPath, rrAluShader_, rrAluPipeline_, "alu-rr");
+    }
 }
 
 void PathTracerEngine::initWavefront(

@@ -58,6 +58,10 @@ PRESETS: dict[str, dict[str, Any]] = {
     "alu": {"env": {"ISAAC_RADEON_PT_DENOISER": "neural-alu", "ISAAC_RADEON_PT_UPSCALER": "fxaa"}, "denoise": 1, "scale": 1.0},
     "taau": {"env": {"ISAAC_RADEON_PT_DENOISER": "neural-wmma", "ISAAC_RADEON_PT_UPSCALER": "taau"}, "denoise": 1, "scale": 0.67},
     "wf": {"env": {"ISAAC_RADEON_PT_DENOISER": "neural-wmma", "ISAAC_RADEON_PT_WAVEFRONT": "1"}, "denoise": 1, "scale": 1.0},
+    "rl-fast": {"env": {"ISAAC_RADEON_PT_RL_FAST": "1"}, "denoise": 1, "scale": 1.0},
+    "wmma-rr": {"env": {"ISAAC_RADEON_PT_DENOISER": "wmma-rr", "ISAAC_RADEON_PT_WAVEFRONT": "0"}, "denoise": 1, "scale": 0.5},
+    "alu-rr": {"env": {"ISAAC_RADEON_PT_DENOISER": "alu-rr", "ISAAC_RADEON_PT_WAVEFRONT": "0"}, "denoise": 1, "scale": 0.5},
+    "wmma-rr-wf": {"env": {"ISAAC_RADEON_PT_DENOISER": "wmma-rr", "ISAAC_RADEON_PT_WAVEFRONT": "1"}, "denoise": 1, "scale": 0.5},
     "raw": {"env": {"ISAAC_RADEON_PT_DENOISER": "off", "ISAAC_RADEON_PT_UPSCALER": "off"}, "denoise": 0, "scale": 1.0},
 }
 
@@ -433,6 +437,7 @@ def _render_with_engine(
     denoise: int = 1,
     render_scale: float = 1.0,
     moving: bool = False,
+    profile_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, float, list[np.ndarray]]:
     saved = {k: os.environ.get(k) for k in env_overrides}
     for k, v in env_overrides.items():
@@ -485,9 +490,18 @@ def _render_with_engine(
         tgt = np.array(scene["target"], dtype=np.float64)
         rel = base_eye - tgt
 
+        has_prof = hasattr(lib, "rpt_set_profile_enabled") and hasattr(lib, "rpt_get_pass_timings_json")
+        if has_prof and profile_out is not None:
+            lib.rpt_set_profile_enabled.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.rpt_set_profile_enabled.restype = None
+            lib.rpt_get_pass_timings_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            lib.rpt_get_pass_timings_json.restype = ctypes.c_uint32
+
         for f in range(frames):
             if f == 0:
                 lib.rpt_reset_accumulation(eng, 1)
+            if has_prof and profile_out is not None and f == max(0, frames - 2):
+                lib.rpt_set_profile_enabled(eng, 1)
             if moving:
                 ang = math.radians((f - frames / 2.0) * 1.4)
                 ca, sa = math.cos(ang), math.sin(ang)
@@ -544,6 +558,12 @@ def _render_with_engine(
             lib.rpt_get_stats(eng, ctypes.byref(ms), ctypes.byref(bb), ctypes.byref(tu_), ctypes.byref(tc))
             if f >= min(2, frames - 1):
                 ts.append(float(ms.value))
+            if has_prof and profile_out is not None and f == max(0, frames - 2):
+                jbuf = ctypes.create_string_buffer(4096)
+                n = lib.rpt_get_pass_timings_json(eng, jbuf, 4096)
+                if n > 0:
+                    profile_out.update(json.loads(jbuf.value.decode("utf-8")))
+                lib.rpt_set_profile_enabled(eng, 0)
 
         median_ms = float(np.median(ts)) if ts else float(ms.value)
         return captured[-1], round(median_ms, 3), captured
@@ -767,6 +787,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     results: dict[str, Any] = {}
     for sp in specs:
         label, env, denoise, scale = _parse_spec(sp, args.env)
+        prof: dict[str, Any] = {}
         img, ms_static, _ = _render_with_engine(
             lib,
             args.plugin_dir,
@@ -780,9 +801,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             denoise=denoise,
             render_scale=scale,
             moving=False,
+            profile_out=prof if args.profile else None,
         )
         metrics = evaluate_against_gt(img, gt_img, scene["rois"])
         metrics["ms"] = ms_static
+        if prof:
+            metrics["gpu_profile"] = prof
         metrics["fps"] = round(1000.0 / max(ms_static, 1e-3), 2)
         if args.moving:
             mov_img, ms_mov, mov_frames = _render_with_engine(
@@ -849,6 +873,10 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 mv = m["moving"]
                 line += f" {mv['ms']:7.2f} {mv['temporal_hf_delta']:8.3f}"
             print(line)
+            if args.profile and "gpu_profile" in m:
+                gp = m["gpu_profile"]
+                parts = "  ".join(f"{p['name']}={p['ms']:.2f}ms({p['pct']:.0f}%)" for p in gp.get("passes", []))
+                print(f"    [GPU {gp.get('gpu_total_ms', 0.0):.2f} ms] {parts}")
         summary_presets: dict[str, Any] = {}
         for k, v in results.items():
             entry: dict[str, Any] = {
@@ -960,6 +988,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--gt-frames", type=int, default=16)
     pb.add_argument("--moving", action="store_true", help="Also run orbital moving-camera temporal stability bench")
     pb.add_argument("--moving-frames", type=int, default=16)
+    pb.add_argument("--profile", action="store_true", help="Print per-pass Vulkan hardware GPU timestamps per preset")
     pb.add_argument("--env", action="append", default=[], help="Extra KEY=VAL override")
     pb.add_argument("--gt-cache-dir", type=Path, default=DEFAULT_GT_CACHE_DIR)
     pb.add_argument("--refresh-gt", action="store_true")

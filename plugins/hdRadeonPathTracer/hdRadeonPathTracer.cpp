@@ -1682,7 +1682,8 @@ public:
             if (value.IsHolding<std::string>()) s = toLowerCopy(value.UncheckedGet<std::string>());
             else if (value.IsHolding<TfToken>()) s = toLowerCopy(value.UncheckedGet<TfToken>().GetString());
             if (s == "auto" || s == "oidn" || s == "oidn-always" || s == "atrous" ||
-                s == "atrous-fast" || s == "neural" || s == "neural-wmma" || s == "neural-alu" || s == "off") {
+                s == "atrous-fast" || s == "neural" || s == "neural-wmma" || s == "neural-alu" ||
+                s == "rr" || s == "wmma-rr" || s == "alu-rr" || s == "off") {
                 std::lock_guard<std::mutex> lock(_renderParam->mutex);
                 _renderParam->denoiserModeOverride = s;
                 if (_renderParam->engine) _renderParam->engine->setDenoiserMode(s);

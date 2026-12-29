@@ -131,11 +131,20 @@ def diff_runs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
+    import shlex
+
     metrics: dict[str, Any] = {}
     duration_s: float | None = None
-    if args.cmd_str:
+    cmd_str = args.cmd_str
+    if not cmd_str and args.cmd_argv:
+        argv = list(args.cmd_argv)
+        if argv and argv[0] == "--":
+            argv = argv[1:]
+        if argv:
+            cmd_str = " ".join(shlex.quote(a) for a in argv)
+    if cmd_str:
         t0 = time.perf_counter()
-        proc = subprocess.run(args.cmd_str, shell=True, cwd=REPO_ROOT, capture_output=True, text=True)
+        proc = subprocess.run(cmd_str, shell=True, cwd=REPO_ROOT, capture_output=True, text=True)
         duration_s = time.perf_counter() - t0
         if proc.stdout:
             print(proc.stdout, end="")
@@ -154,7 +163,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
         name=args.name,
         metrics=metrics,
         notes=args.notes,
-        command=args.cmd_str or "",
+        command=cmd_str or "",
         duration_s=duration_s,
         ledger_path=args.ledger,
     )
@@ -233,6 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--tag", required=True)
     pr.add_argument("--name", required=True)
     pr.add_argument("--cmd", dest="cmd_str", default="")
+    pr.add_argument("cmd_argv", nargs=argparse.REMAINDER, help="Optional command after `--`")
     pr.add_argument("--metrics-file", type=Path, default=None)
     pr.add_argument("--metrics-json", default="")
     pr.add_argument("--notes", default="")

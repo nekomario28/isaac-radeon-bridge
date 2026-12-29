@@ -12,6 +12,7 @@
 #include "neural_denoise_weights.hpp"
 #include "oidn_denoiser.hpp"
 #include "radeon_env.hpp"
+#include "rr_denoise_weights.hpp"
 
 #include <vulkan/vulkan.h>
 
@@ -256,6 +257,26 @@ struct NeuralDenoisePushConstants {
     uint32_t tileH = 0;
 };
 static_assert(sizeof(NeuralDenoisePushConstants) == 24);
+
+struct RrGbufPushConstants {
+    uint32_t outWidth = 0;
+    uint32_t outHeight = 0;
+    float jitterX = 0.0f;
+    float jitterY = 0.0f;
+};
+static_assert(sizeof(RrGbufPushConstants) == 16);
+
+struct RrDenoisePushConstants {
+    uint32_t outWidth = 0;
+    uint32_t outHeight = 0;
+    uint32_t traceWidth = 0;
+    uint32_t traceHeight = 0;
+    float exposure = 1.0f;
+    uint32_t flags = 0;
+    float subOffsetX = 0.0f;
+    float subOffsetY = 0.0f;
+};
+static_assert(sizeof(RrDenoisePushConstants) == 32);
 
 struct WfPushConstants {
     uint32_t a = 0;
