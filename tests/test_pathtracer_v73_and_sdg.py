@@ -1633,6 +1633,31 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn('p == "production"', cpp_src)
         self.assertIn('p == "cinematic"', cpp_src)
 
+    def test_generic_uv_primvar_discovery_and_scale_safe_auto_uv(self) -> None:
+        cpp_src = read_hydra_sources()
+        vk_src = read_vk_engine_sources()
+        sdg_src = (REPO_ROOT / "compat/python/isaac_radeon_rtx_sdg.py").read_text(encoding="utf-8")
+
+        # 1. Generic Hydra primvar discovery (st_0/st_1/textureCoordinate role + indexed expansion + exact interpolation)
+        self.assertIn("sceneDelegate->GetPrimvarDescriptors(id, interp)", cpp_src)
+        self.assertIn("HdPrimvarRoleTokens->textureCoordinate", cpp_src)
+        self.assertIn("sceneDelegate->GetIndexedPrimvar(id, tok, &indices)", cpp_src)
+        for token in ('"st_0"', '"uv_0"', '"primvars:st_0"', '"texcoord_0"', '"st_1"', '"uv_1"', '"primvars:st_1"'):
+            self.assertIn(token, cpp_src)
+        self.assertIn("_rawUvsInterp == HdInterpolationFaceVarying && uvMatchesFvi", cpp_src)
+        self.assertIn("_rawUvs1Interp == HdInterpolationFaceVarying && uv1MatchesFvi", cpp_src)
+        self.assertIn('s == "st_1"', cpp_src)
+
+        # 2. Scale-safe bbox-normalized computeAutoUv prevents cm/mm-scale over-tiling
+        self.assertIn("autoUvScale = 1.0f / maxExt;", vk_src)
+        self.assertIn("const float lx = px - cx;", vk_src)
+        self.assertIn("u = lx * scale + 0.5f;", vk_src)
+
+        # 3. Kitless SDG loader mirrors st_0 / uv_0 / textureCoordinate discovery
+        self.assertIn('"primvars:st_0"', sdg_src)
+        self.assertIn('pv.GetRoleName() == "textureCoordinate"', sdg_src)
+        self.assertIn("pv.ComputeFlattened()", sdg_src)
+
 
 if __name__ == "__main__":
     unittest.main()

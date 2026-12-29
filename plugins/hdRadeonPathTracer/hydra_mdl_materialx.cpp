@@ -1135,9 +1135,11 @@ public:
 
                     auto uvSetFromName = [](const std::string& raw) -> uint32_t {
                         const std::string s = toLowerCopy(raw);
-                        if (s == "st1" || s == "uv1" || s == "primvars:st1" || s == "map2" ||
-                            s == "uvmap_1" || s == "texcoord1" ||
-                            s.find("st1") != std::string::npos || s.find("uv1") != std::string::npos) {
+                        if (s == "st1" || s == "st_1" || s == "uv1" || s == "uv_1" ||
+                            s == "primvars:st1" || s == "primvars:st_1" || s == "map2" ||
+                            s == "uvmap_1" || s == "texcoord1" || s == "texcoord_1" ||
+                            s.find("st1") != std::string::npos || s.find("st_1") != std::string::npos ||
+                            s.find("uv1") != std::string::npos || s.find("uv_1") != std::string::npos) {
                             return 1u;
                         }
                         return 0u;

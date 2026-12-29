@@ -695,7 +695,8 @@ private:
     }
 
     static void computeAutoUv(
-        float px, float py, float pz, float nx, float ny, float nz, float& u, float& v);
+        float px, float py, float pz, float nx, float ny, float nz, float& u, float& v,
+        float scale = 0.5f, float cx = 0.0f, float cy = 0.0f, float cz = 0.0f);
     static uint32_t instanceInfoFlags(const MeshInput& m);
     static VkGeometryInstanceFlagsKHR instanceFlagsForMesh(
         const MeshInput& m,

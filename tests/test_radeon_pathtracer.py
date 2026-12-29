@@ -523,7 +523,7 @@ def test_pathtracer_v72_materialx_udim_pingpong_and_capi() -> None:
     assert "ND_normalmap" in cpp
     assert "ND_separate" in cpp
     assert "ND_multiply" in cpp
-    assert 'TfToken("st1")' in cpp
+    assert '"st1"' in cpp and '"st_1"' in cpp and "GetPrimvarDescriptors(" in cpp
 
     oidn = (ROOT / "plugins" / "hdRadeonPathTracer" / "oidn_denoiser.hpp").read_text(encoding="utf-8")
     assert "ISAAC_RADEON_OIDN_QUALITY" in oidn

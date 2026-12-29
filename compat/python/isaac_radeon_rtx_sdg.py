@@ -675,13 +675,31 @@ class _UsdPathTracerSession:
                 raw_nrm = mesh.GetNormalsAttr().Get()
                 if raw_nrm and len(raw_nrm) == n_pts:
                     nrm_arr = np.ascontiguousarray(np.asarray(raw_nrm, dtype=np.float32).reshape(-1, 3))
-                for uv_name in ("primvars:st", "primvars:uv", "primvars:st0"):
+                for uv_name in (
+                    "primvars:st",
+                    "primvars:st0",
+                    "primvars:st_0",
+                    "primvars:uv",
+                    "primvars:uv0",
+                    "primvars:uv_0",
+                    "primvars:map1",
+                    "primvars:UVMap",
+                    "primvars:texcoord0",
+                    "primvars:TEXCOORD_0",
+                ):
                     ua = prim.GetAttribute(uv_name)
                     if ua and ua.IsValid():
                         uv_val = ua.Get()
                         if uv_val and len(uv_val) == n_pts:
                             uv_arr = np.ascontiguousarray(np.asarray(uv_val, dtype=np.float32).reshape(-1, 2))
                             break
+                if uv_arr is None:
+                    for pv in UsdGeom.PrimvarsAPI(prim).GetPrimvars():
+                        if pv.GetRoleName() == "textureCoordinate":
+                            uv_val = pv.ComputeFlattened()
+                            if uv_val and len(uv_val) == n_pts:
+                                uv_arr = np.ascontiguousarray(np.asarray(uv_val, dtype=np.float32).reshape(-1, 2))
+                                break
                 h = hashlib.blake2b(pos_arr.tobytes() + idx_arr.tobytes(), digest_size=8).digest()
                 geom_key = int.from_bytes(h, "little") or 99
 

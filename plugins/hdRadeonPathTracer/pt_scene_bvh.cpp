@@ -461,6 +461,34 @@ void PathTracerEngine::uploadScene(
             const bool hasNorms = (m.normals.size() == m.positions.size());
             const bool hasDc = (m.displayColors && m.displayColors->size() == size_t(origVCount) * 3);
 
+            // Scale-safe bbox normalization when a mesh genuinely lacks UV primvars
+            // (prevents 50x-1000x over-tiling on cm/mm-authored local-space assets).
+            float autoUvScale = 0.5f;
+            float autoUvCx = 0.0f, autoUvCy = 0.0f, autoUvCz = 0.0f;
+            if (!hasUvs && origVCount > 0) {
+                float minX = m.positions[0], maxX = m.positions[0];
+                float minY = m.positions[1], maxY = m.positions[1];
+                float minZ = m.positions[2], maxZ = m.positions[2];
+                for (uint32_t v = 1; v < origVCount; ++v) {
+                    const float x = m.positions[v * 3 + 0];
+                    const float y = m.positions[v * 3 + 1];
+                    const float z = m.positions[v * 3 + 2];
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                    if (z < minZ) minZ = z;
+                    if (z > maxZ) maxZ = z;
+                }
+                const float maxExt = std::max(maxX - minX, std::max(maxY - minY, maxZ - minZ));
+                if (maxExt > 1e-4f) {
+                    autoUvScale = 1.0f / maxExt;
+                    autoUvCx = 0.5f * (minX + maxX);
+                    autoUvCy = 0.5f * (minY + maxY);
+                    autoUvCz = 0.5f * (minZ + maxZ);
+                }
+            }
+
             if (hasNorms) {
                 finalPos = m.positions;
                 finalNorms = m.normals;
@@ -477,7 +505,8 @@ void PathTracerEngine::uploadScene(
                         computeAutoUv(
                             finalPos[v * 3 + 0], finalPos[v * 3 + 1], finalPos[v * 3 + 2],
                             finalNorms[v * 3 + 0], finalNorms[v * 3 + 1], finalNorms[v * 3 + 2],
-                            finalUvs[v * 2 + 0], finalUvs[v * 2 + 1]);
+                            finalUvs[v * 2 + 0], finalUvs[v * 2 + 1],
+                            autoUvScale, autoUvCx, autoUvCy, autoUvCz);
                     }
                 }
                 finalUvs1 = hasUvs1 ? m.uvs1 : finalUvs;
@@ -579,7 +608,9 @@ void PathTracerEngine::uploadScene(
                                 u0Val = m.uvs[vi * 2 + 0];
                                 v0Val = m.uvs[vi * 2 + 1];
                             } else {
-                                computeAutoUv(px, py, pz, nx, ny, nz, u0Val, v0Val);
+                                computeAutoUv(
+                                    px, py, pz, nx, ny, nz, u0Val, v0Val,
+                                    autoUvScale, autoUvCx, autoUvCy, autoUvCz);
                             }
                             finalUvs.push_back(u0Val);
                             finalUvs.push_back(v0Val);
@@ -773,18 +804,22 @@ void PathTracerEngine::uploadScene(
 }
 
 void PathTracerEngine::computeAutoUv(
-    float px, float py, float pz, float nx, float ny, float nz, float& u, float& v) {
-    // Tri-planar box projection fallback when USD mesh lacks explicit `st`/`uv` primvars
+    float px, float py, float pz, float nx, float ny, float nz, float& u, float& v,
+    float scale, float cx, float cy, float cz) {
+    // Scale-safe tri-planar box projection fallback when USD mesh lacks explicit UV primvars
+    const float lx = px - cx;
+    const float ly = py - cy;
+    const float lz = pz - cz;
     const float ax = std::abs(nx), ay = std::abs(ny), az = std::abs(nz);
     if (az >= ax && az >= ay) {
-        u = px * 0.5f + 0.5f;
-        v = py * 0.5f + 0.5f;
+        u = lx * scale + 0.5f;
+        v = ly * scale + 0.5f;
     } else if (ax >= ay) {
-        u = py * 0.5f + 0.5f;
-        v = pz * 0.5f + 0.5f;
+        u = ly * scale + 0.5f;
+        v = lz * scale + 0.5f;
     } else {
-        u = px * 0.5f + 0.5f;
-        v = pz * 0.5f + 0.5f;
+        u = lx * scale + 0.5f;
+        v = lz * scale + 0.5f;
     }
 }
 

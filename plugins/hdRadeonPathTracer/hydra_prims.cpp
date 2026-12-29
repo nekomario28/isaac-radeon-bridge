@@ -313,44 +313,156 @@ public:
                 }
             }
 
-            // Primary UV coordinates: check st, st0, uv, uv0, primvars:st, map1
-            static const std::array<TfToken, 6> uvCandidates = {
-                TfToken("st"), TfToken("st0"), TfToken("uv"), TfToken("uv0"), TfToken("primvars:st"), TfToken("map1")
+            // General UV primvar discovery via Hydra GetPrimvarDescriptors across
+            // faceVarying / vertex / varying interpolations (handles st, st0, st_0,
+            // uv, uv0, uv_0, map1, UVMap, TEXCOORD_0, or any textureCoordinate-role primvar).
+            struct UvDescCandidate {
+                TfToken name;
+                HdInterpolation interp;
+                TfToken role;
             };
-            TfToken primaryUvTok;
-            for (const TfToken& uvTok : uvCandidates) {
-                VtValue uvVal = GetPrimvar(sceneDelegate, uvTok);
-                if (uvVal.IsHolding<VtVec2fArray>()) {
-                    const auto& arr = uvVal.UncheckedGet<VtVec2fArray>();
-                    if (!arr.empty()) {
-                        _rawUvs = arr;
-                        primaryUvTok = uvTok;
-                        geomDirty = true;
-                        break;
+            static const std::array<HdInterpolation, 3> uvInterps = {
+                HdInterpolationFaceVarying, HdInterpolationVertex, HdInterpolationVarying
+            };
+            std::vector<UvDescCandidate> uvDescs;
+            bool hasAnyPrimvarDescs = false;
+            for (HdInterpolation interp : uvInterps) {
+                const HdPrimvarDescriptorVector pvs = sceneDelegate->GetPrimvarDescriptors(id, interp);
+                if (!pvs.empty()) hasAnyPrimvarDescs = true;
+                for (const HdPrimvarDescriptor& pv : pvs) {
+                    if (pv.name == HdTokens->points ||
+                        pv.name == HdTokens->normals ||
+                        pv.name == HdTokens->displayColor ||
+                        pv.name == HdTokens->displayOpacity) {
+                        continue;
                     }
+                    uvDescs.push_back(UvDescCandidate{pv.name, interp, pv.role});
                 }
             }
 
-            // Secondary UV coordinates: check st1, uv1, primvars:st1, map2, UVMap_1, texcoord1
-            static const std::array<TfToken, 6> uv1Candidates = {
-                TfToken("st1"), TfToken("uv1"), TfToken("primvars:st1"), TfToken("map2"), TfToken("UVMap_1"), TfToken("texcoord1")
+            static const std::array<const char*, 13> kPrimaryUvNames = {
+                "st", "st0", "st_0", "uv", "uv0", "uv_0",
+                "primvars:st", "primvars:st0", "primvars:st_0",
+                "map1", "uvmap", "texcoord0", "texcoord_0"
             };
-            bool foundUv1 = false;
-            for (const TfToken& uvTok : uv1Candidates) {
-                if (uvTok == primaryUvTok) continue;
-                VtValue uvVal = GetPrimvar(sceneDelegate, uvTok);
-                if (uvVal.IsHolding<VtVec2fArray>()) {
-                    const auto& arr = uvVal.UncheckedGet<VtVec2fArray>();
-                    if (!arr.empty()) {
-                        _rawUvs1 = arr;
-                        foundUv1 = true;
-                        geomDirty = true;
-                        break;
+            static const std::array<const char*, 10> kSecondaryUvNames = {
+                "st1", "st_1", "uv1", "uv_1",
+                "primvars:st1", "primvars:st_1",
+                "map2", "uvmap_1", "texcoord1", "texcoord_1"
+            };
+
+            auto rankUvName = [](const TfToken& tok, const auto& names) -> int {
+                const std::string low = toLowerCopy(tok.GetString());
+                for (size_t i = 0; i < names.size(); ++i) {
+                    if (low == names[i]) return static_cast<int>(i);
+                }
+                return -1;
+            };
+
+            auto fetchVec2Primvar = [&](const TfToken& tok, VtVec2fArray& outArr) -> bool {
+                VtIntArray indices;
+                VtValue val = sceneDelegate->GetIndexedPrimvar(id, tok, &indices);
+                if (!val.IsHolding<VtVec2fArray>() || val.UncheckedGet<VtVec2fArray>().empty()) {
+                    val = GetPrimvar(sceneDelegate, tok);
+                    indices.clear();
+                }
+                if (!val.IsHolding<VtVec2fArray>()) {
+                    return false;
+                }
+                const auto& src = val.UncheckedGet<VtVec2fArray>();
+                if (src.empty()) {
+                    return false;
+                }
+                if (!indices.empty()) {
+                    outArr.resize(indices.size());
+                    for (size_t i = 0; i < indices.size(); ++i) {
+                        const int idx = indices[i];
+                        outArr[i] = (idx >= 0 && static_cast<size_t>(idx) < src.size())
+                            ? src[static_cast<size_t>(idx)]
+                            : GfVec2f(0.0f);
+                    }
+                } else {
+                    outArr = src;
+                }
+                return !outArr.empty();
+            };
+
+            auto pickBestUv = [&](const auto& preferredNames,
+                                  const auto& avoidNamesForRoleFallback,
+                                  const TfToken& excludeTok,
+                                  TfToken& outTok,
+                                  HdInterpolation& outInterp,
+                                  VtVec2fArray& outArr) -> bool {
+                // 1) Highest-ranked preferred name from GetPrimvarDescriptors
+                int bestRank = std::numeric_limits<int>::max();
+                const UvDescCandidate* bestCand = nullptr;
+                for (const UvDescCandidate& cand : uvDescs) {
+                    if (!excludeTok.IsEmpty() && cand.name == excludeTok) continue;
+                    const int r = rankUvName(cand.name, preferredNames);
+                    if (r >= 0 && r < bestRank) {
+                        bestRank = r;
+                        bestCand = &cand;
                     }
                 }
+                if (bestCand && fetchVec2Primvar(bestCand->name, outArr)) {
+                    outTok = bestCand->name;
+                    outInterp = bestCand->interp;
+                    return true;
+                }
+
+                // 2) Fallback: any primvar explicitly tagged with role=textureCoordinate
+                //    (preferring names not reserved for the other slot first).
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const UvDescCandidate& cand : uvDescs) {
+                        if (!excludeTok.IsEmpty() && cand.name == excludeTok) continue;
+                        if (cand.role != HdPrimvarRoleTokens->textureCoordinate) continue;
+                        if (pass == 0 && rankUvName(cand.name, avoidNamesForRoleFallback) >= 0) continue;
+                        if (fetchVec2Primvar(cand.name, outArr)) {
+                            outTok = cand.name;
+                            outInterp = cand.interp;
+                            return true;
+                        }
+                    }
+                }
+
+                // 3) Legacy fallback for older Hydra delegates with empty GetPrimvarDescriptors
+                if (!hasAnyPrimvarDescs) {
+                    for (const char* name : preferredNames) {
+                        const TfToken tok(name);
+                        if (!excludeTok.IsEmpty() && tok == excludeTok) continue;
+                        if (fetchVec2Primvar(tok, outArr)) {
+                            outTok = tok;
+                            outInterp = HdInterpolationCount;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+
+            TfToken primaryUvTok;
+            HdInterpolation primaryUvInterp = HdInterpolationCount;
+            VtVec2fArray foundUvArr;
+            if (pickBestUv(kPrimaryUvNames, kSecondaryUvNames, TfToken(), primaryUvTok, primaryUvInterp, foundUvArr)) {
+                _rawUvs = std::move(foundUvArr);
+                _rawUvsInterp = primaryUvInterp;
+                geomDirty = true;
+            } else if (!_rawUvs.empty()) {
+                _rawUvs.clear();
+                _rawUvsInterp = HdInterpolationCount;
+                geomDirty = true;
             }
-            if (!foundUv1 && !_rawUvs1.empty()) {
+
+            TfToken secondaryUvTok;
+            HdInterpolation secondaryUvInterp = HdInterpolationCount;
+            VtVec2fArray foundUv1Arr;
+            if (pickBestUv(kSecondaryUvNames, kPrimaryUvNames, primaryUvTok, secondaryUvTok, secondaryUvInterp, foundUv1Arr)) {
+                _rawUvs1 = std::move(foundUv1Arr);
+                _rawUvs1Interp = secondaryUvInterp;
+                geomDirty = true;
+            } else if (!_rawUvs1.empty()) {
                 _rawUvs1.clear();
+                _rawUvs1Interp = HdInterpolationCount;
                 geomDirty = true;
             }
 
@@ -542,10 +654,25 @@ private:
         const size_t numFaces = _topology.GetFaceVertexCounts().size();
         const bool hasPrimParams = (_rawPrimParams.size() == numTris);
 
-        const bool uvIsVertex = (!_rawUvs.empty() && _rawUvs.size() == numPts);
-        const bool uvIsFaceVarying = (!_rawUvs.empty() && !uvIsVertex && fviCount > 0 && _rawUvs.size() == fviCount);
-        const bool uv1IsVertex = (!_rawUvs1.empty() && _rawUvs1.size() == numPts);
-        const bool uv1IsFaceVarying = (!_rawUvs1.empty() && !uv1IsVertex && fviCount > 0 && _rawUvs1.size() == fviCount);
+        const bool uvMatchesFvi = (fviCount > 0 && _rawUvs.size() == fviCount);
+        const bool uvMatchesPts = (_rawUvs.size() == numPts);
+        const bool uvIsFaceVarying = !_rawUvs.empty() && (
+            (_rawUvsInterp == HdInterpolationFaceVarying && uvMatchesFvi) ||
+            (_rawUvsInterp == HdInterpolationCount && !uvMatchesPts && uvMatchesFvi));
+        const bool uvIsVertex = !_rawUvs.empty() && !uvIsFaceVarying && uvMatchesPts && (
+            _rawUvsInterp == HdInterpolationVertex ||
+            _rawUvsInterp == HdInterpolationVarying ||
+            _rawUvsInterp == HdInterpolationCount);
+
+        const bool uv1MatchesFvi = (fviCount > 0 && _rawUvs1.size() == fviCount);
+        const bool uv1MatchesPts = (_rawUvs1.size() == numPts);
+        const bool uv1IsFaceVarying = !_rawUvs1.empty() && (
+            (_rawUvs1Interp == HdInterpolationFaceVarying && uv1MatchesFvi) ||
+            (_rawUvs1Interp == HdInterpolationCount && !uv1MatchesPts && uv1MatchesFvi));
+        const bool uv1IsVertex = !_rawUvs1.empty() && !uv1IsFaceVarying && uv1MatchesPts && (
+            _rawUvs1Interp == HdInterpolationVertex ||
+            _rawUvs1Interp == HdInterpolationVarying ||
+            _rawUvs1Interp == HdInterpolationCount);
         const bool normIsVertex = (!_rawNormals.empty() && _rawNormals.size() == numPts);
         const bool normIsUniform = (!_rawNormals.empty() && !normIsVertex && numFaces > 0 && _rawNormals.size() == numFaces && hasPrimParams);
         const bool normIsFaceVarying = (!_rawNormals.empty() && !normIsVertex && !normIsUniform && fviCount > 0 && _rawNormals.size() == fviCount);
@@ -749,6 +876,8 @@ private:
     VtVec3fArray _rawNormals;
     VtVec2fArray _rawUvs;
     VtVec2fArray _rawUvs1;
+    HdInterpolation _rawUvsInterp = HdInterpolationCount;
+    HdInterpolation _rawUvs1Interp = HdInterpolationCount;
     VtVec3fArray _rawDisplayColors;
     VtVec3iArray _rawTriIndices;
     VtIntArray _rawPrimParams;
