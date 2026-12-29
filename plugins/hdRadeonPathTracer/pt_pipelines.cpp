@@ -1223,7 +1223,7 @@ void PathTracerEngine::updateRrDescriptors() {
         }
 
         for (uint32_t rrPar = 0u; rrPar < 2u; ++rrPar) {
-            std::array<VkDescriptorBufferInfo, 17> bis{{
+            std::array<VkDescriptorBufferInfo, 19> bis{{
                 {VK_NULL_HANDLE, 0, 0},                                       // 0: TLAS
                 {camUbo_.buffer, 0, camUbo_.size},                            // 1: UBO
                 {verticesBuf_.buffer, 0, verticesBuf_.size},                  // 2
@@ -1241,15 +1241,17 @@ void PathTracerEngine::updateRrDescriptors() {
                 {rrGbufSpecAlbBuf_.buffer, 0, rrGbufSpecAlbBuf_.size},        // 14
                 {rrGbufEmitBuf_.buffer, 0, rrGbufEmitBuf_.size},              // 15
                 {rrMotionBuf_.buffer, 0, rrMotionBuf_.size},                  // 16
+                {uv1Buf_.buffer, 0, uv1Buf_.size},                            // 17: secondary UV set
+                {udimTableBuf_.buffer, 0, udimTableBuf_.size},                // 18: UDIM tile LUT
             }};
-            std::array<VkWriteDescriptorSet, 17> ws{};
+            std::array<VkWriteDescriptorSet, 19> ws{};
             ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[0].pNext = &aw;
             ws[0].dstSet = rrGbufSets_[rrPar];
             ws[0].dstBinding = 0;
             ws[0].descriptorCount = 1;
             ws[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-            for (uint32_t b = 1u; b < 17u; ++b) {
+            for (uint32_t b = 1u; b < 19u; ++b) {
                 ws[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 ws[b].dstSet = rrGbufSets_[rrPar];
                 ws[b].dstBinding = b;
@@ -1318,13 +1320,13 @@ void PathTracerEngine::initRayRecon(
     const std::string& gbufSpvPath,
     const std::string& wmmaRrSpvPath,
     const std::string& aluRrSpvPath) {
-    // 1. Full-resolution primary G-buffer pipeline (17 bindings: 0=TLAS, 1=UBO, 2..9=SSBO, 10=textures[1024], 11..16=SSBO)
+    // 1. Full-resolution primary G-buffer pipeline (19 bindings: 0=TLAS, 1=UBO, 2..9=SSBO, 10=textures[1024], 11..18=SSBO)
     {
-        std::array<VkDescriptorSetLayoutBinding, 17> bds{};
-        std::array<VkDescriptorBindingFlags, 17> bflags{};
+        std::array<VkDescriptorSetLayoutBinding, 19> bds{};
+        std::array<VkDescriptorBindingFlags, 19> bflags{};
         bds[0] = {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bds[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        for (uint32_t i = 2u; i < 17u; ++i) {
+        for (uint32_t i = 2u; i < 19u; ++i) {
             if (i == 10u) {
                 bds[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
                 bflags[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
@@ -1346,7 +1348,7 @@ void PathTracerEngine::initRayRecon(
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 2},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures * 2},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 28},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
         }};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dp.maxSets = 2;

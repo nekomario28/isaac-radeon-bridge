@@ -219,6 +219,7 @@ public:
     }
 
     float renderScale() const { return renderScale_; }
+    const std::string& denoiserMode() const { return denoiserMode_; }
     bool sceneReady() const { return sceneReady_; }
 
 

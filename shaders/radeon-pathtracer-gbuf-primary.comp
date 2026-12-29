@@ -2,18 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Full-Resolution (1x Native) Primary-Ray G-Buffer Pass for Vulkan WMMA Ray Reconstruction.
-// Traces a SINGLE coherent primary ray per native output pixel (zero shadow/bounce rays)
-// to produce razor-sharp 1x native Albedo, Normal, Depth, Roughness, Metallic/Glass,
-// Emissive/Sky, and Screen-Space Motion Vectors (~1.8 ms @ 1920x1080 on RX 7800 XT).
+// Traces a single coherent primary ray per native output pixel (zero shadow/bounce rays),
+// sharing canonical material / UV / uv2 / <UDIM> / alpha-cutout / HDRI-sky evaluation
+// with `radeon-pathtracer.comp` via `shaders/include/pt_material.glsl`.
 
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 
-#include "include/common_structs.glsl"
-#include "include/pbr_ggx.glsl"
-#include "include/color_math.glsl"
+#include "include/pt_common.glsl"
+#include "include/pt_bsdf.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -57,100 +56,17 @@ layout(std430, binding = 14, set = 0) writeonly buffer RrGbufSpecAlbBuf { vec4 r
 layout(std430, binding = 15, set = 0) writeonly buffer RrGbufEmitBuf { vec4 rrGbufEmit[]; };
 layout(std430, binding = 16, set = 0) writeonly buffer RrMotionBuf { vec2 rrMotion[]; };
 
+layout(std430, binding = 17, set = 0) readonly buffer Uv1Buf { vec2 uvs1[]; };
+layout(std430, binding = 18, set = 0) readonly buffer UdimTableBuf { int udimTiles[]; };
+
+#include "include/pt_material.glsl"
+
 layout(push_constant) uniform RrGbufPush {
     uint outWidth;
     uint outHeight;
     float jitterX;
     float jitterY;
 } uPush;
-
-vec4 sampleMatTex(int texId, vec2 uv, float lod) {
-    if (texId < 0 || texId >= uCam.hdriParams.y) return vec4(1.0);
-    return textureLod(uTextures[nonuniformEXT(texId)], uv, clamp(lod, 0.0, 10.0));
-}
-
-vec3 evalSky(vec3 dir) {
-    int envTexId = uCam.hdriParams.x;
-    if (envTexId >= 0 && envTexId < uCam.hdriParams.y) {
-        vec3 dLocal = vec3(
-            dot(dir, uCam.domeEnvX.xyz),
-            dot(dir, uCam.domeEnvY.xyz),
-            dot(dir, uCam.domeEnvZ.xyz));
-        bool localZUp = ((uCam.counts.w & 4u) != 0u);
-        float u, v;
-        if (localZUp) {
-            u = fract(atan(dLocal.y, dLocal.x) / (2.0 * PI) + 0.5);
-            v = acos(clamp(dLocal.z, -1.0, 1.0)) / PI;
-        } else {
-            u = fract(atan(dLocal.z, dLocal.x) / (2.0 * PI) + 0.5);
-            v = acos(clamp(dLocal.y, -1.0, 1.0)) / PI;
-        }
-        vec3 tex = textureLod(uTextures[nonuniformEXT(envTexId)], vec2(u, v), 0.0).rgb;
-        return max(tex, vec3(0.0)) * uCam.envParams.rgb;
-    }
-    bool zUp = ((uCam.counts.w & 1u) != 0u);
-    float up = zUp ? dir.z : dir.y;
-    vec3 skyZenith = vec3(0.16, 0.28, 0.52);
-    vec3 skyHorizon = vec3(0.75, 0.80, 0.88);
-    vec3 groundCol = vec3(0.14, 0.14, 0.15);
-    vec3 col = (up >= 0.0)
-        ? mix(skyHorizon, skyZenith, pow(clamp(up, 0.0, 1.0), 0.55))
-        : mix(skyHorizon * 0.45, groundCol, clamp(-up * 3.0, 0.0, 1.0));
-    return col * uCam.envParams.rgb;
-}
-
-vec3 evalAreaLightPrimary(vec3 ro, vec3 rd, float maxT, out float hitLightT) {
-    hitLightT = maxT;
-    vec3 hitRad = vec3(0.0);
-    uint numLights = min(uCam.counts.x, 512u);
-    for (uint i = 0u; i < numLights; ++i) {
-        LightData L = lights[i];
-        if (L.sizeParams.w < 0.5) continue;
-        int ltype = int(L.posDirType.w + 0.5);
-        if (ltype != 1 && ltype != 2 && ltype != 3) continue;
-        float t = -1.0;
-        if (ltype == 1) {
-            float radius = max(L.sizeParams.x, 0.02);
-            vec3 oc = ro - L.posDirType.xyz;
-            float b = dot(oc, rd);
-            float c = dot(oc, oc) - radius * radius;
-            float disc = b * b - c;
-            if (disc > 0.0) {
-                float cand = -b - sqrt(disc);
-                if (cand > EPS * 4.0 && cand < hitLightT) t = cand;
-            }
-        } else if (ltype == 2) {
-            vec3 lightN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
-            float denom = dot(rd, lightN);
-            if (abs(denom) > 1e-5) {
-                float cand = dot(L.posDirType.xyz - ro, lightN) / denom;
-                if (cand > EPS * 4.0 && cand < hitLightT) {
-                    vec3 d = (ro + rd * cand) - L.posDirType.xyz;
-                    if (abs(dot(d, L.rightVec.xyz)) <= max(L.sizeParams.x, 0.05) * 0.5 &&
-                        abs(dot(d, L.upVec.xyz)) <= max(L.sizeParams.y, 0.05) * 0.5) {
-                        t = cand;
-                    }
-                }
-            }
-        } else if (ltype == 3) {
-            vec3 lightN = normalize(cross(L.rightVec.xyz, L.upVec.xyz));
-            float denom = dot(rd, lightN);
-            if (abs(denom) > 1e-5) {
-                float cand = dot(L.posDirType.xyz - ro, lightN) / denom;
-                if (cand > EPS * 4.0 && cand < hitLightT) {
-                    vec3 d = (ro + rd * cand) - L.posDirType.xyz;
-                    float rad = max(L.sizeParams.x, 0.05);
-                    if (dot(d, d) <= rad * rad) t = cand;
-                }
-            }
-        }
-        if (t > 0.0) {
-            hitLightT = t;
-            hitRad = L.colorIntensity.rgb * L.colorIntensity.a;
-        }
-    }
-    return hitRad;
-}
 
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
@@ -219,34 +135,11 @@ void main() {
         rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsNoneEXT, 0xFF, rayOrig, primaryTMin, rayDir, primaryTMax);
         while (rayQueryProceedEXT(rq)) {
             if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                uint cInst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, false));
+                uint cInst = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
                 uint cPrim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
-                InstanceData ci = instances[cInst];
-                uint cmId = ci.materialId;
-                if ((ci.flags & 8u) == 0u) {
-                    uint tm = triMaterialIds[ci.indexOffset / 3u + cPrim];
-                    if (tm != 0xFFFFFFFFu) cmId = tm;
-                }
-                MaterialData cm = materials[cmId];
-                if ((cm.opacityFlags & 1u) == 0u) {
+                vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                if (checkCandidateAlpha(cInst, cPrim, cBary)) {
                     rayQueryConfirmIntersectionEXT(rq);
-                } else {
-                    vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-                    float cw0 = 1.0 - cb.x - cb.y;
-                    uint i0 = ci.vertexOffset + indices[ci.indexOffset + cPrim * 3u + 0u];
-                    uint i1 = ci.vertexOffset + indices[ci.indexOffset + cPrim * 3u + 1u];
-                    uint i2 = ci.vertexOffset + indices[ci.indexOffset + cPrim * 3u + 2u];
-                    vec2 cuv = vec2(vertices[i0].w, normals[i0].w) * cw0
-                             + vec2(vertices[i1].w, normals[i1].w) * cb.x
-                             + vec2(vertices[i2].w, normals[i2].w) * cb.y;
-                    vec2 uvOp = vec2(dot(cm.uvXform[8].xy, cuv) + cm.uvXform[8].z, dot(cm.uvXform[9].xy, cuv) + cm.uvXform[9].z);
-                    float op = cm.opacityConst;
-                    if (cm.opacityTexId >= 0) {
-                        vec4 s = sampleMatTex(cm.opacityTexId, uvOp, 0.0);
-                        uint mm = (cm.opacityFlags >> 1u) & 3u;
-                        op *= (mm == 0u) ? s.a : ((mm == 1u) ? s.r : ((mm == 2u) ? luma(s.rgb) : s.g));
-                    }
-                    if (op >= cm.opacityThreshold) rayQueryConfirmIntersectionEXT(rq);
                 }
             }
         }
@@ -256,149 +149,80 @@ void main() {
     }
 
     bool hitGeom = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
-    float geomT = hitGeom ? rayQueryGetIntersectionTEXT(rq, true) : 1e5;
-
-    float lightT = geomT;
-    vec3 areaLightRad = evalAreaLightPrimary(rayOrig, rayDir, geomT, lightT);
-    if (lightT < geomT) {
-        rrGbufND[idx] = vec4(0.0, 0.0, 0.0, 1e5);
-        rrGbufAlbedo[idx] = vec4(0.0, 0.0, 0.0, 1.0);
-        rrGbufSpecAlb[idx] = vec4(0.0, 0.0, 0.0, 0.0);
-        rrGbufEmit[idx] = vec4(sanitizeHdr(areaLightRad), 0.0);
-        rrMotion[idx] = vec2(0.0);
-        return;
-    }
-
+    // Match radeon-pathtracer.comp bounce==0: primary rays do NOT intersect invisible analytical area lights.
     if (!hitGeom) {
         rrGbufND[idx] = vec4(0.0, 0.0, 0.0, 1e5);
         rrGbufAlbedo[idx] = vec4(0.0, 0.0, 0.0, 1.0);
         rrGbufSpecAlb[idx] = vec4(0.0, 0.0, 0.0, 0.0);
-        rrGbufEmit[idx] = vec4(sanitizeHdr(evalSky(rayDir)), 0.0);
+        rrGbufEmit[idx] = vec4(sanitizeHdr(evalEnvironment(rayDir, true, true)), 0.0);
         rrMotion[idx] = vec2(0.0);
         return;
     }
 
-    uint instIdx = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
+    float geomT = rayQueryGetIntersectionTEXT(rq, true);
+    uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
     uint primId = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
     vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
     float w0 = 1.0 - bary.x - bary.y;
 
     InstanceData inst = instances[instIdx];
-    uint i0 = inst.vertexOffset + indices[inst.indexOffset + primId * 3u + 0u];
-    uint i1 = inst.vertexOffset + indices[inst.indexOffset + primId * 3u + 1u];
-    uint i2 = inst.vertexOffset + indices[inst.indexOffset + primId * 3u + 2u];
+    uint i0 = indices[inst.indexOffset + primId * 3u + 0u] + inst.vertexOffset;
+    uint i1 = indices[inst.indexOffset + primId * 3u + 1u] + inst.vertexOffset;
+    uint i2 = indices[inst.indexOffset + primId * 3u + 2u] + inst.vertexOffset;
 
     vec4 v0 = vertices[i0]; vec4 v1 = vertices[i1]; vec4 v2 = vertices[i2];
     vec4 n0 = normals[i0];  vec4 n1 = normals[i1];  vec4 n2 = normals[i2];
 
     vec3 localPos = v0.xyz * w0 + v1.xyz * bary.x + v2.xyz * bary.y;
-    mat3 modelMat = mat3(inst.modelRow0.xyz, inst.modelRow1.xyz, inst.modelRow2.xyz);
     vec3 hitPos = rayOrig + rayDir * geomT;
     vec3 prevWorldPos = vec3(
         dot(inst.prevModelRow0, vec4(localPos, 1.0)),
         dot(inst.prevModelRow1, vec4(localPos, 1.0)),
         dot(inst.prevModelRow2, vec4(localPos, 1.0)));
 
-    vec3 e1 = (v1.xyz - v0.xyz) * modelMat;
-    vec3 e2 = (v2.xyz - v0.xyz) * modelMat;
-    vec3 NgRaw = cross(e1, e2);
-    float ngLen = length(NgRaw);
-    vec3 Ng = (ngLen > 1e-8) ? (NgRaw / ngLen) : vec3(0.0, 0.0, 1.0);
-    vec3 nLocal = n0.xyz * w0 + n1.xyz * bary.x + n2.xyz * bary.y;
-    vec3 Nworld = normalize(vec3(
-        dot(inst.normalRow0.xyz, nLocal),
-        dot(inst.normalRow1.xyz, nLocal),
-        dot(inst.normalRow2.xyz, nLocal)));
-    if (dot(Nworld, Ng) < 0.0) Ng = -Ng;
-    vec3 V = -rayDir;
-    vec3 NgFace = (dot(Ng, V) >= 0.0) ? Ng : -Ng;
-    vec3 Nface = (dot(Nworld, V) >= 0.0) ? Nworld : -Nworld;
+    mat3 normalMat = transpose(mat3(
+        inst.normalRow0.xyz,
+        inst.normalRow1.xyz,
+        inst.normalRow2.xyz));
+    mat3 modelMat = transpose(mat3(
+        inst.modelRow0.xyz,
+        inst.modelRow1.xyz,
+        inst.modelRow2.xyz));
+
+    vec3 e1 = v1.xyz - v0.xyz;
+    vec3 e2 = v2.xyz - v0.xyz;
+    vec3 ngLocal = cross(e1, e2);
+    float ngLen = length(ngLocal);
+    vec3 nInterp = n0.xyz * w0 + n1.xyz * bary.x + n2.xyz * bary.y;
+    float nLen = length(nInterp);
+    vec3 Ng = (ngLen > 1e-8) ? normalize(normalMat * (ngLocal / ngLen)) : vec3(0.0, 0.0, 1.0);
+    vec3 N = (nLen > 1e-6) ? normalize(normalMat * (nInterp / nLen)) : Ng;
+
+    bool entering = dot(Ng, rayDir) < 0.0;
+    vec3 Nface = entering ? N : -N;
+    vec3 NgFace = entering ? Ng : -Ng;
     if (dot(Nface, NgFace) < 0.0) Nface = NgFace;
+    float nvInit = dot(Nface, -rayDir);
+    if (nvInit < 0.02) {
+        Nface = normalize(Nface + (-rayDir) * (0.02 - nvInit));
+        if (dot(Nface, NgFace) < 0.05) Nface = normalize(mix(Nface, NgFace, 0.5));
+    }
+    Nface = ensureValidReflection(NgFace, -rayDir, Nface);
 
-    vec3 Nmacro = Nface;
-    vec2 uv = vec2(v0.w, n0.w) * w0 + vec2(v1.w, n1.w) * bary.x + vec2(v2.w, n2.w) * bary.y;
-    uint matId = inst.materialId;
-    if ((inst.flags & 8u) == 0u) {
-        uint triMat = triMaterialIds[inst.indexOffset / 3u + primId];
-        if (triMat != 0xFFFFFFFFu) matId = triMat;
-    }
-    MaterialData mat = materials[matId];
-    vec2 uvAl = vec2(dot(mat.uvXform[0].xy, uv) + mat.uvXform[0].z, dot(mat.uvXform[1].xy, uv) + mat.uvXform[1].z);
-    if ((mat.opacityFlags & 16u) != 0u) uvAl.x = 1.0 - uvAl.x;
-    if ((mat.opacityFlags & 32u) != 0u) uvAl.y = 1.0 - uvAl.y;
+    float projScaleY = max(abs(uCam.invProj[1][1]), 0.1);
+    float pixelSpread = isOrtho ? 0.0 : ((2.0 * projScaleY) / max(float(uPush.outHeight), 1.0));
+    float orthoFootprint = isOrtho ? max(uCam.dofParams.z, 1e-4) : 0.0;
+    float coneDiam = (isOrtho ? orthoFootprint : (geomT * pixelSpread)) / max(abs(dot(NgFace, -rayDir)), 0.2);
 
-    float lod = clamp(log2(max(geomT * 0.35, 1.0)), 0.0, 6.0);
-    vec3 albedo = mat.albedoMetallic.rgb;
-    float metallic = clamp(mat.albedoMetallic.a, 0.0, 1.0);
-    float rough = clamp(mat.roughnessIorTrans.x, 0.02, 1.0);
-    float trans = clamp(mat.roughnessIorTrans.z, 0.0, 1.0);
-    vec3 emissive = mat.emissiveStrength.rgb * mat.emissiveStrength.a;
+    PtSurfaceEval surf = evalSurfaceMaterial(
+        instIdx, inst, primId,
+        i0, i1, i2, v0, v1, v2, n0, n1, n2,
+        bary, w0, e1, e2, ngLocal, modelMat,
+        Ng, NgFace, Nface, rayDir,
+        coneDiam, 0.0);
 
-    if (mat.texIds.x >= 0) {
-        vec3 texRgb = sampleMatTex(mat.texIds.x, uvAl, lod).rgb;
-        float albBright = mat.uvXform[0].w;
-        float albAdd = mat.uvXform[1].w;
-        float albDesat = mat.uvXform[2].w;
-        texRgb = max(texRgb * albBright + vec3(albAdd), vec3(0.0));
-        if (albDesat > 1e-4) {
-            float lum = dot(texRgb, vec3(0.2126, 0.7152, 0.0722));
-            texRgb = mix(texRgb, vec3(lum), clamp(albDesat, 0.0, 1.0));
-        }
-        albedo *= texRgb;
-    }
-    if (mat.texIds.z >= 0) {
-        vec2 uvRg = vec2(dot(mat.uvXform[4].xy, uv) + mat.uvXform[4].z, dot(mat.uvXform[5].xy, uv) + mat.uvXform[5].z);
-        vec4 rt = sampleMatTex(mat.texIds.z, uvRg, lod);
-        int rCh = int(mat.uvXform[5].w + 0.5);
-        float rSample = (rCh == 0) ? rt.r : ((rCh == 1) ? rt.g : ((rCh == 2) ? rt.b : rt.a));
-        float rInfl = clamp(mat.uvXform[4].w, 0.0, 1.0);
-        rough = clamp(mix(rough, rSample, rInfl), 0.02, 1.0);
-    }
-    if (mat.texIds.w >= 0) {
-        vec2 uvMt = vec2(dot(mat.uvXform[6].xy, uv) + mat.uvXform[6].z, dot(mat.uvXform[7].xy, uv) + mat.uvXform[7].z);
-        vec4 mt = sampleMatTex(mat.texIds.w, uvMt, lod);
-        int mCh = int(mat.uvXform[7].w + 0.5);
-        float mSample = (mCh == 0) ? mt.r : ((mCh == 1) ? mt.g : ((mCh == 2) ? mt.b : mt.a));
-        float mInfl = clamp(mat.uvXform[6].w, 0.0, 1.0);
-        metallic = clamp(mix(metallic, mSample, mInfl), 0.0, 1.0);
-    }
-    if (mat.extraTexIds.x >= 0) {
-        vec3 emTex = sampleMatTex(mat.extraTexIds.x, uvAl, lod).rgb;
-        emissive *= mix(vec3(1.0), max(emTex, vec3(0.0)), clamp(mat.extraParams.y, 0.0, 1.0));
-    }
-    bool hasBump = false;
-    if (mat.texIds.y >= 0) {
-        vec2 uvNm = vec2(dot(mat.uvXform[2].xy, uv) + mat.uvXform[2].z, dot(mat.uvXform[3].xy, uv) + mat.uvXform[3].z);
-        vec3 nMap = sampleMatTex(mat.texIds.y, uvNm, lod).xyz * 2.0 - 1.0;
-        float bumpScale = max(mat.glassTintPad.w, 0.0);
-        if (bumpScale > 1e-4) {
-            hasBump = true;
-            vec3 tAxis, bAxis;
-            buildBasis(Nface, tAxis, bAxis);
-            vec3 pert = normalize(tAxis * (nMap.x * bumpScale) + bAxis * (nMap.y * bumpScale) + Nface * max(nMap.z, 0.15));
-            if (dot(pert, NgFace) > 0.05) Nface = pert;
-        }
-    }
-    if ((inst.flags & 1u) != 0u && (mat.opacityFlags & 8u) == 0u) {
-        vec3 dc = displayColors[i0].rgb * w0 + displayColors[i1].rgb * bary.x + displayColors[i2].rgb * bary.y;
-        if ((inst.flags & 2u) != 0u && matId == inst.materialId) {
-            albedo = dc;
-        } else {
-            albedo *= dc;
-        }
-    }
-
-    float sheenWeight = clamp(mat.anisoParams.w, 0.0, 1.0);
-    float sssWeight = clamp(mat.sssColorWeight.w, 0.0, 1.0);
-    bool isGlass = (trans > 0.05);
-    bool pureMetalNoDiff = (metallic >= 0.99 && sheenWeight <= 1e-4 && sssWeight <= 0.01);
     vec3 camWorldPos = uCam.invView[3].xyz;
     float primaryCamDist = isOrtho ? geomT : length(hitPos - camWorldPos);
-    vec3 primaryDiffAlb = (isGlass || pureMetalNoDiff)
-        ? vec3(0.0)
-        : ((sheenWeight > 1e-4 || sssWeight > 0.01) ? max(albedo, vec3(0.05)) : albedo);
-    vec3 primarySpecAlb = isGlass ? vec3(1.0) : mix(vec3(1.0), max(albedo, vec3(0.28)), metallic);
-    vec3 gbufN = hasBump ? normalize(mix(Nmacro, Nface, 0.28)) : Nface;
 
     // Exact full-res screen-space motion vector (prevPx - curPx in native output pixel units)
     vec2 mv = vec2(0.0);
@@ -414,9 +238,9 @@ void main() {
         if (!any(isnan(d)) && !any(isinf(d))) mv = clamp(d, vec2(-1024.0), vec2(1024.0));
     }
 
-    rrGbufND[idx] = vec4(gbufN, primaryCamDist);
-    rrGbufAlbedo[idx] = vec4(primaryDiffAlb, rough);
-    rrGbufSpecAlb[idx] = vec4(primarySpecAlb, isGlass ? -1.0 : metallic);
-    rrGbufEmit[idx] = vec4(sanitizeHdr(emissive), 1.0);
+    rrGbufND[idx] = vec4(surf.gbufN, primaryCamDist);
+    rrGbufAlbedo[idx] = vec4(surf.primaryDiffAlbedo, surf.roughness);
+    rrGbufSpecAlb[idx] = vec4(surf.primarySpecAlbedo, surf.isGlass ? -1.0 : surf.metallic);
+    rrGbufEmit[idx] = vec4(sanitizeHdr(surf.emissive), 1.0);
     rrMotion[idx] = mv;
 }

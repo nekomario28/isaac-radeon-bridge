@@ -31,12 +31,18 @@ HdRadeonRenderParam* gActiveRenderParam = nullptr;
 
 bool HdRadeonRenderParam::applyQualityPreset(const std::string& rawPreset) {
     const std::string p = toLowerCopy(rawPreset);
+    const bool keepRrDefaultScale = !renderScaleExplicit &&
+        ((engine && (engine->denoiserMode() == "rr" || engine->denoiserMode() == "wmma-rr" || engine->denoiserMode() == "alu-rr")) ||
+         (!denoiserModeOverride.empty() &&
+          (denoiserModeOverride == "rr" || denoiserModeOverride == "wmma-rr" || denoiserModeOverride == "alu-rr")));
     if (p == "realtime" || p == "60fps" || p == "upscale") {
         samplesPerFrame.store(2);
         maxSamples.store(32);
         maxBounces.store(4);
-        renderScale.store(0.67f);
-        if (engine) engine->setRenderScale(0.67f);
+        if (!keepRrDefaultScale) {
+            renderScale.store(0.67f);
+            if (engine) engine->setRenderScale(0.67f);
+        }
         qualityPreset = "realtime";
         return true;
     }
@@ -235,9 +241,16 @@ radeon_pt::PathTracerEngine* HdRadeonRenderParam::getOrCreateEngineLocked() {
             const std::string aaSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_AA_SPV", "radeon-pathtracer-aa.comp.spv");
             const std::string restirGiSpv = resolveSpirvFile("ISAAC_RADEON_PATHTRACER_RESTIR_GI_SPV", "radeon-pathtracer-restir-gi.comp.spv");
             engine = std::make_unique<radeon_pt::PathTracerEngine>(spv, denoiseSpv, aaSpv, restirGiSpv);
-            engine->setRenderScale(renderScale.load());
             if (hasRestirGiOverride) engine->setRestirGiEnabled(restirGiOverride);
             if (!denoiserModeOverride.empty()) engine->setDenoiserMode(denoiserModeOverride);
+            const std::string& activeDenoiser = engine->denoiserMode();
+            const bool isRrMode = (activeDenoiser == "rr" || activeDenoiser == "wmma-rr" || activeDenoiser == "alu-rr");
+            if (renderScaleExplicit || !isRrMode) {
+                engine->setRenderScale(renderScale.load());
+            } else {
+                // Preserve RR's default 0.5x trace scale when QUALITY=realtime didn't explicitly request a scale.
+                renderScale.store(engine->renderScale());
+            }
             if (!oidnQualityOverride.empty()) engine->setOidnQuality(oidnQualityOverride);
             if (hasFxaaOverride) engine->setFxaaEnabled(fxaaOverride);
             std::cerr << "[HdRadeonPathTracer] Vulkan Ray-Query v7.3 initialized on: "
@@ -1667,6 +1680,7 @@ public:
                 sc = std::clamp(sc, 0.5f, 1.0f);
                 _renderParam->renderScale.store(sc);
                 std::lock_guard<std::mutex> lock(_renderParam->mutex);
+                _renderParam->renderScaleExplicit = true;
                 if (_renderParam->engine) _renderParam->engine->setRenderScale(sc);
             }
         } else if (key == _settingTokens->restirGi) {
@@ -1686,7 +1700,13 @@ public:
                 s == "rr" || s == "wmma-rr" || s == "alu-rr" || s == "off") {
                 std::lock_guard<std::mutex> lock(_renderParam->mutex);
                 _renderParam->denoiserModeOverride = s;
-                if (_renderParam->engine) _renderParam->engine->setDenoiserMode(s);
+                if (_renderParam->engine) {
+                    _renderParam->engine->setDenoiserMode(s);
+                    if (!_renderParam->renderScaleExplicit &&
+                        (s == "rr" || s == "wmma-rr" || s == "alu-rr")) {
+                        _renderParam->renderScale.store(_renderParam->engine->renderScale());
+                    }
+                }
             }
         } else if (key == _settingTokens->oidnQuality) {
             std::string s;
@@ -1845,8 +1865,11 @@ private:
         if (!envPreset.empty()) {
             _renderParam->applyQualityPreset(envPreset);
         }
-        _renderParam->renderScale.store(
-            isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE", _renderParam->renderScale.load(), 0.5f, 1.0f, "PT_HYDRA"));
+        const float parsedScale = isaac_radeon::envFloat("ISAAC_RADEON_PT_RENDER_SCALE", -1.0f, 0.5f, 1.0f, "PT_HYDRA");
+        if (parsedScale >= 0.0f) {
+            _renderParam->renderScaleExplicit = true;
+            _renderParam->renderScale.store(parsedScale);
+        }
         _renderParam->samplesPerFrame.store(
             isaac_radeon::envInt("ISAAC_RADEON_PT_SPP_PER_FRAME", _renderParam->samplesPerFrame.load(), 1, 64, "PT_HYDRA"));
         _renderParam->maxSamples.store(

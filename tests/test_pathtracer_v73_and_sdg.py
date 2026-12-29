@@ -916,7 +916,10 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
             "radeon-pathtracer-restir-gi.comp",
         ):
             src = (REPO_ROOT / "shaders" / shader_name).read_text(encoding="utf-8")
-            uses_shared_color = '#include "include/color_math.glsl"' in src
+            uses_shared_color = (
+                '#include "include/color_math.glsl"' in src
+                or '#include "include/pt_common.glsl"' in src
+            )
             has_inline_guard = ("vec3 sanitizeRadiance(vec3 x)" in src) and ("x = sanitizeRadiance(x);" in src)
             self.assertTrue(
                 uses_shared_color or has_inline_guard,
@@ -1014,7 +1017,18 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
     def test_warehouse_mdl_bindless_blas_and_newton_compat_invariants(self) -> None:
         hydra_cpp = read_hydra_sources()
         vk_hpp = read_vk_engine_sources()
-        shader_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
+        shader_src = "\n".join(
+            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
+            for rel in (
+                "radeon-pathtracer.comp",
+                "include/pt_common.glsl",
+                "include/pt_bsdf.glsl",
+                "include/pt_material.glsl",
+                "include/common_structs.glsl",
+                "include/pbr_ggx.glsl",
+                "include/color_math.glsl",
+            )
+        )
         cmake_src = (REPO_ROOT / "plugins/hdRadeonPathTracer/CMakeLists.txt").read_text(encoding="utf-8")
         ubuntu_sh = (REPO_ROOT / "scripts/build-ubuntu-pathtracer-docker.sh").read_text(encoding="utf-8")
         newton_kit = (REPO_ROOT / "compat/apps/isaacsim.exp.full.newton.kit").read_text(encoding="utf-8")
@@ -1374,7 +1388,15 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         """Pin C ABI v5, GPU OpenCV distortion/clipping/spot-focus/leftHanded shader, and launcher parity."""
         capi_h = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.h").read_text(encoding="utf-8")
         capi_cpp = (REPO_ROOT / "plugins/hdRadeonPathTracer/radeon_pathtracer_capi.cpp").read_text(encoding="utf-8")
-        shader = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
+        shader = "\n".join(
+            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
+            for rel in (
+                "radeon-pathtracer.comp",
+                "include/pt_common.glsl",
+                "include/pt_bsdf.glsl",
+                "include/pt_material.glsl",
+            )
+        )
         renderer = (REPO_ROOT / "compat/isaaclab_radeon_renderer.py").read_text(encoding="utf-8")
         env_sh = (REPO_ROOT / "scripts/radeon-compat-env.sh").read_text(encoding="utf-8")
         dockerfile = (REPO_ROOT / "docker/Dockerfile.isaac-radeon-overlay").read_text(encoding="utf-8")
@@ -1504,7 +1526,15 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         self.assertIn("stage.GetSessionLayer()", ext_src)
 
     def test_pathtracer_v0714_grain_and_upscale_aa_guards(self) -> None:
-        pt_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
+        pt_src = "\n".join(
+            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
+            for rel in (
+                "radeon-pathtracer.comp",
+                "include/pt_common.glsl",
+                "include/pt_bsdf.glsl",
+                "include/pt_material.glsl",
+            )
+        )
         den_src = (
             (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
             + "\n"
@@ -1540,7 +1570,16 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
 
     def test_pathtracer_v0715_degrain_and_convergence_fixes(self) -> None:
         """Regression contract for v0.7.15 SVGF/ReSTIR/RCAS/scene-sync/OIDN de-graining fixes."""
-        pt_src = (REPO_ROOT / "shaders/radeon-pathtracer.comp").read_text(encoding="utf-8")
+        pt_src = "\n".join(
+            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
+            for rel in (
+                "radeon-pathtracer.comp",
+                "include/pt_common.glsl",
+                "include/pt_bsdf.glsl",
+                "include/pt_material.glsl",
+                "include/pbr_ggx.glsl",
+            )
+        )
         den_src = (
             (REPO_ROOT / "shaders/radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
             + "\n"
@@ -1568,7 +1607,7 @@ class TestTensorBridgeLifetimeAndFdSafety(unittest.TestCase):
         # 2. Path tracer core fixes: camera-center Euclidean depth, metallic demod floor 0.28 + 48.0 clamp,
         #    full-avalanche hashU32 RNG, bounce-1 ReSTIR-DI emissive mesh dedup, unbiased ReSTIR-GI P_elig normalization.
         self.assertIn("primaryCamDist = isOrtho ? tHit : length(hitPos - vInvView[3].xyz);", pt_src)
-        self.assertIn("primarySpecAlbedo = mix(vec3(1.0), max(albedo, vec3(0.28)), metallic);", pt_src)
+        self.assertIn("mix(vec3(1.0), max(albedo, vec3(0.28)), metallic);", pt_src)
         self.assertIn("if (dsLum > 48.0) dirSpecDemod *= (48.0 / dsLum);", pt_src)
         self.assertIn("uint hashU32(uint v)", pt_src)
         self.assertIn("else if (bounce == 1u && prevUsedRestir && sceneHasMeshLights && !prevWasDelta)", pt_src)

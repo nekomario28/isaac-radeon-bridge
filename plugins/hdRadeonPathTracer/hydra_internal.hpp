@@ -577,6 +577,7 @@ public:
     bool hasFxaaOverride = false;
     bool fxaaOverride = true;
     std::atomic<float> renderScale{1.0f};
+    bool renderScaleExplicit = false;
     std::atomic<bool> denoiseEnabled{true};
     std::atomic<bool> logStats{false};
     std::atomic<int> stageUpAxis{2}; // 0=Y-up, 1=Z-up, 2=auto

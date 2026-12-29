@@ -22,7 +22,15 @@ if str(COMPAT_PY) not in sys.path:
 
 class TestHdRadeonPathTracerV4Contracts(unittest.TestCase):
     def test_shader_has_svgf_temporal_cdf_dof_and_bindless_textures(self) -> None:
-        pt = (REPO_ROOT / "shaders" / "radeon-pathtracer.comp").read_text(encoding="utf-8")
+        pt = "\n".join(
+            (REPO_ROOT / "shaders" / rel).read_text(encoding="utf-8")
+            for rel in (
+                "radeon-pathtracer.comp",
+                "include/pt_common.glsl",
+                "include/pt_bsdf.glsl",
+                "include/pt_material.glsl",
+            )
+        )
         den = (REPO_ROOT / "shaders" / "radeon-pathtracer-denoise.comp").read_text(encoding="utf-8")
 
         self.assertIn("GL_EXT_nonuniform_qualifier", pt)

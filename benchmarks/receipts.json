@@ -57,7 +57,7 @@
       "kitless_4env_rl_fast_env_steps_s": "44.6 (was 32.2, +38.5%)"
     },
     "wmma_ray_reconstruction": {
-      "value": "92.1 FPS warehouse / 161.6 FPS robotics @ native 1080p (3.24x vs native WMMA, +0.47 dB vs TAAU)",
+      "value": "92.1 FPS warehouse / 161.6 FPS robotics @ native 1080p (3.24x vs native WMMA, +0.47 dB vs TAAU); Kit full_warehouse 81.61 FPS (+41.9%) / digital_twin 71.95 FPS (+45.8%)",
       "warehouse_1080p_fps": 92.1,
       "warehouse_1080p_ms": 10.86,
       "warehouse_1080p_psnr_db": "31.65 (vs TAAU 31.18, native WMMA 32.07)",
@@ -65,6 +65,10 @@
       "robotics_1080p_fps": 161.6,
       "robotics_1080p_psnr_db": 36.06,
       "cornell_720p_psnr_db": "31.61 (vs TAAU 31.18)",
+      "kit_full_warehouse_580_fps": "81.61 (12.25 ms, +41.9% vs 57.49 FPS realtime SVGF)",
+      "kit_digital_twin_580_fps": "71.95 (13.90 ms, +45.8% vs 49.36 FPS realtime SVGF)",
+      "kit_full_warehouse_1080_spp1_fps": "36.44 (27.44 ms, auto 0.5x)",
+      "kit_full_warehouse_1080_spp2_fps": "27.33 (36.59 ms, auto 0.5x)",
       "wmma_alu_rr_rmse": "0.05 / 255",
       "params_fp16": 2128
     },
